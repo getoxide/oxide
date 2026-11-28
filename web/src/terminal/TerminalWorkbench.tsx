@@ -19,7 +19,7 @@ import { TerminalInput, type TerminalInputHandle } from "./TerminalInput";
 import { readablePath } from "./headerLines";
 import { commands } from "../bindings";
 import { BlockParser, type CommandHistory } from "./terminalBlocks";
-import { takeFrameBatch } from "./terminalOutput";
+import { takeQueuedOutput } from "./terminalOutput";
 import { useTerminalTransfer } from "./useTerminalTransfer";
 import { useRunningIndicator } from "./runningIndicator";
 import { changeDirectoryLine, readTerminalSession, writeTerminalSession } from "../shared/session";
@@ -41,6 +41,9 @@ interface Props {
 }
 const isWindows = () => currentPlatform() === "windows";
 const OUTPUT_LIMIT = 256 * 1024;
+/** Queued output past which it is handled at once instead of on the next frame: a hidden window
+ *  draws no frames, and a program keeps writing meanwhile. */
+const QUEUED_OUTPUT_LIMIT = 1024 * 1024;
 const now = () => Date.now();
 
 function loadHistory(key: string): CommandHistory[] {
@@ -129,6 +132,7 @@ export function TerminalWorkbench({
     let id: number | null = null;
     let frame: number | null = null;
     const pending: Uint8Array[] = [];
+    let pendingBytes = 0;
     const decoder = new TextDecoder();
     const parser = new BlockParser();
     let inCommand = false;
@@ -142,8 +146,9 @@ export function TerminalWorkbench({
     const channel = new Channel<number[]>();
     const flush = () => {
       frame = null;
+      pendingBytes = 0;
       const events = parser.push(
-        decoder.decode(takeFrameBatch(pending), { stream: true }),
+        decoder.decode(takeQueuedOutput(pending), { stream: true }),
       );
       if (active) {
         for (const event of events) {
@@ -217,11 +222,14 @@ export function TerminalWorkbench({
           }
         }
       }
-      if (pending.length) frame = requestAnimationFrame(flush);
     };
     channel.onmessage = (bytes) => {
       pending.push(new Uint8Array(bytes));
-      if (frame === null) frame = requestAnimationFrame(flush);
+      pendingBytes += bytes.length;
+      if (pendingBytes >= QUEUED_OUTPUT_LIMIT) {
+        if (frame !== null) cancelAnimationFrame(frame);
+        flush();
+      } else if (frame === null) frame = requestAnimationFrame(flush);
     };
     void commands
       .startBlockTerminal(projectId, channel)
