@@ -468,8 +468,10 @@ export function App() {
           <div className="centre-workbench" hidden={centreHidden} ref={centreRef}
             style={{ "--terminal-half": `${split.value}px` } as CSSProperties}>
             <div className="centre-half centre-terminal-half" id="centre-terminal-half" hidden={mode === "code"}>
-              {/* Every terminal stays mounted while hidden, so scrollback and running processes survive switching. */}
-              {projectsWithTerminals.map(([id, state]) => state.tabs.map((tab) => {
+              {/* Every terminal stays mounted while hidden, so scrollback and running processes survive switching.
+                  One flat list keyed by Project and tab: a nested array would be matched by index, so a Project
+                  entering or leaving the list would remount, and kill, the terminals of the Projects after it. */}
+              {projectsWithTerminals.flatMap(([id, state]) => state.tabs.map((tab) => {
                 const projectId = Number(id);
                 const project = projects?.find((candidate) => candidate.id === projectId);
                 if (!project) return null;

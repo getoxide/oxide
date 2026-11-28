@@ -13,11 +13,17 @@ import appearanceCss from "./styles/appearance.css?raw";
 
 const failingOpens = vi.hoisted(() => ({ current: false }));
 const githubAvailability = vi.hoisted(() => ({ current: "ready" }));
+/** Every mount and unmount of a TerminalWorkbench: the real one starts its shell on mount and kills it on unmount. */
+const terminalLifecycle = vi.hoisted(() => [] as string[]);
 vi.mock("./shared/QuitDialog", () => ({ QuitDialog: () => null }));
 vi.mock("./terminal/TerminalWorkbench", () => ({
-  TerminalWorkbench: ({ projectId, contextKey, visible, headerAction }: { projectId: number; contextKey: string; visible: boolean; headerAction?: ReactNode }) => (
-    <div className="terminal-stub" data-project={projectId} data-context={contextKey} data-visible={String(visible)}>{headerAction}</div>
-  ),
+  TerminalWorkbench: ({ projectId, contextKey, visible, headerAction }: { projectId: number; contextKey: string; visible: boolean; headerAction?: ReactNode }) => {
+    useEffect(() => {
+      terminalLifecycle.push(`mount ${contextKey}`);
+      return () => { terminalLifecycle.push(`unmount ${contextKey}`); };
+    }, [contextKey]);
+    return <div className="terminal-stub" data-project={projectId} data-context={contextKey} data-visible={String(visible)}>{headerAction}</div>;
+  },
 }));
 vi.mock("./pull-requests/PullRequestPanel", () => ({
   PullRequestPanel: ({ resetKey = 0 }: { resetKey?: number }) => <div className="pr-panel" data-reset={resetKey}>PR content</div>,
@@ -70,6 +76,7 @@ beforeEach(async () => {
   clearQueryCache();
   localStorage.clear();
   failingOpens.current = false;
+  terminalLifecycle.length = 0;
   githubAvailability.current = "ready";
   calls = [];
   host = document.createElement("div");
@@ -161,6 +168,16 @@ it("keeps each Project's terminals apart and shows the selected one", async () =
   await click(all(".project")[0]);
   expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["1:1"]);
   expect(all(".terminal-stub")).toHaveLength(2);
+});
+
+it("never restarts another Project's running terminals when a Project gains its first terminal or loses its last", async () => {
+  await newTerminal("Project Beta");
+  // Alpha sorts before Beta, so its first terminal enters the list ahead of Beta's.
+  await newTerminal("Project Alpha");
+  await click(label("Close Terminal 1"));
+  expect(terminalNames("Project Alpha")).toEqual([]);
+  expect(terminalLifecycle.filter((entry) => entry.endsWith(" 2:1"))).toEqual(["mount 2:1"]);
+  expect(all(".terminal-stub").map((node) => node.dataset.context)).toEqual(["2:1"]);
 });
 
 it("renames a terminal by double-clicking it", async () => {
