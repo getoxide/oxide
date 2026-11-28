@@ -105,6 +105,45 @@ fn closing_a_project_ends_all_its_terminals_and_keeps_it_known() {
 }
 
 #[test]
+fn closing_every_terminal_ends_each_shell_and_its_output_stream_in_every_project() {
+    // The shell input below is POSIX, so these tests do not run on Windows.
+    if cfg!(windows) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (core, project, _) = open_with_project(tmp.path());
+    let other_folder = tmp.path().join("other");
+    std::fs::create_dir_all(other_folder.join(".git")).unwrap();
+    let other = core
+        .add_project(&other_folder.to_string_lossy())
+        .unwrap()
+        .id;
+    let first = core.start_block_terminal(project).unwrap();
+    let elsewhere = core.start_block_terminal(other).unwrap();
+    let output = core.subscribe_terminal(first.id).unwrap();
+
+    core.close_all_terminals();
+
+    assert!(core.write_terminal(first.id, b"true\n").is_err());
+    assert!(core.write_terminal(elsewhere.id, b"true\n").is_err());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match output.recv_timeout(left) {
+            Ok(_) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                panic!("a closed terminal's output stream must end, so its forwarder stops")
+            }
+        }
+    }
+    let next = core.start_block_terminal(project).unwrap();
+    core.write_terminal(next.id, b"true\n")
+        .expect("a terminal started afterwards runs");
+    core.close_terminal(next.id).unwrap();
+}
+
+#[test]
 fn an_older_database_is_adopted_keeping_projects_and_leaving_folders_on_disk() {
     let tmp = tempfile::tempdir().unwrap();
     let worktree = tmp.path().join("worktree");

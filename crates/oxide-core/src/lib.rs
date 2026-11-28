@@ -208,16 +208,24 @@ impl Core {
     /// their processes are gone. Safe to call more than once; also runs when Core is dropped.
     pub fn shutdown(&self) {
         self.language_servers.shutdown();
+        self.close_all_terminals();
+    }
+
+    /// Ends every terminal of every Project and returns once their shells are gone. Each
+    /// terminal's output stream ends with it. For when nothing shows the terminals anymore,
+    /// such as a window whose page reloaded: they would otherwise run on unseen.
+    pub fn close_all_terminals(&self) {
         let terminals: Vec<_> = self
             .terminals
             .lock_recover()
             .drain()
             .map(|(_, session)| session)
             .collect();
+        self.terminal_projects.lock_recover().clear();
+        self.acted_terminals.lock_recover().clear();
         for session in terminals {
             session.close();
         }
-        self.terminal_projects.lock_recover().clear();
     }
 
     /// Installs the operating-system side of Core: opening links and revealing folders.
@@ -454,7 +462,8 @@ impl Core {
     }
 
     /// Starts a shell with Command blocks in the Project's folder. Core owns the PTY process
-    /// until it is explicitly closed, its Project closes or Core shuts down.
+    /// until it is explicitly closed, its Project closes, every terminal is closed or Core
+    /// shuts down.
     pub fn start_block_terminal(&self, project_id: u32) -> Result<TerminalSummary> {
         let settings = self.terminal_settings()?;
         let cwd = self.checkout_path(project_id)?;
