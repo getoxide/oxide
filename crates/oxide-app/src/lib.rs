@@ -1849,11 +1849,12 @@ pub fn run() {
 
 /// A page starting in the main window replaces the one that showed the terminals: a reload, or
 /// WebKit restarting a web content process it killed. The old page's cleanup never ran, so its
-/// shells would run on as orphans, each forwarding output nobody reads. Runs when the new page
-/// commits, before any of its scripts can start a terminal.
+/// shells would run on as orphans, each forwarding output nobody reads. Tauri reports
+/// `Started` when the new page commits, before its scripts can start a terminal, so
+/// only the old page's terminals are taken; their shells end off the UI thread.
 fn page_loaded(core: &Core, webview: &str, event: PageLoadEvent) {
     if webview == MAIN_WINDOW && event == PageLoadEvent::Started {
-        core.close_all_terminals();
+        core.close_all_terminals_in_background();
     }
 }
 

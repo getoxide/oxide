@@ -526,12 +526,16 @@ describe("following output", () => {
 describe("output faster than frames", () => {
   /** Frames the test draws by hand; none are drawn unless it asks, as in a hidden window. */
   function manualFrames() {
-    let queued: FrameRequestCallback[] = [];
-    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => queued.push(callback));
-    vi.stubGlobal("cancelAnimationFrame", (id: number) => { queued[id - 1] = () => {}; });
+    let queued = new Map<number, FrameRequestCallback>();
+    let nextId = 0;
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      queued.set(++nextId, callback);
+      return nextId;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => { queued.delete(id); });
     return async () => {
-      const due = queued;
-      queued = [];
+      const due = [...queued.values()];
+      queued = new Map();
       await act(async () => { for (const callback of due) callback(0); });
       await settle();
     };

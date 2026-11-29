@@ -105,7 +105,7 @@ fn closing_a_project_ends_all_its_terminals_and_keeps_it_known() {
 }
 
 #[test]
-fn closing_every_terminal_ends_each_shell_and_its_output_stream_in_every_project() {
+fn closing_every_terminal_in_the_background_ends_each_shell_and_its_output_stream() {
     // The shell input below is POSIX, so these tests do not run on Windows.
     if cfg!(windows) {
         return;
@@ -122,7 +122,7 @@ fn closing_every_terminal_ends_each_shell_and_its_output_stream_in_every_project
     let elsewhere = core.start_block_terminal(other).unwrap();
     let output = core.subscribe_terminal(first.id).unwrap();
 
-    core.close_all_terminals();
+    core.close_all_terminals_in_background();
 
     assert!(core.write_terminal(first.id, b"true\n").is_err());
     assert!(core.write_terminal(elsewhere.id, b"true\n").is_err());
