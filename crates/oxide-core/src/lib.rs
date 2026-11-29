@@ -225,7 +225,7 @@ impl Core {
     /// Ends every terminal of every Project and returns once their shells are gone. Each
     /// terminal's output stream ends with it.
     pub fn close_all_terminals(&self) {
-        close_sessions(self.take_all_terminals());
+        close_sessions(&self.take_all_terminals());
     }
 
     /// Takes every terminal out of Core at once, so none can be written to or listed, and ends
@@ -238,7 +238,7 @@ impl Core {
         if sessions.is_empty() {
             return;
         }
-        let handle = std::thread::spawn(move || close_sessions(sessions));
+        let handle = std::thread::spawn(move || close_sessions(&sessions));
         let mut closing = self.closing_terminals.lock_recover();
         closing.retain(|handle| !handle.is_finished());
         closing.push(handle);
@@ -1132,9 +1132,9 @@ impl Core {
 }
 
 /// Ends the shells together, so their grace periods overlap instead of adding up.
-fn close_sessions(sessions: Vec<Arc<TerminalSession>>) {
+fn close_sessions(sessions: &[Arc<TerminalSession>]) {
     std::thread::scope(|scope| {
-        for session in &sessions {
+        for session in sessions {
             scope.spawn(|| session.close());
         }
     });
