@@ -798,7 +798,7 @@ describe("CodeWorkbench performance", () => {
     await act(async () =>
       root.render(
         <>
-          <ContextMenu actions={{ openProject: vi.fn(), openSettings: vi.fn() }} />
+          <ContextMenu actions={{ newTerminal: vi.fn(), openSettings: vi.fn() }} />
           <CodeWorkbench
             projectId={1}
             rootPath="/repo"
@@ -814,7 +814,7 @@ describe("CodeWorkbench performance", () => {
     await act(async () =>
       root.render(
         <>
-          <ContextMenu actions={{ openProject: vi.fn(), openSettings: vi.fn() }} />
+          <ContextMenu actions={{ newTerminal: vi.fn(), openSettings: vi.fn() }} />
           <CodeWorkbench
             projectId={1}
             rootPath="/repo"
@@ -856,7 +856,7 @@ describe("CodeWorkbench performance", () => {
     await act(async () =>
       root.render(
         <>
-          <ContextMenu actions={{ openProject: vi.fn(), openSettings: vi.fn() }} />
+          <ContextMenu actions={{ newTerminal: vi.fn(), openSettings: vi.fn() }} />
           <CodeWorkbench
             projectId={1}
             rootPath="/repo"

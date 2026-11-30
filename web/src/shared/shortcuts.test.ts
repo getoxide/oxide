@@ -73,7 +73,10 @@ describe("shortcuts engine", () => {
 
   it("provides VS Code-inspired defaults for all required actions", () => {
     expect(DEFAULT_SHORTCUTS.openSettings).toBe("Mod+,");
-    expect(DEFAULT_SHORTCUTS.openProjectPalette).toBe("Mod+Shift+O");
+    expect(DEFAULT_SHORTCUTS.newTerminalPicker).toBe("Mod+N");
+    // The Project palette is gone: nothing answers Mod+Shift+O and Settings › Shortcuts does not list it.
+    expect(SHORTCUT_ACTIONS.map((action) => action.id)).not.toContain("openProjectPalette");
+    expect(Object.values(DEFAULT_SHORTCUTS)).not.toContain("Mod+Shift+O");
     expect(DEFAULT_SHORTCUTS.toggleSidebar).toBe("Mod+Shift+B");
     expect(DEFAULT_SHORTCUTS.toggleTools).toBe("Mod+\\");
     expect(DEFAULT_SHORTCUTS.newTerminal).toBe("Mod+Shift+T");

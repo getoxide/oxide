@@ -30,14 +30,15 @@ impl From<oxide_core::Error> for AppError {
 }
 
 #[derive(Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
 pub struct Project {
     id: u32,
     name: String,
     path: String,
     hidden: bool,
-    /// Listed in the sidebar; scanned Projects stay closed until the user opens one.
-    open: bool,
     missing: bool,
+    /// When one of its Terminals was last opened or selected (ISO 8601 UTC); null while never used.
+    last_used: Option<String>,
 }
 
 impl From<ProjectSummary> for Project {
@@ -47,8 +48,8 @@ impl From<ProjectSummary> for Project {
             name: p.name,
             path: p.path,
             hidden: p.hidden,
-            open: p.open,
             missing: p.missing,
+            last_used: p.last_used,
         }
     }
 }
@@ -154,12 +155,36 @@ fn reveal_in_finder(core: State<'_, Arc<Core>>, project_id: u32) -> Result<(), A
     Ok(core.reveal_in_finder(project_id)?)
 }
 
-/// Lists the Project in the sidebar, or takes it out (it stays in the Project palette).
+/// Records that a Terminal of the Project was selected, for the New Terminal picker's order.
+/// Takes the Project's id; an unknown id fails.
 #[tauri::command]
 #[specta::specta]
 #[allow(clippy::needless_pass_by_value)]
-fn set_project_open(core: State<'_, Arc<Core>>, id: u32, open: bool) -> Result<(), AppError> {
-    Ok(core.set_project_open(id, open)?)
+fn mark_project_used(core: State<'_, Arc<Core>>, project_id: u32) -> Result<Project, AppError> {
+    Ok(core.mark_project_used(project_id)?.into())
+}
+
+/// Registers the Git repository the Terminal is in, outside every Project, as a Project; the
+/// Terminal joins it. Takes the Terminal's id, never a path (ADR-0016).
+/// Off the main thread: it resolves folders and writes the database.
+#[tauri::command]
+#[specta::specta]
+async fn add_terminal_project(
+    core: State<'_, Arc<Core>>,
+    terminal_id: u32,
+) -> Result<Project, AppError> {
+    git_blocking(&core, move |core| core.add_terminal_project(terminal_id))
+        .await
+        .map(Project::from)
+}
+
+/// The Project the version that kept Terminals per Project last had selected, if it still
+/// exists: read once, to convert that version's saved session. Returns an id, never a path.
+#[tauri::command]
+#[specta::specta]
+#[allow(clippy::needless_pass_by_value)]
+fn previous_selection(core: State<'_, Arc<Core>>) -> Result<Option<u32>, AppError> {
+    Ok(core.previous_selection()?)
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Type)]
@@ -205,6 +230,26 @@ pub struct Terminal {
     pub cwd: String,
     /// The shell it runs, as the Terminal header names it: `zsh`, `bash` or `PowerShell`.
     pub shell: String,
+}
+
+/// Where a Terminal is (ADR-0023): the folder its shell reported, the innermost known Project
+/// containing it and, outside every Project, the root of the Git repository it is in.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalPlace {
+    pub folder: String,
+    pub project_id: Option<u32>,
+    pub repository: Option<String>,
+}
+
+impl From<oxide_core::TerminalPlace> for TerminalPlace {
+    fn from(place: oxide_core::TerminalPlace) -> Self {
+        Self {
+            folder: place.folder,
+            project_id: place.project_id,
+            repository: place.repository,
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -278,19 +323,31 @@ fn set_terminal_settings(
     Ok(core.set_terminal_settings(settings.into())?.into())
 }
 
+/// Starts a shell in the Project's folder, or in the user's home folder without a Project; starts
+/// a process. Its output streams on `on_output`, and its place (folder, Project, repository) on
+/// `on_place`: at once, then on every change.
 #[tauri::command]
 #[specta::specta]
 #[allow(clippy::needless_pass_by_value)]
 fn start_block_terminal(
     core: State<'_, Arc<Core>>,
-    project_id: u32,
+    project_id: Option<u32>,
     on_output: tauri::ipc::Channel<Vec<u8>>,
+    on_place: tauri::ipc::Channel<TerminalPlace>,
 ) -> Result<Terminal, AppError> {
     let terminal = core.start_block_terminal(project_id)?;
     let rx = core.subscribe_terminal(terminal.id)?;
+    let places = core.subscribe_terminal_place(terminal.id)?;
     std::thread::spawn(move || {
         while let Ok(chunk) = rx.recv() {
             if on_output.send(chunk).is_err() {
+                break;
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        while let Ok(place) = places.recv() {
+            if on_place.send(place.into()).is_err() {
                 break;
             }
         }
@@ -1538,21 +1595,6 @@ async fn github_account_status(
     })
 }
 
-/// The Project to reopen on launch.
-#[tauri::command]
-#[specta::specta]
-#[allow(clippy::needless_pass_by_value)]
-fn last_selection(core: State<'_, Arc<Core>>) -> Result<Option<u32>, AppError> {
-    Ok(core.last_selection()?)
-}
-
-#[tauri::command]
-#[specta::specta]
-#[allow(clippy::needless_pass_by_value)]
-fn remember_selection(core: State<'_, Arc<Core>>, project_id: u32) -> Result<(), AppError> {
-    Ok(core.remember_selection(project_id)?)
-}
-
 /// The user confirmed quitting with unsaved editors (saved or discarded): exit.
 #[tauri::command]
 #[specta::specta]
@@ -1663,7 +1705,9 @@ pub fn builder() -> Builder<tauri::Wry> {
         search_github_repositories,
         clone_github_repository,
         reveal_in_finder,
-        set_project_open,
+        add_terminal_project,
+        mark_project_used,
+        previous_selection,
         start_block_terminal,
         available_shells,
         terminal_settings,
@@ -1717,8 +1761,6 @@ pub fn builder() -> Builder<tauri::Wry> {
         close_issue,
         reopen_issue,
         edit_issue,
-        last_selection,
-        remember_selection,
         confirm_quit,
         cancel_quit,
         restart_for_update,
@@ -1918,7 +1960,7 @@ mod tests {
         let folder = dir.path().join("project");
         std::fs::create_dir_all(folder.join(".git")).unwrap();
         let project = core.add_project(&folder.to_string_lossy()).unwrap().id;
-        let shown = core.start_block_terminal(project).unwrap();
+        let shown = core.start_block_terminal(Some(project)).unwrap();
 
         page_loaded(&core, MAIN_WINDOW, PageLoadEvent::Finished);
         page_loaded(&core, "other", PageLoadEvent::Started);

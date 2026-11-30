@@ -8,9 +8,9 @@ export type ShortcutCategory = "Navigation" | "Projects & Terminals" | "Surfaces
 
 export type ShortcutActionId =
   | "openSettings"
-  | "openProjectPalette"
   | "toggleSidebar"
   | "toggleTools"
+  | "newTerminalPicker"
   | "newTerminal"
   | "closeTerminal"
   | "previousTerminal"
@@ -40,10 +40,10 @@ export const SHORTCUT_CATEGORIES: ShortcutCategory[] = [
 
 export const SHORTCUT_ACTIONS: ShortcutAction[] = [
   { id: "openSettings", category: "Navigation", label: "Open Settings", defaultShortcut: "Mod+," },
-  { id: "openProjectPalette", category: "Navigation", label: "Open Project palette", defaultShortcut: "Mod+Shift+O" },
   { id: "toggleSidebar", category: "Navigation", label: "Toggle sidebar", defaultShortcut: "Mod+Shift+B" },
   { id: "toggleTools", category: "Navigation", label: "Toggle right dock", defaultShortcut: "Mod+\\" },
-  { id: "newTerminal", category: "Projects & Terminals", label: "New terminal", defaultShortcut: "Mod+Shift+T" },
+  { id: "newTerminalPicker", category: "Projects & Terminals", label: "New terminal", defaultShortcut: "Mod+N" },
+  { id: "newTerminal", category: "Projects & Terminals", label: "New terminal beside the selected one", defaultShortcut: "Mod+Shift+T" },
   { id: "closeTerminal", category: "Projects & Terminals", label: "Close terminal", defaultShortcut: "Mod+Shift+W" },
   { id: "previousTerminal", category: "Projects & Terminals", label: "Previous terminal", defaultShortcut: "Mod+PageUp" },
   { id: "nextTerminal", category: "Projects & Terminals", label: "Next terminal", defaultShortcut: "Mod+PageDown" },

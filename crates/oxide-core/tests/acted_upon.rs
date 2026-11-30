@@ -89,7 +89,7 @@ fn a_terminal_command_is_an_action() {
     }
     let f = fixture();
     let project = f.core.add_project(&f.work.to_string_lossy()).unwrap();
-    let terminal = f.core.start_block_terminal(project.id).unwrap();
+    let terminal = f.core.start_block_terminal(Some(project.id)).unwrap();
     assert!(
         !f.core.project_acted_upon(project.id).unwrap(),
         "opening a terminal runs nothing yet"

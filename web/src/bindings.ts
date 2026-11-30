@@ -6,25 +6,44 @@ import { invoke as __TAURI_INVOKE, Channel } from "@tauri-apps/api/core";
 
 /** Commands */
 export const commands = {
-	listProjects: () => typedError<Project[], AppError>(__TAURI_INVOKE("list_projects")),
+	listProjects: () => typedError<Project_Serialize[], AppError>(__TAURI_INVOKE("list_projects")),
 	/**
 	 *  Scans the scan roots for new repositories, then lists all Projects.
 	 *  The walk runs on a blocking thread, off the main thread and the async runtime.
 	 */
-	rescanProjects: () => typedError<Project[], AppError>(__TAURI_INVOKE("rescan_projects")),
+	rescanProjects: () => typedError<Project_Serialize[], AppError>(__TAURI_INVOKE("rescan_projects")),
 	/**  Registers an existing folder as a Project. */
-	addProject: (path: string) => typedError<Project, AppError>(__TAURI_INVOKE("add_project", { path })),
+	addProject: (path: string) => typedError<Project_Serialize, AppError>(__TAURI_INVOKE("add_project", { path })),
 	/**  Creates `parent/name` with `git init` and registers it as a Project. */
-	createProject: (parent: string, name: string) => typedError<Project, AppError>(__TAURI_INVOKE("create_project", { parent, name })),
+	createProject: (parent: string, name: string) => typedError<Project_Serialize, AppError>(__TAURI_INVOKE("create_project", { parent, name })),
 	/**  Clones a Git URL into `parent` and registers the clone as a Project. */
-	cloneProject: (url: string, parent: string) => typedError<Project, AppError>(__TAURI_INVOKE("clone_project", { url, parent })),
+	cloneProject: (url: string, parent: string) => typedError<Project_Serialize, AppError>(__TAURI_INVOKE("clone_project", { url, parent })),
 	searchGithubRepositories: (query: string) => typedError<GithubRepository[], AppError>(__TAURI_INVOKE("search_github_repositories", { query })),
 	/**  Clones one of the user's GitHub repositories into `parent` and registers it as a Project. */
-	cloneGithubRepository: (nameWithOwner: string, parent: string) => typedError<Project, AppError>(__TAURI_INVOKE("clone_github_repository", { nameWithOwner, parent })),
+	cloneGithubRepository: (nameWithOwner: string, parent: string) => typedError<Project_Serialize, AppError>(__TAURI_INVOKE("clone_github_repository", { nameWithOwner, parent })),
 	revealInFinder: (projectId: number) => typedError<null, AppError>(__TAURI_INVOKE("reveal_in_finder", { projectId })),
-	/**  Lists the Project in the sidebar, or takes it out (it stays in the Project palette). */
-	setProjectOpen: (id: number, open: boolean) => typedError<null, AppError>(__TAURI_INVOKE("set_project_open", { id, open })),
-	startBlockTerminal: (projectId: number, onOutput: Channel<number[]>) => typedError<Terminal, AppError>(__TAURI_INVOKE("start_block_terminal", { projectId, onOutput })),
+	/**
+	 *  Registers the Git repository the Terminal is in, outside every Project, as a Project; the
+	 *  Terminal joins it. Takes the Terminal's id, never a path (ADR-0016).
+	 *  Off the main thread: it resolves folders and writes the database.
+	 */
+	addTerminalProject: (terminalId: number) => typedError<Project_Serialize, AppError>(__TAURI_INVOKE("add_terminal_project", { terminalId })),
+	/**
+	 *  Records that a Terminal of the Project was selected, for the New Terminal picker's order.
+	 *  Takes the Project's id; an unknown id fails.
+	 */
+	markProjectUsed: (projectId: number) => typedError<Project_Serialize, AppError>(__TAURI_INVOKE("mark_project_used", { projectId })),
+	/**
+	 *  The Project the version that kept Terminals per Project last had selected, if it still
+	 *  exists: read once, to convert that version's saved session. Returns an id, never a path.
+	 */
+	previousSelection: () => typedError<number | null, AppError>(__TAURI_INVOKE("previous_selection")),
+	/**
+	 *  Starts a shell in the Project's folder, or in the user's home folder without a Project; starts
+	 *  a process. Its output streams on `on_output`, and its place (folder, Project, repository) on
+	 *  `on_place`: at once, then on every change.
+	 */
+	startBlockTerminal: (projectId: number | null, onOutput: Channel<number[]>, onPlace: Channel<TerminalPlace_Deserialize>) => typedError<Terminal, AppError>(__TAURI_INVOKE("start_block_terminal", { projectId, onOutput, onPlace })),
 	availableShells: () => __TAURI_INVOKE<AvailableShell[]>("available_shells"),
 	terminalSettings: () => typedError<TerminalSettings, AppError>(__TAURI_INVOKE("terminal_settings")),
 	setTerminalSettings: (settings: TerminalSettings) => typedError<TerminalSettings, AppError>(__TAURI_INVOKE("set_terminal_settings", { settings })),
@@ -137,9 +156,6 @@ export const commands = {
 	reopenIssue: (projectId: number, number: number) => typedError<null, AppError>(__TAURI_INVOKE("reopen_issue", { projectId, number })),
 	/**  Changes an issue's title, description, assignees and labels. */
 	editIssue: (projectId: number, number: number, edit: IssueEdit_Deserialize) => typedError<null, AppError>(__TAURI_INVOKE("edit_issue", { projectId, number, edit })),
-	/**  The Project to reopen on launch. */
-	lastSelection: () => typedError<number | null, AppError>(__TAURI_INVOKE("last_selection")),
-	rememberSelection: (projectId: number) => typedError<null, AppError>(__TAURI_INVOKE("remember_selection", { projectId })),
 	/**  The user confirmed quitting with unsaved editors (saved or discarded): exit. */
 	confirmQuit: () => typedError<null, AppError>(__TAURI_INVOKE("confirm_quit")),
 	/**  The quit prompt was cancelled: a later quit is a plain quit, not an update restart. */
@@ -478,14 +494,26 @@ export type NewPullRequest = {
 	draft: boolean,
 };
 
-export type Project = {
+export type Project = Project_Serialize | Project_Deserialize;
+
+export type Project_Deserialize = {
 	id: number,
 	name: string,
 	path: string,
 	hidden: boolean,
-	/**  Listed in the sidebar; scanned Projects stay closed until the user opens one. */
-	open: boolean,
 	missing: boolean,
+	/**  When one of its Terminals was last opened or selected (ISO 8601 UTC); null while never used. */
+	lastUsed?: string | null,
+};
+
+export type Project_Serialize = {
+	id: number,
+	name: string,
+	path: string,
+	hidden: boolean,
+	missing: boolean,
+	/**  When one of its Terminals was last opened or selected (ISO 8601 UTC); null while never used. */
+	lastUsed: string | null,
 };
 
 export type PullRequest = {
@@ -712,6 +740,32 @@ export type TerminalMatch = {
 	text: string,
 	label: string,
 	detail: string,
+};
+
+/**
+ *  Where a Terminal is (ADR-0023): the folder its shell reported, the innermost known Project
+ *  containing it and, outside every Project, the root of the Git repository it is in.
+ */
+export type TerminalPlace = TerminalPlace_Serialize | TerminalPlace_Deserialize;
+
+/**
+ *  Where a Terminal is (ADR-0023): the folder its shell reported, the innermost known Project
+ *  containing it and, outside every Project, the root of the Git repository it is in.
+ */
+export type TerminalPlace_Deserialize = {
+	folder: string,
+	projectId?: number | null,
+	repository?: string | null,
+};
+
+/**
+ *  Where a Terminal is (ADR-0023): the folder its shell reported, the innermost known Project
+ *  containing it and, outside every Project, the root of the Git repository it is in.
+ */
+export type TerminalPlace_Serialize = {
+	folder: string,
+	projectId: number | null,
+	repository: string | null,
 };
 
 export type TerminalSettings = {

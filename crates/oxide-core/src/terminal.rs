@@ -1,3 +1,4 @@
+use crate::place::{KnownProjects, PlaceTracker};
 use crate::{Error, Result};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, unbounded};
 use oxide_platform::ShellKind;
@@ -31,6 +32,8 @@ pub struct TerminalSession {
     live_cwd: Arc<Mutex<String>>,
     /// The token of the block that runs now: only its `end` marker may move `live_cwd`.
     block_token: Arc<Mutex<Option<String>>>,
+    /// Where the Terminal is, worked out again each time `live_cwd` moves.
+    pub place: Arc<PlaceTracker>,
 }
 
 enum SessionCommand {
@@ -63,31 +66,36 @@ impl TerminalSession {
         home: &Path,
         cwd: &Path,
         registry: Arc<ProcessRegistry>,
-        blocks: bool,
+        projects: KnownProjects,
         shell: ShellKind,
         load_user_config: bool,
     ) -> Result<Self> {
-        let shell_init = if blocks {
+        let shell_init =
             os::create_shell_init_file(home, id, shell, load_user_config).map_err(|error| {
                 Error::Terminal(format!("create terminal shell init file: {error}"))
-            })?
-        } else {
-            None
-        };
+            })?;
         let (command, shell_name) =
-            shell_command(cwd, blocks, shell_init.as_deref(), shell, load_user_config);
-        Self::spawn(id, cwd, registry, command, shell_name, shell_init, blocks)
+            shell_command(cwd, shell_init.as_deref(), shell, load_user_config);
+        let shell = Shell {
+            command,
+            name: shell_name,
+            init: shell_init,
+        };
+        Self::spawn(id, cwd, registry, shell, projects)
     }
 
     fn spawn(
         id: u32,
         cwd: &Path,
         registry: Arc<ProcessRegistry>,
-        mut command: CommandBuilder,
-        shell_name: String,
-        shell_init: Option<PathBuf>,
-        blocks: bool,
+        shell: Shell,
+        projects: KnownProjects,
     ) -> Result<Self> {
+        let Shell {
+            mut command,
+            name: shell_name,
+            init: shell_init,
+        } = shell;
         let pty = native_pty_system();
         let pair = pty
             .openpty(PtySize {
@@ -165,11 +173,12 @@ impl TerminalSession {
         let block_token = Arc::new(Mutex::new(None::<String>));
         let output_token = Arc::clone(&block_token);
         let (commands, receiver) = unbounded();
+        let place = Arc::new(PlaceTracker::new(&start_cwd, projects));
         let output = OutputState {
             subscribers: output_subscribers,
-            blocks,
             cwd: output_cwd,
             block_token: output_token,
+            place: Arc::clone(&place),
         };
         std::thread::spawn(move || read_output(reader, &output));
         std::thread::spawn(move || {
@@ -222,6 +231,7 @@ impl TerminalSession {
             subscribers,
             live_cwd,
             block_token,
+            place,
         })
     }
 
@@ -285,6 +295,13 @@ impl TerminalSession {
     }
 }
 
+/// The shell to start: its command line, the name the header shows and its startup files.
+struct Shell {
+    command: CommandBuilder,
+    name: String,
+    init: Option<PathBuf>,
+}
+
 /// The PTY child, as the platform layer closes it.
 struct PtyShell<'a>(&'a mut (dyn portable_pty::Child + Send + Sync));
 
@@ -324,14 +341,14 @@ fn remove_shell_init(path: &Path) {
     }
 }
 
+/// Every Terminal's shell reports Command blocks and its folder.
 fn shell_command(
     cwd: &Path,
-    blocks: bool,
     shell_init: Option<&Path>,
     shell: ShellKind,
     load_user_config: bool,
 ) -> (CommandBuilder, String) {
-    let launch = os::shell_launch(blocks, shell_init, shell, load_user_config);
+    let launch = os::shell_launch(true, shell_init, shell, load_user_config);
     let mut command = CommandBuilder::new(launch.program);
     command.args(launch.args);
     for (name, value) in launch.env {
@@ -365,9 +382,9 @@ fn deliver(subscribers: &Mutex<Vec<Sender<Vec<u8>>>>, chunk: &[u8]) {
 /// What the output thread shares with the session.
 struct OutputState {
     subscribers: Arc<Mutex<Vec<Sender<Vec<u8>>>>>,
-    blocks: bool,
     cwd: Arc<Mutex<String>>,
     block_token: Arc<Mutex<Option<String>>>,
+    place: Arc<PlaceTracker>,
 }
 
 fn read_output(mut reader: Box<dyn Read + Send>, state: &OutputState) {
@@ -377,18 +394,14 @@ fn read_output(mut reader: Box<dyn Read + Send>, state: &OutputState) {
         match reader.read(&mut buffer) {
             Ok(0) | Err(_) => break,
             Ok(count) => {
-                if state.blocks {
-                    for marker in markers.push(&buffer[..count]) {
-                        follow(state, marker);
-                    }
+                for marker in markers.push(&buffer[..count]) {
+                    follow(state, marker);
                 }
                 deliver(&state.subscribers, &buffer[..count]);
             }
         }
     }
-    if state.blocks {
-        deliver(&state.subscribers, b"\x1b]633;Oxide;closed\x07");
-    }
+    deliver(&state.subscribers, b"\x1b]633;Oxide;closed\x07");
 }
 
 /// Moves the live folder to where the shell reports it is: at the end of the block that runs
@@ -415,7 +428,8 @@ fn follow(state: &OutputState, marker: ShellMarker) {
         }
     };
     if Path::new(&folder).is_absolute() && Path::new(&folder).is_dir() {
-        *state.cwd.lock_recover() = folder;
+        *state.cwd.lock_recover() = folder.clone();
+        state.place.moved_to(&folder);
     }
 }
 
@@ -523,9 +537,9 @@ mod tests {
     fn state(token: Option<&str>) -> OutputState {
         OutputState {
             subscribers: Arc::default(),
-            blocks: true,
             cwd: Arc::new(Mutex::new("start".into())),
             block_token: Arc::new(Mutex::new(token.map(str::to_string))),
+            place: Arc::new(PlaceTracker::new("start", Arc::default())),
         }
     }
 

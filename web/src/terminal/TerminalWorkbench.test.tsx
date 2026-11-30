@@ -133,6 +133,44 @@ it.each(["clear", "CLS", "Clear-Host"])("%s clears completed blocks without repl
   expect(JSON.parse(localStorage.getItem("oxide:terminal-history:1")!)).toEqual([expect.objectContaining({ command: "echo hello", exitCode: 0 })]);
 });
 
+it("starts a shell outside any Project, moves it to its start folder and reports each place Core sends", async () => {
+  const starts: unknown[] = [];
+  const writes: string[] = [];
+  let onPlace: Channel<unknown> | undefined;
+  mockIPC((name, args) => {
+    if (name === "start_block_terminal") {
+      const { projectId, onPlace: places } = args as { projectId: number | null; onPlace: Channel<unknown> };
+      starts.push(projectId);
+      onPlace = places;
+      return { id: 1, pid: 2, cwd: "/home/me", shell: "zsh" };
+    }
+    if (name === "write_terminal") writes.push(new TextDecoder().decode(new Uint8Array((args as { input: number[] }).input)));
+    return null;
+  });
+  const places: unknown[] = [];
+  const started: number[] = [];
+  await act(async () => root.render(<TerminalWorkbench projectId={null} rootPath={null} startFolder="/home/me/Desktop" contextKey="1" visible
+    onPlaceChange={(place) => places.push(place)} onShellStart={(id) => started.push(id)} />));
+  await settle();
+  expect(starts).toEqual([null]);
+  expect(started).toEqual([1]);
+  expect(writes).toEqual([" cd -- '/home/me/Desktop' 2>/dev/null\n"]);
+  await act(async () => onPlace!.onmessage({ folder: "/home/me/Desktop", projectId: null, repository: null }));
+  await act(async () => onPlace!.onmessage({ folder: "/alpha", projectId: 1 }));
+  expect(places).toEqual([
+    { folder: "/home/me/Desktop", projectId: null, repository: null },
+    { folder: "/alpha", projectId: 1, repository: null },
+  ]);
+});
+
+it("keeps its shell when the Terminal's Project changes", async () => {
+  const shell = await openShell();
+  await act(async () => root.render(<TerminalWorkbench projectId={2} rootPath="/other" contextKey="1" visible />));
+  await settle();
+  expect(shell.calls.filter((name) => name === "start_block_terminal")).toHaveLength(1);
+  expect(shell.calls).not.toContain("close_terminal");
+});
+
 it("shows a Running indicator while a command runs and only its duration once it succeeds", async () => {
   const shell = await openShell();
   now = 1_000;
@@ -298,7 +336,7 @@ it("offers context actions on Command blocks and Terminal workbench (Copy, Paste
 
   await act(async () => root.render(
     <>
-      <ContextMenu actions={{ openProject: vi.fn(), newTerminal, openSettings: vi.fn() }} />
+      <ContextMenu actions={{ newTerminal, openSettings: vi.fn() }} />
       <TerminalWorkbench projectId={1} rootPath="/test" contextKey="1" visible onNewTerminal={newTerminal} />
     </>,
   ));

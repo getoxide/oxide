@@ -1,10 +1,10 @@
-import { MarkGithubIcon, RepoIcon } from "@primer/octicons-react";
+import { HomeIcon, MarkGithubIcon, RepoIcon } from "@primer/octicons-react";
 import { GithubSetup } from "../settings/GithubSetup";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { commands, type AppError, type GithubRepository, type Project } from "../bindings";
 import { displayPath } from "../terminal/headerLines";
-import { matchActions, matchProjects, moveHighlight, PALETTE_ACTIONS, type PaletteActionId } from "./paletteSearch";
+import { matchActions, moveHighlight, PALETTE_ACTIONS, pickerRows, type PaletteActionId, type PickerRow } from "./pickerSearch";
 
 type Result<T> = { status: "ok"; data: T } | { status: "error"; error: AppError };
 
@@ -34,7 +34,7 @@ function stepsFor(form: FormKind, defaultParent: string): Step[] {
 }
 
 function describeStage(stage: Stage): string {
-  if (stage.kind === "search") return "Search Projects, or add one";
+  if (stage.kind === "search") return "New terminal in…";
   if (stage.kind === "github") return "Search your GitHub repositories";
   if (stage.form === "clone-github") return `Clone ${stage.repo}`;
   return {
@@ -44,23 +44,24 @@ function describeStage(stage: Stage): string {
 }
 
 /**
- * Find a Project and open it, or register one more (an existing folder,
- * a new `git init` folder, a clone from a URL or from the user's GitHub repositories).
- * Click a row, or use ↑/↓ to pick, Enter to confirm and Esc to step back.
+ * The New Terminal picker: where to open a Terminal. Home first and highlighted, then the known
+ * Projects by last use (see `pickerRows`); at the bottom, register a Project (an existing folder,
+ * a new `git init` folder, a clone from a URL or from the user's GitHub repositories) to open a
+ * Terminal in it. Click a row, or use ↑/↓ to pick, Enter to confirm and Esc to step back.
  */
-export function ProjectPalette({
+export function NewTerminalPicker({
   projects,
   defaultParent,
   onClose,
-  onPickProject,
+  onOpenHome,
   onOpenProject,
 }: {
   projects: Project[];
   defaultParent: string;
   onClose: () => void;
-  /** A Project was picked from the search: open it. */
-  onPickProject: (project: Project) => void;
-  /** A Project was just registered: open it. */
+  /** Home was picked: open a Terminal on the home folder. */
+  onOpenHome: () => void;
+  /** A Project was picked, or just registered: open a Terminal in it. */
   onOpenProject: (project: Project) => void;
 }) {
   const [stage, setStage] = useState<Stage>({ kind: "search" });
@@ -83,18 +84,19 @@ export function ProjectPalette({
   );
 
   const projectRows = useMemo(
-    () => (stage.kind === "search" ? matchProjects(projects, query) : []),
+    () => (stage.kind === "search" ? pickerRows(projects, query) : []),
     [stage, projects, query],
   );
+  const noProjectMatches = !projectRows.some((row) => row.kind === "project");
   const actionRows = useMemo(() => {
     if (stage.kind !== "search") return [];
     const matched = matchActions(query);
-    if (projectRows.length === 0 && query.trim() !== "") {
+    if (noProjectMatches && query.trim() !== "") {
       const seen = new Set(matched.map((a) => a.id));
       return [...matched, ...PALETTE_ACTIONS.filter((a) => !seen.has(a.id))];
     }
     return matched;
-  }, [stage, projectRows.length, query]);
+  }, [stage, noProjectMatches, query]);
   const rowCount =
     stage.kind === "search" ? projectRows.length + actionRows.length : stage.kind === "github" ? repositories.length : 0;
   const activeIndex = Math.min(highlight, Math.max(0, rowCount - 1));
@@ -185,8 +187,9 @@ export function ProjectPalette({
     else goTo({ kind: "form", form: id });
   };
 
-  const chooseProject = (project: Project) => {
-    onPickProject(project);
+  const chooseRow = (row: PickerRow) => {
+    if (row.kind === "home") onOpenHome();
+    else onOpenProject(row.project);
     onClose();
   };
 
@@ -196,9 +199,9 @@ export function ProjectPalette({
   const enter = () => {
     if (busy) return;
     if (stage.kind === "search") {
-      const project = projectRows[activeIndex];
-      if (project) {
-        chooseProject(project);
+      const row = projectRows[activeIndex];
+      if (row) {
+        chooseRow(row);
         return;
       }
       const action = actionRows[activeIndex - projectRows.length];
@@ -241,7 +244,7 @@ export function ProjectPalette({
       <div
         className="palette"
         role="dialog"
-        aria-label="Project palette"
+        aria-label="New Terminal picker"
         onMouseDown={(e) => e.stopPropagation()}
       >
         <div className="palette-title">
@@ -262,7 +265,7 @@ export function ProjectPalette({
           aria-autocomplete={inForm ? undefined : "list"}
           aria-controls={inForm ? undefined : listId}
           aria-activedescendant={!inForm && rowCount > 0 ? `${listId}-${activeIndex}` : undefined}
-          placeholder={field?.placeholder ?? (stage.kind === "github" ? "owner/repository" : "Project name")}
+          placeholder={field?.placeholder ?? (stage.kind === "github" ? "owner/repository" : "Home or a Project")}
           value={value}
           disabled={busy}
           spellCheck={false}
@@ -285,18 +288,24 @@ export function ProjectPalette({
         {error && stage.kind !== "github" && <p className="error palette-error">{error}</p>}
         {stage.kind === "search" && (
           <ul ref={list} id={listId} className="palette-list" role="listbox" aria-label="Results">
-            {projectRows.map((p, i) => (
-              <li key={p.id} id={`${listId}-${i}`} role="option" aria-selected={i === activeIndex}
+            {projectRows.map((row, i) => (
+              <li key={row.kind === "home" ? "home" : row.project.id} id={`${listId}-${i}`} role="option" aria-selected={i === activeIndex}
                 onPointerMove={() => setHighlight(i)} onMouseDown={(event) => event.preventDefault()}
-                onClick={() => chooseProject(p)}>
-                <span className="palette-name">
-                  <RepoIcon size={14} /> {p.name}
-                  {p.open && <span className="palette-open" title="In the sidebar">open</span>}
-                </span>
-                <span className="palette-detail">{displayPath(p.path)}</span>
+                onClick={() => chooseRow(row)}>
+                {row.kind === "home" ? <>
+                  <span className="palette-name">
+                    <HomeIcon size={14} /> Home
+                  </span>
+                  <span className="palette-detail">~</span>
+                </> : <>
+                  <span className="palette-name">
+                    <RepoIcon size={14} /> {row.project.name}
+                  </span>
+                  <span className="palette-detail">{displayPath(row.project.path)}</span>
+                </>}
               </li>
             ))}
-            {projectRows.length === 0 && query.trim() !== "" && (
+            {!projectRows.some((row) => row.kind === "project") && query.trim() !== "" && (
               <li className="palette-empty" role="presentation">No matching Projects</li>
             )}
             {actionRows.map((a, i) => (

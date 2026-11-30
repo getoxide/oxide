@@ -16,6 +16,7 @@ mod github;
 mod language_install;
 mod language_pins;
 mod language_server;
+mod place;
 mod private;
 mod project_setup;
 mod redact;
@@ -50,6 +51,7 @@ pub use github::{
 };
 pub use language_server::{LanguageServerConfig, LanguageServerSummary, LanguageTool};
 pub use oxide_platform::{AvailableShell, ShellKind};
+pub use place::TerminalPlace;
 pub use system::{System, system_fonts};
 pub use terminal::TerminalSummary;
 pub use updates::{
@@ -93,28 +95,32 @@ pub struct ProjectSummary {
     pub id: u32,
     pub name: String,
     pub path: String,
-    /// Left out of the sidebar and the Project palette; stays hidden across rescans.
+    /// Left out of the New Terminal picker and groups no Terminal; stays hidden across rescans.
     pub hidden: bool,
-    /// Opened by the user, so listed in the sidebar. Scanned Projects start closed.
-    pub open: bool,
     /// The folder no longer exists; the record and its data are kept.
     pub missing: bool,
+    /// When one of its Terminals was last opened or selected (an ISO 8601 UTC time, which sorts
+    /// as text); `None` while never used.
+    pub last_used: Option<String>,
 }
 
-type ProjectRow = (u32, String, String, bool, bool);
+/// The columns [`parse_project_row`] reads, in order.
+const PROJECT_COLUMNS: &str = "id, name, path, hidden, last_used_at";
+
+type ProjectRow = (u32, String, String, bool, Option<String>);
 
 fn parse_project_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectRow> {
     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
 }
 
-fn build_project_summary((id, name, path, hidden, open): ProjectRow) -> ProjectSummary {
+fn build_project_summary((id, name, path, hidden, last_used): ProjectRow) -> ProjectSummary {
     ProjectSummary {
         id,
         name,
         missing: !Path::new(&path).exists(),
         path,
         hidden,
-        open,
+        last_used,
     }
 }
 
@@ -125,12 +131,11 @@ pub struct Core {
     processes: Arc<ProcessRegistry>,
     terminals: Mutex<HashMap<u32, Arc<TerminalSession>>>,
     next_terminal_id: AtomicU32,
-    /// The Project each open terminal belongs to, to mark it acted upon on its first command
-    /// and to end it with the Project.
-    terminal_projects: Mutex<HashMap<u32, u32>>,
-    /// Terminals whose Project has already been marked acted upon, so a keystroke does not
-    /// write the database again.
-    acted_terminals: Mutex<HashSet<u32>>,
+    /// The Projects that group Terminals, read again whenever a Project is added.
+    known_projects: place::KnownProjects,
+    /// Each Terminal and the Project it was in when that Project was marked acted upon, so a
+    /// keystroke does not write the database again.
+    acted_terminals: Mutex<HashSet<(u32, u32)>>,
     /// Background closes of terminals already taken out of Core, joined at shutdown so no
     /// shell outlives it.
     closing_terminals: Mutex<Vec<std::thread::JoinHandle<()>>>,
@@ -186,6 +191,13 @@ impl Core {
             path: home.clone(),
             source,
         })?;
+        // A schema without Projects (a test's own migrations) groups no Terminal; with the app's
+        // own schema, failing to read the Projects fails the open.
+        let rows = match migrations {
+            None => known_project_rows(&db)?,
+            Some(_) => known_project_rows(&db).unwrap_or_default(),
+        };
+        let known_projects = Arc::new(Mutex::new(Arc::new(known_projects(rows))));
         Ok(Self {
             home,
             user_home: std::env::var_os("HOME")
@@ -196,7 +208,7 @@ impl Core {
             processes,
             terminals: Mutex::new(HashMap::new()),
             next_terminal_id: AtomicU32::new(1),
-            terminal_projects: Mutex::new(HashMap::new()),
+            known_projects,
             acted_terminals: Mutex::new(HashSet::new()),
             closing_terminals: Mutex::new(Vec::new()),
             language_servers: language_server::LanguageServers::default(),
@@ -246,12 +258,7 @@ impl Core {
 
     fn take_all_terminals(&self) -> Vec<Arc<TerminalSession>> {
         let taken: Vec<_> = self.terminals.lock_recover().drain().collect();
-        let mut projects = self.terminal_projects.lock_recover();
-        let mut acted = self.acted_terminals.lock_recover();
-        for (id, _) in &taken {
-            projects.remove(id);
-            acted.remove(id);
-        }
+        self.acted_terminals.lock_recover().clear();
         taken.into_iter().map(|(_, session)| session).collect()
     }
 
@@ -357,43 +364,6 @@ impl Core {
         self.shutdown();
     }
 
-    /// Remembers the Project the user is looking at, to reopen on next launch.
-    /// Opening a Project this way also lists it in the sidebar.
-    pub fn remember_selection(&self, project_id: u32) -> Result<()> {
-        self.set_project_open(project_id, true)?;
-        let db = self.db.lock_recover();
-        db.execute(
-            "INSERT INTO app_state (key, value) VALUES ('selection', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [serde_json::to_string(&(project_id, None::<u32>)).unwrap_or_default()],
-        )?;
-        Ok(())
-    }
-
-    /// The Project last remembered, if it still exists. The stored value may be a pair written
-    /// by an older Oxide; only its Project is read.
-    pub fn last_selection(&self) -> Result<Option<u32>> {
-        let db = self.db.lock_recover();
-        let stored: Option<String> = db
-            .query_row(
-                "SELECT value FROM app_state WHERE key = 'selection'",
-                [],
-                |r| r.get(0),
-            )
-            .ok();
-        let Some((project_id, _)) =
-            stored.and_then(|v| serde_json::from_str::<(u32, Option<u32>)>(&v).ok())
-        else {
-            return Ok(None);
-        };
-        let project_exists: bool = db.query_row(
-            "SELECT EXISTS (SELECT 1 FROM projects WHERE id = ?1)",
-            [project_id],
-            |r| r.get(0),
-        )?;
-        Ok(project_exists.then_some(project_id))
-    }
-
     pub fn home(&self) -> &Path {
         &self.home
     }
@@ -403,42 +373,6 @@ impl Core {
         let path = self.checkout_path(project_id)?;
         self.system().reveal_in_finder(Path::new(&path));
         Ok(())
-    }
-
-    /// Lists the Project in the sidebar, or takes it out and ends its terminals; it stays known
-    /// either way, so the Project palette still finds it. Opening keeps the time it was first
-    /// opened.
-    pub fn set_project_open(&self, id: u32, open: bool) -> Result<()> {
-        {
-            let db = self.db.lock_recover();
-            if open {
-                db.execute(
-                    "UPDATE projects SET hidden = 0,
-                         opened_at = COALESCE(opened_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-                     WHERE id = ?1",
-                    [id],
-                )?;
-            } else {
-                db.execute("UPDATE projects SET opened_at = NULL WHERE id = ?1", [id])?;
-            }
-        }
-        if !open {
-            self.close_project_terminals(id);
-        }
-        Ok(())
-    }
-
-    fn close_project_terminals(&self, project_id: u32) {
-        let ids: Vec<u32> = self
-            .terminal_projects
-            .lock_recover()
-            .iter()
-            .filter(|(_, project)| **project == project_id)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in ids {
-            diag::best_effort("close project terminal", self.close_terminal(id));
-        }
     }
 
     /// Supported shells installed on this OS (ADR-0016 allowlist).
@@ -488,26 +422,71 @@ impl Core {
         Ok(settings)
     }
 
-    /// Starts a shell with Command blocks in the Project's folder. Core owns the PTY process
-    /// until it is explicitly closed, its Project closes, every terminal is closed or Core
-    /// shuts down.
-    pub fn start_block_terminal(&self, project_id: u32) -> Result<TerminalSummary> {
+    /// Starts a shell with Command blocks in the Project's folder, or in the user's home folder
+    /// when `project_id` is `None`; an unknown Project id fails. Starts a process. Core owns the
+    /// PTY process until it is explicitly closed, every terminal is closed or Core shuts down.
+    pub fn start_block_terminal(&self, project_id: Option<u32>) -> Result<TerminalSummary> {
         let settings = self.terminal_settings()?;
-        let cwd = self.checkout_path(project_id)?;
+        let cwd = match project_id {
+            Some(project_id) => PathBuf::from(self.checkout_path(project_id)?),
+            None => self.user_home.clone(),
+        };
+        // Marked before the shell starts: a failure afterwards would leave a shell nobody owns.
+        if let Some(project_id) = project_id {
+            self.mark_project_used(project_id)?;
+        }
         let id = next_id(&self.next_terminal_id);
         let session = Arc::new(TerminalSession::start(
             id,
             &self.home,
-            Path::new(&cwd),
+            &cwd,
             Arc::clone(&self.processes),
-            true,
+            Arc::clone(&self.known_projects),
             settings.shell,
             settings.load_user_config,
         )?);
         let summary = session.summary.clone();
         self.terminals.lock_recover().insert(id, session);
-        self.terminal_projects.lock_recover().insert(id, project_id);
         Ok(summary)
+    }
+
+    /// Where the Terminal is now: its folder, its Project and, outside every Project, the Git
+    /// repository it is in.
+    pub fn terminal_place(&self, terminal_id: u32) -> Result<TerminalPlace> {
+        Ok(self.terminal(terminal_id)?.place.current())
+    }
+
+    /// The Terminal's place now, then each time it changes, until the Terminal ends.
+    pub fn subscribe_terminal_place(
+        &self,
+        terminal_id: u32,
+    ) -> Result<crossbeam_channel::Receiver<TerminalPlace>> {
+        Ok(self.terminal(terminal_id)?.place.subscribe())
+    }
+
+    /// Registers the Git repository a projectless Terminal is in as a Project (showing it again
+    /// if it was hidden); the Terminal joins it at once. Fails for an unknown Terminal or one
+    /// that is in a Project or in no repository.
+    pub fn add_terminal_project(&self, terminal_id: u32) -> Result<ProjectSummary> {
+        let place = self.terminal_place(terminal_id)?;
+        let Some(repository) = place.repository else {
+            return Err(Error::Terminal(format!(
+                "terminal {terminal_id} is not in a Git repository outside the Projects"
+            )));
+        };
+        self.add_project(&repository)
+    }
+
+    /// Reads the Projects that group Terminals again and works out every Terminal's place.
+    fn refresh_places(&self) -> Result<()> {
+        // Read under the database lock; the folders are resolved after it is released.
+        let rows = known_project_rows(&self.db.lock_recover())?;
+        *self.known_projects.lock_recover() = Arc::new(known_projects(rows));
+        let sessions: Vec<_> = self.terminals.lock_recover().values().cloned().collect();
+        for session in sessions {
+            session.place.refresh();
+        }
+        Ok(())
     }
 
     /// Runs a command that changes the Project's files, serialized per checkout.
@@ -562,8 +541,9 @@ impl Core {
             .lock_recover()
             .remove(&terminal_id)
             .ok_or_else(|| Error::Terminal(format!("unknown terminal {terminal_id}")))?;
-        self.terminal_projects.lock_recover().remove(&terminal_id);
-        self.acted_terminals.lock_recover().remove(&terminal_id);
+        self.acted_terminals
+            .lock_recover()
+            .retain(|(terminal, _)| *terminal != terminal_id);
         session.close();
         Ok(())
     }
@@ -590,9 +570,9 @@ impl Core {
     pub fn list_projects(&self) -> Result<Vec<ProjectSummary>> {
         let rows: Vec<ProjectRow> = {
             let db = self.db.lock_recover();
-            let mut stmt = db.prepare(
-                "SELECT id, name, path, hidden, opened_at IS NOT NULL FROM projects ORDER BY id DESC",
-            )?;
+            let mut stmt = db.prepare(&format!(
+                "SELECT {PROJECT_COLUMNS} FROM projects ORDER BY id DESC"
+            ))?;
             let rows = stmt.query_map([], parse_project_row)?;
             rows.collect::<std::result::Result<_, _>>()?
         };
@@ -620,10 +600,11 @@ impl Core {
             }
             tx.commit()?;
         }
+        self.refresh_places()?;
         self.list_projects()
     }
 
-    /// Registers an existing folder as a Project and opens it (showing it again if it was hidden).
+    /// Registers an existing folder as a Project (showing it again if it was hidden).
     /// Opening the same folder twice yields the same Project.
     pub fn add_project(&self, path: &str) -> Result<ProjectSummary> {
         let expanded = self.expand_home(path.trim());
@@ -648,16 +629,12 @@ impl Core {
                 "INSERT OR IGNORE INTO projects (name, path) VALUES (?1, ?2)",
                 (&name, &path),
             )?;
-            db.execute(
-                "UPDATE projects SET hidden = 0,
-                     opened_at = COALESCE(opened_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-                 WHERE path = ?1",
-                [&path],
-            )?;
+            db.execute("UPDATE projects SET hidden = 0 WHERE path = ?1", [&path])?;
             db.query_row("SELECT id FROM projects WHERE path = ?1", [&path], |r| {
                 r.get::<_, u32>(0)
             })?
         };
+        self.refresh_places()?;
         self.project(id)
     }
 
@@ -699,6 +676,50 @@ impl Core {
         Ok(project)
     }
 
+    /// Records that one of the Project's Terminals was opened or selected just now, which moves
+    /// it to the top of the New Terminal picker. Fails for an unknown Project id.
+    pub fn mark_project_used(&self, project_id: u32) -> Result<ProjectSummary> {
+        let changed = {
+            let db = self.db.lock_recover();
+            db.execute(
+                "UPDATE projects SET last_used_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 WHERE id = ?1",
+                [project_id],
+            )?
+        };
+        if changed == 0 {
+            // Like every other lookup of an unknown Project id.
+            return Err(rusqlite::Error::QueryReturnedNoRows.into());
+        }
+        self.project(project_id)
+    }
+
+    /// The Project the version that kept Terminals per Project last had selected, if it still
+    /// exists; read once, when that version's saved session is converted. Only the Project of
+    /// the stored pair is read; a value Oxide never wrote reads as none.
+    pub fn previous_selection(&self) -> Result<Option<u32>> {
+        use rusqlite::OptionalExtension as _;
+        let db = self.db.lock_recover();
+        let stored: Option<String> = db
+            .query_row(
+                "SELECT value FROM app_state WHERE key = 'selection'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some((project_id, _)) =
+            stored.and_then(|value| serde_json::from_str::<(u32, Option<u32>)>(&value).ok())
+        else {
+            return Ok(None);
+        };
+        let known: Option<u32> = db
+            .query_row("SELECT id FROM projects WHERE id = ?1", [project_id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(known)
+    }
+
     /// Records that the user did something in the Project (a prompt, a terminal command, Pull or
     /// Push), which lets Oxide fetch its remote on its own from then on.
     pub fn mark_project_acted_upon(&self, project_id: u32) -> Result<()> {
@@ -724,7 +745,7 @@ impl Core {
         let row = {
             let db = self.db.lock_recover();
             db.query_row(
-                "SELECT id, name, path, hidden, opened_at IS NOT NULL FROM projects WHERE id = ?1",
+                &format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE id = ?1"),
                 [id],
                 parse_project_row,
             )?
@@ -1073,29 +1094,26 @@ impl Core {
         session.run_block(command, token)
     }
 
+    /// Marks the Project the Terminal is in now acted upon, once per Terminal and Project.
     fn mark_terminal_project_acted_upon(&self, terminal_id: u32) -> Result<()> {
-        let first = self.acted_terminals.lock_recover().insert(terminal_id);
+        let Some(project) = self.terminal(terminal_id)?.place.current().project_id else {
+            return Ok(());
+        };
+        let first = self
+            .acted_terminals
+            .lock_recover()
+            .insert((terminal_id, project));
         if !first {
             return Ok(());
         }
-        let result = self.mark_terminal_project_in_db(terminal_id);
+        let result = self.mark_project_acted_upon(project);
         if result.is_err() {
             // Not written: the next keystroke tries again.
-            self.acted_terminals.lock_recover().remove(&terminal_id);
+            self.acted_terminals
+                .lock_recover()
+                .remove(&(terminal_id, project));
         }
         result
-    }
-
-    fn mark_terminal_project_in_db(&self, terminal_id: u32) -> Result<()> {
-        let project = self
-            .terminal_projects
-            .lock_recover()
-            .get(&terminal_id)
-            .copied();
-        match project {
-            Some(project) => self.mark_project_acted_upon(project),
-            None => Ok(()),
-        }
     }
 
     /// Completes `line` at `cursor` in the folder the terminal's shell is in now.
@@ -1129,6 +1147,24 @@ impl Core {
             _ => PathBuf::from(root),
         }
     }
+}
+
+/// The id and stored folder of every non-hidden Project.
+fn known_project_rows(db: &Connection) -> Result<Vec<(u32, String)>> {
+    let mut stmt = db.prepare("SELECT id, path FROM projects WHERE hidden = 0")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The Projects among `rows` whose folder still exists, with their canonical folder. Touches
+/// the file system, so it runs without the database lock.
+fn known_projects(rows: Vec<(u32, String)>) -> Vec<place::KnownProject> {
+    rows.into_iter()
+        .filter_map(|(id, path)| {
+            let root = Path::new(&path).canonicalize().ok()?;
+            Some(place::KnownProject { id, root })
+        })
+        .collect()
 }
 
 /// Ends the shells together, so their grace periods overlap instead of adding up.

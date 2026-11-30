@@ -18,7 +18,9 @@ export const storageKeys = {
   codeTabs: (context: string) => `oxide:code-tabs:${context}`,
   terminalHistory: (context: string) => `oxide:terminal-history:${context}`,
   restoreSession: "oxide:restore-session:v1",
-  session: "oxide:session:v1",
+  /** The session of the version that kept Terminals per Project; read once and converted. */
+  legacySession: "oxide:session:v1",
+  session: "oxide:session:v2",
   terminalSession: (context: string) => `oxide:terminal-session:${context}`,
   languageDismissed: (language: string) => `oxide:language-dismissed:${language}`,
   shortcuts: "oxide:shortcuts:v1",

@@ -161,7 +161,7 @@ impl Drop for Drained {
 fn a_stalled_terminal_view_never_stalls_the_shell() {
     let (_temporary, core, id) = fixture();
     let core = Arc::new(core);
-    let terminal = core.start_block_terminal(id).unwrap();
+    let terminal = core.start_block_terminal(Some(id)).unwrap();
     // Never read: the view's buffer fills and stays full.
     let _stalled = core.subscribe_terminal(terminal.id).unwrap();
     let live = drain_terminal(&core, terminal.id);
@@ -201,7 +201,7 @@ fn start_terminal_in(core: &Core, project_id: u32, shell: oxide_core::ShellKind)
         load_user_config: true,
     })
     .unwrap();
-    core.start_block_terminal(project_id).unwrap().id
+    core.start_block_terminal(Some(project_id)).unwrap().id
 }
 
 /// The exit code and folder a block's `end` marker reports, once it has arrived.
@@ -377,7 +377,7 @@ fn user_hooks_and_prompts_never_stop_blocks_from_ending() {
 #[test]
 fn terminal_blocks_keep_shell_variables_directory_and_exit_status() {
     let (_temporary, core, id) = fixture();
-    let terminal = core.start_block_terminal(id).unwrap();
+    let terminal = core.start_block_terminal(Some(id)).unwrap();
     let rx = core.subscribe_terminal(terminal.id).unwrap();
     let first = if cfg!(windows) {
         "$savedValue=42; Set-Location subdir; Write-Output 'first output'"
@@ -408,7 +408,7 @@ fn terminal_blocks_keep_shell_variables_directory_and_exit_status() {
 #[test]
 fn terminal_block_accepts_interactive_input() {
     let (_temporary, core, id) = fixture();
-    let terminal = core.start_block_terminal(id).unwrap();
+    let terminal = core.start_block_terminal(Some(id)).unwrap();
     let rx = core.subscribe_terminal(terminal.id).unwrap();
     let command = if cfg!(windows) {
         "$name=Read-Host 'Enter name'; Write-Output \"Hello $name\""
@@ -499,7 +499,7 @@ fn shell_completion_uses_the_live_directory_and_never_runs_the_typed_command() {
         "fixture",
     )
     .unwrap();
-    let terminal = core.start_block_terminal(id).unwrap();
+    let terminal = core.start_block_terminal(Some(id)).unwrap();
     assert!(!terminal.cwd.starts_with("\\\\?\\"));
     let rx = core.subscribe_terminal(terminal.id).unwrap();
     core.run_terminal_block(terminal.id, "cd subdir", "change")
@@ -527,7 +527,7 @@ fn shell_completion_uses_the_live_directory_and_never_runs_the_typed_command() {
 #[test]
 fn a_failing_block_keeps_the_error_the_shell_printed() {
     let (_temporary, core, id) = fixture();
-    let terminal = core.start_block_terminal(id).unwrap();
+    let terminal = core.start_block_terminal(Some(id)).unwrap();
     let rx = core.subscribe_terminal(terminal.id).unwrap();
     core.run_terminal_block(terminal.id, "cd missing-oxide-dir/", "fails")
         .unwrap();
@@ -559,7 +559,7 @@ fn shell_completion_follows_the_directory_a_block_moved_the_shell_to() {
     let elsewhere = temporary.path().join("elsewhere");
     std::fs::create_dir_all(elsewhere.join("only-here-dir")).unwrap();
     std::fs::write(elsewhere.join("only-here.txt"), "fixture").unwrap();
-    let terminal = core.start_block_terminal(id).unwrap();
+    let terminal = core.start_block_terminal(Some(id)).unwrap();
     let rx = core.subscribe_terminal(terminal.id).unwrap();
     let change = format!("cd '{}'", elsewhere.to_string_lossy());
     core.run_terminal_block(terminal.id, &change, "away")
@@ -601,7 +601,7 @@ fn shell_completion_follows_the_directory_a_block_moved_the_shell_to() {
 #[test]
 fn interrupting_a_program_keeps_the_shell_usable() {
     let (_temporary, core, id) = fixture();
-    let terminal = core.start_block_terminal(id).unwrap();
+    let terminal = core.start_block_terminal(Some(id)).unwrap();
     let rx = core.subscribe_terminal(terminal.id).unwrap();
     core.run_terminal_block(
         terminal.id,
@@ -629,7 +629,7 @@ fn a_program_reading_raw_keys_receives_ctrl_c_as_a_key() {
         return;
     }
     let (_temporary, core, id) = fixture();
-    let terminal = core.start_block_terminal(id).unwrap();
+    let terminal = core.start_block_terminal(Some(id)).unwrap();
     let rx = core.subscribe_terminal(terminal.id).unwrap();
     core.run_terminal_block(
         terminal.id,
@@ -681,7 +681,7 @@ fn completion_follows_a_cd_typed_outside_a_block() {
     std::fs::create_dir_all(elsewhere.join("only-restored-dir")).unwrap();
     let elsewhere = elsewhere.canonicalize().unwrap();
     let elsewhere = dunce::simplified(&elsewhere).to_string_lossy().into_owned();
-    let terminal = core.start_block_terminal(id).unwrap();
+    let terminal = core.start_block_terminal(Some(id)).unwrap();
     let rx = core.subscribe_terminal(terminal.id).unwrap();
     let line = if cfg!(windows) {
         format!(" Set-Location -LiteralPath '{elsewhere}'\r")
