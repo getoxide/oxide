@@ -402,7 +402,7 @@ describe("localPlan", () => {
   const workflows = readdirSync(workflowDir).filter((name) => /\.ya?ml$/.test(name)).map((name) => readFileSync(join(workflowDir, name), "utf8"));
   test("every local command appears verbatim in a CI workflow", () => {
     for (const platform of ["darwin", "win32", "linux"]) {
-      const checks = localPlan(platform).run.filter(({ id }) => id !== "release-build");
+      const checks = localPlan(platform).run;
       for (const line of lines({ run: checks })) {
         assert.ok(workflows.some((workflow) => workflow.includes(line)), `${line} is not in .github/workflows/`);
       }
@@ -463,20 +463,12 @@ describe("ADVISORY_SCANS", () => {
     }
   });
 
-  test("a release cannot build until both scans pass", () => {
+  test("a release cannot build until the Rust scan passes", () => {
     const release = read("release.yml");
     const build = needs(release, "build");
     assert.match(build, /verify/);
-    for (const job of ["audit-rust", "audit-js"]) {
-      assert.match(release, new RegExp(`^ {2}${job}:$`, "m"));
-      assert.match(build, new RegExp(job));
-    }
-  });
-
-  test("the daily workflow tracks JavaScript findings in an issue like the Rust ones", () => {
-    const advisories = read("advisories.yml");
-    assert.match(advisories, /^ {2}pnpm-audit:$/m);
-    assert.match(advisories, /Security advisories found in JavaScript dependencies/);
+    assert.match(release, /^ {2}audit-rust:$/m);
+    assert.match(build, /audit-rust/);
   });
 });
 
@@ -788,7 +780,7 @@ describe("the repository pipeline", () => {
     for (const secret of [...REPOSITORY_SECRETS, "TAURI_SIGNING_PRIVATE_KEY", "TAURI_SIGNING_PRIVATE_KEY_PASSWORD"]) {
       assert.ok(!step.includes(`\${{ secrets.${secret} }}`), `${secret}'s value is exported by the check`);
     }
-    for (const marker of ["./.github/actions/setup-rust", "tauri build"]) assert.ok(build.indexOf(marker) > build.indexOf("require-secrets"), marker);
+    for (const marker of ["./.github/actions/setup-rust", "cargo build --release --locked -p oxide-app"]) assert.ok(build.indexOf(marker) > build.indexOf("require-secrets"), marker);
   });
 
   test("signing happens in its own approved job, before the draft, and only that job holds the key", () => {
@@ -855,7 +847,7 @@ describe("the update pipeline", () => {
     const check = build.indexOf("require-secrets");
     assert.ok(check > 0, "build.yml never checks the secrets");
     assert.match(build.slice(check, check + 200), /TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD/);
-    for (const marker of ["./.github/actions/setup-rust", "pnpm --dir web install", "tauri build", "tauri.cmd build"]) {
+    for (const marker of ["./.github/actions/setup-rust", "cargo build --release --locked -p oxide-app"]) {
       assert.ok(build.indexOf(marker) > check, `${marker} runs before the secrets are checked`);
     }
     // Only a release has secrets to check; CI builds stay unsigned.
@@ -866,7 +858,7 @@ describe("the update pipeline", () => {
     const build = read("build.yml");
     for (const step of build.split(/\n {6}- /)) {
       for (const secret of SECRETS) {
-        if (step.includes(`secrets.${secret}`)) assert.match(step, /tauri\S* build|require-secrets/, `${secret} is exposed to a step that neither builds nor checks it`);
+        if (step.includes(`secrets.${secret}`)) assert.match(step, /cargo build --release|Stage the release deliverables|require-secrets/, `${secret} is exposed to a step that neither builds nor checks it`);
       }
     }
   });
