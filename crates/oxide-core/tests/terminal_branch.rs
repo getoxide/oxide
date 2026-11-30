@@ -208,12 +208,22 @@ fn a_merge_that_stops_on_a_conflict_shows_as_under_way() {
     let branches = f.core.subscribe_terminal_branch(terminal.id).unwrap();
     wait_branch(&branches, "main", named("main"));
 
+    // An identity of its own: without one, Git on a CI runner refuses to merge before it starts.
     let merge = Command::new("git")
         .args(["merge", "-q", "side"])
         .current_dir(&f.work)
+        .env("GIT_AUTHOR_NAME", "T")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "T")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
         .output()
         .unwrap();
-    assert!(!merge.status.success(), "the merge conflicts");
+    let said = String::from_utf8_lossy(&merge.stdout).into_owned()
+        + &String::from_utf8_lossy(&merge.stderr);
+    assert!(
+        !merge.status.success() && said.contains("CONFLICT"),
+        "the merge conflicts: {said}"
+    );
 
     wait_branch(&branches, "a merge under way", |b| {
         b.as_ref()
