@@ -17,7 +17,8 @@ import {
 } from "./TerminalCommandBlock";
 import { TerminalInput, type TerminalInputHandle } from "./TerminalInput";
 import { readablePath } from "./headerLines";
-import { commands } from "../bindings";
+import { commands, type TerminalPlace_Deserialize } from "../bindings";
+import type { TerminalPlace } from "./terminalTabs";
 import { BlockParser, type CommandHistory } from "./terminalBlocks";
 import { takeQueuedOutput } from "./terminalOutput";
 import { useTerminalTransfer } from "./useTerminalTransfer";
@@ -28,8 +29,14 @@ import { copyTextToClipboard, currentPlatform } from "../shared/platform";
 import "@xterm/xterm/css/xterm.css";
 
 interface Props {
-  projectId: number;
-  rootPath: string;
+  /** The Project whose folder the shell starts in, or `null` for the home folder. */
+  projectId: number | null;
+  /** That folder, shown until the shell reports one; `null` for the home folder. */
+  rootPath: string | null;
+  /** A folder the new shell moves to with a typed `cd` (a Terminal opened beside a projectless one). */
+  startFolder?: string | null;
+  /** Each place Core reports for the shell: at start, then whenever its folder or Project changes. */
+  onPlaceChange?: (place: TerminalPlace) => void;
   contextKey: string;
   visible: boolean;
   /** The command a Command block is running, or `null` when the shell is idle. */
@@ -61,6 +68,8 @@ function loadHistory(key: string): CommandHistory[] {
 export function TerminalWorkbench({
   projectId,
   rootPath,
+  startFolder = null,
+  onPlaceChange,
   contextKey,
   visible,
   onRunningChange,
@@ -82,7 +91,7 @@ export function TerminalWorkbench({
   );
   // The shell's folder as an absolute path, for the next session; the header shows `cwd`.
   const shellCwd = useRef<string | null>(restored?.cwd ?? null);
-  const restoreCwd = useRef<string | null>(restored?.cwd ?? null);
+  const restoreCwd = useRef<string | null>(restored?.cwd ?? startFolder);
   const [history, setHistory] = useState<CommandHistory[]>(() =>
     loadHistory(contextKey),
   );
@@ -92,7 +101,9 @@ export function TerminalWorkbench({
   const [error, setError] = useState<string | null>(null);
   const [closed, setClosed] = useState(false);
   const [generation, setGeneration] = useState(0);
-  const [cwd, setCwd] = useState(readablePath(restored?.cwd ?? rootPath));
+  const [cwd, setCwd] = useState(readablePath(restored?.cwd ?? startFolder ?? rootPath ?? "~"));
+  const reportPlace = useRef(onPlaceChange);
+  useEffect(() => { reportPlace.current = onPlaceChange; });
   const [fullscreen, setFullscreen] = useState<string | null>(null);
   const launched = useRef(new Set<string>());
   // Read when a shell starts: the Terminal's Project can change while its shell runs, and only an
@@ -148,6 +159,10 @@ export function TerminalWorkbench({
       else void commands.writeTerminal(id, [...new TextEncoder().encode(text)]);
     };
     const channel = new Channel<number[]>();
+    const places = new Channel<TerminalPlace_Deserialize>();
+    places.onmessage = (place) => {
+      if (active) reportPlace.current?.({ folder: place.folder, projectId: place.projectId ?? null, repository: place.repository ?? null });
+    };
     const flush = () => {
       frame = null;
       pendingBytes = 0;
@@ -236,7 +251,7 @@ export function TerminalWorkbench({
       } else if (frame === null) frame = requestAnimationFrame(flush);
     };
     void commands
-      .startBlockTerminal(projectRef.current, channel)
+      .startBlockTerminal(projectRef.current, channel, places)
       .then(async (result) => {
         if (result.status === "error") throw new Error(result.error.message);
         id = result.data.id;
@@ -529,7 +544,7 @@ export function TerminalWorkbench({
             onClick={() => {
               setSessionId(null);
               shellCwd.current = null;
-              setCwd(readablePath(rootPath));
+              setCwd(readablePath(rootPath ?? "~"));
               setGeneration((n) => n + 1);
             }}
           >
