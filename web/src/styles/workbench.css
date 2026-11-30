@@ -479,6 +479,95 @@
   font-size: 11px;
   color: var(--faint);
 }
+.terminal-branch-chip {
+  flex: 0 1 auto;
+  background: none;
+  font: inherit;
+  cursor: pointer;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  /* As small as the span it was before it became a button: none of the global button's size. */
+  min-height: 0;
+  line-height: normal;
+  font-weight: 400;
+  padding: 0 7px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  color: var(--dim);
+  font-size: 11px;
+  white-space: nowrap;
+}/* The state's colour runs through the whole chip: icon, name and border. */
+.terminal-branch-chip > svg { flex: none; color: var(--branch-tone, currentColor); }
+.terminal-branch-chip { border-color: color-mix(in srgb, var(--branch-tone, var(--line)) 60%, var(--line)); }
+.terminal-branch-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--fg);
+}
+.terminal-branch-badge { flex: none; font-variant-numeric: tabular-nums; }
+/* Lines to commit, as a diff shows them. */
+.terminal-branch-badge.added { color: var(--green); }
+.terminal-branch-badge.removed { color: var(--red); }
+.terminal-branch-chip:hover:not(:disabled),
+.terminal-branch-chip:active:not(:disabled),
+.terminal-branch-chip[aria-expanded="true"] { background: var(--bg3); }
+.terminal-branch-chip:disabled {
+  cursor: default;
+  opacity: .7;
+  color: var(--dim);
+  background: none;
+  border-color: color-mix(in srgb, var(--branch-tone, var(--line)) 60%, var(--line));
+}
+/* A branch's state colours its name, the same in the chip and in the branch list, so each colour
+   comes to mean its reason; the list spells the reason out beside it. */
+.tone-operation { --branch-tone: var(--red); }
+.tone-dirty { --branch-tone: var(--yellow); }
+.tone-behind { --branch-tone: var(--purple); }
+.tone-ahead { --branch-tone: var(--green); }
+.tone-gone, .tone-remote, .tone-local, .tone-elsewhere { --branch-tone: var(--dim); }
+.tone-gone .terminal-branch-name, .branch-list li.tone-gone .branch-list-name { text-decoration: line-through; }
+.terminal-branch-chip .terminal-branch-name,
+.branch-list li[class*="tone-"][aria-selected] .branch-list-name { color: var(--branch-tone, var(--fg)); }
+/* The branch menu never scrolls sideways: names and states shorten with an ellipsis (the row's
+   tooltip has them whole) and an error wraps. */
+.terminal-branch-menu { display: grid; min-width: 0; overflow-x: hidden; }
+.terminal-branch-menu .branch-list ul { overflow-x: hidden; }
+.terminal-branch-menu .branch-list li { min-width: 0; }
+.terminal-branch-menu .branch-list-name { flex: 1 1 auto; }
+.branch-list li[aria-disabled="true"] { cursor: default; opacity: .55; }
+.terminal-branch-error {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin: var(--space-2) var(--space-2) 0;
+  padding: var(--space-2) 10px;
+  border: 1px solid color-mix(in srgb, var(--red) 45%, var(--line));
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--red) 10%, transparent);
+  color: var(--red-on-tint);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.terminal-branch-error > svg { flex: none; margin-top: 2px; color: var(--red); }
+.terminal-branch-error p { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.branch-list-state {
+  flex: 0 1 auto;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  margin-left: auto;
+  padding-left: var(--space-2);
+  color: var(--branch-tone, var(--faint));
+  font-size: 11px;
+  opacity: .85;
+}
+.terminal-branch-badge.operation,
+.terminal-branch-badge.gone { color: var(--yellow); }
 .terminal-block-scroll {
   display: flex;
   flex-direction: column;

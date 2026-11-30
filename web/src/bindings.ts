@@ -40,10 +40,29 @@ export const commands = {
 	previousSelection: () => typedError<number | null, AppError>(__TAURI_INVOKE("previous_selection")),
 	/**
 	 *  Starts a shell in the Project's folder, or in the user's home folder without a Project; starts
-	 *  a process. Its output streams on `on_output`, and its place (folder, Project, repository) on
-	 *  `on_place`: at once, then on every change.
+	 *  a process. Its output streams on `on_output`, its place (folder, Project, repository) on
+	 *  `on_place` and the branch of the repository it is in (`None` outside one) on `on_branch`:
+	 *  each at once, then on every change. Reading the branch starts `git` (read-only).
 	 */
-	startBlockTerminal: (projectId: number | null, onOutput: Channel<number[]>, onPlace: Channel<TerminalPlace_Deserialize>) => typedError<Terminal, AppError>(__TAURI_INVOKE("start_block_terminal", { projectId, onOutput, onPlace })),
+	startBlockTerminal: (projectId: number | null, onOutput: Channel<number[]>, onPlace: Channel<TerminalPlace_Deserialize>, onBranch: Channel<TerminalBranch_Deserialize | null>) => typedError<Terminal, AppError>(__TAURI_INVOKE("start_block_terminal", { projectId, onOutput, onPlace, onBranch })),
+	/**
+	 *  Asks `origin` whether the Terminal's branch or the default branch moved and fetches when one
+	 *  did; the new state then arrives on the Terminal's `on_branch`. Starts `git` and contacts the
+	 *  network, only for a Terminal at the checkout of a Project the user has acted in. Returns
+	 *  whether it fetched; fails for an unknown Terminal.
+	 */
+	checkTerminalBranchRemote: (terminalId: number) => typedError<boolean, AppError>(__TAURI_INVOKE("check_terminal_branch_remote", { terminalId })),
+	/**
+	 *  The branches the repository a Terminal is in can switch to, local ones first, each with its
+	 *  state. Starts `git` (read-only); fails for an unknown Terminal or one outside a repository.
+	 */
+	terminalBranches: (terminalId: number) => typedError<BranchChoice_Serialize[], AppError>(__TAURI_INVOKE("terminal_branches", { terminalId })),
+	/**
+	 *  Checks out `name` in the repository a Terminal is in, as `git switch` would; the new branch
+	 *  then arrives on the Terminal's `on_branch`. Starts `git` with the user's hooks and writes
+	 *  the checkout. `name` is validated in Core and must name a local branch or one on `origin`.
+	 */
+	switchTerminalBranch: (terminalId: number, name: string) => typedError<null, AppError>(__TAURI_INVOKE("switch_terminal_branch", { terminalId, name })),
 	availableShells: () => __TAURI_INVOKE<AvailableShell[]>("available_shells"),
 	terminalSettings: () => typedError<TerminalSettings, AppError>(__TAURI_INVOKE("terminal_settings")),
 	setTerminalSettings: (settings: TerminalSettings) => typedError<TerminalSettings, AppError>(__TAURI_INVOKE("set_terminal_settings", { settings })),
@@ -198,6 +217,35 @@ export type AvailableUpdate = {
 	releaseNotesUrl: string,
 };
 
+/**  A branch a Terminal's repository can switch to, with how it stands against its upstream. */
+export type BranchChoice = BranchChoice_Serialize | BranchChoice_Deserialize;
+
+/**  A branch a Terminal's repository can switch to, with how it stands against its upstream. */
+export type BranchChoice_Deserialize = {
+	name: string,
+	upstream?: string | null,
+	/**  Only `origin` has it; switching creates it locally. */
+	remoteOnly: boolean,
+	upstreamGone: boolean,
+	ahead: number,
+	behind: number,
+	/**  Checked out in another folder of the repository, so it cannot be switched to here. */
+	checkedOutAt?: string | null,
+};
+
+/**  A branch a Terminal's repository can switch to, with how it stands against its upstream. */
+export type BranchChoice_Serialize = {
+	name: string,
+	upstream: string | null,
+	/**  Only `origin` has it; switching creates it locally. */
+	remoteOnly: boolean,
+	upstreamGone: boolean,
+	ahead: number,
+	behind: number,
+	/**  Checked out in another folder of the repository, so it cannot be switched to here. */
+	checkedOutAt: string | null,
+};
+
 export type CheckState = "success" | "failure" | "pending" | "neutral" | "skipped";
 
 export type DeveloperTool = DeveloperTool_Serialize | DeveloperTool_Deserialize;
@@ -233,6 +281,9 @@ export type FileEntry = {
 	path: string,
 	isDir: boolean,
 };
+
+/**  A Git command that is half done and waits for the user. */
+export type GitOperation = "merge" | "rebase" | "cherryPick" | "revert" | "bisect";
 
 export type GithubAccountStatus = GithubAccountStatus_Serialize | GithubAccountStatus_Deserialize;
 
@@ -728,6 +779,55 @@ export type Terminal = {
 	cwd: string,
 	/**  The shell it runs, as the Terminal header names it: `zsh`, `bash` or `PowerShell`. */
 	shell: string,
+};
+
+/**  The branch of the repository a Terminal is in and how it stands against `origin`. */
+export type TerminalBranch = TerminalBranch_Serialize | TerminalBranch_Deserialize;
+
+/**  The branch of the repository a Terminal is in and how it stands against `origin`. */
+export type TerminalBranch_Deserialize = {
+	/**  The checked-out branch; `None` while HEAD is detached. */
+	name?: string | null,
+	/**  HEAD's abbreviated commit; `None` before the first commit. */
+	commit?: string | null,
+	defaultBranch?: string | null,
+	upstream?: string | null,
+	/**  The upstream was deleted on the remote. */
+	upstreamGone: boolean,
+	ahead: number,
+	behind: number,
+	/**  Commits on `origin/<default>` that HEAD lacks. */
+	behindDefault: number,
+	/**  Uncommitted changes, untracked files included. */
+	dirty: boolean,
+	/**  Lines the uncommitted changes add, new files included. */
+	added: number,
+	/**  Lines the uncommitted changes remove. */
+	removed: number,
+	operation?: GitOperation | null,
+};
+
+/**  The branch of the repository a Terminal is in and how it stands against `origin`. */
+export type TerminalBranch_Serialize = {
+	/**  The checked-out branch; `None` while HEAD is detached. */
+	name: string | null,
+	/**  HEAD's abbreviated commit; `None` before the first commit. */
+	commit: string | null,
+	defaultBranch: string | null,
+	upstream: string | null,
+	/**  The upstream was deleted on the remote. */
+	upstreamGone: boolean,
+	ahead: number,
+	behind: number,
+	/**  Commits on `origin/<default>` that HEAD lacks. */
+	behindDefault: number,
+	/**  Uncommitted changes, untracked files included. */
+	dirty: boolean,
+	/**  Lines the uncommitted changes add, new files included. */
+	added: number,
+	/**  Lines the uncommitted changes remove. */
+	removed: number,
+	operation: GitOperation | null,
 };
 
 export type TerminalCompletion = {
