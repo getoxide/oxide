@@ -19,7 +19,7 @@ it("is on by default and restores the Terminals, open Code workspaces and halves
       ],
       selectedId: 7, nextId: 8,
     },
-    code: [1], lastHalf: { 1: "code" },
+    code: [1], lastHalf: { 1: "code" }, folded: [],
   });
   expect(readSession()).toEqual({
     terminals: {
@@ -29,7 +29,7 @@ it("is on by default and restores the Terminals, open Code workspaces and halves
       ],
       selectedId: 7, nextId: 8,
     },
-    code: [1], lastHalf: { 1: "code" },
+    code: [1], lastHalf: { 1: "code" }, folded: [],
   });
 });
 
@@ -52,7 +52,7 @@ it("converts a session saved per Project into one list, keeping names, the first
       ],
       selectedId: 2, nextId: 4,
     },
-    code: [2], lastHalf: { 2: "code" },
+    code: [2], lastHalf: { 2: "code" }, folded: [],
   };
   expect(readSession()).toEqual(expected);
   // Converted once: the old snapshot is gone and the next launch reads the new one.
@@ -90,8 +90,31 @@ it("keeps a Terminal's folder and only its recent blocks, each with the tail of 
   expect(readTerminalSession("1:1")).toBeNull();
 });
 
+it("keeps the folded groups of Projects that still have a Terminal, and none of a Project without one", () => {
+  writeSession({
+    terminals: {
+      tabs: [
+        { id: 1, projectId: 2, folder: null, repository: null, name: "Terminal 1", customName: false, running: null },
+        { id: 2, projectId: 2, folder: null, repository: null, name: "Terminal 2", customName: false, running: null },
+        { id: 3, projectId: null, folder: null, repository: null, name: "Terminal 3", customName: false, running: null },
+      ],
+      selectedId: 3, nextId: 4,
+    },
+    code: [], lastHalf: {}, folded: [2, 5],
+  });
+  expect(readSession()?.folded).toEqual([2]);
+});
+
+it("drops folded groups that are not Projects with a Terminal from a hand-edited snapshot", () => {
+  localStorage.setItem("oxide:session:v2", JSON.stringify({
+    terminals: { tabs: [{ id: 1, projectId: 4, name: "a" }], selectedId: 1, nextId: 2 },
+    code: [], lastHalf: {}, folded: [4, 4, "4", 7, -1],
+  }));
+  expect(readSession()?.folded).toEqual([4]);
+});
+
 it("forgets everything when turned off, and saves nothing while off", () => {
-  writeSession({ terminals: emptyTerminals, code: [], lastHalf: {} });
+  writeSession({ terminals: emptyTerminals, code: [], lastHalf: {}, folded: [] });
   localStorage.setItem("oxide:session:v1", JSON.stringify(legacySnapshot));
   writeTerminalSession("1:1", { cwd: null, blocks: [block("ls")] });
   setRestoreSession(false);
@@ -114,7 +137,7 @@ it("ignores a hand-edited or corrupt snapshot", () => {
   }));
   expect(readSession()).toEqual({
     terminals: { tabs: [{ id: 2, projectId: 1, folder: null, repository: null, name: "ok", customName: true, running: null }], selectedId: null, nextId: 10 },
-    code: [2], lastHalf: {},
+    code: [2], lastHalf: {}, folded: [],
   });
 });
 
@@ -122,7 +145,7 @@ it("ignores a hand-edited or corrupt snapshot from the previous version", () => 
   localStorage.setItem("oxide:session:v1", JSON.stringify({ terminals: { x: 1, 2: { tabs: [{ id: 9, name: "" }, { id: 1, name: "ok" }], nextId: 2, selectedId: 7 } }, code: ["a", 2], lastHalf: { 2: "nope" } }));
   expect(readSession()).toEqual({
     terminals: { tabs: [{ id: 1, projectId: 2, folder: null, repository: null, name: "ok", customName: true, running: null }], selectedId: 1, nextId: 2 },
-    code: [2], lastHalf: {},
+    code: [2], lastHalf: {}, folded: [],
   });
 });
 

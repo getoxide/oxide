@@ -5,7 +5,8 @@ import type { TerminalTab, Terminals } from "../terminal/terminalTabs";
 /**
  * Session restore: with the setting on, Oxide reopens what was open when it quit. The Terminals
  * come back with their names, their folder and their recent Command blocks (in
- * new shells: programs that were running are not), and the Code workspaces with their files.
+ * new shells: programs that were running are not), regrouped by the Project their folder is in,
+ * the folded groups, and the Code workspaces with their files.
  * Everything lives in the webview's storage, like the rest of the layout.
  */
 export interface SessionSnapshot {
@@ -13,6 +14,8 @@ export interface SessionSnapshot {
   /** Projects whose Code workspace had files open. */
   code: number[];
   lastHalf: Record<number, Half>;
+  /** Projects whose group is folded in the Terminals view. */
+  folded: number[];
 }
 
 /** What one Terminal brings back: the folder its shell was in and its last Command blocks. */
@@ -50,6 +53,12 @@ export function setRestoreSession(enabled: boolean): void {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 const isId = (value: unknown): value is number => Number.isInteger(value) && (value as number) > 0;
+
+/** The folded groups worth keeping: each Project once, and only while one of the Terminals is in it. */
+function foldedGroups(value: unknown, tabs: readonly TerminalTab[]): number[] {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value.filter(isId))].filter((id) => tabs.some((tab) => tab.projectId === id));
+}
 
 /** The key a Terminal's saved blocks, folder and history live under: its id alone. */
 export const terminalKey = (terminalId: number): string => String(terminalId);
@@ -119,7 +128,7 @@ function convertLegacySession(value: unknown): SessionSnapshot | null {
       else writeJson(keyOf(to), saved);
     }
   }
-  return { terminals: { tabs, selectedId, nextId: tabs.length + 1 }, ...readHalves(value) };
+  return { terminals: { tabs, selectedId, nextId: tabs.length + 1 }, ...readHalves(value), folded: [] };
 }
 
 export function readSession(): SessionSnapshot | null {
@@ -135,7 +144,7 @@ export function readSession(): SessionSnapshot | null {
   }
   if (!isRecord(value)) return null;
   const terminals = readTerminals(value.terminals);
-  return terminals && { terminals, ...readHalves(value) };
+  return terminals && { terminals, ...readHalves(value), folded: foldedGroups(value.folded, terminals.tabs) };
 }
 
 export function writeSession(snapshot: SessionSnapshot): void {
@@ -145,7 +154,8 @@ export function writeSession(snapshot: SessionSnapshot): void {
     tabs: tabs.map(({ id, projectId, name, customName }) => ({ id, projectId, name, customName })),
     selectedId, nextId,
   };
-  writeJson(storageKeys.session, { terminals, code: snapshot.code, lastHalf: snapshot.lastHalf });
+  const folded = foldedGroups(snapshot.folded, tabs);
+  writeJson(storageKeys.session, { terminals, code: snapshot.code, lastHalf: snapshot.lastHalf, folded });
 }
 
 export function readTerminalSession(context: string): TerminalSession | null {

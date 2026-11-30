@@ -251,7 +251,7 @@ export function App() {
 
   // Saved on every change for the next launch; a Code workspace not yet reported counts as open.
   useEffect(() => {
-    writeSession({ terminals, code: codeProjects.filter((id) => codeShown[id] !== false), lastHalf });
+    writeSession({ terminals, code: codeProjects.filter((id) => codeShown[id] !== false), lastHalf, folded: [] });
   }, [terminals, codeProjects, codeShown, lastHalf]);
 
   const openCodeFile = (path: string) => {
