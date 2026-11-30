@@ -81,10 +81,6 @@ pub fn run() {
     // Inherit the login shell's PATH on macOS before spawning any worker threads (ADR-0022).
     oxide_platform::env::inherit_login_shell_path();
 
-    if cfg!(debug_assertions) {
-        oxide_platform::system::set_dev_dock_icon(OxideAssets::dev_dock_icon_png());
-    }
-
     let home = oxide_home_dir();
     let core = match Core::open(&home) {
         Ok(core) => Arc::new(core),
@@ -100,6 +96,12 @@ pub fn run() {
     gpui_kit::application()
         .with_assets(OxideAssets)
         .run(move |cx| {
+            // After GPUI registers its NSApplication subclass: calling
+            // `sharedApplication` earlier creates a plain NSApplication and GPUI panics.
+            if cfg!(debug_assertions) {
+                oxide_platform::system::set_dev_dock_icon(OxideAssets::dev_dock_icon_png());
+            }
+
             init_app(&core_for_run, storage, cx);
 
             let core_on_quit = Arc::clone(&core_for_run);
