@@ -8,24 +8,51 @@ publish.workspace = true
 [lib]
 name = "oxide_app_lib"
 
+[features]
+default = ["x11"]
+x11 = ["gpui-kit/x11"]
+
 [dependencies]
+crossbeam-channel = { workspace = true }
+flate2 = "1"
+gpui-kit = { version = "0.12.0", default-features = false, features = [
+    "gpui-pre",
+    "component",
+    "assets",
+    "web-threads",
+    "tree-sitter",
+    "tree-sitter-rust",
+    "tree-sitter-python",
+    "tree-sitter-typescript",
+    "tree-sitter-tsx",
+    "tree-sitter-javascript",
+    "tree-sitter-c",
+    "tree-sitter-cpp",
+    "tree-sitter-css",
+    "tree-sitter-html",
+    "tree-sitter-markdown",
+    "tree-sitter-markdown-inline",
+    "tree-sitter-yaml",
+    "tree-sitter-toml",
+    "tree-sitter-bash",
+    "tree-sitter-sql",
+    "tree-sitter-go",
+    "tree-sitter-java",
+    "tree-sitter-diff",
+] }
+minisign-verify = "0.3.0"
 oxide-core = { path = "../oxide-core" }
 oxide-platform = { path = "../oxide-platform" }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
 semver = "1.0.28"
 serde = { workspace = true }
 serde_json = { workspace = true }
-specta = { version = "=2.0.0-rc.26", features = ["derive"] }
-specta-typescript = "=0.0.13"
-tauri = { version = "2.12.5", features = [] }
-tauri-plugin-dialog = "2.8.3"
-tauri-plugin-updater = "2.14.1"
-tauri-specta = { version = "=2.0.0-rc.26", features = ["derive", "typescript"] }
-
-[build-dependencies]
-tauri-build = { version = "2.7.4", features = [] }
-
+tar = "0.4"
+url = "2"
+vt100 = "0.18.1"
 
 [dev-dependencies]
+gpui-kit = { version = "0.12.0", default-features = false, features = ["gpui-pre", "component", "assets", "web-threads", "test-support"] }
 tempfile = { workspace = true }
 
 [lints]
