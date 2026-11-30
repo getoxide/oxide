@@ -359,7 +359,8 @@ mod tests {
 
         let migrated = open_app(&path).unwrap();
 
-        let rows = |conn: &Connection| -> Vec<(
+        /// id, name, created_at, hidden, opened_at, acted_upon, last_used_at
+        type Row = (
             i64,
             String,
             String,
@@ -367,7 +368,8 @@ mod tests {
             Option<String>,
             i64,
             Option<String>,
-        )> {
+        );
+        let rows = |conn: &Connection| -> Vec<Row> {
             let mut statement = conn
                 .prepare(
                     "SELECT id, name, created_at, hidden, opened_at, acted_upon, last_used_at
