@@ -44,22 +44,23 @@ pub struct GitStatus {
 /// Branches that Oxide never pushes to without being told to.
 const PROTECTED_BRANCHES: [&str; 2] = ["main", "master"];
 
-/// Per-checkout locks for mutating Git commands, and the throttle for
-/// background fetches.
+/// Minimum time between two checks of one checkout's remote for a Terminal's branch.
+pub const REMOTE_CHECK_INTERVAL: Duration = Duration::from_secs(120);
+
+/// Per-checkout locks for mutating Git commands, and the throttles for
+/// background fetches and remote checks.
 #[derive(Default)]
 pub struct GitState {
     locks: Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>,
     last_fetch: Mutex<HashMap<PathBuf, Instant>>,
+    last_remote_check: Mutex<HashMap<PathBuf, Instant>>,
 }
 
 impl GitState {
     pub fn mutate<T>(&self, cwd: &Path, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        let lock = Arc::clone(
-            self.locks
-                .lock_recover()
-                .entry(cwd.to_path_buf())
-                .or_default(),
-        );
+        // One checkout reached by two spellings (a link, `C:/` against `C:\`) takes one lock.
+        let key = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+        let lock = Arc::clone(self.locks.lock_recover().entry(key).or_default());
         let _guard = lock.lock_recover();
         f()
     }
@@ -85,6 +86,20 @@ impl GitState {
                 .insert(cwd.to_path_buf(), now);
             Ok(true)
         })
+    }
+
+    /// Takes the turn to ask `cwd`'s remote whether it moved: `true` and the interval starts
+    /// at `now`, or `false` under [`REMOTE_CHECK_INTERVAL`] after the last turn, however many
+    /// Terminals ask.
+    pub(crate) fn claim_remote_check(&self, cwd: &Path, now: Instant) -> bool {
+        let mut last = self.last_remote_check.lock_recover();
+        let due = last
+            .get(cwd)
+            .is_none_or(|at| now.saturating_duration_since(*at) >= REMOTE_CHECK_INTERVAL);
+        if due {
+            last.insert(cwd.to_path_buf(), now);
+        }
+        due
     }
 
     fn last(&self, cwd: &Path) -> Option<Instant> {
@@ -314,6 +329,19 @@ pub fn status(cwd: &Path) -> Result<GitStatus> {
         // A branch cut from main with no commit of its own has nothing to publish.
         && has_unpushed_commits(cwd);
 
+    (status.added, status.removed) = uncommitted_lines(cwd, has_head, &untracked)?;
+    Ok(status)
+}
+
+/// Lines added and removed by the uncommitted changes in the checkout at `cwd`: tracked files
+/// against HEAD (against the empty tree before the first commit), plus every line of the
+/// `untracked` files, relative paths from `git status`. Binary and oversized files count none.
+pub(crate) fn uncommitted_lines(
+    cwd: &Path,
+    has_head: bool,
+    untracked: &[String],
+) -> Result<(u32, u32)> {
+    let (mut added, mut removed) = (0u32, 0u32);
     let base = if has_head {
         "HEAD".to_string()
     } else {
@@ -325,7 +353,9 @@ pub fn status(cwd: &Path) -> Result<GitStatus> {
             cwd,
             &[
                 "--no-optional-locks",
-                "diff",
+                // Plumbing: unlike `git diff`, it never refreshes and rewrites the index, which
+                // would race the user's own `git add` for `index.lock`.
+                "diff-index",
                 "--numstat",
                 "--no-renames",
                 base.trim(),
@@ -335,17 +365,17 @@ pub fn status(cwd: &Path) -> Result<GitStatus> {
         for line in numstat.lines() {
             let mut cols = line.split('\t');
             // Binary files report `-`.
-            status.added += cols.next().and_then(|n| n.parse().ok()).unwrap_or(0);
-            status.removed += cols.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            added = added.saturating_add(cols.next().and_then(|n| n.parse().ok()).unwrap_or(0));
+            removed = removed.saturating_add(cols.next().and_then(|n| n.parse().ok()).unwrap_or(0));
         }
     }
     use rayon::prelude::*;
 
-    status.added += untracked
+    let new_lines = untracked
         .par_iter()
         .map(|p| count_lines(&cwd.join(p)))
-        .sum::<u32>();
-    Ok(status)
+        .reduce(|| 0, u32::saturating_add);
+    Ok((added.saturating_add(new_lines), removed))
 }
 
 /// Lines in a text file, as `git diff` counts them; 0 for binary, oversized

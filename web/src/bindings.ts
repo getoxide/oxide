@@ -805,7 +805,6 @@ export type TerminalBranch_Deserialize = {
 	/**  Lines the uncommitted changes remove. */
 	removed: number,
 	operation?: GitOperation | null,
-	onGithub: boolean,
 };
 
 /**  The branch of the repository a Terminal is in and how it stands against `origin`. */
@@ -829,7 +828,6 @@ export type TerminalBranch_Serialize = {
 	/**  Lines the uncommitted changes remove. */
 	removed: number,
 	operation: GitOperation | null,
-	onGithub: boolean,
 };
 
 export type TerminalCompletion = {

@@ -136,7 +136,6 @@ fn a_terminal_in_a_checkout_shows_its_branch_and_upstream() {
     );
     assert!(!branch.dirty);
     assert!(!branch.upstream_gone);
-    assert!(!branch.on_github, "a local remote is not GitHub");
     assert_eq!(branch.operation, None);
     f.core.close_terminal(terminal.id).unwrap();
 }
@@ -276,9 +275,35 @@ fn the_remote_check_fetches_only_in_an_acted_upon_project_whose_remote_moved() {
     );
 
     f.core.mark_project_acted_upon(project.id).unwrap();
-    assert!(f.core.check_terminal_branch_remote(terminal.id).unwrap());
+    let start = Instant::now();
+    assert!(
+        f.core
+            .check_terminal_branch_remote_at(terminal.id, start)
+            .unwrap()
+    );
     wait_branch(&branches, "one commit behind", |b| {
         b.as_ref().is_some_and(|b| b.behind == 1)
+    });
+
+    // It moves again, but the remote is asked at most once per interval.
+    std::fs::write(other.join("d.txt"), "four\n").unwrap();
+    git(&other, &["add", "."]);
+    git(&other, &["commit", "-qm", "four"]);
+    git(&other, &["push", "-q", "origin", "main"]);
+    let soon = start + Duration::from_secs(30);
+    assert!(
+        !f.core
+            .check_terminal_branch_remote_at(terminal.id, soon)
+            .unwrap()
+    );
+    let later = start + Duration::from_secs(150);
+    assert!(
+        f.core
+            .check_terminal_branch_remote_at(terminal.id, later)
+            .unwrap()
+    );
+    wait_branch(&branches, "two commits behind", |b| {
+        b.as_ref().is_some_and(|b| b.behind == 2)
     });
     f.core.close_terminal(terminal.id).unwrap();
 }
@@ -478,5 +503,41 @@ fn uncommitted_changes_count_the_lines_they_add_and_remove() {
     })
     .unwrap();
     assert_eq!((branch.added, branch.removed), (0, 0));
+    f.core.close_terminal(terminal.id).unwrap();
+}
+
+#[test]
+fn switching_waits_for_the_running_command() {
+    if !support::unix_only("a POSIX shell") {
+        return;
+    }
+    let f = fixture();
+    git(&f.work, &["branch", "other"]);
+    let project = f.core.add_project(&f.work.to_string_lossy()).unwrap();
+    let terminal = f.core.start_block_terminal(Some(project.id)).unwrap();
+    let output = f.core.subscribe_terminal(terminal.id).unwrap();
+    let branches = f.core.subscribe_terminal_branch(terminal.id).unwrap();
+    wait_branch(&branches, "main", named("main"));
+
+    f.core
+        .run_terminal_block(terminal.id, "sleep 2", "t1")
+        .unwrap();
+    let error = f
+        .core
+        .switch_terminal_branch(terminal.id, "other")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("A command is running"), "{error}");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut seen = String::new();
+    while !seen.contains("t1;end;") {
+        let chunk = output
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("the block ends");
+        seen.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    f.core.switch_terminal_branch(terminal.id, "other").unwrap();
+    wait_branch(&branches, "other", named("other"));
     f.core.close_terminal(terminal.id).unwrap();
 }

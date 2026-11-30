@@ -53,8 +53,6 @@ pub struct TerminalBranch {
     /// Lines the uncommitted changes remove, against HEAD.
     pub removed: u32,
     pub operation: Option<GitOperation>,
-    /// `origin` is a GitHub repository.
-    pub on_github: bool,
 }
 
 /// Where a repository keeps its Git data: the checkout's own folder (HEAD, index) and the folder
@@ -99,7 +97,6 @@ fn read_with_dirs(folder: &Path) -> Option<(GitDirs, TerminalBranch)> {
             "--porcelain=v2",
             "-z",
             "--branch",
-            "--untracked-files=normal",
         ],
     )
     .ok()?;
@@ -116,15 +113,16 @@ fn read_with_dirs(folder: &Path) -> Option<(GitDirs, TerminalBranch)> {
         added: 0,
         removed: 0,
         operation: operation(&dirs.own),
-        on_github: false,
     };
     let mut has_counts = false;
-    let mut untracked = false;
+    let mut untracked = Vec::new();
     for record in porcelain.split('\0').filter(|r| !r.is_empty()) {
         let Some(header) = record.strip_prefix("# ") else {
             // Every record that is not a header is a change; a rename's second path too.
             branch.dirty = true;
-            untracked |= record.starts_with("? ");
+            if let Some(path) = record.strip_prefix("? ") {
+                untracked.push(path.to_string());
+            }
             continue;
         };
         match header.split_once(' ') {
@@ -147,13 +145,15 @@ fn read_with_dirs(folder: &Path) -> Option<(GitDirs, TerminalBranch)> {
         }
     }
     if branch.dirty {
-        (branch.added, branch.removed) =
-            uncommitted_lines(root, branch.commit.is_some(), untracked);
+        (branch.added, branch.removed) = crate::git::uncommitted_lines(
+            root,
+            branch.commit.is_some(),
+            &untracked_files(root, untracked),
+        )
+        .unwrap_or((0, 0));
     }
     // Git prints no counts for an upstream whose remote-tracking branch does not exist.
     branch.upstream_gone = branch.upstream.is_some() && !has_counts;
-    branch.on_github = run(root, &["config", "--get", "remote.origin.url"])
-        .is_ok_and(|url| is_github_url(url.trim()));
     branch.default_branch = default_branch(root);
     if let Some(default) = &branch.default_branch
         && branch.commit.is_some()
@@ -175,78 +175,45 @@ fn read_with_dirs(folder: &Path) -> Option<(GitDirs, TerminalBranch)> {
     Some((dirs, branch))
 }
 
-/// The tree of a repository with nothing in it: what the first commit is compared with.
-const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-/// Untracked files past these are left out of the line count: a large or numerous new file is
-/// rarely one to read line by line, and counting it would slow every prompt.
+/// Untracked files past this many are left out of the line count: counting runs at every
+/// prompt, and a folder full of new files is rarely one to read line by line.
 const MAX_UNTRACKED_FILES: usize = 500;
-const MAX_UNTRACKED_BYTES: u64 = 1024 * 1024;
 
-/// Lines added and removed by the uncommitted changes in the checkout at `root`: tracked files
-/// against HEAD (or nothing, before the first commit), and the lines of untracked files, which
-/// are all added. Binary files count no lines.
-fn uncommitted_lines(root: &Path, has_head: bool, untracked: bool) -> (u32, u32) {
-    let base = if has_head { "HEAD" } else { EMPTY_TREE };
-    let (mut added, mut removed) = (0u32, 0u32);
-    if let Ok(numstat) = run(
-        root,
-        &[
-            "diff",
-            "--numstat",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            base,
-            "--",
-        ],
-    ) {
-        for line in numstat.lines() {
-            let mut fields = line.split('\t');
-            // A binary file shows `-` for both counts.
-            let plus = fields.next().and_then(|n| n.parse::<u32>().ok());
-            let minus = fields.next().and_then(|n| n.parse::<u32>().ok());
-            added = added.saturating_add(plus.unwrap_or(0));
-            removed = removed.saturating_add(minus.unwrap_or(0));
+/// The untracked files behind `git status`'s entries, at most [`MAX_UNTRACKED_FILES`]. Status
+/// follows the user's `status.showUntrackedFiles` and names a new folder once (`dir/`); its files
+/// are listed one folder at a time, and listing stops at the limit.
+fn untracked_files(root: &Path, entries: Vec<String>) -> Vec<String> {
+    let mut files = Vec::new();
+    for entry in entries {
+        let left = MAX_UNTRACKED_FILES.saturating_sub(files.len());
+        if left == 0 {
+            break;
+        }
+        if !entry.ends_with('/') {
+            files.push(entry);
+            continue;
+        }
+        let pathspec = format!(":(literal){entry}");
+        if let Ok(list) = run(
+            root,
+            &[
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                &pathspec,
+            ],
+        ) {
+            files.extend(
+                list.split('\0')
+                    .filter(|path| !path.is_empty())
+                    .take(left)
+                    .map(str::to_owned),
+            );
         }
     }
-    if untracked {
-        added = added.saturating_add(untracked_lines(root));
-    }
-    (added, removed)
-}
-
-/// The lines of the files Git does not track and does not ignore, up to the limits above. Reads
-/// regular files inside the checkout only; a link is not followed.
-fn untracked_lines(root: &Path) -> u32 {
-    let Ok(list) = run(root, &["ls-files", "--others", "--exclude-standard", "-z"]) else {
-        return 0;
-    };
-    let mut lines = 0u32;
-    for path in list
-        .split('\0')
-        .filter(|p| !p.is_empty())
-        .take(MAX_UNTRACKED_FILES)
-    {
-        let path = root.join(path);
-        let regular = std::fs::symlink_metadata(&path)
-            .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_UNTRACKED_BYTES);
-        let Some(bytes) = regular.then(|| std::fs::read(&path).ok()).flatten() else {
-            continue;
-        };
-        lines = lines.saturating_add(count_lines(&bytes));
-    }
-    lines
-}
-
-/// Lines in a file as Git counts them: a last line without a newline counts too; a binary file
-/// (one with a NUL byte) counts none.
-fn count_lines(bytes: &[u8]) -> u32 {
-    if bytes.contains(&0) {
-        return 0;
-    }
-    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
-    let last = usize::from(bytes.last().is_some_and(|&b| b != b'\n'));
-    u32::try_from(newlines + last).unwrap_or(u32::MAX)
+    files
 }
 
 /// `origin/HEAD`'s target, else `main` or `master` when `origin` has one.
@@ -295,24 +262,6 @@ fn operation(git_dir: &Path) -> Option<GitOperation> {
     } else {
         None
     }
-}
-
-/// Whether a remote URL names a repository on github.com, over HTTPS or SSH.
-fn is_github_url(url: &str) -> bool {
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .or_else(|| url.strip_prefix("ssh://"))
-        .or_else(|| url.strip_prefix("git://"))
-        .unwrap_or(url);
-    // Drop credentials (`user@`, `x:token@`) before the host.
-    let host_and_path = rest.rsplit_once('@').map_or(rest, |(_, after)| after);
-    let host = host_and_path
-        .split(['/', ':'])
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    host == "github.com" || host == "www.github.com"
 }
 
 /// Asks `origin` where `branches` are and says whether any differs from its remote-tracking
@@ -451,7 +400,8 @@ pub(crate) fn switchable(root: &Path) -> crate::Result<Vec<BranchChoice>> {
     Ok(names)
 }
 
-fn same_folder(a: &Path, b: &Path) -> bool {
+/// Whether two paths name the same folder, links resolved; equal paths when either is gone.
+pub(crate) fn same_folder(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
@@ -468,7 +418,11 @@ fn explain_switch_error(name: &str, message: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ");
-    if let Some((_, at)) = message.split_once("is already used by worktree at ") {
+    // Git 2.42 and later say "used by worktree", older ones "checked out".
+    let elsewhere = message
+        .split_once("is already used by worktree at ")
+        .or_else(|| message.split_once("is already checked out at "));
+    if let Some((_, at)) = elsewhere {
         let folder = at
             .lines()
             .next()
@@ -502,7 +456,15 @@ pub(crate) fn switch(root: &Path, name: &str) -> crate::Result<()> {
     if !local && !crate::git::ref_exists(root, &format!("refs/remotes/origin/{name}")) {
         return Err(crate::Error::Git(format!("There is no branch `{name}`.")));
     }
-    crate::git::run_user(root, &["switch", name]).map_err(|error| match error {
+    // A branch only `origin` has is created from it by name, not by Git's guess, which another
+    // remote with the same branch or `checkout.guess=false` would defeat.
+    let tracked = format!("origin/{name}");
+    let args: &[&str] = if local {
+        &["switch", name]
+    } else {
+        &["switch", "--track", &tracked]
+    };
+    crate::git::run_user(root, args).map_err(|error| match error {
         crate::Error::Git(message) => crate::Error::Git(explain_switch_error(name, &message)),
         other => other,
     })?;
@@ -643,6 +605,11 @@ fn watch(dirs: &GitDirs, changes: &Sender<()>) -> Option<RecommendedWatcher> {
     if dirs.common != dirs.own {
         paths.push((dirs.common.clone(), RecursiveMode::NonRecursive));
     }
+    // A repository on the reftable format keeps its refs there instead.
+    let reftable = dirs.common.join("reftable");
+    if reftable.is_dir() {
+        paths.push((reftable, RecursiveMode::NonRecursive));
+    }
     for (path, mode) in paths {
         if let Err(error) = watcher.watch(&path, mode) {
             diag::best_effort::<(), _>("watch git folder", Err(error));
@@ -665,15 +632,6 @@ fn matters(event: &notify::Event) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn lines_are_counted_as_git_counts_them() {
-        assert_eq!(count_lines(b""), 0);
-        assert_eq!(count_lines(b"a"), 1);
-        assert_eq!(count_lines(b"a\nb\n"), 2);
-        assert_eq!(count_lines(b"a\nb"), 2);
-        assert_eq!(count_lines(b"\x89PNG\0\n\n"), 0, "binary");
-    }
 
     #[test]
     fn switch_errors_say_what_stopped_git_and_what_to_do() {
@@ -707,24 +665,10 @@ mod tests {
     }
 
     #[test]
-    fn github_urls_are_recognised_over_https_and_ssh_with_or_without_credentials() {
-        for url in [
-            "https://github.com/getoxide/oxide.git",
-            "git@github.com:getoxide/oxide.git",
-            "ssh://git@github.com/getoxide/oxide",
-            "https://user:x@github.com/o/r",
-            "https://GitHub.com/o/r",
-        ] {
-            assert!(is_github_url(url), "{url}");
-        }
-        for url in [
-            "https://gitlab.com/o/r.git",
-            "git@example.com:o/r.git",
-            "https://github.com.evil.example/o/r",
-            "/srv/repos/r.git",
-            "",
-        ] {
-            assert!(!is_github_url(url), "{url}");
-        }
+    fn an_older_git_saying_checked_out_reads_the_same() {
+        assert!(
+            explain_switch_error("x", "fatal: 'x' is already checked out at '/w/x'")
+                .starts_with("`x` is already checked out in another folder: /w/x.")
+        );
     }
 }

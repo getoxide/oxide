@@ -65,6 +65,11 @@ impl TerminalSession {
         self.write(script.as_bytes())
     }
 
+    /// Whether a Command block is running: started and not yet reported ended.
+    pub fn runs_block(&self) -> bool {
+        self.block_token.lock_recover().is_some()
+    }
+
     pub fn start(
         id: u32,
         home: &Path,

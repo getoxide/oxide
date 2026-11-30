@@ -297,7 +297,6 @@ pub struct TerminalBranch {
     /// Lines the uncommitted changes remove.
     pub removed: u32,
     pub operation: Option<GitOperation>,
-    pub on_github: bool,
 }
 
 impl From<oxide_core::TerminalBranch> for TerminalBranch {
@@ -315,7 +314,6 @@ impl From<oxide_core::TerminalBranch> for TerminalBranch {
             added: branch.added,
             removed: branch.removed,
             operation: branch.operation.map(Into::into),
-            on_github: branch.on_github,
         }
     }
 }

@@ -301,12 +301,15 @@ export function TerminalWorkbench({
   // While it is on screen, a Terminal asks `origin` now and then whether there is something to
   // fetch; Core fetches only for a Project the user has acted in, and the branch follows by itself.
   useEffect(() => {
-    if (!visible || sessionId === null || !canCheckRemote) return;
-    const check = () => void commands.checkTerminalBranchRemote(sessionId);
+    if (!visible || closed || sessionId === null || !canCheckRemote) return;
+    // A window out of sight asks nothing: each check may prompt an SSH agent.
+    const check = () => {
+      if (document.visibilityState !== "hidden") void commands.checkTerminalBranchRemote(sessionId);
+    };
     check();
     const timer = window.setInterval(check, REMOTE_CHECK_MS);
     return () => window.clearInterval(timer);
-  }, [visible, sessionId, canCheckRemote]);
+  }, [visible, closed, sessionId, canCheckRemote]);
 
   useEffect(() => {
     writeJson(storageKeys.terminalHistory(contextKey), history);

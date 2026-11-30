@@ -14,7 +14,6 @@ const clean: TerminalBranch = {
   added: 0,
   removed: 0,
   operation: null,
-  onGithub: true,
 };
 const choice = (name: string, more: Partial<BranchChoice> = {}): BranchChoice => ({
   name, upstream: `origin/${name}`, remoteOnly: false, upstreamGone: false, ahead: 0, behind: 0, checkedOutAt: null, ...more,

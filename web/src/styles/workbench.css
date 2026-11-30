@@ -513,6 +513,7 @@
 .terminal-branch-badge.added { color: var(--green); }
 .terminal-branch-badge.removed { color: var(--red); }
 .terminal-branch-chip:hover:not(:disabled),
+.terminal-branch-chip:active:not(:disabled),
 .terminal-branch-chip[aria-expanded="true"] { background: var(--bg3); }
 .terminal-branch-chip:disabled {
   cursor: default;

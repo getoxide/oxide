@@ -478,7 +478,8 @@ impl Core {
     /// Asks `origin` whether the Terminal's branch or the default branch moved, and fetches when
     /// one did; the Terminal's branch then follows by itself. Starts `git` and contacts the
     /// network, and only for a Terminal at the checkout of a Project the user has acted in, since
-    /// a folder's own configuration may name what a fetch runs. Returns whether it fetched.
+    /// a folder's own configuration may name what a fetch runs, at most once per
+    /// [`git::REMOTE_CHECK_INTERVAL`] per checkout. Returns whether it fetched.
     pub fn check_terminal_branch_remote(&self, terminal_id: u32) -> Result<bool> {
         self.check_terminal_branch_remote_at(terminal_id, std::time::Instant::now())
     }
@@ -500,11 +501,7 @@ impl Core {
         let (Some(root), Some(branch)) = (session.branch.root(), session.branch.current()) else {
             return Ok(false);
         };
-        let same = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false,
-        };
-        if !same(&root, &checkout) {
+        if !branch::same_folder(&root, &checkout) || !self.git.claim_remote_check(&checkout, now) {
             return Ok(false);
         }
         let tracked = branch
@@ -537,11 +534,17 @@ impl Core {
     /// Checks out `name` in the repository a Terminal is in, as `git switch` would: a local
     /// branch, or one only `origin` has, which becomes a local branch tracking it. Starts `git`
     /// with the user's hooks and counts as acting in the Terminal's Project. Fails for an unknown
-    /// Terminal, one outside every repository, an invalid name, a name no branch has, and
-    /// whatever Git refuses (changes a checkout would overwrite).
+    /// Terminal, one outside every repository, while a Command block runs in it (the switch would
+    /// change files under it), for an invalid name, a name no branch has, and whatever Git refuses
+    /// (changes a checkout would overwrite).
     pub fn switch_terminal_branch(&self, terminal_id: u32, name: &str) -> Result<()> {
         let root = self.terminal_repository(terminal_id)?;
         let session = self.terminal(terminal_id)?;
+        if session.runs_block() {
+            return Err(Error::Git(
+                "A command is running in this Terminal. Switch branch once it ends.".into(),
+            ));
+        }
         if let Some(project_id) = session.place.current().project_id {
             self.mark_project_acted_upon(project_id)?;
         }

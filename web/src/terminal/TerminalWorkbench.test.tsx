@@ -616,7 +616,7 @@ it("shows the Terminal's branch and asks the remote while visible", async () => 
 
   await act(async () => branches.onmessage({
     name: "feat/x", commit: "abc1234", defaultBranch: "main", upstream: "origin/feat/x", upstreamGone: false,
-    ahead: 2, behind: 0, behindDefault: 0, dirty: true, added: 0, removed: 0, operation: null, onGithub: true,
+    ahead: 2, behind: 0, behindDefault: 0, dirty: true, added: 0, removed: 0, operation: null,
   }));
   await settle();
   const chip = container.querySelector(".terminal-branch-chip")!;
@@ -642,7 +642,7 @@ it("does not ask the remote while hidden", async () => {
   await settle();
   await act(async () => branches.onmessage({
     name: "main", commit: "abc1234", defaultBranch: "main", upstream: "origin/main", upstreamGone: false,
-    ahead: 0, behind: 0, behindDefault: 0, dirty: false, added: 0, removed: 0, operation: null, onGithub: false,
+    ahead: 0, behind: 0, behindDefault: 0, dirty: false, added: 0, removed: 0, operation: null,
   }));
   await settle();
   expect(calls).not.toContain("check_terminal_branch_remote");
@@ -666,7 +666,7 @@ it("lists the branches with their states from the chip and switches to the one c
   await settle();
   await act(async () => branches.onmessage({
     name: "main", commit: "abc1234", defaultBranch: "main", upstream: "origin/main", upstreamGone: false,
-    ahead: 0, behind: 0, behindDefault: 0, dirty: true, added: 0, removed: 0, operation: null, onGithub: false,
+    ahead: 0, behind: 0, behindDefault: 0, dirty: true, added: 0, removed: 0, operation: null,
   }));
   await settle();
 
@@ -704,7 +704,7 @@ it("says why a switch failed inside the branch menu and keeps the list to pick a
   await settle();
   await act(async () => branches.onmessage({
     name: "main", commit: "abc1234", defaultBranch: "main", upstream: "origin/main", upstreamGone: false,
-    ahead: 0, behind: 0, behindDefault: 0, dirty: true, added: 0, removed: 0, operation: null, onGithub: false,
+    ahead: 0, behind: 0, behindDefault: 0, dirty: true, added: 0, removed: 0, operation: null,
   }));
   await settle();
   await act(async () => container.querySelector<HTMLButtonElement>(".terminal-branch-chip")!.click());
