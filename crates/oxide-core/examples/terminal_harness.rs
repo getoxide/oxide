@@ -35,15 +35,17 @@ fn main() {
             let args = &request["args"];
             let id = args["terminalId"].as_u64().unwrap_or(0) as u32;
             let result = match request["cmd"].as_str().unwrap() {
-                "start_block_terminal" => core.start_block_terminal(project_id).map(|terminal| {
-                    let receiver = core.subscribe_terminal(terminal.id).unwrap();
-                    std::thread::spawn(move || {
-                        for bytes in receiver {
-                            emit(&json!({"bytes":bytes}));
-                        }
-                    });
-                    serde_json::to_value(terminal).unwrap()
-                }),
+                "start_block_terminal" => {
+                    core.start_block_terminal(Some(project_id)).map(|terminal| {
+                        let receiver = core.subscribe_terminal(terminal.id).unwrap();
+                        std::thread::spawn(move || {
+                            for bytes in receiver {
+                                emit(&json!({"bytes":bytes}));
+                            }
+                        });
+                        serde_json::to_value(terminal).unwrap()
+                    })
+                }
                 "write_terminal" => core
                     .write_terminal(
                         id,

@@ -1,5 +1,5 @@
-//! Oxide is Projects and plain terminals: a terminal is a shell in a Project's folder, a Project
-//! can hold several, and closing the Project ends them all (ADR-0018).
+//! Oxide is Projects and plain terminals: a terminal is a shell in a folder and a Project can hold
+//! several (ADR-0018, ADR-0023).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -28,7 +28,7 @@ fn a_new_terminal_is_a_shell_in_the_projects_folder() {
     let tmp = tempfile::tempdir().unwrap();
     let (core, project, folder) = open_with_project(tmp.path());
 
-    let terminal = core.start_block_terminal(project).unwrap();
+    let terminal = core.start_block_terminal(Some(project)).unwrap();
 
     assert_eq!(
         Path::new(&terminal.cwd).canonicalize().unwrap(),
@@ -47,8 +47,8 @@ fn a_project_holds_several_terminals_each_with_its_own_shell() {
     let tmp = tempfile::tempdir().unwrap();
     let (core, project, _) = open_with_project(tmp.path());
 
-    let first = core.start_block_terminal(project).unwrap();
-    let second = core.start_block_terminal(project).unwrap();
+    let first = core.start_block_terminal(Some(project)).unwrap();
+    let second = core.start_block_terminal(Some(project)).unwrap();
 
     assert_ne!(first.id, second.id);
     assert_ne!(first.pid, second.pid, "each terminal runs its own shell");
@@ -66,42 +66,12 @@ fn closing_a_terminal_ends_its_shell() {
     }
     let tmp = tempfile::tempdir().unwrap();
     let (core, project, _) = open_with_project(tmp.path());
-    let terminal = core.start_block_terminal(project).unwrap();
+    let terminal = core.start_block_terminal(Some(project)).unwrap();
 
     core.close_terminal(terminal.id).unwrap();
 
     assert!(core.write_terminal(terminal.id, b"true\n").is_err());
     assert!(core.close_terminal(terminal.id).is_err(), "already closed");
-}
-
-#[test]
-fn closing_a_project_ends_all_its_terminals_and_keeps_it_known() {
-    // The shell input below is POSIX, so these tests do not run on Windows.
-    if cfg!(windows) {
-        return;
-    }
-    let tmp = tempfile::tempdir().unwrap();
-    let (core, project, _) = open_with_project(tmp.path());
-    let other_folder = tmp.path().join("other");
-    std::fs::create_dir_all(other_folder.join(".git")).unwrap();
-    let other = core
-        .add_project(&other_folder.to_string_lossy())
-        .unwrap()
-        .id;
-    let first = core.start_block_terminal(project).unwrap();
-    let second = core.start_block_terminal(project).unwrap();
-    let elsewhere = core.start_block_terminal(other).unwrap();
-
-    core.set_project_open(project, false).unwrap();
-
-    assert!(core.write_terminal(first.id, b"true\n").is_err());
-    assert!(core.write_terminal(second.id, b"true\n").is_err());
-    core.write_terminal(elsewhere.id, b"true\n")
-        .expect("another Project's terminal keeps running");
-    let projects = core.list_projects().unwrap();
-    let closed = projects.iter().find(|p| p.id == project).unwrap();
-    assert!(!closed.open, "the Project leaves the sidebar");
-    core.close_terminal(elsewhere.id).unwrap();
 }
 
 #[test]
@@ -118,8 +88,8 @@ fn closing_every_terminal_in_the_background_ends_each_shell_and_its_output_strea
         .add_project(&other_folder.to_string_lossy())
         .unwrap()
         .id;
-    let first = core.start_block_terminal(project).unwrap();
-    let elsewhere = core.start_block_terminal(other).unwrap();
+    let first = core.start_block_terminal(Some(project)).unwrap();
+    let elsewhere = core.start_block_terminal(Some(other)).unwrap();
     let output = core.subscribe_terminal(first.id).unwrap();
 
     core.close_all_terminals_in_background();
@@ -137,7 +107,7 @@ fn closing_every_terminal_in_the_background_ends_each_shell_and_its_output_strea
             }
         }
     }
-    let next = core.start_block_terminal(project).unwrap();
+    let next = core.start_block_terminal(Some(project)).unwrap();
     core.write_terminal(next.id, b"true\n")
         .expect("a terminal started afterwards runs");
     core.close_terminal(next.id).unwrap();
@@ -180,8 +150,6 @@ fn an_older_database_is_adopted_keeping_projects_and_leaving_folders_on_disk() {
 
     let projects = core.list_projects().unwrap();
     assert_eq!(projects.len(), 1, "the Project is still known");
-    assert!(projects[0].open, "and still open in the sidebar");
-    assert_eq!(core.last_selection().unwrap(), Some(1));
     let conn = Connection::open(&db).unwrap();
     let tables: Vec<String> = conn
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -307,7 +275,7 @@ fn updated_terminal_settings_apply_to_new_terminals_without_disrupting_running_o
     let tmp = tempfile::tempdir().unwrap();
     let (core, project, _) = open_with_project(tmp.path());
 
-    let first = core.start_block_terminal(project).unwrap();
+    let first = core.start_block_terminal(Some(project)).unwrap();
     let os_shell = if cfg!(windows) {
         oxide_core::ShellKind::PowerShell
     } else {
@@ -318,7 +286,7 @@ fn updated_terminal_settings_apply_to_new_terminals_without_disrupting_running_o
         load_user_config: false,
     })
     .unwrap();
-    let second = core.start_block_terminal(project).unwrap();
+    let second = core.start_block_terminal(Some(project)).unwrap();
 
     assert_ne!(first.id, second.id);
     core.write_terminal(first.id, b"echo ok\r\n").unwrap();
@@ -339,7 +307,7 @@ fn interrupting_a_terminal_force_stops_the_foreground_command_and_keeps_the_shel
         load_user_config: false,
     })
     .unwrap();
-    let terminal = core.start_block_terminal(project).unwrap();
+    let terminal = core.start_block_terminal(Some(project)).unwrap();
     let rx = core.subscribe_terminal(terminal.id).unwrap();
 
     let mut seen = String::new();

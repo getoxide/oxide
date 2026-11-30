@@ -1,3 +1,4 @@
+use crate::place::{KnownProjects, PlaceTracker};
 use crate::{Error, Result};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, unbounded};
 use oxide_platform::ShellKind;
@@ -31,6 +32,8 @@ pub struct TerminalSession {
     live_cwd: Arc<Mutex<String>>,
     /// The token of the block that runs now: only its `end` marker may move `live_cwd`.
     block_token: Arc<Mutex<Option<String>>>,
+    /// Where the Terminal is, worked out again each time `live_cwd` moves.
+    pub place: Arc<PlaceTracker>,
 }
 
 enum SessionCommand {
@@ -63,31 +66,39 @@ impl TerminalSession {
         home: &Path,
         cwd: &Path,
         registry: Arc<ProcessRegistry>,
-        blocks: bool,
+        projects: KnownProjects,
         shell: ShellKind,
         load_user_config: bool,
     ) -> Result<Self> {
-        let shell_init = if blocks {
+        let blocks = true;
+        let shell_init =
             os::create_shell_init_file(home, id, shell, load_user_config).map_err(|error| {
                 Error::Terminal(format!("create terminal shell init file: {error}"))
-            })?
-        } else {
-            None
-        };
+            })?;
         let (command, shell_name) =
             shell_command(cwd, blocks, shell_init.as_deref(), shell, load_user_config);
-        Self::spawn(id, cwd, registry, command, shell_name, shell_init, blocks)
+        let shell = Shell {
+            command,
+            name: shell_name,
+            init: shell_init,
+            blocks,
+        };
+        Self::spawn(id, cwd, registry, shell, projects)
     }
 
     fn spawn(
         id: u32,
         cwd: &Path,
         registry: Arc<ProcessRegistry>,
-        mut command: CommandBuilder,
-        shell_name: String,
-        shell_init: Option<PathBuf>,
-        blocks: bool,
+        shell: Shell,
+        projects: KnownProjects,
     ) -> Result<Self> {
+        let Shell {
+            mut command,
+            name: shell_name,
+            init: shell_init,
+            blocks,
+        } = shell;
         let pty = native_pty_system();
         let pair = pty
             .openpty(PtySize {
@@ -165,11 +176,13 @@ impl TerminalSession {
         let block_token = Arc::new(Mutex::new(None::<String>));
         let output_token = Arc::clone(&block_token);
         let (commands, receiver) = unbounded();
+        let place = Arc::new(PlaceTracker::new(&start_cwd, projects));
         let output = OutputState {
             subscribers: output_subscribers,
             blocks,
             cwd: output_cwd,
             block_token: output_token,
+            place: Arc::clone(&place),
         };
         std::thread::spawn(move || read_output(reader, &output));
         std::thread::spawn(move || {
@@ -222,6 +235,7 @@ impl TerminalSession {
             subscribers,
             live_cwd,
             block_token,
+            place,
         })
     }
 
@@ -283,6 +297,15 @@ impl TerminalSession {
             diag::best_effort("recv", result.recv());
         }
     }
+}
+
+/// The shell to start: its command line, the name the header shows, its startup files and
+/// whether it reports Command blocks.
+struct Shell {
+    command: CommandBuilder,
+    name: String,
+    init: Option<PathBuf>,
+    blocks: bool,
 }
 
 /// The PTY child, as the platform layer closes it.
@@ -368,6 +391,7 @@ struct OutputState {
     blocks: bool,
     cwd: Arc<Mutex<String>>,
     block_token: Arc<Mutex<Option<String>>>,
+    place: Arc<PlaceTracker>,
 }
 
 fn read_output(mut reader: Box<dyn Read + Send>, state: &OutputState) {
@@ -415,7 +439,8 @@ fn follow(state: &OutputState, marker: ShellMarker) {
         }
     };
     if Path::new(&folder).is_absolute() && Path::new(&folder).is_dir() {
-        *state.cwd.lock_recover() = folder;
+        *state.cwd.lock_recover() = folder.clone();
+        state.place.moved_to(&folder);
     }
 }
 
@@ -526,6 +551,7 @@ mod tests {
             blocks: true,
             cwd: Arc::new(Mutex::new("start".into())),
             block_token: Arc::new(Mutex::new(token.map(str::to_string))),
+            place: Arc::new(PlaceTracker::new("start", Arc::default())),
         }
     }
 
