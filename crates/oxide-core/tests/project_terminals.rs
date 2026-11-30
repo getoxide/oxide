@@ -342,3 +342,53 @@ fn interrupting_a_terminal_force_stops_the_foreground_command_and_keeps_the_shel
 
     core.close_terminal(terminal.id).unwrap();
 }
+
+/// The version that kept Terminals per Project remembered the selected Project in Core; the one-time
+/// conversion of its saved session reads it once to keep that Project's Terminal selected.
+#[test]
+fn the_previous_versions_selected_project_is_read_back_once_known() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let core = Core::open(&home).unwrap();
+    assert_eq!(
+        core.previous_selection().unwrap(),
+        None,
+        "nothing remembered"
+    );
+    let mut ids = Vec::new();
+    for name in ["first", "second"] {
+        let folder = tmp.path().join(name);
+        std::fs::create_dir_all(folder.join(".git")).unwrap();
+        ids.push(core.add_project(&folder.to_string_lossy()).unwrap().id);
+    }
+    drop(core);
+    let remember = |value: &str| {
+        Connection::open(home.join("oxide.db"))
+            .unwrap()
+            .execute(
+                "INSERT INTO app_state (key, value) VALUES ('selection', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [value],
+            )
+            .unwrap();
+    };
+
+    remember(&format!("[{}, null]", ids[1]));
+    assert_eq!(
+        Core::open(&home).unwrap().previous_selection().unwrap(),
+        Some(ids[1])
+    );
+
+    remember("[999, null]");
+    assert_eq!(
+        Core::open(&home).unwrap().previous_selection().unwrap(),
+        None,
+        "a Project that is gone"
+    );
+    remember("not json");
+    assert_eq!(
+        Core::open(&home).unwrap().previous_selection().unwrap(),
+        None,
+        "a value Oxide never wrote"
+    );
+}

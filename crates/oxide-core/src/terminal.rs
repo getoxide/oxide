@@ -70,18 +70,16 @@ impl TerminalSession {
         shell: ShellKind,
         load_user_config: bool,
     ) -> Result<Self> {
-        let blocks = true;
         let shell_init =
             os::create_shell_init_file(home, id, shell, load_user_config).map_err(|error| {
                 Error::Terminal(format!("create terminal shell init file: {error}"))
             })?;
         let (command, shell_name) =
-            shell_command(cwd, blocks, shell_init.as_deref(), shell, load_user_config);
+            shell_command(cwd, shell_init.as_deref(), shell, load_user_config);
         let shell = Shell {
             command,
             name: shell_name,
             init: shell_init,
-            blocks,
         };
         Self::spawn(id, cwd, registry, shell, projects)
     }
@@ -97,7 +95,6 @@ impl TerminalSession {
             mut command,
             name: shell_name,
             init: shell_init,
-            blocks,
         } = shell;
         let pty = native_pty_system();
         let pair = pty
@@ -179,7 +176,6 @@ impl TerminalSession {
         let place = Arc::new(PlaceTracker::new(&start_cwd, projects));
         let output = OutputState {
             subscribers: output_subscribers,
-            blocks,
             cwd: output_cwd,
             block_token: output_token,
             place: Arc::clone(&place),
@@ -299,13 +295,11 @@ impl TerminalSession {
     }
 }
 
-/// The shell to start: its command line, the name the header shows, its startup files and
-/// whether it reports Command blocks.
+/// The shell to start: its command line, the name the header shows and its startup files.
 struct Shell {
     command: CommandBuilder,
     name: String,
     init: Option<PathBuf>,
-    blocks: bool,
 }
 
 /// The PTY child, as the platform layer closes it.
@@ -347,14 +341,14 @@ fn remove_shell_init(path: &Path) {
     }
 }
 
+/// Every Terminal's shell reports Command blocks and its folder.
 fn shell_command(
     cwd: &Path,
-    blocks: bool,
     shell_init: Option<&Path>,
     shell: ShellKind,
     load_user_config: bool,
 ) -> (CommandBuilder, String) {
-    let launch = os::shell_launch(blocks, shell_init, shell, load_user_config);
+    let launch = os::shell_launch(true, shell_init, shell, load_user_config);
     let mut command = CommandBuilder::new(launch.program);
     command.args(launch.args);
     for (name, value) in launch.env {
@@ -388,7 +382,6 @@ fn deliver(subscribers: &Mutex<Vec<Sender<Vec<u8>>>>, chunk: &[u8]) {
 /// What the output thread shares with the session.
 struct OutputState {
     subscribers: Arc<Mutex<Vec<Sender<Vec<u8>>>>>,
-    blocks: bool,
     cwd: Arc<Mutex<String>>,
     block_token: Arc<Mutex<Option<String>>>,
     place: Arc<PlaceTracker>,
@@ -401,18 +394,14 @@ fn read_output(mut reader: Box<dyn Read + Send>, state: &OutputState) {
         match reader.read(&mut buffer) {
             Ok(0) | Err(_) => break,
             Ok(count) => {
-                if state.blocks {
-                    for marker in markers.push(&buffer[..count]) {
-                        follow(state, marker);
-                    }
+                for marker in markers.push(&buffer[..count]) {
+                    follow(state, marker);
                 }
                 deliver(&state.subscribers, &buffer[..count]);
             }
         }
     }
-    if state.blocks {
-        deliver(&state.subscribers, b"\x1b]633;Oxide;closed\x07");
-    }
+    deliver(&state.subscribers, b"\x1b]633;Oxide;closed\x07");
 }
 
 /// Moves the live folder to where the shell reports it is: at the end of the block that runs
@@ -548,7 +537,6 @@ mod tests {
     fn state(token: Option<&str>) -> OutputState {
         OutputState {
             subscribers: Arc::default(),
-            blocks: true,
             cwd: Arc::new(Mutex::new("start".into())),
             block_token: Arc::new(Mutex::new(token.map(str::to_string))),
             place: Arc::new(PlaceTracker::new("start", Arc::default())),

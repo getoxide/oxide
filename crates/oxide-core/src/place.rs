@@ -51,8 +51,8 @@ pub fn locate(folder: &str, projects: &[KnownProject]) -> TerminalPlace {
     }
 }
 
-/// The nearest folder at or above `folder` holding a `.git` (a folder, or a file for a linked
-/// worktree or a submodule).
+/// The nearest folder at or above `folder` holding a `.git` (a folder, or a `.git` file: a
+/// linked checkout or a submodule).
 fn repository_root(folder: &Path) -> Option<PathBuf> {
     folder
         .ancestors()
@@ -64,6 +64,10 @@ fn repository_root(folder: &Path) -> Option<PathBuf> {
 /// sent to every subscriber each time it changes.
 pub struct PlaceTracker {
     projects: KnownProjects,
+    /// Held while a place is worked out, so a move and a refresh that race cannot leave the place
+    /// of a folder the shell already left. `current` is only held to read or replace it, so
+    /// readers (each keystroke checks the Terminal's Project) never wait on the file system.
+    updating: Mutex<()>,
     current: Mutex<TerminalPlace>,
     subscribers: Mutex<Vec<Sender<TerminalPlace>>>,
 }
@@ -73,6 +77,7 @@ impl PlaceTracker {
         let place = locate(folder, &projects.lock_recover());
         Self {
             projects,
+            updating: Mutex::new(()),
             current: Mutex::new(place),
             subscribers: Mutex::new(Vec::new()),
         }
@@ -102,15 +107,17 @@ impl PlaceTracker {
         self.update(None);
     }
 
-    /// Works the place out for `folder`, or the current folder, under the lock, so a move and a
-    /// refresh that race cannot leave the place of a folder the shell already left.
+    /// Works the place out for `folder`, or the current folder. Worked out again even when the
+    /// shell stays in the same folder: a `git init` there puts it in a repository.
     fn update(&self, folder: Option<&str>) {
+        let _updating = self.updating.lock_recover();
+        let before = self.current();
         let projects = Arc::clone(&self.projects.lock_recover());
-        let mut current = self.current.lock_recover();
-        let place = locate(folder.unwrap_or(&current.folder), &projects);
-        if *current == place {
+        let place = locate(folder.unwrap_or(&before.folder), &projects);
+        if before == place {
             return;
         }
+        let mut current = self.current.lock_recover();
         *current = place.clone();
         // A subscriber that went away is dropped; the others get the change.
         self.subscribers

@@ -191,10 +191,13 @@ impl Core {
             path: home.clone(),
             source,
         })?;
-        // A schema without Projects (a test's own migrations) groups no Terminal.
-        let known_projects = Arc::new(Mutex::new(Arc::new(
-            load_known_projects(&db).unwrap_or_default(),
-        )));
+        // A schema without Projects (a test's own migrations) groups no Terminal; with the app's
+        // own schema, failing to read the Projects fails the open.
+        let rows = match migrations {
+            None => known_project_rows(&db)?,
+            Some(_) => known_project_rows(&db).unwrap_or_default(),
+        };
+        let known_projects = Arc::new(Mutex::new(Arc::new(known_projects(rows))));
         Ok(Self {
             home,
             user_home: std::env::var_os("HOME")
@@ -428,6 +431,10 @@ impl Core {
             Some(project_id) => PathBuf::from(self.checkout_path(project_id)?),
             None => self.user_home.clone(),
         };
+        // Marked before the shell starts: a failure afterwards would leave a shell nobody owns.
+        if let Some(project_id) = project_id {
+            self.mark_project_used(project_id)?;
+        }
         let id = next_id(&self.next_terminal_id);
         let session = Arc::new(TerminalSession::start(
             id,
@@ -440,9 +447,6 @@ impl Core {
         )?);
         let summary = session.summary.clone();
         self.terminals.lock_recover().insert(id, session);
-        if let Some(project_id) = project_id {
-            self.mark_project_used(project_id)?;
-        }
         Ok(summary)
     }
 
@@ -466,7 +470,7 @@ impl Core {
     pub fn add_terminal_project(&self, terminal_id: u32) -> Result<ProjectSummary> {
         let place = self.terminal_place(terminal_id)?;
         let Some(repository) = place.repository else {
-            return Err(Error::InvalidPath(format!(
+            return Err(Error::Terminal(format!(
                 "terminal {terminal_id} is not in a Git repository outside the Projects"
             )));
         };
@@ -475,8 +479,9 @@ impl Core {
 
     /// Reads the Projects that group Terminals again and works out every Terminal's place.
     fn refresh_places(&self) -> Result<()> {
-        let known = load_known_projects(&self.db.lock_recover())?;
-        *self.known_projects.lock_recover() = Arc::new(known);
+        // Read under the database lock; the folders are resolved after it is released.
+        let rows = known_project_rows(&self.db.lock_recover())?;
+        *self.known_projects.lock_recover() = Arc::new(known_projects(rows));
         let sessions: Vec<_> = self.terminals.lock_recover().values().cloned().collect();
         for session in sessions {
             session.place.refresh();
@@ -687,6 +692,32 @@ impl Core {
             return Err(rusqlite::Error::QueryReturnedNoRows.into());
         }
         self.project(project_id)
+    }
+
+    /// The Project the version that kept Terminals per Project last had selected, if it still
+    /// exists; read once, when that version's saved session is converted. Only the Project of
+    /// the stored pair is read; a value Oxide never wrote reads as none.
+    pub fn previous_selection(&self) -> Result<Option<u32>> {
+        use rusqlite::OptionalExtension as _;
+        let db = self.db.lock_recover();
+        let stored: Option<String> = db
+            .query_row(
+                "SELECT value FROM app_state WHERE key = 'selection'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some((project_id, _)) =
+            stored.and_then(|value| serde_json::from_str::<(u32, Option<u32>)>(&value).ok())
+        else {
+            return Ok(None);
+        };
+        let known: Option<u32> = db
+            .query_row("SELECT id FROM projects WHERE id = ?1", [project_id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(known)
     }
 
     /// Records that the user did something in the Project (a prompt, a terminal command, Pull or
@@ -1118,18 +1149,22 @@ impl Core {
     }
 }
 
-/// The known, non-hidden Projects whose folder still exists, with their canonical folder.
-fn load_known_projects(db: &Connection) -> Result<Vec<place::KnownProject>> {
+/// The id and stored folder of every non-hidden Project.
+fn known_project_rows(db: &Connection) -> Result<Vec<(u32, String)>> {
     let mut stmt = db.prepare("SELECT id, path FROM projects WHERE hidden = 0")?;
     let rows = stmt.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?)))?;
-    let mut known = Vec::new();
-    for row in rows {
-        let (id, path) = row?;
-        if let Ok(root) = Path::new(&path).canonicalize() {
-            known.push(place::KnownProject { id, root });
-        }
-    }
-    Ok(known)
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The Projects among `rows` whose folder still exists, with their canonical folder. Touches
+/// the file system, so it runs without the database lock.
+fn known_projects(rows: Vec<(u32, String)>) -> Vec<place::KnownProject> {
+    rows.into_iter()
+        .filter_map(|(id, path)| {
+            let root = Path::new(&path).canonicalize().ok()?;
+            Some(place::KnownProject { id, root })
+        })
+        .collect()
 }
 
 /// Ends the shells together, so their grace periods overlap instead of adding up.
