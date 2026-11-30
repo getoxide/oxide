@@ -1,6 +1,6 @@
 # Oxide
 
-> Oxide is a free, open-source desktop terminal app that knows your GitHub Projects: open a Project, open as many clean terminals as you like in its folder, and run whatever you want in them, with the Project's Issues, pull requests and files at hand.
+> Oxide is a free, open-source desktop terminal app that knows your GitHub Projects: open as many clean terminals as you like and run whatever you want in them; a terminal in a Project's folder joins that Project, with its Issues, pull requests and files at hand.
 
 This file is contributor-facing: architecture, ADRs, and the CI and release process. User-facing docs (install, quick start, concepts, FAQ) live in the website's [llms.txt](https://oxide.cavallinilorenzo.com/llms.txt).
 

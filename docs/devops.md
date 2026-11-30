@@ -284,7 +284,7 @@ Only a Release Manager does this. Hotfixes on `release/x.y` branches follow the 
 
    If `verify` refuses, its message says what to fix. A pushed tag can't be moved or deleted (only the admin can); fix forward with the next version, or have the admin delete a mistaken tag.
 4. **Approve** the `release` deployment: Actions → Release → *Review deployments*. Either Release Manager may approve. GitHub asks again for the `repositories` job once the builds finish (it reads the repository key); approve it too.
-5. **Smoke test.** When `publish` finishes there is a **draft** release. Download its builds, open a Project, open a terminal and check Files (from the Project row), Issues and Pull request (right dock) on each platform you can. Run the live language-install tests where the network allows:
+5. **Smoke test.** When `publish` finishes there is a **draft** release. Download its builds, open a terminal in a Project and check Files (Open Files on its group or row menu), Issues and Pull request (right dock) on each platform you can. Run the live language-install tests where the network allows:
 
    ```sh
    cargo test -p oxide-core --test language_install_live -- --ignored
@@ -315,6 +315,8 @@ Only a Release Manager does this. Hotfixes on `release/x.y` branches follow the 
 4. Publish `1.0.1` as a **stable** release and verify live upgrades on `1.0.0`: `sudo apt update && sudo apt upgrade` (Debian/Ubuntu), `sudo dnf upgrade` (Fedora), and the *Update* button on macOS, Windows, and AppImage.
 
 **Rollback is rolling forward.** Published releases are immutable and users only move forward. Never try to edit one under pressure: publish `vX.Y.Z+1`. While Oxide is pre-1.0, a minor bump may break and a patch bump only fixes.
+
+**A database migration has no way back.** A release that adds a migration to `crates/oxide-core/src/db.rs` upgrades the database on first launch, and an older Oxide then refuses to open it (`DatabaseTooNew`). Core copies the database to `oxide.db.bak-<version>` (the version migrated away from) before migrating, so a user who must go back to an older release quits Oxide, replaces `oxide.db` in Oxide's home with that backup (`oxide.db.bak-1` for the first migration after the baseline) and loses only what changed since. Say so in the release notes of any release that adds a migration.
 
 ## Secrets and the fork/PR threat model
 

@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>A terminal app that knows your GitHub Projects.</strong><br />
-  Open a Project, open as many clean terminals as you like in its folder, and run whatever you want in them.
+  Open as many clean terminals as you like, anywhere, and run whatever you want in them; a terminal in a Project's folder joins that Project.
 </p>
 
 <p align="center">
@@ -33,7 +33,7 @@
 
 <!-- site:definition -->
 
-Oxide is a free, open-source desktop terminal app that knows your GitHub Projects: open a Project, open as many clean terminals as you like in its folder, and run whatever you want in them, with the Project's GitHub Issues, pull requests and files at hand.
+Oxide is a free, open-source desktop terminal app that knows your GitHub Projects: open as many clean terminals as you like and run whatever you want in them; a terminal in a Project's folder joins that Project, with its GitHub Issues, pull requests and files at hand.
 
 <!-- /site:definition -->
 
@@ -48,7 +48,7 @@ Oxide does not know about agents. A terminal is a plain shell that Oxide does no
 
 ### Projects and plain terminals
 
-- **Open Projects.** The sidebar lists the Projects you opened and, under each, its terminals. A **New terminal** control on a Project opens a fresh shell already in its folder. Close a Project and its terminals end with it.
+- **Terminals that follow their folder.** The sidebar lists your terminals. **New terminal** opens one in your home folder or in a Project you pick; a terminal belongs to the Project whose folder it is in, and moves with `cd`. A Project with two or more terminals becomes a foldable group; it leaves the sidebar when its last terminal closes and stays in the picker ([ADR-0023](docs/adr/0023-terminals-follow-their-folder-into-projects.md)).
 - **Many terminals.** Run a server, an agent and a test watcher side by side. The selected terminal fills the centre; switching keeps each one's scrollback, working directory and running process.
 - **Command blocks.** The Warp-like grouping of command, output and exit status.
 
@@ -56,7 +56,7 @@ Oxide does not know about agents. A terminal is a plain shell that Oxide does no
 
 - **Issues.** List, read and create GitHub Issues for the Project, through the [GitHub CLI](https://cli.github.com).
 - **Pull requests.** List, read, create, review and merge pull requests, or turn on auto-merge while checks run.
-- **Files.** Browse the Project's folder from the Files button on its sidebar row and open a file in the Code workspace, the built-in editor that opens in a half beside the terminals: Monaco with language servers for Rust, TypeScript/JavaScript, Python and C/C++, installed on first use, only when you press Install.
+- **Files.** Browse the Project's folder with **Open Files** on the menu of its group or row in the sidebar and open a file in the Code workspace, the built-in editor that opens in a half beside the terminals: Monaco with language servers for Rust, TypeScript/JavaScript, Python and C/C++, installed on first use, only when you press Install.
 
 <!-- /site:features -->
 
@@ -264,7 +264,7 @@ The Rust tests run with [cargo-nextest](https://nexte.st) (`cargo install --lock
 <!-- site:faq -->
 
 **What is Oxide?**
-Oxide is a free, open-source desktop terminal app that knows your GitHub Projects: open a Project, open as many clean terminals as you like in its folder, and run whatever you want in them, with the Project's Issues, pull requests and files at hand.
+Oxide is a free, open-source desktop terminal app that knows your GitHub Projects: open as many clean terminals as you like and run whatever you want in them; a terminal in a Project's folder joins that Project, with its Issues, pull requests and files at hand.
 
 Oxide is not a coding agent and does not drive one: a terminal is a plain shell. Oxide is not affiliated with Oxide Computer Company.
 

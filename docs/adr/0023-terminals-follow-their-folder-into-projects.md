@@ -21,6 +21,7 @@ The sidebar listed every Open Project until the user closed it by hand, so it fi
 ## Consequences
 
 - Oxide no longer stores whether a Project is open. The column stays in the database, unread.
+- Core resolves the known Projects' folders when it opens and when a Project is added or the Projects are scanned again. A Project whose folder is missing then groups no Terminal until the next time they are read, even once its folder is back.
 - A Terminal's identity is its own id, so a change of Project never restarts its shell.
 - Out of scope: registering repositories automatically, sorting by activity or drag and drop, keeping a Terminal in a Project after it leaves the folder, reading window titles set by the shell (OSC 0/2).
 
