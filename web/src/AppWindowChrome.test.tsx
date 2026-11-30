@@ -46,7 +46,7 @@ Object.assign(globalThis, {
 
 let host: HTMLDivElement;
 let root: Root;
-let projects: { id: number; name: string; path: string; hidden: boolean; open: boolean; missing: boolean }[] = [];
+let projects: { id: number; name: string; path: string; hidden: boolean; missing: boolean }[] = [];
 let calls: { command: string; args: unknown }[] = [];
 let updateState: unknown = null;
 
@@ -78,8 +78,6 @@ beforeEach(() => {
       case "list_projects":
       case "rescan_projects":
         return projects;
-      case "last_selection":
-        return projects[0]?.id ?? null;
       case "update_state":
         return updateState;
       case "plugin:event|listen":
@@ -101,15 +99,19 @@ afterEach(async () => {
 const WINDOWS = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)";
 const MACOS = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)";
 const LINUX = "Mozilla/5.0 (X11; Linux x86_64)";
-const alpha = { id: 1, name: "Project Alpha", path: "/alpha", hidden: false, open: true, missing: false };
+const alpha = { id: 1, name: "Project Alpha", path: "/alpha", hidden: false, missing: false };
 
 describe("App window chrome", () => {
   it.each([["Windows", WINDOWS], ["macOS", MACOS], ["Linux", LINUX]])(
     "keeps the %s header free of the active Project name and Reveal button, with a drag region spacer",
     async (_name, userAgent) => {
       projects = [alpha];
+      // A restored Terminal in Alpha puts the Project in the sidebar.
+      localStorage.setItem("oxide:session:v2", JSON.stringify({
+        terminals: { tabs: [{ id: 1, projectId: 1, name: "Terminal 1", customName: false }], selectedId: 1, nextId: 2 }, code: [], lastHalf: {},
+      }));
       await renderAppWithUserAgent(userAgent);
-      expect(host.querySelector(".project-name")?.textContent).toBe("Project Alpha");
+      expect(host.querySelector(".terminal-item-context")?.textContent).toBe("Project Alpha");
 
       const header = host.querySelector("header.header")!;
       expect(header.textContent).not.toContain("Project Alpha");

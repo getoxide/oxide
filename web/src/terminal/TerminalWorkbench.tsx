@@ -37,6 +37,8 @@ interface Props {
   startFolder?: string | null;
   /** Each place Core reports for the shell: at start, then whenever its folder or Project changes. */
   onPlaceChange?: (place: TerminalPlace) => void;
+  /** Core's id for the shell once it has started, which Add as Project names. */
+  onShellStart?: (terminalId: number) => void;
   contextKey: string;
   visible: boolean;
   /** The command a Command block is running, or `null` when the shell is idle. */
@@ -70,6 +72,7 @@ export function TerminalWorkbench({
   rootPath,
   startFolder = null,
   onPlaceChange,
+  onShellStart,
   contextKey,
   visible,
   onRunningChange,
@@ -104,6 +107,8 @@ export function TerminalWorkbench({
   const [cwd, setCwd] = useState(readablePath(restored?.cwd ?? startFolder ?? rootPath ?? "~"));
   const reportPlace = useRef(onPlaceChange);
   useEffect(() => { reportPlace.current = onPlaceChange; });
+  const reportStart = useRef(onShellStart);
+  useEffect(() => { reportStart.current = onShellStart; });
   const [fullscreen, setFullscreen] = useState<string | null>(null);
   const launched = useRef(new Set<string>());
   // Read when a shell starts: the Terminal's Project can change while its shell runs, and only an
@@ -260,6 +265,7 @@ export function TerminalWorkbench({
           return;
         }
         setSessionId(id);
+        reportStart.current?.(id);
         if (result.data.shell) setShellName(result.data.shell);
         // A restored Terminal's new shell moves to the folder the old one was in, before any block.
         if (restoreCwd.current) {

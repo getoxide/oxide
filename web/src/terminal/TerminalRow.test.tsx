@@ -70,3 +70,17 @@ it("shows the detected CLI agent logo when running an agent CLI", async () => {
   ));
   expect(host.querySelector('[data-agent="claude"]')).not.toBeNull();
 });
+
+it("shows its Project, or its folder muted, on a first line above its name", async () => {
+  await act(async () => root.render(
+    <TerminalRow name="Terminal 1" context={{ text: "~/Desktop", muted: true }} current={false} running={null} onSelect={() => {}} onRename={() => {}} onClose={() => {}} />,
+  ));
+  const context = host.querySelector(".terminal-item-context")!;
+  expect(context.textContent).toBe("~/Desktop");
+  expect(context.classList.contains("muted")).toBe(true);
+  expect(host.querySelector(".terminal-row")!.classList.contains("two-line")).toBe(true);
+  await act(async () => root.render(
+    <TerminalRow name="Terminal 1" current={false} running={null} onSelect={() => {}} onRename={() => {}} onClose={() => {}} />,
+  ));
+  expect(host.querySelector(".terminal-item-context")).toBeNull();
+});

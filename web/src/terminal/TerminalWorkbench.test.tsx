@@ -148,10 +148,12 @@ it("starts a shell outside any Project, moves it to its start folder and reports
     return null;
   });
   const places: unknown[] = [];
+  const started: number[] = [];
   await act(async () => root.render(<TerminalWorkbench projectId={null} rootPath={null} startFolder="/home/me/Desktop" contextKey="1" visible
-    onPlaceChange={(place) => places.push(place)} />));
+    onPlaceChange={(place) => places.push(place)} onShellStart={(id) => started.push(id)} />));
   await settle();
   expect(starts).toEqual([null]);
+  expect(started).toEqual([1]);
   expect(writes).toEqual([" cd -- '/home/me/Desktop' 2>/dev/null\n"]);
   await act(async () => onPlace!.onmessage({ folder: "/home/me/Desktop", projectId: null, repository: null }));
   await act(async () => onPlace!.onmessage({ folder: "/alpha", projectId: 1 }));

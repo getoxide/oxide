@@ -9,8 +9,8 @@ import { App } from "./App";
 
 vi.mock("./shared/QuitDialog", () => ({ QuitDialog: () => null }));
 vi.mock("./terminal/TerminalWorkbench", () => ({
-  TerminalWorkbench: ({ projectId, contextKey, visible, headerAction }: { projectId: number; contextKey: string; visible: boolean; headerAction?: ReactNode }) => (
-    <div className="terminal-workbench" data-project={projectId} data-context={contextKey} data-visible={String(visible)}>
+  TerminalWorkbench: ({ projectId, contextKey, visible, headerAction }: { projectId: number | null; contextKey: string; visible: boolean; headerAction?: ReactNode }) => (
+    <div className="terminal-workbench" data-project={projectId ?? ""} data-context={contextKey} data-visible={String(visible)}>
       <textarea className="xterm-helper-textarea" aria-label={`xterm-${contextKey}`} />
       {headerAction}
     </div>
@@ -49,16 +49,19 @@ let host: HTMLDivElement;
 let root: Root;
 
 const projects = [
-  { id: 1, name: "Project Alpha", path: "/alpha", hidden: false, open: true, missing: false },
+  { id: 1, name: "Project Alpha", path: "/alpha", hidden: false, missing: false },
 ];
 
 beforeEach(async () => {
   Object.assign(window, { __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} } });
   clearQueryCache();
   localStorage.clear();
+  // A restored Terminal in Project Alpha, so its Surfaces and Files have a Project to show.
+  localStorage.setItem("oxide:session:v2", JSON.stringify({
+    terminals: { tabs: [{ id: 1, projectId: 1, name: "Terminal 1", customName: false }], selectedId: 1, nextId: 2 }, code: [], lastHalf: {},
+  }));
   mockIPC((cmd) => {
     if (cmd === "list_projects" || cmd === "rescan_projects") return projects;
-    if (cmd === "last_selection") return 1;
     if (cmd === "developer_tools") return [];
     if (cmd === "plugin:window|is_maximized") return false;
     return null;
@@ -121,20 +124,22 @@ it("dispatches VS Code-inspired default shortcuts across Navigation, Terminals, 
   press({ key: "E", ctrlKey: true, shiftKey: true });
   expect(host.querySelector("#sidebar-files")).not.toBeNull();
 
-  // Mod+Shift+T opens new terminals, PageUp/PageDown switches, Mod+Shift+W closes
+  // Mod+Shift+T opens new terminals in the selected Terminal's Project, PageUp/PageDown switches, Mod+Shift+W closes
   press({ key: "T", ctrlKey: true, shiftKey: true });
   press({ key: "T", ctrlKey: true, shiftKey: true });
   const terms = () => Array.from(host.querySelectorAll<HTMLElement>(".terminal-workbench"));
-  expect(terms()).toHaveLength(2);
-  expect(terms()[1].dataset.visible).toBe("true");
+  expect(terms().map((term) => term.dataset.project)).toEqual(["1", "1", "1"]);
+  expect(terms()[2].dataset.visible).toBe("true");
 
   press({ key: "PageUp", ctrlKey: true });
-  expect(terms()[0].dataset.visible).toBe("true");
-  press({ key: "PageDown", ctrlKey: true });
   expect(terms()[1].dataset.visible).toBe("true");
+  press({ key: "PageDown", ctrlKey: true });
+  expect(terms()[2].dataset.visible).toBe("true");
+  press({ key: "PageDown", ctrlKey: true });
+  expect(terms()[0].dataset.visible).toBe("true");
 
   press({ key: "W", ctrlKey: true, shiftKey: true });
-  expect(terms()).toHaveLength(1);
+  expect(terms()).toHaveLength(2);
 });
 
 it("gives Terminal priority for bare Ctrl+C/R/W when focused unless explicitly rebound", async () => {

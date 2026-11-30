@@ -5,7 +5,7 @@ import {
 } from "./terminalTabs";
 
 const names = (state: Terminals) => state.tabs.map((tab) => tab.name);
-const open = (...projects: (number | null)[]) => projects.reduce(openTerminal, emptyTerminals);
+const open = (...projects: (number | null)[]) => projects.reduce((state, projectId) => openTerminal(state, projectId), emptyTerminals);
 
 it("names the program a command line runs, past assignments, wrappers and paths", () => {
   expect(programName("vim notes.md")).toBe("vim");

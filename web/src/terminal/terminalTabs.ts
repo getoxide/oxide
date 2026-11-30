@@ -93,11 +93,12 @@ export function nextTerminalName(tabs: readonly TerminalTab[]): string {
 
 /**
  * Opens a Terminal in the Project, or in the home folder with `null`, and selects it. Only an
- * explicit user action calls this. Its place is the Project's until Core reports one.
+ * explicit user action calls this. `folder` is where its new shell moves to first (New terminal
+ * here beside a projectless Terminal); its place is the one given until Core reports one.
  */
-export function openTerminal(state: Terminals, projectId: number | null): Terminals {
+export function openTerminal(state: Terminals, projectId: number | null, folder: string | null = null): Terminals {
   const tab: TerminalTab = {
-    id: state.nextId, projectId, folder: null, repository: null, name: nextTerminalName(state.tabs), customName: false, running: null,
+    id: state.nextId, projectId, folder, repository: null, name: nextTerminalName(state.tabs), customName: false, running: null,
   };
   return { tabs: [...state.tabs, tab], selectedId: tab.id, nextId: state.nextId + 1 };
 }

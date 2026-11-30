@@ -291,7 +291,6 @@ export function ProjectPalette({
                 onClick={() => chooseProject(p)}>
                 <span className="palette-name">
                   <RepoIcon size={14} /> {p.name}
-                  {p.open && <span className="palette-open" title="In the sidebar">open</span>}
                 </span>
                 <span className="palette-detail">{displayPath(p.path)}</span>
               </li>
