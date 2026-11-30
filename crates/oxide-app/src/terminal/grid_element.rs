@@ -1,12 +1,13 @@
 //! Custom low-level GPUI [`Element`] for GPU-accelerated `vt100::Screen` terminal rendering.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, Bounds, Element, ElementId, Font, FontStyle, FontWeight, GlobalElementId, Hitbox,
-    HitboxBehavior, InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Rgba, SharedString, Size, Style, TextAlign, TextRun, UnderlineStyle,
-    Window, fill, point, px, rgb, size,
+    App, Bounds, CursorStyle, Element, ElementId, Font, FontStyle, FontWeight, GlobalElementId,
+    Hitbox, HitboxBehavior, InspectorElementId, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Rgba, SharedString, Size, Style, TextAlign, TextRun,
+    UnderlineStyle, Window, fill, point, px, rgb, size,
 };
 use oxide_core::diag;
 
@@ -22,6 +23,8 @@ pub struct GridCellPoint {
 }
 
 /// Renders a `vt100::Screen` snapshot directly via GPUI quads and shaped text runs.
+type DragAnchorState = Rc<Cell<Option<(u16, u16)>>>;
+
 pub struct TerminalGridElement {
     id: ElementId,
     screen: vt100::Screen,
@@ -30,6 +33,7 @@ pub struct TerminalGridElement {
     show_cursor: bool,
     fill_height: bool,
     selection: Option<((u16, u16), (u16, u16))>,
+    drag_anchor: Option<DragAnchorState>,
     on_resize: Option<TerminalResizeCallback>,
     on_selection: Option<TerminalSelectionCallback>,
 }
@@ -44,9 +48,15 @@ impl TerminalGridElement {
             show_cursor: false,
             fill_height: false,
             selection: None,
+            drag_anchor: None,
             on_resize: None,
             on_selection: None,
         }
+    }
+
+    pub fn drag_anchor(mut self, anchor: Rc<Cell<Option<(u16, u16)>>>) -> Self {
+        self.drag_anchor = Some(anchor);
+        self
     }
 
     pub fn soften_default_fg(mut self, soften: bool) -> Self {
@@ -280,7 +290,10 @@ impl Element for TerminalGridElement {
             let rows = (bounds.size.height / layout.line_height).floor().max(4.0) as u16;
             let (cur_rows, cur_cols) = self.screen.size();
             if rows != cur_rows.get() || cols != cur_cols.get() {
-                on_resize(rows, cols, cx);
+                let on_resize = Rc::clone(on_resize);
+                window.defer(cx, move |_, cx| {
+                    on_resize(rows, cols, cx);
+                });
             }
         }
 
@@ -447,20 +460,28 @@ impl Element for TerminalGridElement {
             }
         }
 
+        window.set_cursor_style(CursorStyle::IBeam, &paint_state.hitbox);
+
         if let Some(on_selection) = &self.on_selection {
             let hitbox = paint_state.hitbox.clone();
             let cell_w = layout.cell_width;
             let line_h = layout.line_height;
             let origin = bounds.origin;
+            let max_col = cols.saturating_sub(1);
+            let max_row = max_rows.saturating_sub(1);
             let on_sel_down = Rc::clone(on_selection);
-            let drag_anchor: Rc<std::cell::Cell<Option<(u16, u16)>>> =
-                Rc::new(std::cell::Cell::new(None));
+            let drag_anchor = self
+                .drag_anchor
+                .clone()
+                .unwrap_or_else(|| Rc::new(Cell::new(None)));
             let anchor_down = Rc::clone(&drag_anchor);
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                 if event.button == MouseButton::Left && hitbox.is_hovered(window) && phase.bubble()
                 {
-                    let col = ((event.position.x - origin.x) / cell_w).floor().max(0.0) as u16;
-                    let row = ((event.position.y - origin.y) / line_h).floor().max(0.0) as u16;
+                    let col = (((event.position.x - origin.x) / cell_w).floor().max(0.0) as u16)
+                        .min(max_col);
+                    let row = (((event.position.y - origin.y) / line_h).floor().max(0.0) as u16)
+                        .min(max_row);
                     anchor_down.set(Some((row, col)));
                     on_sel_down(None, cx);
                 }
@@ -472,8 +493,10 @@ impl Element for TerminalGridElement {
                 if phase.bubble()
                     && let Some(start) = anchor_move.get()
                 {
-                    let col = ((event.position.x - origin.x) / cell_w).floor().max(0.0) as u16;
-                    let row = ((event.position.y - origin.y) / line_h).floor().max(0.0) as u16;
+                    let col = (((event.position.x - origin.x) / cell_w).floor().max(0.0) as u16)
+                        .min(max_col);
+                    let row = (((event.position.y - origin.y) / line_h).floor().max(0.0) as u16)
+                        .min(max_row);
                     on_sel_move(Some((start, (row, col))), cx);
                 }
             });

@@ -450,7 +450,7 @@ pub fn apply_theme(appearance: Appearance, cx: &mut App) {
         c.overlay = with_alpha(palette.background, 0.72);
         c.window_border = palette.border;
 
-        c.title_bar = palette.background;
+        c.title_bar = palette.surface;
         c.title_bar_border = palette.border;
         c.status_bar = palette.surface;
         c.status_bar_border = palette.border;
@@ -494,8 +494,23 @@ pub fn apply_theme(appearance: Appearance, cx: &mut App) {
         c.danger_foreground = palette.on_danger;
 
         c.success = palette.success;
+        c.success_foreground = if palette.is_dark {
+            palette.background
+        } else {
+            palette.accent_foreground
+        };
         c.warning = palette.warning;
+        c.warning_foreground = if palette.is_dark {
+            palette.background
+        } else {
+            palette.accent_foreground
+        };
         c.info = palette.text_accent;
+        c.info_foreground = if palette.is_dark {
+            palette.background
+        } else {
+            palette.accent_foreground
+        };
         c.link = palette.text_accent;
         c.link_hover = palette.accent_hover;
         c.link_active = palette.accent_pressed;
@@ -532,8 +547,35 @@ fn hex(value: u32) -> Hsla {
     rgb(value).into()
 }
 
-fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
+pub fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
     Hsla { a: alpha, ..color }
+}
+
+impl OxidePalette {
+    pub fn tint(&self, color: Hsla, share: f32) -> Hsla {
+        with_alpha(color, share)
+    }
+
+    pub fn green_on_tint(&self) -> Hsla {
+        mix_hsla(self.success, self.text_bright, 0.30)
+    }
+
+    pub fn red_on_tint(&self) -> Hsla {
+        mix_hsla(self.error, self.text_bright, 0.30)
+    }
+
+    pub fn purple_on_tint(&self) -> Hsla {
+        mix_hsla(self.hint, self.text_bright, 0.30)
+    }
+
+    pub fn font_weight_from_u16(weight: u16) -> gpui_kit::FontWeight {
+        match weight {
+            500 => gpui_kit::FontWeight::MEDIUM,
+            600 => gpui_kit::FontWeight::SEMIBOLD,
+            700 => gpui_kit::FontWeight::BOLD,
+            _ => gpui_kit::FontWeight::NORMAL,
+        }
+    }
 }
 
 pub fn mix_hsla(base: Hsla, other: Hsla, share: f32) -> Hsla {

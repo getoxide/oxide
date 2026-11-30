@@ -1,17 +1,20 @@
 //! Retained [`IssuesSurface`] entity for browsing, creating, and updating GitHub issues.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::button::{Button, ButtonVariants as _, DropdownButton};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
-    h_flex, scroll::ScrollableElement as _, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _, h_flex, scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
+    Render, StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
     Window, div, px,
 };
 use oxide_core::{
@@ -20,10 +23,12 @@ use oxide_core::{
 };
 
 use super::templates::{IssueTemplateSet, parse_issue_templates};
+use crate::assets::LucideIcon;
 use crate::bridge::run_core;
 use crate::shared::markdown::{format_relative_iso, render_label_badge, render_markdown};
 use crate::shared::reactions::render_reaction_bar;
 use crate::shared::timeline::{TimelineCallbacks, render_timeline};
+use crate::theme::OxideTheme;
 use crate::workspace::model::WorkspaceModel;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,14 +56,18 @@ pub struct IssuesSurface {
     candidates: Option<PullRequestCandidates>,
     editing_issue: bool,
     edit_title_input: Entity<InputState>,
-    edit_body_input: Entity<InputState>,
-    comment_input: Entity<InputState>,
-    editing_comment: Option<(String, Entity<InputState>)>,
+    edit_body_input: Entity<TextareaState>,
+    comment_input: Entity<TextareaState>,
+    edit_comment_input: Entity<TextareaState>,
+    editing_comment: Option<(String, Entity<TextareaState>)>,
+    label_filter_input: Entity<InputState>,
+    assignee_filter_input: Entity<InputState>,
+    search_debounce: Option<Task<()>>,
     submitting: bool,
 
     templates: Option<IssueTemplateSet>,
     create_title_input: Entity<InputState>,
-    create_body_input: Entity<InputState>,
+    create_body_input: Entity<TextareaState>,
     create_labels: Vec<String>,
     create_assignees: Vec<String>,
     _subscriptions: Vec<Subscription>,
@@ -72,18 +81,49 @@ impl IssuesSurface {
     ) -> Self {
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search issues…"));
         let edit_title_input = cx.new(|cx| InputState::new(window, cx).placeholder("Issue title"));
-        let edit_body_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Issue description…"));
-        let comment_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Leave a comment…"));
+        let edit_body_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(3, 12)
+                .placeholder("Issue description…")
+        });
+        let comment_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(3, 10)
+                .placeholder("Leave a comment…")
+        });
+        let edit_comment_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 10)
+                .placeholder("Edit comment…")
+        });
         let create_title_input = cx.new(|cx| InputState::new(window, cx).placeholder("Title"));
-        let create_body_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Describe the issue…"));
+        let create_body_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(4, 14)
+                .placeholder("Describe the issue…")
+        });
+        let label_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter labels…"));
+        let assignee_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter assignees…"));
 
-        let sub = cx.subscribe(&search_input, |this, _, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
+        let sub = cx.subscribe(&search_input, |this, _, ev: &InputEvent, cx| match ev {
+            InputEvent::PressEnter { .. } => {
+                this.search_debounce = None;
                 this.load_list(cx);
             }
+            InputEvent::Change => {
+                this.search_debounce = Some(cx.spawn(async move |weak, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    let _updated = weak.update(cx, |this, cx| {
+                        this.search_debounce = None;
+                        this.load_list(cx);
+                    });
+                }));
+            }
+            _ => {}
         });
 
         Self {
@@ -104,7 +144,11 @@ impl IssuesSurface {
             edit_title_input,
             edit_body_input,
             comment_input,
+            edit_comment_input,
             editing_comment: None,
+            label_filter_input,
+            assignee_filter_input,
+            search_debounce: None,
             submitting: false,
             templates: None,
             create_title_input,
@@ -112,6 +156,15 @@ impl IssuesSurface {
             create_labels: Vec::new(),
             create_assignees: Vec::new(),
             _subscriptions: vec![sub],
+        }
+    }
+
+    pub fn reset_to_list(&mut self, cx: &mut Context<Self>) {
+        if self.mode != IssuesMode::List {
+            self.mode = IssuesMode::List;
+            self.editing_issue = false;
+            self.editing_comment = None;
+            cx.notify();
         }
     }
 
@@ -339,12 +392,17 @@ impl IssuesSurface {
         number: u32,
         reopen: bool,
         reason: IssueCloseReason,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(pid) = self.project_id else {
             return;
         };
         let comment = self.comment_input.read(cx).value().trim().to_string();
+        if !reopen && !comment.is_empty() {
+            self.comment_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
         self.submitting = true;
         self.error = None;
         cx.notify();
@@ -501,22 +559,11 @@ impl IssuesSurface {
         let weak_ref = cx.entity().downgrade();
 
         TimelineCallbacks {
-            on_start_edit_comment: Arc::new(move |id, cx| {
+            on_start_edit_comment: Arc::new(move |id, body, window, cx| {
                 let _updated = weak_edit.update(cx, |this, cx| {
-                    let body = this
-                        .detail
-                        .as_ref()
-                        .and_then(|d| {
-                            d.timeline.iter().find_map(|item| match item {
-                                oxide_core::TimelineItem::Comment(c) if c.id == id => {
-                                    Some(c.body.clone())
-                                }
-                                _ => None,
-                            })
-                        })
-                        .unwrap_or_default();
-                    let _ = body;
-                    this.editing_comment = Some((id, this.edit_body_input.clone()));
+                    this.edit_comment_input
+                        .update(cx, |s, cx| s.set_value(body, window, cx));
+                    this.editing_comment = Some((id, this.edit_comment_input.clone()));
                     cx.notify();
                 });
             }),
@@ -651,208 +698,282 @@ impl Render for IssuesSurface {
                 .into_any_element();
         }
 
+        let palette = OxideTheme::read(cx).palette;
         match self.mode {
-            IssuesMode::List => v_flex()
-                .id("issues-surface")
-                .test_support()
-                .size_full()
-                .p_2()
-                .gap_2()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .child(
-                                    div().id("issues-filter-open").test_support().child(
-                                        Button::new("issues-filter-open-btn")
+            IssuesMode::List => {
+                let surface_entity = cx.entity();
+                let closed_filter = self.closed_filter;
+                let mine_filter = self.mine_filter;
+                v_flex()
+                    .id("issues-surface")
+                    .test_support()
+                    .size_full()
+                    .bg(theme.background)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .h_9()
+                            .px_3()
+                            .gap_1p5()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .on_key_down(cx.listener(
+                                        |this, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                                            if ev.keystroke.key == "escape"
+                                                && !this.search_input.read(cx).value().is_empty()
+                                            {
+                                                this.search_input.update(cx, |s, cx| {
+                                                    s.set_value("", window, cx)
+                                                });
+                                                this.load_list(cx);
+                                            }
+                                        },
+                                    ))
+                                    .child(
+                                        Input::new(&self.search_input)
+                                            .small()
+                                            .cleanable(true)
+                                            .prefix(
+                                                Icon::new(IconName::Search)
+                                                    .xsmall()
+                                                    .text_color(theme.muted_foreground),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                Popover::new("issues-filter-popover")
+                                    .trigger(
+                                        Button::new("issues-filter-trigger")
                                             .ghost()
                                             .xsmall()
-                                            .selected(!self.closed_filter)
-                                            .label("Open")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.closed_filter = false;
-                                                this.load_list(cx);
-                                            })),
-                                    ),
-                                )
-                                .child(
-                                    div().id("issues-filter-closed").test_support().child(
-                                        Button::new("issues-filter-closed-btn")
-                                            .ghost()
-                                            .xsmall()
-                                            .selected(self.closed_filter)
-                                            .label("Closed")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.closed_filter = true;
-                                                this.load_list(cx);
-                                            })),
-                                    ),
-                                )
-                                .child(
-                                    Button::new("issues-filter-mine")
-                                        .ghost()
+                                            .selected(closed_filter || mine_filter)
+                                            .icon(IconName::ChevronDown)
+                                            .label(if closed_filter {
+                                                "Closed"
+                                            } else if mine_filter {
+                                                "Mine"
+                                            } else {
+                                                "Open"
+                                            }),
+                                    )
+                                    .content(move |_, _, cx| {
+                                        let se1 = surface_entity.clone();
+                                        let se2 = surface_entity.clone();
+                                        let se3 = surface_entity.clone();
+                                        v_flex()
+                                            .w(px(160.))
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .id("issues-filter-open")
+                                                    .test_support()
+                                                    .child(
+                                                        Button::new("issues-filter-open-btn")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .w_full()
+                                                            .selected(!closed_filter)
+                                                            .label("Open")
+                                                            .on_click(move |_, _, cx| {
+                                                                se1.update(cx, |this, cx| {
+                                                                    this.closed_filter = false;
+                                                                    this.load_list(cx);
+                                                                });
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("issues-filter-closed")
+                                                    .test_support()
+                                                    .child(
+                                                        Button::new("issues-filter-closed-btn")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .w_full()
+                                                            .selected(closed_filter)
+                                                            .label("Closed")
+                                                            .on_click(move |_, _, cx| {
+                                                                se2.update(cx, |this, cx| {
+                                                                    this.closed_filter = true;
+                                                                    this.load_list(cx);
+                                                                });
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                Button::new("issues-filter-mine")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .w_full()
+                                                    .selected(mine_filter)
+                                                    .label("Assigned to me")
+                                                    .on_click(move |_, _, cx| {
+                                                        se3.update(cx, |this, cx| {
+                                                            this.mine_filter = !this.mine_filter;
+                                                            this.load_list(cx);
+                                                        });
+                                                    }),
+                                            )
+                                            .text_color(cx.theme().foreground)
+                                    }),
+                            )
+                            .child(
+                                Button::new("issues-refresh")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(LucideIcon::RefreshCw)
+                                    .on_click(cx.listener(|this, _, _, cx| this.load_list(cx))),
+                            )
+                            .child(
+                                div().id("issues-new-btn").test_support().child(
+                                    Button::new("issues-new-btn-inner")
+                                        .primary()
                                         .xsmall()
-                                        .selected(self.mine_filter)
-                                        .label("Mine")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.mine_filter = !this.mine_filter;
-                                            this.load_list(cx);
+                                        .icon(IconName::Plus)
+                                        .label("New issue")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_create(window, cx);
                                         })),
                                 ),
+                            ),
+                    )
+                    .when_some(self.error.clone(), |col, err| {
+                        col.child(
+                            div()
+                                .px_3()
+                                .py_1()
+                                .text_xs()
+                                .text_color(theme.danger)
+                                .child(err),
                         )
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .child(
-                                    Button::new("issues-refresh")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Redo)
-                                        .on_click(cx.listener(|this, _, _, cx| this.load_list(cx))),
+                    })
+                    .child(
+                        v_flex()
+                            .id("issues-list-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .when(self.loading && self.issues.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .p_3()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Loading issues…"),
                                 )
-                                .child(
-                                    div().id("issues-new-btn").test_support().child(
-                                        Button::new("issues-new-btn-inner")
-                                            .primary()
-                                            .xsmall()
-                                            .icon(IconName::Plus)
-                                            .label("New")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_create(window, cx);
-                                            })),
-                                    ),
-                                ),
-                        ),
-                )
-                .child(Input::new(&self.search_input).small())
-                .when_some(self.error.clone(), |col, err| {
-                    col.child(div().text_xs().text_color(theme.danger).child(err))
-                })
-                .child(
-                    v_flex()
-                        .id("issues-list-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scrollbar()
-                        .gap_1()
-                        .when(self.loading && self.issues.is_empty(), |col| {
-                            col.child(
-                                div()
-                                    .p_3()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("Loading issues…"),
-                            )
-                        })
-                        .when(!self.loading && self.issues.is_empty(), |col| {
-                            col.child(
-                                div()
-                                    .p_3()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("No matching issues."),
-                            )
-                        })
-                        .children(self.issues.iter().enumerate().map(|(idx, issue)| {
-                            let number = issue.number;
-                            let state_dot = if issue.state == "OPEN" {
-                                "●"
-                            } else if issue.state_reason == "NOT_PLANNED" {
-                                "⊘"
-                            } else {
-                                "✓"
-                            };
-                            let state_color = if issue.state == "OPEN" {
-                                theme.success
-                            } else {
-                                theme.muted_foreground
-                            };
-                            v_flex()
-                                .id(("issue-row", idx))
-                                .w_full()
-                                .p_2()
-                                .gap(px(4.0))
-                                .rounded(px(6.0))
-                                .cursor_pointer()
-                                .border_1()
-                                .border_color(theme.border)
-                                .hover(|el| el.bg(theme.list_hover))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.open_detail(number, cx);
-                                }))
-                                .child(
-                                    h_flex()
-                                        .gap(px(6.0))
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(state_color)
-                                                .child(state_dot),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_xs()
-                                                .font_medium()
-                                                .text_color(theme.foreground)
-                                                .child(issue.title.clone()),
-                                        ),
+                            })
+                            .when(!self.loading && self.issues.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .p_3()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("No matching issues."),
                                 )
-                                .child(
-                                    h_flex()
-                                        .flex_wrap()
-                                        .gap(px(4.0))
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child(format!(
-                                                    "#{} · @{} · {}",
-                                                    issue.number,
-                                                    issue.author,
-                                                    format_relative_iso(&issue.created_at)
-                                                )),
-                                        )
-                                        .when(issue.sub_issues_total > 0, |row| {
-                                            row.child(
+                            })
+                            .children(self.issues.iter().enumerate().map(|(idx, issue)| {
+                                let number = issue.number;
+                                let state_icon = if issue.state == "OPEN" {
+                                    LucideIcon::CircleDot
+                                } else {
+                                    LucideIcon::CircleSlash
+                                };
+                                let state_color = if issue.state == "OPEN" {
+                                    palette.success
+                                } else if issue.state_reason == "NOT_PLANNED" {
+                                    theme.muted_foreground
+                                } else {
+                                    palette.purple_on_tint()
+                                };
+                                v_flex()
+                                    .id(("issue-row", idx))
+                                    .w_full()
+                                    .px_3()
+                                    .py_2()
+                                    .gap(px(4.0))
+                                    .cursor_pointer()
+                                    .border_b_1()
+                                    .border_color(theme.border)
+                                    .hover(|el| el.bg(theme.list_hover))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_detail(number, cx);
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .gap(px(6.0))
+                                            .items_center()
+                                            .child(
+                                                Icon::new(state_icon)
+                                                    .xsmall()
+                                                    .text_color(state_color)
+                                                    .flex_shrink_0(),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(theme.foreground)
+                                                    .child(issue.title.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_wrap()
+                                            .pl(px(20.0))
+                                            .gap(px(6.0))
+                                            .items_center()
+                                            .child(
                                                 div()
                                                     .text_xs()
                                                     .text_color(theme.muted_foreground)
                                                     .child(format!(
-                                                        "{}/{} tasks",
-                                                        issue.sub_issues_completed,
-                                                        issue.sub_issues_total
+                                                        "#{} · {} · {}",
+                                                        issue.number,
+                                                        issue.author,
+                                                        format_relative_iso(&issue.created_at)
                                                     )),
                                             )
-                                        })
-                                        .when(issue.blocked_by_count > 0, |row| {
-                                            row.child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme.warning)
-                                                    .child("Blocked"),
-                                            )
-                                        })
-                                        .children(
-                                            issue
-                                                .labels
-                                                .iter()
-                                                .take(3)
-                                                .map(|l| render_label_badge(l, cx)),
-                                        ),
-                                )
-                        })),
-                )
-                .into_any_element(),
+                                            .when(issue.sub_issues_total > 0, |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(format!(
+                                                            "{}/{} tasks",
+                                                            issue.sub_issues_completed,
+                                                            issue.sub_issues_total
+                                                        )),
+                                                )
+                                            })
+                                            .when(issue.blocked_by_count > 0, |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.warning)
+                                                        .child("Blocked"),
+                                                )
+                                            })
+                                            .children(
+                                                issue
+                                                    .labels
+                                                    .iter()
+                                                    .take(3)
+                                                    .map(|l| render_label_badge(l, cx)),
+                                            ),
+                                    )
+                            })),
+                    )
+                    .into_any_element()
+            }
 
             IssuesMode::Create => {
                 let templates = self.templates.clone();
@@ -911,7 +1032,7 @@ impl Render for IssuesSurface {
                         })
                     })
                     .child(Input::new(&self.create_title_input).small())
-                    .child(Input::new(&self.create_body_input).small())
+                    .child(Textarea::new(&self.create_body_input).small())
                     .when_some(self.error.clone(), |col, err| {
                         col.child(div().text_xs().text_color(theme.danger).child(err))
                     })
@@ -1071,7 +1192,7 @@ impl Render for IssuesSurface {
                                         v_flex()
                                             .gap(px(6.0))
                                             .child(Input::new(&self.edit_title_input).small())
-                                            .child(Input::new(&self.edit_body_input).small())
+                                            .child(Textarea::new(&self.edit_body_input).small())
                                             .child(
                                                 Button::new("issue-edit-save")
                                                     .primary()
@@ -1110,89 +1231,173 @@ impl Render for IssuesSurface {
                                             .into_any_element()
                                     }),
                             )
-                            // Labels & assignees
+                            // Labels & assignees (compact Popover pickers)
                             .when_some(candidates, |col, cand| {
+                                let se_lbl = cx.entity();
+                                let se_usr = cx.entity();
+                                let lbl_filter = self.label_filter_input.clone();
+                                let usr_filter = self.assignee_filter_input.clone();
+                                let current_labels = d.labels.clone();
+                                let current_assignees = d.assignees.clone();
+                                let cand_labels = cand.labels.clone();
+                                let cand_users = cand.users;
                                 col.child(
                                     v_flex()
-                                        .p_2()
                                         .gap(px(6.0))
-                                        .rounded(px(6.0))
-                                        .border_1()
+                                        .py_1()
+                                        .border_t_1()
+                                        .border_b_1()
                                         .border_color(theme.border)
-                                        .when(!cand.labels.is_empty(), |box_col| {
-                                            box_col.child(
-                                                h_flex().flex_wrap().gap(px(4.0)).children(
-                                                    cand.labels.iter().enumerate().map(
-                                                        |(idx, lbl)| {
-                                                            let has = d
-                                                                .labels
-                                                                .iter()
-                                                                .any(|l| l.name == lbl.name);
-                                                            let lname = lbl.name.clone();
-                                                            let btn = Button::new((
-                                                                "issue-lbl-toggle",
-                                                                idx,
-                                                            ))
-                                                            .xsmall();
-                                                            let btn = if has {
-                                                                btn.primary()
-                                                            } else {
-                                                                btn.ghost()
-                                                            };
-                                                            btn.label(lbl.name.clone()).on_click(
-                                                                cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        this.toggle_issue_label(
-                                                                            number,
-                                                                            lname.clone(),
-                                                                            has,
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                ),
+                                        .child(
+                                            h_flex()
+                                                .flex_wrap()
+                                                .gap(px(4.0))
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Labels"),
+                                                )
+                                                .children(
+                                                    d.labels
+                                                        .iter()
+                                                        .map(|l| render_label_badge(l, cx)),
+                                                )
+                                                .when(!cand_labels.is_empty(), |row| {
+                                                    row.child(
+                                                        Popover::new("issue-labels-popover")
+                                                            .trigger(
+                                                                Button::new("issue-labels-edit")
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .icon(IconName::Plus),
                                                             )
-                                                        },
-                                                    ),
-                                                ),
-                                            )
-                                        })
-                                        .when(!cand.users.is_empty(), |box_col| {
-                                            box_col.child(
-                                                h_flex().flex_wrap().gap(px(4.0)).children(
-                                                    cand.users.iter().enumerate().map(
-                                                        |(idx, user)| {
-                                                            let has = d
-                                                                .assignees
-                                                                .iter()
-                                                                .any(|u| u == user);
-                                                            let uname = user.clone();
-                                                            let btn = Button::new((
-                                                                "issue-usr-toggle",
-                                                                idx,
-                                                            ))
-                                                            .xsmall();
-                                                            let btn = if has {
-                                                                btn.primary()
-                                                            } else {
-                                                                btn.ghost()
-                                                            };
-                                                            btn.label(format!("@{user}")).on_click(
-                                                                cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        this.toggle_issue_assignee(
-                                                                            number,
-                                                                            uname.clone(),
-                                                                            has,
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                ),
+                                                            .content(move |_, _, cx| {
+                                                                let q = lbl_filter
+                                                                    .read(cx)
+                                                                    .value()
+                                                                    .to_ascii_lowercase();
+                                                                let filtered = cand_labels
+                                                                    .iter()
+                                                                    .filter(|l| {
+                                                                        q.is_empty()
+                                                                            || l.name
+                                                                                .to_ascii_lowercase()
+                                                                                .contains(&q)
+                                                                    })
+                                                                    .cloned()
+                                                                    .collect::<Vec<_>>();
+                                                                v_flex()
+                                                                    .w(px(220.))
+                                                                    .max_h(px(240.))
+                                                                    .gap_1p5()
+                                                                    .child(
+                                                                        Input::new(&lbl_filter)
+                                                                            .small(),
+                                                                    )
+                                                                    .child(
+                                                                        v_flex()
+                                                                            .gap_0p5()
+                                                                            .overflow_y_scrollbar()
+                                                                            .children(filtered.into_iter().enumerate().map(|(idx, lbl)| {
+                                                                                let has = current_labels.iter().any(|l| l.name == lbl.name);
+                                                                                let lname = lbl.name.clone();
+                                                                                let se = se_lbl.clone();
+                                                                                Button::new(("issue-lbl-toggle", idx))
+                                                                                    .ghost()
+                                                                                    .xsmall()
+                                                                                    .w_full()
+                                                                                    .selected(has)
+                                                                                    .label(lbl.name)
+                                                                                    .on_click(move |_, _, cx| {
+                                                                                        se.update(cx, |this, cx| {
+                                                                                            this.toggle_issue_label(number, lname.clone(), has, cx);
+                                                                                        });
+                                                                                    })
+                                                                            })),
+                                                                    )
+                                                            }),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .flex_wrap()
+                                                .gap(px(4.0))
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Assignees"),
+                                                )
+                                                .children(d.assignees.iter().map(|u| {
+                                                    div()
+                                                        .px(px(6.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(10.0))
+                                                        .bg(theme.secondary)
+                                                        .text_xs()
+                                                        .text_color(theme.foreground)
+                                                        .child(format!("@{u}"))
+                                                }))
+                                                .when(!cand_users.is_empty(), |row| {
+                                                    row.child(
+                                                        Popover::new("issue-assignees-popover")
+                                                            .trigger(
+                                                                Button::new("issue-assignees-edit")
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .icon(IconName::Plus),
                                                             )
-                                                        },
-                                                    ),
-                                                ),
-                                            )
-                                        }),
+                                                            .content(move |_, _, cx| {
+                                                                let q = usr_filter
+                                                                    .read(cx)
+                                                                    .value()
+                                                                    .to_ascii_lowercase();
+                                                                let filtered = cand_users
+                                                                    .iter()
+                                                                    .filter(|u| {
+                                                                        q.is_empty()
+                                                                            || u.to_ascii_lowercase()
+                                                                                .contains(&q)
+                                                                    })
+                                                                    .cloned()
+                                                                    .collect::<Vec<_>>();
+                                                                v_flex()
+                                                                    .w(px(220.))
+                                                                    .max_h(px(240.))
+                                                                    .gap_1p5()
+                                                                    .child(
+                                                                        Input::new(&usr_filter)
+                                                                            .small(),
+                                                                    )
+                                                                    .child(
+                                                                        v_flex()
+                                                                            .gap_0p5()
+                                                                            .overflow_y_scrollbar()
+                                                                            .children(filtered.into_iter().enumerate().map(|(idx, user)| {
+                                                                                let has = current_assignees.iter().any(|u| u == &user);
+                                                                                let uname = user.clone();
+                                                                                let se = se_usr.clone();
+                                                                                Button::new(("issue-usr-toggle", idx))
+                                                                                    .ghost()
+                                                                                    .xsmall()
+                                                                                    .w_full()
+                                                                                    .selected(has)
+                                                                                    .label(format!("@{user}"))
+                                                                                    .on_click(move |_, _, cx| {
+                                                                                        se.update(cx, |this, cx| {
+                                                                                            this.toggle_issue_assignee(number, uname.clone(), has, cx);
+                                                                                        });
+                                                                                    })
+                                                                            })),
+                                                                    )
+                                                            }),
+                                                    )
+                                                }),
+                                        ),
                                 )
                             })
                             // Linked issues
@@ -1289,44 +1494,66 @@ impl Render for IssuesSurface {
                                     .pt_2()
                                     .border_t_1()
                                     .border_color(theme.border)
-                                    .child(Input::new(&self.comment_input).small())
+                                    .child(Textarea::new(&self.comment_input).small())
                                     .child(
                                         h_flex()
                                             .flex_wrap()
                                             .gap(px(4.0))
                                             .justify_end()
                                             .when(is_open, |row| {
+                                                let se_menu = cx.entity();
                                                 row.child(
-                                                    Button::new("issue-close-not-planned")
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .label("Not planned")
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.close_or_reopen(
-                                                                    number,
-                                                                    false,
-                                                                    IssueCloseReason::NotPlanned,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                                .child(
-                                                    Button::new("issue-close-completed")
+                                                    DropdownButton::new("issue-close-dropdown")
                                                         .outline()
-                                                        .xsmall()
-                                                        .label("Close issue")
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.close_or_reopen(
-                                                                    number,
-                                                                    false,
-                                                                    IssueCloseReason::Completed,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
+                                                        .button(
+                                                            Button::new("issue-close-completed")
+                                                                .outline()
+                                                                .xsmall()
+                                                                .label("Close issue")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        this.close_or_reopen(
+                                                                            number,
+                                                                            false,
+                                                                            IssueCloseReason::Completed,
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .dropdown_menu(move |menu, _, _| {
+                                                            let se1 = se_menu.clone();
+                                                            let se2 = se_menu.clone();
+                                                            menu.item(
+                                                                PopupMenuItem::new("Close as completed")
+                                                                    .on_click(move |_, window, cx| {
+                                                                        se1.update(cx, |this, cx| {
+                                                                            this.close_or_reopen(
+                                                                                number,
+                                                                                false,
+                                                                                IssueCloseReason::Completed,
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        });
+                                                                    }),
+                                                            )
+                                                            .item(
+                                                                PopupMenuItem::new("Close as not planned")
+                                                                    .on_click(move |_, window, cx| {
+                                                                        se2.update(cx, |this, cx| {
+                                                                            this.close_or_reopen(
+                                                                                number,
+                                                                                false,
+                                                                                IssueCloseReason::NotPlanned,
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        });
+                                                                    }),
+                                                            )
+                                                        }),
                                                 )
                                             })
                                             .when(!is_open, |row| {
@@ -1336,11 +1563,12 @@ impl Render for IssuesSurface {
                                                         .xsmall()
                                                         .label("Reopen")
                                                         .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
+                                                            move |this, _, window, cx| {
                                                                 this.close_or_reopen(
                                                                     number,
                                                                     true,
                                                                     IssueCloseReason::Completed,
+                                                                    window,
                                                                     cx,
                                                                 );
                                                             },

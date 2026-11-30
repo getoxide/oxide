@@ -2,8 +2,35 @@
 
 use std::borrow::Cow;
 
+use gpui_kit::assets::icon_assets;
 use gpui_kit::{App, AssetSource, Result, SharedString};
 use oxide_core::diag;
+
+pub use gpui_kit::assets::IconName as LucideIcon;
+
+icon_assets!(
+    OxideExtraIcons,
+    [
+        GitBranch,
+        GitPullRequest,
+        GitPullRequestDraft,
+        GitPullRequestClosed,
+        GitMerge,
+        GitCommitHorizontal,
+        CircleDot,
+        CircleSlash,
+        MessageSquare,
+        Pencil,
+        Link,
+        House,
+        ListChecks,
+        Tag,
+        Users,
+        Code,
+        FolderGit2,
+        BookMarked,
+    ]
+);
 
 const APP_ICON_SVG: &[u8] = include_bytes!("../assets/icons/oxide-app-icon.svg");
 const APP_ICON_DEV_SVG: &[u8] = include_bytes!("../assets/icons/oxide-app-icon-dev.svg");
@@ -128,11 +155,17 @@ impl AssetSource for OxideAssets {
         if let Some((_, bytes)) = AGENT_ICONS.iter().find(|(key, _)| *key == path) {
             return Ok(Some(Cow::Borrowed(*bytes)));
         }
+        if let Ok(Some(bytes)) = OxideExtraIcons.load(path) {
+            return Ok(Some(bytes));
+        }
         gpui_kit::assets::Assets.load(path)
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut items = gpui_kit::assets::Assets.list(path)?;
+        if let Ok(extra) = OxideExtraIcons.list(path) {
+            items.extend(extra);
+        }
         if path.is_empty() || path == "icons" {
             items.push("icons/oxide-app-icon.svg".into());
             items.push("icons/oxide-app-icon-dev.svg".into());

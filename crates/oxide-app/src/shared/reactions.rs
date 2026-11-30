@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex};
-use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex};
 use gpui_kit::{
     AnyElement, App, IntoElement as _, ParentElement as _, SharedString, Styled as _, div, px,
 };
@@ -32,7 +32,7 @@ pub fn reaction_emoji(content: ReactionContent) -> &'static str {
         .unwrap_or("👍")
 }
 
-/// Renders active reaction counts and a compact picker row to toggle any of the 8 reactions.
+/// Renders active reaction counts (`count > 0`) as compact pills plus a quiet `+` Popover picker.
 pub fn render_reaction_bar(
     id_prefix: &str,
     subject_id: &str,
@@ -45,6 +45,12 @@ pub fn render_reaction_bar(
     }
     let theme = cx.theme();
     let existing: Vec<ReactionGroup> = reactions.iter().filter(|r| r.count > 0).cloned().collect();
+    let sid_pop = subject_id.to_string();
+    let cb_pop = Arc::clone(on_toggle);
+    let reactions_owned: Vec<ReactionGroup> = reactions.to_vec();
+    let pop_id = SharedString::from(format!("{id_prefix}-react-pop"));
+    let trigger_id = SharedString::from(format!("{id_prefix}-react-add"));
+    let prefix_owned = id_prefix.to_string();
 
     h_flex()
         .flex_wrap()
@@ -67,29 +73,42 @@ pub fn render_reaction_bar(
                 })
         }))
         .child(
-            h_flex()
-                .gap(px(2.0))
-                .pl(px(2.0))
-                .when(reactions.is_empty(), |row| row.pl(px(0.0)))
-                .children(
-                    ALL_REACTIONS
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, &(content, emoji))| {
-                            let already_reacted = reactions
-                                .iter()
-                                .any(|r| r.content == content && r.viewer_has_reacted);
-                            let sid = subject_id.to_string();
-                            let cb = Arc::clone(on_toggle);
-                            Button::new(SharedString::from(format!("{id_prefix}-add-react-{idx}")))
-                                .ghost()
-                                .xsmall()
-                                .label(emoji)
-                                .on_click(move |_, _, cx| {
+            Popover::new(pop_id)
+                .trigger(
+                    Button::new(trigger_id)
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Plus),
+                )
+                .content(move |_, _, _| {
+                    let reactions_snapshot = reactions_owned.clone();
+                    let sid_base = sid_pop.clone();
+                    let cb_base = Arc::clone(&cb_pop);
+                    let prefix = prefix_owned.clone();
+                    h_flex()
+                        .gap(px(2.0))
+                        .children(ALL_REACTIONS.iter().enumerate().map(
+                            move |(idx, &(content, emoji))| {
+                                let already_reacted = reactions_snapshot
+                                    .iter()
+                                    .any(|r| r.content == content && r.viewer_has_reacted);
+                                let sid = sid_base.clone();
+                                let cb = Arc::clone(&cb_base);
+                                let btn = Button::new(SharedString::from(format!(
+                                    "{prefix}-add-react-{idx}"
+                                )))
+                                .xsmall();
+                                let btn = if already_reacted {
+                                    btn.primary()
+                                } else {
+                                    btn.ghost()
+                                };
+                                btn.label(emoji).on_click(move |_, _, cx| {
                                     cb(sid.clone(), content, !already_reacted, cx);
                                 })
-                        }),
-                ),
+                            },
+                        ))
+                }),
         )
         .text_color(theme.foreground)
         .into_any_element()

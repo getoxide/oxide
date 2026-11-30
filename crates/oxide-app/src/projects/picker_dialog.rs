@@ -1,9 +1,11 @@
 //! New Terminal picker dialog (`Mod+N`) with Home, MRU Projects, and project creation flows.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
     scroll::ScrollableElement as _, v_flex,
@@ -11,7 +13,7 @@ use gpui_kit::component::{
 use gpui_kit::{
     App, AppContext as _, AsyncApp, Context, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, PathPromptOptions,
-    Render, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
+    Render, StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
     Window, div, prelude::FluentBuilder as _, px,
 };
 use oxide_core::{GithubRepository, ProjectSummary};
@@ -19,6 +21,7 @@ use oxide_core::{GithubRepository, ProjectSummary};
 use super::picker_search::{
     PaletteActionId, PickerRow, match_actions, move_highlight, picker_rows,
 };
+use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +56,8 @@ pub struct NewTerminalPicker {
     github_query_input: Entity<InputState>,
     github_repos: Vec<GithubRepository>,
     github_loading: bool,
+    github_search_gen: u64,
+    github_search_debounce: Option<Task<()>>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -93,12 +98,40 @@ impl NewTerminalPicker {
                     _ => {}
                 },
             ),
-            cx.subscribe_in(&github_query_input, window, |this, state, event, _, cx| {
-                if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
-                    let query = state.read(cx).value().to_string();
-                    this.search_github(query, cx);
+            cx.subscribe_in(&name_input, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_new_project(window, cx);
                 }
             }),
+            cx.subscribe_in(&url_input, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_clone_url(window, cx);
+                }
+            }),
+            cx.subscribe_in(
+                &github_query_input,
+                window,
+                |this, state, event, _, cx| match event {
+                    InputEvent::PressEnter { .. } => {
+                        this.github_search_debounce = None;
+                        let query = state.read(cx).value().to_string();
+                        this.search_github(query, cx);
+                    }
+                    InputEvent::Change => {
+                        let query = state.read(cx).value().to_string();
+                        this.github_search_debounce = Some(cx.spawn(async move |weak, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(250))
+                                .await;
+                            let _updated = weak.update(cx, |this, cx| {
+                                this.github_search_debounce = None;
+                                this.search_github(query, cx);
+                            });
+                        }));
+                    }
+                    _ => {}
+                },
+            ),
         ];
 
         Self {
@@ -115,6 +148,8 @@ impl NewTerminalPicker {
             github_query_input,
             github_repos: Vec::new(),
             github_loading: false,
+            github_search_gen: 0,
+            github_search_debounce: None,
             focus_handle: cx.focus_handle(),
             _subscriptions,
         }
@@ -312,6 +347,8 @@ impl NewTerminalPicker {
     }
 
     fn search_github(&mut self, query: String, cx: &mut Context<Self>) {
+        self.github_search_gen = self.github_search_gen.wrapping_add(1);
+        let search_gen = self.github_search_gen;
         self.github_loading = true;
         cx.notify();
         let core = Arc::clone(&CoreGlobal::read(cx).core);
@@ -321,6 +358,9 @@ impl NewTerminalPicker {
                 .spawn(async move { core.search_github_repositories(&query) })
                 .await;
             let _updated = this.update(cx, |this, cx| {
+                if this.github_search_gen != search_gen {
+                    return;
+                }
                 this.github_loading = false;
                 match result {
                     Ok(repos) => this.github_repos = repos,
@@ -466,7 +506,12 @@ impl Render for NewTerminalPicker {
                                         .child(
                                             h_flex()
                                                 .gap_2()
-                                                .child(Icon::new(IconName::Folder).small())
+                                                .items_center()
+                                                .child(
+                                                    Icon::new(LucideIcon::House)
+                                                        .small()
+                                                        .text_color(cx.theme().muted_foreground),
+                                                )
                                                 .child(div().text_sm().child("Home")),
                                         )
                                         .child(
@@ -497,10 +542,23 @@ impl Render for NewTerminalPicker {
                                                 cb(project_click.clone(), window, cx);
                                             }))
                                             .child(
-                                                div()
-                                                    .text_sm()
-                                                    .truncate()
-                                                    .child(project.name.clone()),
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .min_w_0()
+                                                    .child(
+                                                        Icon::new(LucideIcon::FolderGit2)
+                                                            .small()
+                                                            .text_color(
+                                                                cx.theme().muted_foreground,
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .truncate()
+                                                            .child(project.name.clone()),
+                                                    ),
                                             )
                                             .child(
                                                 div()
@@ -695,16 +753,50 @@ impl Render for NewTerminalPicker {
                     )
                     .child(Input::new(&self.github_query_input).id("picker-gh-search"))
                     .child(
+                        h_flex()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .truncate()
+                                    .child(format!("Into: {}", self.parent_dir)),
+                            )
+                            .child(
+                                Button::new("picker-gh-parent")
+                                    .small()
+                                    .label("Choose folder…")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.pick_folder_into(
+                                            "Choose parent folder",
+                                            window,
+                                            cx,
+                                            |this, path, _, cx| {
+                                                this.parent_dir = path;
+                                                cx.notify();
+                                            },
+                                        );
+                                    })),
+                            ),
+                    )
+                    .child(
                         v_flex()
                             .max_h(px(220.))
                             .overflow_y_scrollbar()
                             .gap_1()
                             .when(self.github_loading, |col| {
                                 col.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("Searching GitHub…"),
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(Spinner::new().small())
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Searching GitHub…"),
+                                        ),
                                 )
                             })
                             .children(self.github_repos.iter().enumerate().map(|(ix, repo)| {
@@ -720,7 +812,19 @@ impl Render for NewTerminalPicker {
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.clone_github_repo(full_name.clone(), window, cx);
                                     }))
-                                    .child(div().text_sm().child(repo.name_with_owner.clone()))
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                Icon::new(LucideIcon::BookMarked)
+                                                    .small()
+                                                    .text_color(cx.theme().muted_foreground),
+                                            )
+                                            .child(
+                                                div().text_sm().child(repo.name_with_owner.clone()),
+                                            ),
+                                    )
                                     .when(repo.is_private, |row| {
                                         row.child(
                                             div()

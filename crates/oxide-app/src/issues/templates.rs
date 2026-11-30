@@ -147,25 +147,103 @@ fn parse_yaml_form_template(file_name: &str, content: &str) -> Option<ParsedIssu
     let mut title = String::new();
     let mut labels = Vec::new();
     let mut assignees = Vec::new();
+    let mut in_body = false;
+
+    #[derive(Default)]
+    struct YamlField {
+        kind: String,
+        label: String,
+        description: String,
+        placeholder: String,
+        value: String,
+    }
+    let mut fields: Vec<YamlField> = Vec::new();
+    let mut current: Option<YamlField> = None;
 
     for line in content.lines() {
-        if line.starts_with(' ') || line.starts_with('\t') || line.trim().starts_with('-') {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if let Some((k, v)) = line.split_once(':') {
+        if !line.starts_with(' ') && !line.starts_with('\t') && !trimmed.starts_with('-') {
+            if in_body && let Some(field) = current.take() {
+                fields.push(field);
+            }
+            in_body = false;
+            if let Some((k, v)) = line.split_once(':') {
+                match k.trim() {
+                    "name" => name = strip_quotes(v),
+                    "description" => description = strip_quotes(v),
+                    "title" => title = strip_quotes(v),
+                    "labels" => labels = parse_inline_list(v),
+                    "assignees" => assignees = parse_inline_list(v),
+                    "body" => in_body = true,
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if !in_body {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("- ") {
+            if let Some(field) = current.take() {
+                fields.push(field);
+            }
+            let mut field = YamlField::default();
+            if let Some((k, v)) = rest.split_once(':')
+                && k.trim() == "type"
+            {
+                field.kind = strip_quotes(v);
+            }
+            current = Some(field);
+            continue;
+        }
+        if let Some(field) = current.as_mut()
+            && let Some((k, v)) = trimmed.split_once(':')
+        {
             match k.trim() {
-                "name" => name = strip_quotes(v),
-                "description" => description = strip_quotes(v),
-                "title" => title = strip_quotes(v),
-                "labels" => labels = parse_inline_list(v),
-                "assignees" => assignees = parse_inline_list(v),
+                "type" => field.kind = strip_quotes(v),
+                "label" => field.label = strip_quotes(v),
+                "description" => field.description = strip_quotes(v),
+                "placeholder" => field.placeholder = strip_quotes(v),
+                "value" => field.value = strip_quotes(v),
                 _ => {}
             }
         }
     }
+    if let Some(field) = current.take() {
+        fields.push(field);
+    }
 
     if name.is_empty() {
         return None;
+    }
+
+    let mut sections = Vec::new();
+    for field in fields {
+        if field.kind == "markdown" {
+            if !field.value.is_empty() {
+                sections.push(field.value);
+            }
+            continue;
+        }
+        if field.label.is_empty() {
+            continue;
+        }
+        let mut block = format!("### {}", field.label);
+        let hint = if !field.value.is_empty() {
+            &field.value
+        } else if !field.placeholder.is_empty() {
+            &field.placeholder
+        } else {
+            &field.description
+        };
+        if !hint.is_empty() {
+            block.push_str("\n\n");
+            block.push_str(hint);
+        }
+        sections.push(block);
     }
 
     Some(ParsedIssueTemplate {
@@ -173,7 +251,7 @@ fn parse_yaml_form_template(file_name: &str, content: &str) -> Option<ParsedIssu
         name,
         description,
         title,
-        body: String::new(),
+        body: sections.join("\n\n"),
         labels,
         assignees,
     })
@@ -202,5 +280,33 @@ mod tests {
         assert_eq!(parsed.templates[0].title, "[Bug]: ");
         assert_eq!(parsed.templates[0].labels, vec!["bug", "triage"]);
         assert_eq!(parsed.templates[0].body, "Describe the bug.");
+    }
+
+    #[test]
+    fn parses_yaml_form_body_fields() {
+        let files = vec![IssueTemplateFile {
+            name: "feature.yml".to_string(),
+            content: "\
+name: Feature request
+description: Suggest an idea
+title: \"[Feat]: \"
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: \"Thanks for suggesting!\"
+  - type: textarea
+    attributes:
+      label: \"Problem\"
+      placeholder: \"What is frustrating?\"
+"
+            .to_string(),
+        }];
+        let parsed = parse_issue_templates(&files);
+        assert_eq!(parsed.templates.len(), 1);
+        assert_eq!(parsed.templates[0].name, "Feature request");
+        assert!(parsed.templates[0].body.contains("Thanks for suggesting!"));
+        assert!(parsed.templates[0].body.contains("### Problem"));
+        assert!(parsed.templates[0].body.contains("What is frustrating?"));
     }
 }

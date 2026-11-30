@@ -2,29 +2,33 @@
 
 use std::sync::Arc;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Entity, IntoElement as _, ParentElement as _, SharedString, Styled as _, div,
-    px,
+    AnyElement, App, Entity, Hsla, IntoElement as _, ParentElement as _, SharedString, Styled as _,
+    Window, div, px,
 };
 use oxide_core::{CheckState, ReviewState, TimelineItem};
 
 use super::markdown::{format_relative_iso, render_label_badge, render_markdown};
 use super::reactions::{ReactionToggleCallback, render_reaction_bar};
+use crate::assets::LucideIcon;
+use crate::theme::OxideTheme;
 use crate::workspace::model::WorkspaceModel;
 
 pub type CommentIdCallback = Arc<dyn Fn(String, &mut App) + Send + Sync>;
+pub type CommentStartEditCallback =
+    Arc<dyn Fn(String, String, &mut Window, &mut App) + Send + Sync>;
 pub type CommentSaveCallback = Arc<dyn Fn(String, String, &mut App) + Send + Sync>;
 pub type ReferenceCallback = Arc<dyn Fn(u32, bool, &mut App) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct TimelineCallbacks {
-    pub on_start_edit_comment: CommentIdCallback,
+    pub on_start_edit_comment: CommentStartEditCallback,
     pub on_save_edit_comment: CommentSaveCallback,
     pub on_cancel_edit_comment: Arc<dyn Fn(&mut App) + Send + Sync>,
     pub on_delete_comment: CommentIdCallback,
@@ -57,11 +61,12 @@ pub fn render_timeline(
     items: &[TimelineItem],
     viewer: &str,
     workspace_model: &Entity<WorkspaceModel>,
-    editing_comment: Option<(&str, &Entity<InputState>)>,
+    editing_comment: Option<(&str, &Entity<TextareaState>)>,
     callbacks: &TimelineCallbacks,
     cx: &App,
 ) -> Vec<AnyElement> {
     let theme = cx.theme();
+    let palette = OxideTheme::read(cx).palette;
     items
         .iter()
         .enumerate()
@@ -70,6 +75,7 @@ pub fn render_timeline(
                 let is_author = !viewer.is_empty() && comment.author == viewer;
                 let is_editing = editing_comment.is_some_and(|(id, _)| id == comment.id);
                 let cid_edit = comment.id.clone();
+                let cbody_edit = comment.body.clone();
                 let cid_del = comment.id.clone();
                 let on_start_edit = Arc::clone(&callbacks.on_start_edit_comment);
                 let on_del = Arc::clone(&callbacks.on_delete_comment);
@@ -115,9 +121,14 @@ pub fn render_timeline(
                                             )))
                                             .ghost()
                                             .xsmall()
-                                            .label("Edit")
-                                            .on_click(move |_, _, cx| {
-                                                on_start_edit(cid_edit.clone(), cx);
+                                            .icon(LucideIcon::Pencil)
+                                            .on_click(move |_, window, cx| {
+                                                on_start_edit(
+                                                    cid_edit.clone(),
+                                                    cbody_edit.clone(),
+                                                    window,
+                                                    cx,
+                                                );
                                             }),
                                         )
                                         .child(
@@ -127,8 +138,25 @@ pub fn render_timeline(
                                             .ghost()
                                             .xsmall()
                                             .icon(IconName::Close)
-                                            .on_click(move |_, _, cx| {
-                                                on_del(cid_del.clone(), cx);
+                                            .on_click(move |_, window, cx| {
+                                                let cid = cid_del.clone();
+                                                let on_del = Arc::clone(&on_del);
+                                                window.open_alert_dialog(cx, move |alert, _, _| {
+                                                    let cid = cid.clone();
+                                                    let on_del = Arc::clone(&on_del);
+                                                    alert
+                                                        .confirm()
+                                                        .title("Delete comment?")
+                                                        .description(
+                                                            "This action cannot be undone.",
+                                                        )
+                                                        .ok_text("Delete")
+                                                        .ok_variant(ButtonVariant::Danger)
+                                                        .on_ok(move |_, _, cx| {
+                                                            on_del(cid.clone(), cx);
+                                                            true
+                                                        })
+                                                });
                                             }),
                                         ),
                                 )
@@ -144,7 +172,7 @@ pub fn render_timeline(
                             let on_cancel = Arc::clone(&callbacks.on_cancel_edit_comment);
                             v_flex()
                                 .gap(px(6.0))
-                                .child(Input::new(edit_input).small())
+                                .child(Textarea::new(edit_input).small())
                                 .child(
                                     h_flex()
                                         .gap(px(4.0))
@@ -255,7 +283,10 @@ pub fn render_timeline(
                 let url = commit.url.clone();
                 h_flex()
                     .w_full()
-                    .px(px(6.0))
+                    .ml(px(10.0))
+                    .pl(px(10.0))
+                    .border_l_1()
+                    .border_color(theme.border)
                     .py(px(3.0))
                     .gap(px(6.0))
                     .items_center()
@@ -266,6 +297,11 @@ pub fn render_timeline(
                             .min_w_0()
                             .gap(px(6.0))
                             .items_center()
+                            .child(
+                                Icon::new(LucideIcon::GitCommitHorizontal)
+                                    .xsmall()
+                                    .text_color(theme.muted_foreground),
+                            )
                             .when_some(commit.status, |row, st| {
                                 row.child(
                                     div()
@@ -302,9 +338,11 @@ pub fn render_timeline(
                     })
                     .into_any_element()
             }
-            TimelineItem::ForcePush(fp) => event_line(
+            TimelineItem::ForcePush(fp) => event_line_with_icon(
+                Icon::new(LucideIcon::GitBranch).xsmall(),
+                theme.muted_foreground,
                 format!(
-                    "@{} force-pushed {} ({} -> {}) on {}",
+                    "@{} force-pushed {} ({} -> {}) · {}",
                     fp.actor,
                     fp.branch,
                     fp.before,
@@ -313,18 +351,22 @@ pub fn render_timeline(
                 ),
                 cx,
             ),
-            TimelineItem::Assigned(p) => event_line(
+            TimelineItem::Assigned(p) => event_line_with_icon(
+                Icon::new(LucideIcon::Users).xsmall(),
+                theme.muted_foreground,
                 format!(
-                    "@{} assigned @{} on {}",
+                    "@{} assigned @{} · {}",
                     p.actor,
                     p.login,
                     format_relative_iso(&p.created_at)
                 ),
                 cx,
             ),
-            TimelineItem::Unassigned(p) => event_line(
+            TimelineItem::Unassigned(p) => event_line_with_icon(
+                Icon::new(LucideIcon::Users).xsmall(),
+                theme.muted_foreground,
                 format!(
-                    "@{} unassigned @{} on {}",
+                    "@{} unassigned @{} · {}",
                     p.actor,
                     p.login,
                     format_relative_iso(&p.created_at)
@@ -332,10 +374,18 @@ pub fn render_timeline(
                 cx,
             ),
             TimelineItem::Labeled(l) => h_flex()
-                .px(px(6.0))
+                .ml(px(10.0))
+                .pl(px(10.0))
+                .border_l_1()
+                .border_color(theme.border)
                 .py(px(2.0))
                 .gap(px(6.0))
                 .items_center()
+                .child(
+                    Icon::new(LucideIcon::Tag)
+                        .xsmall()
+                        .text_color(theme.muted_foreground),
+                )
                 .child(
                     div()
                         .text_xs()
@@ -345,10 +395,18 @@ pub fn render_timeline(
                 .child(render_label_badge(&l.label, cx))
                 .into_any_element(),
             TimelineItem::Unlabeled(l) => h_flex()
-                .px(px(6.0))
+                .ml(px(10.0))
+                .pl(px(10.0))
+                .border_l_1()
+                .border_color(theme.border)
                 .py(px(2.0))
                 .gap(px(6.0))
                 .items_center()
+                .child(
+                    Icon::new(LucideIcon::Tag)
+                        .xsmall()
+                        .text_color(theme.muted_foreground),
+                )
                 .child(
                     div()
                         .text_xs()
@@ -357,34 +415,40 @@ pub fn render_timeline(
                 )
                 .child(render_label_badge(&l.label, cx))
                 .into_any_element(),
-            TimelineItem::ReviewRequested(p) => event_line(
+            TimelineItem::ReviewRequested(p) => event_line_with_icon(
+                Icon::new(LucideIcon::Users).xsmall(),
+                theme.muted_foreground,
                 format!(
-                    "@{} requested review from @{} on {}",
+                    "@{} requested review from @{} · {}",
                     p.actor,
                     p.login,
                     format_relative_iso(&p.created_at)
                 ),
                 cx,
             ),
-            TimelineItem::ReviewRequestRemoved(p) => event_line(
+            TimelineItem::ReviewRequestRemoved(p) => event_line_with_icon(
+                Icon::new(LucideIcon::Users).xsmall(),
+                theme.muted_foreground,
                 format!(
-                    "@{} removed review request for @{} on {}",
+                    "@{} removed review request for @{} · {}",
                     p.actor,
                     p.login,
                     format_relative_iso(&p.created_at)
                 ),
                 cx,
             ),
-            TimelineItem::Closed(c) => event_line(
+            TimelineItem::Closed(c) => event_line_with_icon(
+                Icon::new(LucideIcon::CircleSlash).xsmall(),
+                palette.purple_on_tint(),
                 if c.state_reason.is_empty() {
                     format!(
-                        "@{} closed this on {}",
+                        "@{} closed this · {}",
                         c.actor,
                         format_relative_iso(&c.created_at)
                     )
                 } else {
                     format!(
-                        "@{} closed this ({}) on {}",
+                        "@{} closed this ({}) · {}",
                         c.actor,
                         c.state_reason.to_lowercase(),
                         format_relative_iso(&c.created_at)
@@ -392,17 +456,21 @@ pub fn render_timeline(
                 },
                 cx,
             ),
-            TimelineItem::Reopened(a) => event_line(
+            TimelineItem::Reopened(a) => event_line_with_icon(
+                Icon::new(LucideIcon::CircleDot).xsmall(),
+                theme.success,
                 format!(
-                    "@{} reopened this on {}",
+                    "@{} reopened this · {}",
                     a.actor,
                     format_relative_iso(&a.created_at)
                 ),
                 cx,
             ),
-            TimelineItem::Merged(m) => event_line(
+            TimelineItem::Merged(m) => event_line_with_icon(
+                Icon::new(LucideIcon::GitMerge).xsmall(),
+                palette.purple_on_tint(),
                 format!(
-                    "@{} merged commit {} into {} on {}",
+                    "@{} merged commit {} into {} · {}",
                     m.actor,
                     m.commit,
                     m.base,
@@ -410,25 +478,31 @@ pub fn render_timeline(
                 ),
                 cx,
             ),
-            TimelineItem::ConvertedToDraft(a) => event_line(
+            TimelineItem::ConvertedToDraft(a) => event_line_with_icon(
+                Icon::new(LucideIcon::GitPullRequestDraft).xsmall(),
+                theme.muted_foreground,
                 format!(
-                    "@{} marked this as draft on {}",
+                    "@{} marked this as draft · {}",
                     a.actor,
                     format_relative_iso(&a.created_at)
                 ),
                 cx,
             ),
-            TimelineItem::ReadyForReview(a) => event_line(
+            TimelineItem::ReadyForReview(a) => event_line_with_icon(
+                Icon::new(IconName::Check).xsmall(),
+                theme.success,
                 format!(
-                    "@{} marked this ready for review on {}",
+                    "@{} marked this ready for review · {}",
                     a.actor,
                     format_relative_iso(&a.created_at)
                 ),
                 cx,
             ),
-            TimelineItem::Renamed(r) => event_line(
+            TimelineItem::Renamed(r) => event_line_with_icon(
+                Icon::new(LucideIcon::Pencil).xsmall(),
+                theme.muted_foreground,
                 format!(
-                    "@{} renamed \"{}\" to \"{}\" on {}",
+                    "@{} renamed \"{}\" to \"{}\" · {}",
                     r.actor,
                     r.from,
                     r.to,
@@ -436,17 +510,21 @@ pub fn render_timeline(
                 ),
                 cx,
             ),
-            TimelineItem::HeadRefDeleted(a) => event_line(
+            TimelineItem::HeadRefDeleted(a) => event_line_with_icon(
+                Icon::new(LucideIcon::GitBranch).xsmall(),
+                theme.muted_foreground,
                 format!(
-                    "@{} deleted the head branch on {}",
+                    "@{} deleted the head branch · {}",
                     a.actor,
                     format_relative_iso(&a.created_at)
                 ),
                 cx,
             ),
-            TimelineItem::HeadRefRestored(a) => event_line(
+            TimelineItem::HeadRefRestored(a) => event_line_with_icon(
+                Icon::new(LucideIcon::GitBranch).xsmall(),
+                theme.muted_foreground,
                 format!(
-                    "@{} restored the head branch on {}",
+                    "@{} restored the head branch · {}",
                     a.actor,
                     format_relative_iso(&a.created_at)
                 ),
@@ -460,10 +538,18 @@ pub fn render_timeline(
                 let cross = xref.cross_repository;
                 let url = xref.url.clone();
                 h_flex()
-                    .px(px(6.0))
+                    .ml(px(10.0))
+                    .pl(px(10.0))
+                    .border_l_1()
+                    .border_color(theme.border)
                     .py(px(2.0))
                     .gap(px(4.0))
                     .items_center()
+                    .child(
+                        Icon::new(LucideIcon::Link)
+                            .xsmall()
+                            .text_color(theme.muted_foreground),
+                    )
                     .child(
                         div()
                             .text_xs()
@@ -489,12 +575,22 @@ pub fn render_timeline(
         .collect()
 }
 
-fn event_line(text: String, cx: &App) -> AnyElement {
-    div()
-        .px(px(6.0))
+fn event_line_with_icon(icon: Icon, color: Hsla, text: String, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    h_flex()
+        .ml(px(10.0))
+        .pl(px(10.0))
+        .border_l_1()
+        .border_color(theme.border)
         .py(px(2.0))
-        .text_xs()
-        .text_color(cx.theme().muted_foreground)
-        .child(text)
+        .gap(px(6.0))
+        .items_center()
+        .child(icon.text_color(color))
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(text),
+        )
         .into_any_element()
 }

@@ -440,11 +440,50 @@ impl WorkspaceModel {
         }
     }
 
-    pub fn set_split_divider(&mut self, project_id: u32, divider: f32, cx: &mut Context<Self>) {
+    pub fn set_split_divider(
+        &mut self,
+        project_id: u32,
+        divider: Option<f32>,
+        cx: &mut Context<Self>,
+    ) {
         let entry = self.layouts.entry(project_id).or_default();
-        entry.divider = Some(divider);
+        entry.divider = divider;
         self.persist_layouts(cx);
         cx.notify();
+    }
+
+    pub fn set_sidebar_width(&mut self, width: Option<f32>, cx: &mut Context<Self>) {
+        let rounded = width.map(|w| w.round());
+        if self.sidebar_width == rounded {
+            return;
+        }
+        self.sidebar_width = rounded;
+        let storage = &CoreGlobal::read(cx).storage;
+        match rounded {
+            Some(w) => storage.write(&keys::panel_size("sidebar"), &w),
+            None => storage.remove(&keys::panel_size("sidebar")),
+        }
+        cx.notify();
+    }
+
+    pub fn set_tools_width(&mut self, width: Option<f32>, cx: &mut Context<Self>) {
+        let rounded = width.map(|w| w.round());
+        if self.tools_width == rounded {
+            return;
+        }
+        self.tools_width = rounded;
+        let storage = &CoreGlobal::read(cx).storage;
+        match rounded {
+            Some(w) => storage.write(&keys::panel_size("tools"), &w),
+            None => storage.remove(&keys::panel_size("tools")),
+        }
+        cx.notify();
+    }
+
+    pub fn dismiss_open_error(&mut self, cx: &mut Context<Self>) {
+        if self.open_error.take().is_some() {
+            cx.notify();
+        }
     }
 
     pub fn toggle_maximize_half(&mut self, half: Half, cx: &mut Context<Self>) {

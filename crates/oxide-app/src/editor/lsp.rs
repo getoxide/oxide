@@ -111,6 +111,8 @@ pub struct LspManager {
     states: BTreeMap<String, LanguageServerState>,
     diagnostics: BTreeMap<String, Vec<Diagnostic>>,
     opened_uris: HashMap<String, String>,
+    doc_versions: HashMap<String, i32>,
+    pending_opens: HashMap<String, Vec<(String, String, String)>>,
     debounce_tasks: HashMap<String, Task<()>>,
     on_update: Arc<dyn Fn(&mut App)>,
 }
@@ -125,6 +127,8 @@ impl LspManager {
             states: BTreeMap::new(),
             diagnostics: BTreeMap::new(),
             opened_uris: HashMap::new(),
+            doc_versions: HashMap::new(),
+            pending_opens: HashMap::new(),
             debounce_tasks: HashMap::new(),
             on_update,
         }
@@ -199,6 +203,7 @@ impl LspManager {
         let uri = self.file_uri(rel_path);
         self.opened_uris
             .insert(uri.clone(), server_lang.to_string());
+        self.doc_versions.insert(uri.clone(), 1);
         let lsp_lang_id = if rel_path.ends_with(".tsx") {
             "typescriptreact"
         } else if rel_path.ends_with(".jsx") {
@@ -225,19 +230,22 @@ impl LspManager {
             return;
         }
 
+        let is_connecting = self
+            .states
+            .get(server_lang)
+            .is_some_and(|s| s.status == LanguageServerStatus::Connecting);
+        self.pending_opens
+            .entry(server_lang.to_string())
+            .or_default()
+            .push((uri, lsp_lang_id, text));
+        if is_connecting {
+            return;
+        }
+
+        let srv_for_ready = server_lang.to_string();
         self.start_server(server_lang.to_string(), cx, get_mgr, move |conn, core| {
-            let _notified = conn.notify(
-                core,
-                "textDocument/didOpen",
-                &json!({
-                    "textDocument": {
-                        "uri": uri,
-                        "languageId": lsp_lang_id,
-                        "version": 1,
-                        "text": text,
-                    }
-                }),
-            );
+            // Note: `pending_opens` for `srv_for_ready` will also be flushed in `start_server` on_ready.
+            let _ = (&conn, &core, &srv_for_ready);
         });
     }
 
@@ -249,7 +257,14 @@ impl LspManager {
         cx: &mut Context<V>,
         get_mgr: impl Fn(&mut V) -> &mut LspManager + Copy + 'static,
     ) {
-        self.did_change_debounced(rel_path, server_lang, 2, text, cx, get_mgr);
+        let uri = self.file_uri(rel_path);
+        let version = self
+            .doc_versions
+            .entry(uri)
+            .and_modify(|v| *v += 1)
+            .or_insert(2);
+        let ver = *version;
+        self.did_change_debounced(rel_path, server_lang, ver, text, cx, get_mgr);
     }
 
     pub fn did_change_debounced<V: 'static>(
@@ -310,6 +325,7 @@ impl LspManager {
         self.debounce_tasks.remove(rel_path);
         let uri = self.file_uri(rel_path);
         self.opened_uris.remove(&uri);
+        self.doc_versions.remove(&uri);
         self.diagnostics.remove(&uri);
         let Some(server_lang) = server_lang else {
             return;
@@ -488,12 +504,29 @@ impl LspManager {
                                             &json!({}),
                                         );
                                         mgr.states.insert(
-                                            lang_init,
+                                            lang_init.clone(),
                                             LanguageServerState {
                                                 status: LanguageServerStatus::Ready,
                                                 message: None,
                                             },
                                         );
+                                        if let Some(pending) = mgr.pending_opens.remove(&lang_init)
+                                        {
+                                            for (uri, lsp_lang_id, text) in pending {
+                                                let _notified = conn_init.notify(
+                                                    &core_init,
+                                                    "textDocument/didOpen",
+                                                    &json!({
+                                                        "textDocument": {
+                                                            "uri": uri,
+                                                            "languageId": lsp_lang_id,
+                                                            "version": 1,
+                                                            "text": text,
+                                                        }
+                                                    }),
+                                                );
+                                            }
+                                        }
                                         on_ready(&conn_init, &core_init);
                                     }
                                     Err(err) => {

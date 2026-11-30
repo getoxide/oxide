@@ -8,8 +8,11 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Editor, EditorState, Input, InputEvent, InputState, Position as EditorPosition, TabSize,
 };
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
     scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -26,7 +29,11 @@ use super::languages::{
 };
 use super::lsp::{LanguageServerStatus, LspManager};
 use super::settings::{CodeEditorSettings, LineNumbersOption, WordWrapOption};
+use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core};
+use crate::shortcuts::{CODE_CONTEXT, FindInFile, QuickOpen, SaveAllFiles, SaveFile};
+use crate::storage::keys;
+use crate::theme::OxideTheme;
 
 struct EditorTab {
     path: String,
@@ -38,8 +45,6 @@ struct EditorTab {
     truncated: bool,
     size: u64,
     language_override: Option<String>,
-    pending_load: Option<String>,
-    pending_jump: Option<(u32, u32)>,
     editor_state: Entity<EditorState>,
     _sub: Subscription,
 }
@@ -52,11 +57,123 @@ impl EditorTab {
     }
 }
 
-struct QuickOpenState {
+type QuickOpenPickCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
+struct QuickOpenModal {
+    project_id: u32,
     input: Entity<InputState>,
     results: Vec<String>,
     selected: usize,
+    on_pick: QuickOpenPickCallback,
     _sub: Subscription,
+}
+
+impl QuickOpenModal {
+    fn new(
+        project_id: u32,
+        on_pick: QuickOpenPickCallback,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find file by name…"));
+        let sub = cx.subscribe(&input, |this, state, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let q = state.read(cx).value().to_string();
+                this.refresh(q, cx);
+            }
+        });
+        input.update(cx, |s, cx| s.focus(window, cx));
+        let mut modal = Self {
+            project_id,
+            input,
+            results: Vec::new(),
+            selected: 0,
+            on_pick,
+            _sub: sub,
+        };
+        modal.refresh(String::new(), cx);
+        modal
+    }
+
+    fn refresh(&mut self, query: String, cx: &mut Context<Self>) {
+        let project_id = self.project_id;
+        run_core(
+            cx,
+            move |core| core.find_files(project_id, &query),
+            |this, result, cx| {
+                this.results = result.unwrap_or_default().into_iter().take(40).collect();
+                this.selected = 0;
+                cx.notify();
+            },
+        )
+        .detach();
+    }
+}
+
+impl Render for QuickOpenModal {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let results = self.results.clone();
+        let selected = self.selected;
+        v_flex()
+            .w_full()
+            .gap_2()
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                match ev.keystroke.key.as_str() {
+                    "down" => {
+                        if !this.results.is_empty() {
+                            this.selected = (this.selected + 1).min(this.results.len() - 1);
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }
+                    "up" => {
+                        this.selected = this.selected.saturating_sub(1);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    "enter" => {
+                        if let Some(path) = this.results.get(this.selected).cloned() {
+                            let on_pick = Rc::clone(&this.on_pick);
+                            window.close_dialog(cx);
+                            on_pick(path, window, cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(Input::new(&self.input).small())
+            .child(
+                v_flex()
+                    .max_h(px(320.))
+                    .overflow_y_scrollbar()
+                    .gap_0p5()
+                    .children(results.into_iter().enumerate().map(|(idx, path)| {
+                        let p_click = path.clone();
+                        let on_pick = Rc::clone(&self.on_pick);
+                        h_flex()
+                            .id(("qo-row", idx))
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(theme.radius)
+                            .cursor_pointer()
+                            .when(idx == selected, |el| el.bg(theme.list_active))
+                            .hover(|el| el.bg(theme.list_hover))
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                on_pick(p_click.clone(), window, cx);
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .truncate()
+                                    .child(path),
+                            )
+                    })),
+            )
+    }
 }
 
 type MaximizeCallback = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -69,7 +186,6 @@ pub struct CodeWorkbenchView {
     tabs: Vec<EditorTab>,
     active_path: Option<String>,
     problems_open: bool,
-    quick_open: Option<QuickOpenState>,
     language_popover_open: bool,
     dismissed_notices: BTreeSet<String>,
     installing_language: Option<String>,
@@ -109,7 +225,6 @@ impl CodeWorkbenchView {
             tabs: Vec::new(),
             active_path: None,
             problems_open: false,
-            quick_open: None,
             language_popover_open: false,
             dismissed_notices: BTreeSet::new(),
             installing_language: None,
@@ -128,6 +243,10 @@ impl CodeWorkbenchView {
 
     pub fn active_path(&self) -> Option<&str> {
         self.active_path.as_deref()
+    }
+
+    pub fn has_open_tabs(&self) -> bool {
+        !self.tabs.is_empty()
     }
 
     pub fn active_editor_state(&self) -> Option<&Entity<EditorState>> {
@@ -156,7 +275,7 @@ impl CodeWorkbenchView {
         let line_numbers = self.settings.line_numbers != LineNumbersOption::Off;
         let tab_size = TabSize {
             tab_size: usize::from(self.settings.tab_size),
-            hard_tabs: false,
+            hard_tabs: !self.settings.insert_spaces,
         };
         for tab in &self.tabs {
             tab.editor_state.update(cx, |s, cx| {
@@ -187,7 +306,7 @@ impl CodeWorkbenchView {
         let line_numbers = self.settings.line_numbers != LineNumbersOption::Off;
         let tab_size = TabSize {
             tab_size: usize::from(self.settings.tab_size),
-            hard_tabs: false,
+            hard_tabs: !self.settings.insert_spaces,
         };
         cx.new(|cx| {
             EditorState::new(window, cx)
@@ -196,6 +315,13 @@ impl CodeWorkbenchView {
                 .soft_wrap(soft_wrap)
                 .tab_size(tab_size)
         })
+    }
+
+    fn persist_open_tabs(&self, cx: &App) {
+        let paths: Vec<String> = self.tabs.iter().map(|t| t.path.clone()).collect();
+        CoreGlobal::read(cx)
+            .storage
+            .write(&keys::code_tabs(&self.project_id.to_string()), &paths);
     }
 
     pub fn open_file(
@@ -210,7 +336,7 @@ impl CodeWorkbenchView {
                 existing.preview = false;
             }
             self.active_path = Some(rel_path);
-            self.quick_open = None;
+            self.save_error = None;
             cx.notify();
             return;
         }
@@ -234,8 +360,6 @@ impl CodeWorkbenchView {
             truncated: false,
             size: 0,
             language_override: None,
-            pending_load: None,
-            pending_jump: None,
             editor_state,
             _sub: sub,
         };
@@ -250,12 +374,13 @@ impl CodeWorkbenchView {
         }
 
         self.active_path = Some(rel_path.clone());
-        self.quick_open = None;
         self.save_error = None;
+        self.persist_open_tabs(cx);
         cx.notify();
 
         let project_id = self.project_id;
         let path_for_work = rel_path.clone();
+        let window_handle = window.window_handle();
         run_core(
             cx,
             move |core| core.read_file(project_id, &path_for_work),
@@ -270,10 +395,16 @@ impl CodeWorkbenchView {
                         tab.truncated = fc.truncated;
                         tab.size = fc.size;
                         tab.saved_content = fc.content.clone();
-                        tab.pending_load = Some(fc.content.clone());
                         tab.dirty = false;
+                        let editor_state = tab.editor_state.clone();
+                        let content_for_editor = fc.content.clone();
                         let effective_lang = tab.effective_language();
                         let srv = server_language(&effective_lang);
+                        let _updated = window_handle.update(cx, |_, window, cx| {
+                            editor_state.update(cx, |s, cx| {
+                                s.set_value(content_for_editor, window, cx);
+                            });
+                        });
                         if !fc.binary {
                             this.lsp.did_open(
                                 &rel_path,
@@ -305,8 +436,10 @@ impl CodeWorkbenchView {
         cx: &mut Context<Self>,
     ) {
         self.open_file(rel_path.to_string(), true, window, cx);
-        if let Some(tab) = self.tabs.iter_mut().find(|t| t.path == rel_path) {
-            tab.pending_jump = Some((line, col));
+        if let Some(tab) = self.tabs.iter().find(|t| t.path == rel_path) {
+            tab.editor_state.update(cx, |s, cx| {
+                s.set_cursor_position(EditorPosition::new(line, col), window, cx);
+            });
             cx.notify();
         }
     }
@@ -322,7 +455,7 @@ impl CodeWorkbenchView {
         let Some(tab) = self.tabs.iter_mut().find(|t| t.path == rel_path) else {
             return;
         };
-        if tab.loading || tab.pending_load.is_some() {
+        if tab.loading {
             return;
         }
         let dirty = current != tab.saved_content;
@@ -376,7 +509,7 @@ impl CodeWorkbenchView {
         let Some(active) = self.active_path.clone() else {
             return;
         };
-        self.save_file(&active, cx);
+        self.save_file(&active, false, cx);
     }
 
     pub fn save_all(&mut self, cx: &mut Context<Self>) {
@@ -387,15 +520,18 @@ impl CodeWorkbenchView {
             .map(|t| t.path.clone())
             .collect();
         for path in dirty_paths {
-            self.save_file(&path, cx);
+            self.save_file(&path, false, cx);
         }
     }
 
-    fn save_file(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+    fn save_file(&mut self, rel_path: &str, close_after_save: bool, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.iter().find(|t| t.path == rel_path) else {
             return;
         };
         if tab.binary || tab.truncated || !tab.dirty {
+            if close_after_save {
+                self.force_close_tab(rel_path, cx);
+            }
             return;
         }
         let expected = tab.saved_content.clone();
@@ -420,6 +556,9 @@ impl CodeWorkbenchView {
                         this.lsp.did_save(&path_owned, srv, &current, cx);
                     }
                     this.save_error = None;
+                    if close_after_save {
+                        this.force_close_tab(&path_owned, cx);
+                    }
                     cx.notify();
                 }
                 Err(err) => {
@@ -487,8 +626,7 @@ impl CodeWorkbenchView {
                                 .label("Save & Close")
                                 .on_click(move |_, window, cx| {
                                     es.update(cx, |this, cx| {
-                                        this.save_file(&ps, cx);
-                                        this.force_close_tab(&ps, cx);
+                                        this.save_file(&ps, true, cx);
                                     });
                                     window.close_dialog(cx);
                                 }),
@@ -515,47 +653,74 @@ impl CodeWorkbenchView {
                 Some(self.tabs[next_idx].path.clone())
             };
         }
+        self.persist_open_tabs(cx);
         cx.notify();
+    }
+
+    fn close_other_tabs(&mut self, keep_path: &str, cx: &mut Context<Self>) {
+        let to_close: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|t| t.path != keep_path && !t.dirty)
+            .map(|t| t.path.clone())
+            .collect();
+        for p in to_close {
+            self.force_close_tab(&p, cx);
+        }
+    }
+
+    fn close_all_clean_tabs(&mut self, cx: &mut Context<Self>) {
+        let to_close: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.dirty)
+            .map(|t| t.path.clone())
+            .collect();
+        for p in to_close {
+            self.force_close_tab(&p, cx);
+        }
     }
 
     pub fn toggle_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.quick_open.is_some() {
-            self.quick_open = None;
-            cx.notify();
+        if window.has_active_dialog(cx) {
+            window.close_dialog(cx);
             return;
         }
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find file by name…"));
-        let sub = cx.subscribe(&input, |this, state, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) {
-                let q = state.read(cx).value().to_string();
-                this.refresh_quick_open(q, cx);
-            }
+        let weak = cx.entity().downgrade();
+        let modal = cx.new(|cx| {
+            QuickOpenModal::new(
+                self.project_id,
+                Rc::new(move |path, window, cx| {
+                    let _updated = weak.update(cx, |this, cx| {
+                        this.open_file(path, true, window, cx);
+                    });
+                }),
+                window,
+                cx,
+            )
         });
-        input.update(cx, |s, cx| s.focus(window, cx));
-        self.quick_open = Some(QuickOpenState {
-            input,
-            results: Vec::new(),
-            selected: 0,
-            _sub: sub,
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog.title("Quick Open").w(px(560.)).child(modal.clone())
         });
-        self.refresh_quick_open(String::new(), cx);
-        cx.notify();
     }
 
-    fn refresh_quick_open(&mut self, query: String, cx: &mut Context<Self>) {
-        let project_id = self.project_id;
-        run_core(
-            cx,
-            move |core| core.find_files(project_id, &query),
-            |this, result, cx| {
-                if let Some(qo) = &mut this.quick_open {
-                    qo.results = result.unwrap_or_default().into_iter().take(40).collect();
-                    qo.selected = 0;
-                    cx.notify();
-                }
-            },
-        )
-        .detach();
+    fn on_save_file_action(&mut self, _: &SaveFile, _: &mut Window, cx: &mut Context<Self>) {
+        self.save_active(cx);
+    }
+
+    fn on_save_all_action(&mut self, _: &SaveAllFiles, _: &mut Window, cx: &mut Context<Self>) {
+        self.save_all(cx);
+    }
+
+    fn on_quick_open_action(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_quick_open(window, cx);
+    }
+
+    fn on_find_in_file_action(&mut self, _: &FindInFile, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab() {
+            tab.editor_state
+                .update(cx, |s, cx| s.open_search(false, cx));
+        }
     }
 
     fn install_language_support(&mut self, server_lang: String, cx: &mut Context<Self>) {
@@ -586,21 +751,6 @@ impl CodeWorkbenchView {
         )
         .detach();
     }
-
-    fn apply_pending_editor_updates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for tab in &mut self.tabs {
-            if let Some(content) = tab.pending_load.take() {
-                tab.editor_state.update(cx, |s, cx| {
-                    s.set_value(content, window, cx);
-                });
-            }
-            if let Some((line, col)) = tab.pending_jump.take() {
-                tab.editor_state.update(cx, |s, cx| {
-                    s.set_cursor_position(EditorPosition::new(line, col), window, cx);
-                });
-            }
-        }
-    }
 }
 
 impl Drop for CodeWorkbenchView {
@@ -610,84 +760,58 @@ impl Drop for CodeWorkbenchView {
 }
 
 impl Render for CodeWorkbenchView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.apply_pending_editor_updates(window, cx);
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let palette = OxideTheme::read(cx).palette;
         let active_tab = self.active_tab();
         let active_lang = active_tab.map(EditorTab::effective_language);
         let active_server_lang = active_lang.as_deref().and_then(server_language);
         let server_state = active_server_lang.map(|s| self.lsp.state_for(s));
+        let cursor_pos = active_tab.map(|t| t.editor_state.read(cx).cursor_position());
         let all_diags = self.lsp.all_diagnostics();
         let diag_count = all_diags.len();
+        let error_count = all_diags
+            .iter()
+            .filter(|d| d.diagnostic.severity == Some(LspSeverity::ERROR))
+            .count();
+        let warn_count = all_diags
+            .iter()
+            .filter(|d| d.diagnostic.severity == Some(LspSeverity::WARNING))
+            .count();
 
         let show_install_notice = active_server_lang.is_some_and(|srv| {
             !self.dismissed_notices.contains(srv)
+                && !CoreGlobal::read(cx)
+                    .storage
+                    .read::<bool>(&keys::language_dismissed(srv))
+                    .unwrap_or(false)
                 && server_state
                     .as_ref()
                     .is_some_and(|st| st.status == LanguageServerStatus::NotInstalled)
         });
 
         let on_toggle_maximize = Rc::clone(&self.on_toggle_maximize);
-        let maximize_label = if self.maximized_code {
-            "Restore"
-        } else {
-            "Maximize"
-        };
+        let entity = cx.entity();
 
         v_flex()
             .id(("code-workbench", self.project_id))
             .test_support()
+            .key_context(CODE_CONTEXT)
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_save_file_action))
+            .on_action(cx.listener(Self::on_save_all_action))
+            .on_action(cx.listener(Self::on_quick_open_action))
+            .on_action(cx.listener(Self::on_find_in_file_action))
             .size_full()
             .min_w_0()
             .min_h_0()
             .bg(theme.background)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if this.quick_open.is_some() {
-                    match ev.keystroke.key.as_str() {
-                        "escape" => {
-                            this.quick_open = None;
-                            cx.notify();
-                            cx.stop_propagation();
-                        }
-                        "down" => {
-                            if let Some(qo) = &mut this.quick_open
-                                && !qo.results.is_empty()
-                            {
-                                qo.selected = (qo.selected + 1).min(qo.results.len() - 1);
-                                cx.notify();
-                            }
-                            cx.stop_propagation();
-                        }
-                        "up" => {
-                            if let Some(qo) = &mut this.quick_open {
-                                qo.selected = qo.selected.saturating_sub(1);
-                                cx.notify();
-                            }
-                            cx.stop_propagation();
-                        }
-                        "enter" => {
-                            let picked = this
-                                .quick_open
-                                .as_ref()
-                                .and_then(|qo| qo.results.get(qo.selected).cloned());
-                            if let Some(path) = picked {
-                                this.open_file(path, true, window, cx);
-                            }
-                            cx.stop_propagation();
-                        }
-                        _ => {}
-                    }
-                }
-            }))
-            // Tab bar
+            // Tab bar (VS Code style, 36px)
             .child(
                 h_flex()
                     .w_full()
-                    .h(px(34.0))
-                    .px(px(6.0))
-                    .gap(px(4.0))
-                    .items_center()
+                    .h_9()
+                    .items_stretch()
                     .justify_between()
                     .border_b_1()
                     .border_color(theme.border)
@@ -697,7 +821,7 @@ impl Render for CodeWorkbenchView {
                             .id("code-tab-strip")
                             .flex_1()
                             .min_w_0()
-                            .gap(px(2.0))
+                            .items_stretch()
                             .overflow_x_scrollbar()
                             .children(self.tabs.iter().enumerate().map(|(idx, tab)| {
                                 let path = tab.path.clone();
@@ -707,17 +831,26 @@ impl Render for CodeWorkbenchView {
                                 let is_dirty = tab.dirty;
                                 let is_preview = tab.preview;
                                 let p_select = path.clone();
-                                let p_close = path;
+                                let p_close = path.clone();
+                                let p_ctx = path;
+                                let tab_group: SharedString = format!("code-tab-grp-{idx}").into();
+                                let ent_ctx = entity.clone();
 
                                 h_flex()
                                     .id(("code-tab", idx))
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .gap(px(6.0))
+                                    .group(tab_group.clone())
+                                    .relative()
+                                    .px_3()
+                                    .gap_2()
                                     .items_center()
-                                    .rounded(px(4.0))
+                                    .border_r_1()
+                                    .border_color(theme.border)
                                     .cursor_pointer()
-                                    .when(is_active, |el| el.bg(theme.tab_active))
+                                    .when(is_active, |el| {
+                                        el.bg(theme.tab_active)
+                                            .border_t_1()
+                                            .border_color(palette.text_accent)
+                                    })
                                     .when(!is_active, |el| el.hover(|h| h.bg(theme.list_hover)))
                                     .on_click(cx.listener(
                                         move |this, ev: &gpui_kit::ClickEvent, window, cx| {
@@ -729,35 +862,92 @@ impl Render for CodeWorkbenchView {
                                             );
                                         },
                                     ))
+                                    .context_menu(move |menu, _, _| {
+                                        let pc1 = p_ctx.clone();
+                                        let pc2 = p_ctx.clone();
+                                        let pc3 = p_ctx.clone();
+                                        let e1 = ent_ctx.clone();
+                                        let e2 = ent_ctx.clone();
+                                        let e3 = ent_ctx.clone();
+                                        menu.item(PopupMenuItem::new("Close").on_click(
+                                            move |_, window, cx| {
+                                                e1.update(cx, |this, cx| {
+                                                    this.request_close_tab(&pc1, window, cx);
+                                                });
+                                            },
+                                        ))
+                                        .item(PopupMenuItem::new("Close others").on_click(
+                                            move |_, _, cx| {
+                                                e2.update(cx, |this, cx| {
+                                                    this.close_other_tabs(&pc2, cx);
+                                                });
+                                            },
+                                        ))
+                                        .item(PopupMenuItem::new("Close all").on_click(
+                                            move |_, _, cx| {
+                                                e3.update(cx, |this, cx| {
+                                                    this.close_all_clean_tabs(cx);
+                                                });
+                                            },
+                                        ))
+                                        .separator()
+                                        .item(PopupMenuItem::new("Copy path").icon(IconName::Copy).on_click(
+                                            move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    pc3.clone(),
+                                                ));
+                                            },
+                                        ))
+                                    })
+                                    .when(is_dirty, |row| {
+                                        row.child(
+                                            div()
+                                                .w_1p5()
+                                                .h_1p5()
+                                                .rounded_full()
+                                                .bg(palette.text_accent),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .text_xs()
+                                            .max_w(px(180.))
+                                            .truncate()
                                             .when(is_preview, |el| el.italic())
                                             .text_color(if is_active {
                                                 theme.tab_active_foreground
                                             } else {
                                                 theme.tab_foreground
                                             })
-                                            .child(if is_dirty {
-                                                format!("● {name}")
-                                            } else {
-                                                name
-                                            }),
+                                            .child(name),
                                     )
                                     .child(
-                                        Button::new(("code-tab-close", idx))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(IconName::Close)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.request_close_tab(&p_close, window, cx);
-                                            })),
+                                        div()
+                                            .when(!is_active, |d| {
+                                                d.opacity(0.0)
+                                                    .group_hover(tab_group, |s| s.opacity(1.0))
+                                            })
+                                            .child(
+                                                Button::new(("code-tab-close", idx))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(IconName::Close)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.request_close_tab(
+                                                                &p_close, window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            ),
                                     )
                             })),
                     )
                     .child(
                         h_flex()
-                            .gap(px(4.0))
+                            .px_1p5()
+                            .gap_1()
                             .items_center()
                             .when(self.is_active_dirty(), |el| {
                                 el.child(
@@ -778,7 +968,7 @@ impl Render for CodeWorkbenchView {
                                         .ghost()
                                         .xsmall()
                                         .icon(IconName::Search)
-                                        .label("Find file")
+                                        .tooltip("Quick Open")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.toggle_quick_open(window, cx);
                                         })),
@@ -788,55 +978,22 @@ impl Render for CodeWorkbenchView {
                                 Button::new("code-maximize-toggle")
                                     .ghost()
                                     .xsmall()
-                                    .label(maximize_label)
+                                    .icon(if self.maximized_code {
+                                        IconName::Minimize
+                                    } else {
+                                        IconName::Maximize
+                                    })
+                                    .tooltip(if self.maximized_code {
+                                        "Restore split"
+                                    } else {
+                                        "Maximize Code"
+                                    })
                                     .on_click(move |_, window, cx| {
                                         on_toggle_maximize(window, cx);
                                     }),
                             ),
                     ),
             )
-            // Quick open bar
-            .when_some(self.quick_open.as_ref(), |this, qo| {
-                let results = qo.results.clone();
-                let selected = qo.selected;
-                let input = qo.input.clone();
-                this.child(
-                    v_flex()
-                        .w_full()
-                        .p(px(8.0))
-                        .gap(px(6.0))
-                        .border_b_1()
-                        .border_color(theme.border)
-                        .bg(theme.popover)
-                        .child(Input::new(&input).small())
-                        .child(
-                            v_flex()
-                                .max_h(px(200.0))
-                                .overflow_y_scrollbar()
-                                .gap(px(2.0))
-                                .children(results.into_iter().enumerate().map(|(idx, path)| {
-                                    let p_click = path.clone();
-                                    h_flex()
-                                        .id(("qo-row", idx))
-                                        .px(px(8.0))
-                                        .py(px(4.0))
-                                        .rounded(px(4.0))
-                                        .cursor_pointer()
-                                        .when(idx == selected, |el| el.bg(theme.list_active))
-                                        .hover(|el| el.bg(theme.list_hover))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_file(p_click.clone(), true, window, cx);
-                                        }))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.foreground)
-                                                .child(path),
-                                        )
-                                })),
-                        ),
-                )
-            })
             // Language support install notice
             .when(show_install_notice, |this| {
                 let srv = active_server_lang.unwrap_or_default().to_string();
@@ -845,9 +1002,9 @@ impl Render for CodeWorkbenchView {
                 this.child(
                     h_flex()
                         .w_full()
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .gap(px(8.0))
+                        .px_3()
+                        .py_2()
+                        .gap_2()
                         .items_center()
                         .justify_between()
                         .border_b_1()
@@ -861,12 +1018,12 @@ impl Render for CodeWorkbenchView {
                         )
                         .child(
                             h_flex()
-                                .gap(px(4.0))
+                                .gap_1()
                                 .child(
                                     Button::new("lsp-install-notice-btn")
                                         .primary()
                                         .xsmall()
-                                        .label("Install")
+                                        .label("Install support")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.install_language_support(srv_install.clone(), cx);
                                         })),
@@ -875,9 +1032,13 @@ impl Render for CodeWorkbenchView {
                                     Button::new("lsp-dismiss-notice-btn")
                                         .ghost()
                                         .xsmall()
-                                        .label("Dismiss")
+                                        .icon(IconName::Close)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.dismissed_notices.insert(srv_dismiss.clone());
+                                            CoreGlobal::read(cx).storage.write(
+                                                &keys::language_dismissed(&srv_dismiss),
+                                                &true,
+                                            );
                                             cx.notify();
                                         })),
                                 ),
@@ -889,9 +1050,10 @@ impl Render for CodeWorkbenchView {
                 this.child(
                     h_flex()
                         .w_full()
-                        .px(px(10.0))
-                        .py(px(6.0))
+                        .px_3()
+                        .py_1p5()
                         .justify_between()
+                        .items_center()
                         .bg(theme.danger)
                         .child(
                             div()
@@ -923,7 +1085,7 @@ impl Render for CodeWorkbenchView {
                                 .size_full()
                                 .items_center()
                                 .justify_center()
-                                .gap(px(6.0))
+                                .gap_1p5()
                                 .child(
                                     div()
                                         .text_sm()
@@ -950,8 +1112,8 @@ impl Render for CodeWorkbenchView {
                                     el.child(
                                         div()
                                             .w_full()
-                                            .px(px(10.0))
-                                            .py(px(4.0))
+                                            .px_3()
+                                            .py_1()
                                             .text_xs()
                                             .bg(theme.warning)
                                             .text_color(theme.warning_foreground)
@@ -975,7 +1137,7 @@ impl Render for CodeWorkbenchView {
                             .size_full()
                             .items_center()
                             .justify_center()
-                            .gap(px(8.0))
+                            .gap_2()
                             .child(
                                 div()
                                     .text_sm()
@@ -994,115 +1156,27 @@ impl Render for CodeWorkbenchView {
                             .into_any_element()
                     }),
             )
-            // Language popover (inline above status bar when open)
-            .when(self.language_popover_open, |this| {
-                let current_lang = active_lang
-                    .clone()
-                    .unwrap_or_else(|| "plaintext".to_string());
-                let srv_opt = active_server_lang.map(str::to_string);
-                this.child(
-                    v_flex()
-                        .w_full()
-                        .p(px(8.0))
-                        .gap(px(6.0))
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .bg(theme.popover)
-                        .when_some(srv_opt, |el, srv| {
-                            let st = self.lsp.state_for(&srv);
-                            let srv_restart = srv.clone();
-                            let srv_install = srv.clone();
-                            el.child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.foreground)
-                                            .child(format!("LSP ({srv}): {}", st.status.label())),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap(px(4.0))
-                                            .when(
-                                                st.status == LanguageServerStatus::NotInstalled,
-                                                |b| {
-                                                    b.child(
-                                                        Button::new("lsp-pop-install")
-                                                            .primary()
-                                                            .xsmall()
-                                                            .label("Install support")
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.install_language_support(
-                                                                        srv_install.clone(),
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                    )
-                                                },
-                                            )
-                                            .child(
-                                                Button::new("lsp-pop-restart")
-                                                    .outline()
-                                                    .xsmall()
-                                                    .label("Restart server")
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.lsp.restart_server(
-                                                                &srv_restart,
-                                                                cx,
-                                                                |v| &mut v.lsp,
-                                                            );
-                                                        },
-                                                    )),
-                                            ),
-                                    ),
-                            )
-                        })
-                        .child(h_flex().flex_wrap().gap(px(4.0)).children(
-                            ALL_EDITOR_LANGUAGES.iter().enumerate().map(|(idx, &lang)| {
-                                let is_cur = lang == current_lang;
-                                let btn = Button::new(("lang-mode", idx)).xsmall();
-                                let btn = if is_cur { btn.primary() } else { btn.ghost() };
-                                btn.label(language_display_label(lang))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(active) = this.active_path.clone()
-                                            && let Some(tab) =
-                                                this.tabs.iter_mut().find(|t| t.path == active)
-                                        {
-                                            tab.language_override = Some(lang.to_string());
-                                        }
-                                        this.language_popover_open = false;
-                                        this.sync_lsp_to_tabs(cx);
-                                        cx.notify();
-                                    }))
-                            }),
-                        )),
-                )
-            })
             // Problems drawer
             .when(self.problems_open, |this| {
                 this.child(
                     v_flex()
                         .w_full()
-                        .h(px(160.0))
+                        .h(px(180.0))
                         .border_t_1()
                         .border_color(theme.border)
                         .bg(theme.background)
                         .child(
                             h_flex()
-                                .px(px(10.0))
-                                .py(px(4.0))
+                                .px_3()
+                                .py_1()
                                 .justify_between()
+                                .items_center()
                                 .border_b_1()
                                 .border_color(theme.border)
                                 .child(
                                     div()
                                         .text_xs()
-                                        .font_medium()
+                                        .font_semibold()
                                         .text_color(theme.foreground)
                                         .child(format!("Problems ({diag_count})")),
                                 )
@@ -1123,92 +1197,122 @@ impl Render for CodeWorkbenchView {
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_y_scrollbar()
-                                .p(px(6.0))
-                                .gap(px(2.0))
+                                .p_1p5()
+                                .gap_0p5()
                                 .children(all_diags.into_iter().enumerate().map(|(idx, item)| {
-                                    let sev = match item.diagnostic.severity {
-                                        Some(LspSeverity::ERROR) => "ERR",
-                                        Some(LspSeverity::WARNING) => "WARN",
-                                        _ => "INFO",
+                                    let (sev_icon, sev_color) = match item.diagnostic.severity {
+                                        Some(LspSeverity::ERROR) => {
+                                            (IconName::CircleX, theme.danger)
+                                        }
+                                        Some(LspSeverity::WARNING) => {
+                                            (IconName::TriangleAlert, theme.warning)
+                                        }
+                                        _ => (IconName::Info, theme.info),
                                     };
                                     let line = item.diagnostic.range.start.line;
                                     let col = item.diagnostic.range.start.character;
                                     let p = item.path.clone();
                                     h_flex()
                                         .id(("problem-row", idx))
-                                        .px(px(6.0))
-                                        .py(px(3.0))
-                                        .gap(px(8.0))
-                                        .rounded(px(4.0))
+                                        .px_2()
+                                        .py_1()
+                                        .gap_2()
+                                        .items_center()
+                                        .rounded(theme.radius)
                                         .cursor_pointer()
                                         .hover(|el| el.bg(theme.list_hover))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.jump_to(&p, line, col, window, cx);
                                         }))
+                                        .child(Icon::new(sev_icon).xsmall().text_color(sev_color))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(theme.foreground)
+                                                .child(item.diagnostic.message),
+                                        )
                                         .child(
                                             div()
                                                 .text_xs()
+                                                .font_family(theme.mono_font_family.clone())
                                                 .text_color(theme.muted_foreground)
-                                                .child(sev),
+                                                .child(format!(
+                                                    "{}:{}:{}",
+                                                    item.path,
+                                                    line + 1,
+                                                    col + 1
+                                                )),
                                         )
-                                        .child(div().text_xs().text_color(theme.foreground).child(
-                                            format!(
-                                                "{}:{}:{} — {}",
-                                                item.path,
-                                                line + 1,
-                                                col + 1,
-                                                item.diagnostic.message
-                                            ),
-                                        ))
                                 })),
                         ),
                 )
             })
             // Status bar
-            .child(
-                h_flex()
-                    .w_full()
-                    .h(px(24.0))
-                    .px(px(10.0))
-                    .items_center()
-                    .justify_between()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .bg(theme.tab_bar)
-                    .child(
+            .child({
+                let current_lang = active_lang
+                    .clone()
+                    .unwrap_or_else(|| "plaintext".to_string());
+                let srv_opt = active_server_lang.map(str::to_string);
+                let lang_label = active_lang
+                    .as_deref()
+                    .map(language_display_label)
+                    .unwrap_or("Plain Text");
+                let lang_btn_text = if let Some(st) = server_state {
+                    format!("{lang_label} · LSP {}", st.status.label())
+                } else {
+                    lang_label.to_string()
+                };
+                let srv_state_snapshot = srv_opt.as_ref().map(|s| (s.clone(), self.lsp.state_for(s)));
+                let view_for_lang = entity;
+
+                StatusBar::new()
+                    .left(
                         h_flex()
-                            .gap(px(8.0))
+                            .gap_2()
                             .items_center()
                             .child(
                                 div().id("code-problems-toggle").test_support().child(
                                     Button::new("code-problems-toggle-inner")
                                         .ghost()
                                         .xsmall()
-                                        .label(format!("Problems: {diag_count}"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.problems_open = !this.problems_open;
                                             cx.notify();
-                                        })),
+                                        }))
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .child(
+                                                    Icon::new(IconName::CircleX)
+                                                        .xsmall()
+                                                        .text_color(if error_count > 0 {
+                                                            theme.danger
+                                                        } else {
+                                                            theme.muted_foreground
+                                                        }),
+                                                )
+                                                .child(format!("{error_count}"))
+                                                .child(
+                                                    Icon::new(IconName::TriangleAlert)
+                                                        .xsmall()
+                                                        .text_color(if warn_count > 0 {
+                                                            theme.warning
+                                                        } else {
+                                                            theme.muted_foreground
+                                                        }),
+                                                )
+                                                .child(format!("{warn_count}")),
+                                        ),
                                 ),
-                            )
-                            .when_some(self.active_path.clone(), |el, path| {
-                                let p_copy = path.clone();
-                                el.child(
-                                    Button::new("code-copy-rel-path")
-                                        .ghost()
-                                        .xsmall()
-                                        .label(SharedString::from(path))
-                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                p_copy.clone(),
-                                            ));
-                                        })),
-                                )
-                            }),
+                            ),
                     )
-                    .child(
+                    .right(
                         h_flex()
-                            .gap(px(6.0))
+                            .gap_2()
                             .items_center()
                             .when_some(self.install_progress.clone(), |el, msg| {
                                 el.child(
@@ -1218,27 +1322,158 @@ impl Render for CodeWorkbenchView {
                                         .child(msg),
                                 )
                             })
+                            .when_some(cursor_pos, |el, pos| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("Ln {}, Col {}", pos.line + 1, pos.character + 1)),
+                                )
+                            })
                             .child(
-                                Button::new("code-language-btn")
-                                    .ghost()
-                                    .xsmall()
-                                    .label({
-                                        let lang_label = active_lang
-                                            .as_deref()
-                                            .map(language_display_label)
-                                            .unwrap_or("Plain Text");
-                                        if let Some(st) = server_state {
-                                            format!("{lang_label} · {}", st.status.label())
-                                        } else {
-                                            lang_label.to_string()
-                                        }
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.language_popover_open = !this.language_popover_open;
+                                Popover::new("code-language-popover")
+                                    .open(self.language_popover_open)
+                                    .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                                        this.language_popover_open = *open;
                                         cx.notify();
-                                    })),
+                                    }))
+                                    .trigger(
+                                        Button::new("code-language-btn")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(LucideIcon::Code)
+                                            .label(lang_btn_text),
+                                    )
+                                    .content(move |_, _, cx| {
+                                        let srv_snap = srv_state_snapshot.clone();
+                                        let v_lang = view_for_lang.clone();
+                                        let cur_l = current_lang.clone();
+                                        v_flex()
+                                            .w(px(280.))
+                                            .gap_2()
+                                            .when_some(srv_snap, |el, (srv, st)| {
+                                                let srv_install = srv.clone();
+                                                let srv_restart = srv.clone();
+                                                let v_inst = v_lang.clone();
+                                                let v_rest = v_lang.clone();
+                                                el.child(
+                                                    v_flex()
+                                                        .gap_1p5()
+                                                        .pb_2()
+                                                        .border_b_1()
+                                                        .border_color(cx.theme().border)
+                                                        .child(
+                                                            h_flex()
+                                                                .justify_between()
+                                                                .items_center()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_semibold()
+                                                                        .child(format!("LSP ({srv})")),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(
+                                                                            match st.status {
+                                                                                LanguageServerStatus::Ready => cx.theme().success,
+                                                                                LanguageServerStatus::Stopped => cx.theme().danger,
+                                                                                _ => cx.theme().muted_foreground,
+                                                                            },
+                                                                        )
+                                                                        .child(st.status.label()),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            h_flex()
+                                                                .gap_1()
+                                                                .when(
+                                                                    st.status == LanguageServerStatus::NotInstalled,
+                                                                    |b| {
+                                                                        b.child(
+                                                                            Button::new("lsp-pop-install")
+                                                                                .primary()
+                                                                                .xsmall()
+                                                                                .label("Install support")
+                                                                                .on_click(move |_, _, cx| {
+                                                                                    v_inst.update(cx, |this, cx| {
+                                                                                        this.install_language_support(
+                                                                                            srv_install.clone(),
+                                                                                            cx,
+                                                                                        );
+                                                                                    });
+                                                                                }),
+                                                                        )
+                                                                    },
+                                                                )
+                                                                .child(
+                                                                    Button::new("lsp-pop-restart")
+                                                                        .outline()
+                                                                        .xsmall()
+                                                                        .label("Restart server")
+                                                                        .on_click(move |_, _, cx| {
+                                                                            v_rest.update(cx, |this, cx| {
+                                                                                this.lsp.restart_server(
+                                                                                    &srv_restart,
+                                                                                    cx,
+                                                                                    |v| &mut v.lsp,
+                                                                                );
+                                                                            });
+                                                                        }),
+                                                                ),
+                                                        ),
+                                                )
+                                            })
+                                            .child(
+                                                v_flex()
+                                                    .max_h(px(220.))
+                                                    .overflow_y_scrollbar()
+                                                    .gap_0p5()
+                                                    .children(ALL_EDITOR_LANGUAGES.iter().enumerate().map(
+                                                        |(idx, &lang)| {
+                                                            let is_cur = lang == cur_l;
+                                                            let v_set = v_lang.clone();
+                                                            Button::new(("lang-mode", idx))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .w_full()
+                                                                .justify_start()
+                                                                .when(is_cur, |b| b.primary())
+                                                                .label(language_display_label(lang))
+                                                                .on_click(move |_, _, cx| {
+                                                                    v_set.update(cx, |this, cx| {
+                                                                        if let Some(active) = this.active_path.clone()
+                                                                            && let Some(tab) = this
+                                                                                .tabs
+                                                                                .iter_mut()
+                                                                                .find(|t| t.path == active)
+                                                                        {
+                                                                            tab.language_override =
+                                                                                Some(lang.to_string());
+                                                                            tab.editor_state.update(
+                                                                                cx,
+                                                                                |s, cx| {
+                                                                                    s.set_highlighter(
+                                                                                        lang.to_string(),
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            );
+                                                                        }
+                                                                        this.language_popover_open =
+                                                                            false;
+                                                                        this.sync_lsp_to_tabs(cx);
+                                                                        cx.notify();
+                                                                    });
+                                                                })
+                                                        },
+                                                    )),
+                                            )
+                                            .into_any_element()
+                                    }),
                             ),
-                    ),
-            )
+                    )
+            })
     }
 }

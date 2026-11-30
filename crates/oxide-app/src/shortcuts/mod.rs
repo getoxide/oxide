@@ -27,6 +27,14 @@ actions!(
         ToggleMaximizeHalf,
         SaveFile,
         SaveAllFiles,
+        QuickOpen,
+        FindInFile,
+        Undo,
+        Redo,
+        Cut,
+        Copy,
+        Paste,
+        SelectAll,
         Quit,
         CloseWindow,
     ]
@@ -163,14 +171,14 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
     ShortcutSpec {
         id: ShortcutActionId::OpenIssues,
         category: ShortcutCategory::SurfacesAndPanels,
-        label: "Open Issues Surface",
+        label: "Open Issues",
         default_binding: "Mod+Shift+I",
         scope: ShortcutScope::Global,
     },
     ShortcutSpec {
         id: ShortcutActionId::OpenPullRequests,
         category: ShortcutCategory::SurfacesAndPanels,
-        label: "Open Pull request Surface",
+        label: "Open Pull requests",
         default_binding: "Mod+Shift+G",
         scope: ShortcutScope::Global,
     },
@@ -512,17 +520,34 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
     let shortcuts = cx.global::<ShortcutsGlobal>().clone();
     let mut bindings = Vec::new();
 
+    let preserved: Vec<KeyBinding> = cx
+        .key_bindings()
+        .borrow()
+        .bindings()
+        .filter(|binding| !binding.action().name().starts_with("oxide::"))
+        .cloned()
+        .collect();
+
     for spec in SHORTCUT_SPECS {
         let raw = shortcuts.binding(spec.id);
         let Some(parsed) = ParsedShortcut::parse(raw) else {
             continue;
         };
         let keystroke = parsed.to_gpui_keystroke();
-        let context = match spec.scope {
-            ShortcutScope::Global => WORKSPACE_CONTEXT,
-            ShortcutScope::Code => CODE_CONTEXT,
+        let is_mac = cfg!(target_os = "macos");
+        let context_expr: String = match spec.scope {
+            ShortcutScope::Global => {
+                if parsed.is_terminal_conflict(is_mac) && !shortcuts.is_explicit_override(spec.id) {
+                    format!("{WORKSPACE_CONTEXT} && !{TERMINAL_CONTEXT}")
+                } else {
+                    WORKSPACE_CONTEXT.to_string()
+                }
+            }
+            ShortcutScope::Code => CODE_CONTEXT.to_string(),
         };
-        let predicate = KeyBindingContextPredicate::parse(context).ok().map(Rc::new);
+        let predicate = KeyBindingContextPredicate::parse(&context_expr)
+            .ok()
+            .map(Rc::new);
         let action: Box<dyn Action> = match spec.id {
             ShortcutActionId::OpenSettings => Box::new(OpenSettings),
             ShortcutActionId::ToggleSidebar => Box::new(ToggleSidebar),
@@ -544,6 +569,30 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         }
     }
 
+    let code_predicate = KeyBindingContextPredicate::parse(CODE_CONTEXT)
+        .ok()
+        .map(Rc::new);
+    if let Ok(binding) = KeyBinding::load(
+        "secondary-p",
+        Box::new(QuickOpen),
+        code_predicate.clone(),
+        false,
+        None,
+        cx,
+    ) {
+        bindings.push(binding);
+    }
+    if let Ok(binding) = KeyBinding::load(
+        "secondary-f",
+        Box::new(FindInFile),
+        code_predicate,
+        false,
+        None,
+        cx,
+    ) {
+        bindings.push(binding);
+    }
+
     if let Ok(binding) = KeyBinding::load("secondary-q", Box::new(Quit), None, false, None, cx) {
         bindings.push(binding);
     }
@@ -561,6 +610,8 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         bindings.push(binding);
     }
 
+    cx.clear_key_bindings();
+    cx.bind_keys(preserved);
     cx.bind_keys(bindings);
     cx.set_menus(build_menus());
 }
@@ -591,13 +642,13 @@ fn build_menus() -> Vec<Menu> {
         Menu {
             name: "Edit".into(),
             items: vec![
-                MenuItem::os_action("Undo", Quit, OsAction::Undo),
-                MenuItem::os_action("Redo", Quit, OsAction::Redo),
+                MenuItem::os_action("Undo", Undo, OsAction::Undo),
+                MenuItem::os_action("Redo", Redo, OsAction::Redo),
                 MenuItem::separator(),
-                MenuItem::os_action("Cut", Quit, OsAction::Cut),
-                MenuItem::os_action("Copy", Quit, OsAction::Copy),
-                MenuItem::os_action("Paste", Quit, OsAction::Paste),
-                MenuItem::os_action("Select All", Quit, OsAction::SelectAll),
+                MenuItem::os_action("Cut", Cut, OsAction::Cut),
+                MenuItem::os_action("Copy", Copy, OsAction::Copy),
+                MenuItem::os_action("Paste", Paste, OsAction::Paste),
+                MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
             ],
             disabled: false,
         },
@@ -608,7 +659,7 @@ fn build_menus() -> Vec<Menu> {
                 MenuItem::action("Toggle Right Dock", ToggleTools),
                 MenuItem::action("Files", OpenFiles),
                 MenuItem::action("Issues", OpenIssues),
-                MenuItem::action("Pull Request", OpenPullRequests),
+                MenuItem::action("Pull requests", OpenPullRequests),
                 MenuItem::separator(),
                 MenuItem::action("Maximize / Restore Half", ToggleMaximizeHalf),
             ],

@@ -1,17 +1,23 @@
 //! Retained [`PullRequestsSurface`] entity for browsing, creating, reviewing, and merging PRs.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::button::{Button, ButtonVariants as _, DropdownButton};
+use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::PopupMenuItem;
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
-    h_flex, scroll::ScrollableElement as _, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Selectable as _, Sizable as _,
+    StyledExt as _, h_flex, scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
+    Render, StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
     Window, div, px,
 };
 use oxide_core::{
@@ -21,10 +27,12 @@ use oxide_core::{
 };
 
 use super::logic::{checks_summary, format_create_pr_error, merge_state_message, review_summary};
+use crate::assets::LucideIcon;
 use crate::bridge::run_core;
-use crate::shared::markdown::{format_relative_iso, render_markdown};
+use crate::shared::markdown::{format_relative_iso, render_label_badge, render_markdown};
 use crate::shared::reactions::render_reaction_bar;
 use crate::shared::timeline::{TimelineCallbacks, render_timeline};
+use crate::theme::OxideTheme;
 use crate::workspace::model::WorkspaceModel;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,19 +77,24 @@ pub struct PullRequestsSurface {
     selected_merge_method: Option<MergeMethod>,
     delete_branch_on_merge: bool,
     auto_merge: bool,
-    comment_input: Entity<InputState>,
-    editing_comment: Option<(String, Entity<InputState>)>,
-    edit_comment_input: Entity<InputState>,
+    comment_input: Entity<TextareaState>,
+    editing_comment: Option<(String, Entity<TextareaState>)>,
+    edit_comment_input: Entity<TextareaState>,
+    label_filter_input: Entity<InputState>,
+    reviewer_filter_input: Entity<InputState>,
+    search_debounce: Option<Task<()>>,
     submitting: bool,
 
     draft: Option<PullRequestDraft>,
     base_branches: Vec<String>,
     create_head: String,
     create_base: String,
+    head_select: Entity<SelectState<SearchableVec<String>>>,
+    base_select: Entity<SelectState<SearchableVec<String>>>,
     create_draft_flag: bool,
     commits_beyond: Option<u32>,
     create_title_input: Entity<InputState>,
-    create_body_input: Entity<InputState>,
+    create_body_input: Entity<TextareaState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -93,19 +106,71 @@ impl PullRequestsSurface {
     ) -> Self {
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search pull requests…"));
-        let comment_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Leave a comment…"));
-        let edit_comment_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Edit comment…"));
+        let comment_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(3, 10)
+                .placeholder("Leave a comment…")
+        });
+        let edit_comment_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(2, 10)
+                .placeholder("Edit comment…")
+        });
         let create_title_input = cx.new(|cx| InputState::new(window, cx).placeholder("PR title"));
-        let create_body_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Describe your changes…"));
+        let create_body_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(4, 14)
+                .placeholder("Describe your changes…")
+        });
+        let label_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter labels…"));
+        let reviewer_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter reviewers…"));
+        let head_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(Vec::<String>::new()), None, window, cx)
+                .searchable(true)
+        });
+        let base_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(Vec::<String>::new()), None, window, cx)
+                .searchable(true)
+        });
 
-        let sub = cx.subscribe(&search_input, |this, _, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
+        let sub = cx.subscribe(&search_input, |this, _, ev: &InputEvent, cx| match ev {
+            InputEvent::PressEnter { .. } => {
+                this.search_debounce = None;
                 this.load_list(cx);
             }
+            InputEvent::Change => {
+                this.search_debounce = Some(cx.spawn(async move |weak, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    let _updated = weak.update(cx, |this, cx| {
+                        this.search_debounce = None;
+                        this.load_list(cx);
+                    });
+                }));
+            }
+            _ => {}
         });
+
+        let sub_head = cx.subscribe_in(
+            &head_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<String>>, window, cx| {
+                if let SelectEvent::Confirm(Some(head)) = ev {
+                    this.select_head_branch(head.to_string(), window, cx);
+                }
+            },
+        );
+        let sub_base = cx.subscribe(
+            &base_select,
+            |this, _, ev: &SelectEvent<SearchableVec<String>>, cx| {
+                if let SelectEvent::Confirm(Some(base)) = ev {
+                    this.select_base_branch(base.to_string(), cx);
+                }
+            },
+        );
 
         Self {
             project_id: None,
@@ -126,16 +191,29 @@ impl PullRequestsSurface {
             comment_input,
             editing_comment: None,
             edit_comment_input,
+            label_filter_input,
+            reviewer_filter_input,
+            search_debounce: None,
             submitting: false,
             draft: None,
             base_branches: Vec::new(),
             create_head: String::new(),
             create_base: String::new(),
+            head_select,
+            base_select,
             create_draft_flag: false,
             commits_beyond: None,
             create_title_input,
             create_body_input,
-            _subscriptions: vec![sub],
+            _subscriptions: vec![sub, sub_head, sub_base],
+        }
+    }
+
+    pub fn reset_to_list(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.mode, PrMode::List) {
+            self.mode = PrMode::List;
+            self.editing_comment = None;
+            cx.notify();
         }
     }
 
@@ -301,8 +379,28 @@ impl PullRequestsSurface {
                         } else {
                             bases
                         };
+                        let heads = draft.heads.clone();
+                        let head_idx = heads.iter().position(|h| h == &draft.head);
+                        let base_list = this.base_branches.clone();
+                        let base_idx = base_list.iter().position(|b| b == &draft.base);
                         this.draft = Some(draft);
                         let _updated = window_handle.update(cx, |_, window, cx| {
+                            this.head_select.update(cx, |s, cx| {
+                                s.set_items(SearchableVec::new(heads), window, cx);
+                                s.set_selected_index(
+                                    head_idx.map(|i| IndexPath::default().row(i)),
+                                    window,
+                                    cx,
+                                );
+                            });
+                            this.base_select.update(cx, |s, cx| {
+                                s.set_items(SearchableVec::new(base_list), window, cx);
+                                s.set_selected_index(
+                                    base_idx.map(|i| IndexPath::default().row(i)),
+                                    window,
+                                    cx,
+                                );
+                            });
                             this.create_title_input.update(cx, |s, cx| {
                                 s.set_value(title, window, cx);
                             });
@@ -520,8 +618,10 @@ impl PullRequestsSurface {
         let weak_ref = cx.entity().downgrade();
 
         TimelineCallbacks {
-            on_start_edit_comment: Arc::new(move |id, cx| {
+            on_start_edit_comment: Arc::new(move |id, body, window, cx| {
                 let _updated = weak_edit.update(cx, |this, cx| {
+                    this.edit_comment_input
+                        .update(cx, |s, cx| s.set_value(body, window, cx));
                     this.editing_comment = Some((id, this.edit_comment_input.clone()));
                     cx.notify();
                 });
@@ -657,18 +757,48 @@ impl Render for PullRequestsSurface {
                 .into_any_element();
         }
 
+        let palette = OxideTheme::read(cx).palette;
         match self.mode {
             PrMode::List => v_flex()
                 .id("prs-surface")
                 .test_support()
                 .size_full()
-                .p_2()
-                .gap_2()
+                .bg(theme.background)
                 .child(
                     h_flex()
                         .w_full()
-                        .justify_between()
+                        .h_9()
+                        .px_3()
+                        .gap_1p5()
                         .items_center()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .on_key_down(cx.listener(
+                                    |this, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                                        if ev.keystroke.key == "escape"
+                                            && !this.search_input.read(cx).value().is_empty()
+                                        {
+                                            this.search_input
+                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                            this.load_list(cx);
+                                        }
+                                    },
+                                ))
+                                .child(
+                                    Input::new(&self.search_input)
+                                        .small()
+                                        .cleanable(true)
+                                        .prefix(
+                                            Icon::new(IconName::Search)
+                                                .xsmall()
+                                                .text_color(theme.muted_foreground),
+                                        ),
+                                ),
+                        )
                         .child(
                             Button::new("prs-filter-mine")
                                 .ghost()
@@ -681,32 +811,34 @@ impl Render for PullRequestsSurface {
                                 })),
                         )
                         .child(
-                            h_flex()
-                                .gap_1()
-                                .child(
-                                    Button::new("prs-refresh")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Redo)
-                                        .on_click(cx.listener(|this, _, _, cx| this.load_list(cx))),
-                                )
-                                .child(
-                                    div().id("prs-new-btn").test_support().child(
-                                        Button::new("prs-new-btn-inner")
-                                            .primary()
-                                            .xsmall()
-                                            .icon(IconName::Plus)
-                                            .label("New")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_create(window, cx);
-                                            })),
-                                    ),
-                                ),
+                            Button::new("prs-refresh")
+                                .ghost()
+                                .xsmall()
+                                .icon(LucideIcon::RefreshCw)
+                                .on_click(cx.listener(|this, _, _, cx| this.load_list(cx))),
+                        )
+                        .child(
+                            div().id("prs-new-btn").test_support().child(
+                                Button::new("prs-new-btn-inner")
+                                    .primary()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .label("New PR")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_create(window, cx);
+                                    })),
+                            ),
                         ),
                 )
-                .child(Input::new(&self.search_input).small())
                 .when_some(self.error.clone(), |col, err| {
-                    col.child(div().text_xs().text_color(theme.danger).child(err))
+                    col.child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .text_xs()
+                            .text_color(theme.danger)
+                            .child(err),
+                    )
                 })
                 .child(
                     v_flex()
@@ -714,7 +846,6 @@ impl Render for PullRequestsSurface {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scrollbar()
-                        .gap_1()
                         .when(self.loading && self.prs.is_empty(), |col| {
                             col.child(
                                 div()
@@ -735,14 +866,19 @@ impl Render for PullRequestsSurface {
                         })
                         .children(self.prs.iter().enumerate().map(|(idx, pr)| {
                             let number = pr.number;
+                            let (pr_icon, pr_color) = if pr.draft {
+                                (LucideIcon::GitPullRequestDraft, theme.muted_foreground)
+                            } else {
+                                (LucideIcon::GitPullRequest, palette.success)
+                            };
                             v_flex()
                                 .id(("pr-row", idx))
                                 .w_full()
-                                .p_2()
-                                .gap(px(3.0))
-                                .rounded(px(6.0))
+                                .px_3()
+                                .py_2()
+                                .gap(px(4.0))
                                 .cursor_pointer()
-                                .border_1()
+                                .border_b_1()
                                 .border_color(theme.border)
                                 .hover(|el| el.bg(theme.list_hover))
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -752,35 +888,52 @@ impl Render for PullRequestsSurface {
                                     h_flex()
                                         .gap(px(6.0))
                                         .items_center()
-                                        .when(pr.draft, |row| {
-                                            row.child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child("[Draft]"),
-                                            )
-                                        })
+                                        .child(
+                                            Icon::new(pr_icon)
+                                                .xsmall()
+                                                .text_color(pr_color)
+                                                .flex_shrink_0(),
+                                        )
                                         .child(
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
                                                 .truncate()
                                                 .text_xs()
-                                                .font_medium()
+                                                .font_semibold()
                                                 .text_color(theme.foreground)
                                                 .child(pr.title.clone()),
                                         ),
                                 )
-                                .child(div().text_xs().text_color(theme.muted_foreground).child(
-                                    format!(
-                                        "#{} · {} → {} · @{} · {}",
-                                        pr.number,
-                                        pr.head,
-                                        pr.base,
-                                        pr.author,
-                                        format_relative_iso(&pr.created_at)
-                                    ),
-                                ))
+                                .child(
+                                    h_flex()
+                                        .flex_wrap()
+                                        .pl(px(20.0))
+                                        .gap(px(6.0))
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!(
+                                                    "#{} · {} · {}",
+                                                    pr.number,
+                                                    pr.author,
+                                                    format_relative_iso(&pr.created_at)
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(theme.secondary)
+                                                .font_family(theme.mono_font_family.clone())
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!("{} → {}", pr.head, pr.base)),
+                                        ),
+                                )
                         })),
                 )
                 .into_any_element(),
@@ -795,7 +948,8 @@ impl Render for PullRequestsSurface {
                     .id("prs-surface")
                     .test_support()
                     .size_full()
-                    .p_2()
+                    .bg(theme.background)
+                    .p_3()
                     .gap_2()
                     .child(
                         h_flex()
@@ -831,52 +985,35 @@ impl Render for PullRequestsSurface {
                                 .child("Current branch is protected; switch to a feature branch."),
                         )
                     })
-                    .when(!heads.is_empty(), |col| {
+                    .when(!heads.is_empty() || !bases.is_empty(), |col| {
                         col.child(
                             h_flex()
-                                .flex_wrap()
-                                .gap_1()
+                                .gap_2()
                                 .items_center()
+                                .when(!heads.is_empty(), |row| {
+                                    row.child(
+                                        div().flex_1().min_w_0().child(
+                                            Select::new(&self.head_select)
+                                                .small()
+                                                .placeholder("Head branch"),
+                                        ),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
-                                        .child("Head:"),
+                                        .child("→"),
                                 )
-                                .children(heads.into_iter().enumerate().map(|(idx, h)| {
-                                    let active = h == self.create_head;
-                                    let h_clone = h.clone();
-                                    let btn = Button::new(("pr-head", idx)).xsmall();
-                                    let btn = if active { btn.primary() } else { btn.ghost() };
-                                    btn.label(h).on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            this.select_head_branch(h_clone.clone(), window, cx);
-                                        },
-                                    ))
-                                })),
-                        )
-                    })
-                    .when(!bases.is_empty(), |col| {
-                        col.child(
-                            h_flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("Base:"),
-                                )
-                                .children(bases.into_iter().enumerate().map(|(idx, b)| {
-                                    let active = b == self.create_base;
-                                    let b_clone = b.clone();
-                                    let btn = Button::new(("pr-base", idx)).xsmall();
-                                    let btn = if active { btn.primary() } else { btn.ghost() };
-                                    btn.label(b).on_click(cx.listener(move |this, _, _, cx| {
-                                        this.select_base_branch(b_clone.clone(), cx);
-                                    }))
-                                })),
+                                .when(!bases.is_empty(), |row| {
+                                    row.child(
+                                        div().flex_1().min_w_0().child(
+                                            Select::new(&self.base_select)
+                                                .small()
+                                                .placeholder("Base branch"),
+                                        ),
+                                    )
+                                }),
                         )
                     })
                     .when_some(self.commits_beyond, |col, count| {
@@ -888,7 +1025,7 @@ impl Render for PullRequestsSurface {
                         )
                     })
                     .child(Input::new(&self.create_title_input).small())
-                    .child(Input::new(&self.create_body_input).small())
+                    .child(Textarea::new(&self.create_body_input).small())
                     .when_some(self.error.clone(), |col, err| {
                         col.child(div().text_xs().text_color(theme.danger).child(err))
                     })
@@ -897,13 +1034,11 @@ impl Render for PullRequestsSurface {
                             .justify_between()
                             .items_center()
                             .child(
-                                Button::new("pr-create-draft-toggle")
-                                    .ghost()
-                                    .xsmall()
-                                    .selected(self.create_draft_flag)
+                                Checkbox::new("pr-create-draft-toggle")
+                                    .checked(self.create_draft_flag)
                                     .label("Create as draft")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.create_draft_flag = !this.create_draft_flag;
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.create_draft_flag = *checked;
                                         cx.notify();
                                     })),
                             )
@@ -1050,81 +1185,193 @@ impl Render for PullRequestsSurface {
                                         cx,
                                     )),
                             )
-                            // Reviewers / Assignees / Labels
+                            // Reviewers & Labels (compact Popover pickers)
                             .when_some(candidates, |col, cand| {
+                                let se_lbl = cx.entity();
+                                let se_rev = cx.entity();
+                                let lbl_filter = self.label_filter_input.clone();
+                                let rev_filter = self.reviewer_filter_input.clone();
+                                let current_labels = d.labels.clone();
+                                let current_reviewers = d.reviewers.clone();
+                                let cand_labels = cand.labels.clone();
+                                let cand_users = cand.users;
                                 col.child(
                                     v_flex()
-                                        .p_2()
+                                        .py_1()
                                         .gap(px(6.0))
-                                        .rounded(px(6.0))
-                                        .border_1()
+                                        .border_t_1()
+                                        .border_b_1()
                                         .border_color(theme.border)
                                         .child(
-                                            div()
-                                                .text_xs()
-                                                .font_medium()
-                                                .text_color(theme.foreground)
-                                                .child(format!("Reviews: {rev_summary}")),
-                                        )
-                                        .when(!d.reviewers.is_empty(), |box_col| {
-                                            box_col.child(
-                                                h_flex()
-                                                    .flex_wrap()
-                                                    .gap(px(4.0))
-                                                    .children(d.reviewers.iter().map(|r| {
-                                                        let badge = match r.state {
-                                                            ReviewState::Approved => "✓",
-                                                            ReviewState::ChangesRequested => "!",
-                                                            ReviewState::Requested => "○",
-                                                            _ => "·",
-                                                        };
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(theme.muted_foreground)
-                                                            .child(format!("{badge} @{}", r.login))
-                                                    })),
-                                            )
-                                        })
-                                        .when(!cand.labels.is_empty(), |box_col| {
-                                            box_col.child(
-                                                h_flex()
-                                                    .flex_wrap()
-                                                    .gap(px(4.0))
-                                                    .children(cand.labels.iter().enumerate().map(
-                                                        |(idx, lbl)| {
-                                                            let has = d
-                                                                .labels
-                                                                .iter()
-                                                                .any(|l| l.name == lbl.name);
-                                                            let lname = lbl.name.clone();
-                                                            let btn = Button::new((
-                                                                "pr-lbl-toggle",
-                                                                idx,
-                                                            ))
-                                                            .xsmall();
-                                                            let btn = if has {
-                                                                btn.primary()
-                                                            } else {
-                                                                btn.ghost()
-                                                            };
-                                                            btn.label(lbl.name.clone()).on_click(
-                                                                cx.listener(move |this, _, _, cx| {
-                                                                    let mut edit =
-                                                                        PullRequestEdit::default();
-                                                                    if has {
-                                                                        edit.remove_labels
-                                                                            .push(lname.clone());
-                                                                    } else {
-                                                                        edit.add_labels
-                                                                            .push(lname.clone());
-                                                                    }
-                                                                    this.edit_pr(number, edit, cx);
-                                                                }),
+                                            h_flex()
+                                                .flex_wrap()
+                                                .gap(px(4.0))
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(format!("Reviews ({rev_summary})")),
+                                                )
+                                                .children(d.reviewers.iter().map(|r| {
+                                                    let badge = match r.state {
+                                                        ReviewState::Approved => "✓",
+                                                        ReviewState::ChangesRequested => "!",
+                                                        ReviewState::Requested => "○",
+                                                        _ => "·",
+                                                    };
+                                                    div()
+                                                        .px(px(6.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(10.0))
+                                                        .bg(theme.secondary)
+                                                        .text_xs()
+                                                        .text_color(theme.foreground)
+                                                        .child(format!("{badge} @{}", r.login))
+                                                }))
+                                                .when(!cand_users.is_empty(), |row| {
+                                                    row.child(
+                                                        Popover::new("pr-reviewers-popover")
+                                                            .trigger(
+                                                                Button::new("pr-reviewers-edit")
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .icon(IconName::Plus),
                                                             )
-                                                        },
-                                                    )),
-                                            )
-                                        }),
+                                                            .content(move |_, _, cx| {
+                                                                let q = rev_filter
+                                                                    .read(cx)
+                                                                    .value()
+                                                                    .to_ascii_lowercase();
+                                                                let filtered = cand_users
+                                                                    .iter()
+                                                                    .filter(|u| {
+                                                                        q.is_empty()
+                                                                            || u.to_ascii_lowercase()
+                                                                                .contains(&q)
+                                                                    })
+                                                                    .cloned()
+                                                                    .collect::<Vec<_>>();
+                                                                v_flex()
+                                                                    .w(px(220.))
+                                                                    .max_h(px(240.))
+                                                                    .gap_1p5()
+                                                                    .child(
+                                                                        Input::new(&rev_filter)
+                                                                            .small(),
+                                                                    )
+                                                                    .child(
+                                                                        v_flex()
+                                                                            .gap_0p5()
+                                                                            .overflow_y_scrollbar()
+                                                                            .children(filtered.into_iter().enumerate().map(|(idx, user)| {
+                                                                                let has = current_reviewers.iter().any(|r| r.login == user);
+                                                                                let uname = user.clone();
+                                                                                let se = se_rev.clone();
+                                                                                Button::new(("pr-rev-toggle", idx))
+                                                                                    .ghost()
+                                                                                    .xsmall()
+                                                                                    .w_full()
+                                                                                    .selected(has)
+                                                                                    .label(format!("@{user}"))
+                                                                                    .on_click(move |_, _, cx| {
+                                                                                        se.update(cx, |this, cx| {
+                                                                                            let mut edit = PullRequestEdit::default();
+                                                                                            if has {
+                                                                                                edit.remove_reviewers.push(uname.clone());
+                                                                                            } else {
+                                                                                                edit.add_reviewers.push(uname.clone());
+                                                                                            }
+                                                                                            this.edit_pr(number, edit, cx);
+                                                                                        });
+                                                                                    })
+                                                                            })),
+                                                                    )
+                                                            }),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .flex_wrap()
+                                                .gap(px(4.0))
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_medium()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child("Labels"),
+                                                )
+                                                .children(
+                                                    d.labels
+                                                        .iter()
+                                                        .map(|l| render_label_badge(l, cx)),
+                                                )
+                                                .when(!cand_labels.is_empty(), |row| {
+                                                    row.child(
+                                                        Popover::new("pr-labels-popover")
+                                                            .trigger(
+                                                                Button::new("pr-labels-edit")
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .icon(IconName::Plus),
+                                                            )
+                                                            .content(move |_, _, cx| {
+                                                                let q = lbl_filter
+                                                                    .read(cx)
+                                                                    .value()
+                                                                    .to_ascii_lowercase();
+                                                                let filtered = cand_labels
+                                                                    .iter()
+                                                                    .filter(|l| {
+                                                                        q.is_empty()
+                                                                            || l.name
+                                                                                .to_ascii_lowercase()
+                                                                                .contains(&q)
+                                                                    })
+                                                                    .cloned()
+                                                                    .collect::<Vec<_>>();
+                                                                v_flex()
+                                                                    .w(px(220.))
+                                                                    .max_h(px(240.))
+                                                                    .gap_1p5()
+                                                                    .child(
+                                                                        Input::new(&lbl_filter)
+                                                                            .small(),
+                                                                    )
+                                                                    .child(
+                                                                        v_flex()
+                                                                            .gap_0p5()
+                                                                            .overflow_y_scrollbar()
+                                                                            .children(filtered.into_iter().enumerate().map(|(idx, lbl)| {
+                                                                                let has = current_labels.iter().any(|l| l.name == lbl.name);
+                                                                                let lname = lbl.name.clone();
+                                                                                let se = se_lbl.clone();
+                                                                                Button::new(("pr-lbl-toggle", idx))
+                                                                                    .ghost()
+                                                                                    .xsmall()
+                                                                                    .w_full()
+                                                                                    .selected(has)
+                                                                                    .label(lbl.name)
+                                                                                    .on_click(move |_, _, cx| {
+                                                                                        se.update(cx, |this, cx| {
+                                                                                            let mut edit = PullRequestEdit::default();
+                                                                                            if has {
+                                                                                                edit.remove_labels.push(lname.clone());
+                                                                                            } else {
+                                                                                                edit.add_labels.push(lname.clone());
+                                                                                            }
+                                                                                            this.edit_pr(number, edit, cx);
+                                                                                        });
+                                                                                    })
+                                                                            })),
+                                                                    )
+                                                            }),
+                                                    )
+                                                }),
+                                        ),
                                 )
                             })
                             // Checks card
@@ -1250,80 +1497,46 @@ impl Render for PullRequestsSurface {
                                             )
                                         })
                                         .when(!is_draft && !d.merge_methods.is_empty(), |box_col| {
-                                            box_col
-                                                .child(
-                                                    h_flex().flex_wrap().gap(px(4.0)).children(
-                                                        d.merge_methods.iter().enumerate().map(
-                                                            |(idx, &method)| {
-                                                                let active = self
-                                                                    .selected_merge_method
-                                                                    == Some(method);
-                                                                let btn = Button::new((
-                                                                    "pr-merge-method",
-                                                                    idx,
-                                                                ))
-                                                                .xsmall();
-                                                                let btn = if active {
-                                                                    btn.primary()
-                                                                } else {
-                                                                    btn.ghost()
-                                                                };
-                                                                btn.label(merge_method_label(
-                                                                    method,
-                                                                ))
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        this.selected_merge_method =
-                                                                            Some(method);
-                                                                        cx.notify();
-                                                                    },
-                                                                ))
-                                                            },
-                                                        ),
+                                            box_col.child(
+                                                h_flex()
+                                                    .flex_wrap()
+                                                    .gap_3()
+                                                    .items_center()
+                                                    .child(
+                                                        Switch::new("pr-delete-branch-toggle")
+                                                            .small()
+                                                            .checked(self.delete_branch_on_merge)
+                                                            .label("Delete branch")
+                                                            .on_change(cx.listener(
+                                                                |this, checked: &bool, _, cx| {
+                                                                    this.delete_branch_on_merge =
+                                                                        *checked;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    )
+                                                    .when(
+                                                        d.merge_state == MergeState::Blocked,
+                                                        |row| {
+                                                            row.child(
+                                                                Switch::new("pr-auto-merge")
+                                                                    .small()
+                                                                    .checked(self.auto_merge)
+                                                                    .label("Auto-merge")
+                                                                    .on_change(cx.listener(
+                                                                        |this,
+                                                                         checked: &bool,
+                                                                         _,
+                                                                         cx| {
+                                                                            this.auto_merge =
+                                                                                *checked;
+                                                                            cx.notify();
+                                                                        },
+                                                                    )),
+                                                            )
+                                                        },
                                                     ),
-                                                )
-                                                .child(
-                                                    h_flex()
-                                                        .gap(px(6.0))
-                                                        .items_center()
-                                                        .child(
-                                                            Button::new("pr-delete-branch-toggle")
-                                                                .ghost()
-                                                                .xsmall()
-                                                                .selected(
-                                                                    self.delete_branch_on_merge,
-                                                                )
-                                                                .label("Delete branch")
-                                                                .on_click(cx.listener(
-                                                                    |this, _, _, cx| {
-                                                                        this.delete_branch_on_merge =
-                                                                            !this
-                                                                                .delete_branch_on_merge;
-                                                                        cx.notify();
-                                                                    },
-                                                                )),
-                                                        )
-                                                        .when(
-                                                            d.merge_state == MergeState::Blocked,
-                                                            |row| {
-                                                                row.child(
-                                                                    Button::new("pr-auto-merge")
-                                                                        .ghost()
-                                                                        .xsmall()
-                                                                        .selected(self.auto_merge)
-                                                                        .label("Auto-merge")
-                                                                        .on_click(cx.listener(
-                                                                            |this, _, _, cx| {
-                                                                                this.auto_merge =
-                                                                                    !this
-                                                                                        .auto_merge;
-                                                                                cx.notify();
-                                                                            },
-                                                                        )),
-                                                                )
-                                                            },
-                                                        ),
-                                                )
+                                            )
                                         })
                                         .child(
                                             h_flex()
@@ -1409,21 +1622,54 @@ impl Render for PullRequestsSurface {
                                                         ),
                                                 )
                                                 .when(!is_draft, |row| {
+                                                    let methods = d.merge_methods.clone();
+                                                    let se_merge = cx.entity();
+                                                    let current_method = self
+                                                        .selected_merge_method
+                                                        .unwrap_or(MergeMethod::Merge);
+                                                    let btn_label = if self.auto_merge {
+                                                        format!(
+                                                            "Auto-merge ({})",
+                                                            merge_method_label(current_method)
+                                                        )
+                                                    } else {
+                                                        merge_method_label(current_method)
+                                                            .to_string()
+                                                    };
                                                     row.child(
-                                                        Button::new("pr-merge-btn")
-                                                            .primary()
-                                                            .xsmall()
-                                                            .disabled(self.submitting)
-                                                            .label(if self.auto_merge {
-                                                                "Enable auto-merge"
-                                                            } else {
-                                                                "Merge"
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.merge_pr(number, cx);
-                                                                },
-                                                            )),
+                                                        DropdownButton::new("pr-merge-dropdown")
+                                                            .button(
+                                                                Button::new("pr-merge-btn")
+                                                                    .primary()
+                                                                    .xsmall()
+                                                                    .disabled(self.submitting)
+                                                                    .label(btn_label)
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.merge_pr(
+                                                                                number, cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                            )
+                                                            .dropdown_menu(move |mut menu, _, _| {
+                                                                for method in &methods {
+                                                                    let m = *method;
+                                                                    let se = se_merge.clone();
+                                                                    menu = menu.item(
+                                                                        PopupMenuItem::new(
+                                                                            merge_method_label(m),
+                                                                        )
+                                                                        .on_click(move |_, _, cx| {
+                                                                            se.update(cx, |this, cx| {
+                                                                                this.selected_merge_method = Some(m);
+                                                                                cx.notify();
+                                                                            });
+                                                                        }),
+                                                                    );
+                                                                }
+                                                                menu
+                                                            }),
                                                     )
                                                 }),
                                         ),
@@ -1433,23 +1679,25 @@ impl Render for PullRequestsSurface {
                             .children(timeline_els)
                             // Comment composer
                             .child(
-                                h_flex()
-                                    .gap(px(4.0))
+                                v_flex()
+                                    .gap(px(6.0))
                                     .pt_2()
                                     .border_t_1()
                                     .border_color(theme.border)
-                                    .child(div().flex_1().min_w_0().child(
-                                        Input::new(&self.comment_input).small(),
-                                    ))
+                                    .child(Textarea::new(&self.comment_input).small())
                                     .child(
-                                        Button::new("pr-comment-submit")
-                                            .primary()
-                                            .small()
-                                            .disabled(self.submitting)
-                                            .label("Comment")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.submit_comment(number, window, cx);
-                                            })),
+                                        h_flex().justify_end().child(
+                                            Button::new("pr-comment-submit")
+                                                .primary()
+                                                .xsmall()
+                                                .disabled(self.submitting)
+                                                .label("Comment")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.submit_comment(number, window, cx);
+                                                    },
+                                                )),
+                                        ),
                                     ),
                             )
                             .into_any_element()

@@ -5,8 +5,9 @@ use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Sizable as _, StyledExt as _, h_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex,
     scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -226,6 +227,7 @@ impl FilesView {
             _ => raw,
         };
         let on_open_file = Rc::clone(&self.on_open_file);
+        let window_handle = window.window_handle();
         self.cancel_new_file(cx);
 
         let rel_for_work = rel.clone();
@@ -243,7 +245,11 @@ impl FilesView {
                         this.expanded.insert(parent.clone());
                     }
                     this.load_dir(parent, cx);
-                    this.error = Some(format!("Created {rel}"));
+                    this.error = None;
+                    let rel_open = rel.clone();
+                    let _updated = window_handle.update(cx, |_, window, cx| {
+                        on_open_file(rel_open, true, window, cx);
+                    });
                     cx.notify();
                 }
                 Err(err) => {
@@ -253,7 +259,6 @@ impl FilesView {
             },
         )
         .detach();
-        let _ = (window, on_open_file);
     }
 
     fn reveal_project(&mut self, cx: &mut Context<Self>) {
@@ -344,11 +349,6 @@ impl Render for FilesView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = self.flattened_rows();
         let theme = cx.theme();
-        let header_label = if self.project_name.is_empty() {
-            "← Terminals".to_string()
-        } else {
-            format!("← {} · Terminals", self.project_name)
-        };
         let on_back = Rc::clone(&self.on_back_to_terminals);
 
         v_flex()
@@ -377,15 +377,35 @@ impl Render for FilesView {
                         this.activate_selected(ev.keystroke.key == "enter", window, cx);
                         cx.stop_propagation();
                     }
+                    "right" => {
+                        if let Some(sel) = this.selected_path.clone()
+                            && this
+                                .flattened_rows()
+                                .iter()
+                                .any(|r| r.entry.path == sel && r.entry.is_dir)
+                            && !this.expanded.contains(&sel)
+                        {
+                            this.toggle_dir(sel, cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    "left" => {
+                        if let Some(sel) = this.selected_path.clone()
+                            && this.expanded.contains(&sel)
+                        {
+                            this.toggle_dir(sel, cx);
+                        }
+                        cx.stop_propagation();
+                    }
                     _ => {}
                 }
             }))
             .child(
                 h_flex()
                     .w_full()
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .gap(px(4.0))
+                    .px_2()
+                    .py_1p5()
+                    .gap_1()
                     .items_center()
                     .justify_between()
                     .border_b_1()
@@ -394,18 +414,27 @@ impl Render for FilesView {
                         div()
                             .id("files-back-to-terminals")
                             .test_support()
+                            .flex_1()
+                            .min_w_0()
                             .child(
                                 Button::new("files-back-to-terminals-btn")
                                     .ghost()
                                     .xsmall()
-                                    .label(header_label)
+                                    .w_full()
+                                    .justify_start()
+                                    .icon(IconName::ArrowLeft)
+                                    .label(if self.project_name.is_empty() {
+                                        "Terminals".to_string()
+                                    } else {
+                                        format!("{} · Terminals", self.project_name)
+                                    })
                                     .on_click(move |_, window, cx| on_back(window, cx)),
                             ),
                     )
                     .when(self.project_id.is_some(), |this| {
                         this.child(
                             h_flex()
-                                .gap(px(2.0))
+                                .gap_0p5()
                                 .child(
                                     div().id("files-new-file").test_support().child(
                                         Button::new("files-new-file-btn")
@@ -422,7 +451,7 @@ impl Render for FilesView {
                                     Button::new("files-refresh")
                                         .ghost()
                                         .xsmall()
-                                        .icon(IconName::Redo)
+                                        .icon(IconName::RefreshCw)
                                         .tooltip("Refresh")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.refresh(cx);
@@ -499,13 +528,14 @@ impl Render for FilesView {
                     )
                     .into_any_element()
             } else {
+                let entity = cx.entity();
                 v_flex()
                     .id("files-tree-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
-                    .p(px(6.0))
-                    .gap(px(2.0))
+                    .p_1p5()
+                    .gap_0p5()
                     .children(rows.into_iter().enumerate().map(|(idx, row)| {
                         let path = row.entry.path.clone();
                         let name = row.entry.name.clone();
@@ -514,23 +544,27 @@ impl Render for FilesView {
                         let is_selected = self.selected_path.as_deref() == Some(path.as_str());
                         let indent = px(8.0 + (row.depth as f32) * 14.0);
                         let path_for_click = path.clone();
-                        let path_for_copy = path;
+                        let path_for_copy = path.clone();
+                        let path_for_ctx = path;
                         let on_open = Rc::clone(&self.on_open_file);
+                        let on_open_ctx = Rc::clone(&self.on_open_file);
+                        let entity_ctx = entity.clone();
 
                         h_flex()
                             .id(("file-row", idx))
                             .w_full()
+                            .h_8()
                             .pl(indent)
-                            .pr(px(6.0))
-                            .py(px(4.0))
-                            .gap(px(6.0))
+                            .pr_1p5()
+                            .gap_1p5()
                             .items_center()
                             .justify_between()
-                            .rounded(px(5.0))
+                            .rounded(theme.radius)
                             .cursor_pointer()
                             .when(is_selected, |el| el.bg(theme.list_active))
                             .hover(|el| el.bg(theme.list_hover))
                             .on_click(cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {
+                                this.focus_handle.focus(window, cx);
                                 this.selected_path = Some(path_for_click.clone());
                                 if is_dir {
                                     this.toggle_dir(path_for_click.clone(), cx);
@@ -540,21 +574,79 @@ impl Render for FilesView {
                                 }
                                 cx.notify();
                             }))
+                            .context_menu(move |menu, _, _| {
+                                let p_open = path_for_ctx.clone();
+                                let p_copy = path_for_ctx.clone();
+                                let ent_toggle = entity_ctx.clone();
+                                let ent_copy = entity_ctx.clone();
+                                let ent_reveal = entity_ctx.clone();
+                                let open_cb = Rc::clone(&on_open_ctx);
+                                menu.item(
+                                    PopupMenuItem::new(if is_dir {
+                                        if is_expanded { "Collapse" } else { "Expand" }
+                                    } else {
+                                        "Open in Code"
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        if is_dir {
+                                            ent_toggle.update(cx, |this, cx| {
+                                                this.toggle_dir(p_open.clone(), cx);
+                                            });
+                                        } else {
+                                            open_cb(p_open.clone(), true, window, cx);
+                                        }
+                                    }),
+                                )
+                                .item(
+                                    PopupMenuItem::new("Copy path")
+                                        .icon(IconName::Copy)
+                                        .on_click(move |_, _, cx| {
+                                            ent_copy.update(cx, |this, cx| {
+                                                this.copy_entry_path(&p_copy, cx);
+                                            });
+                                        }),
+                                )
+                                .separator()
+                                .item(
+                                    PopupMenuItem::new("Reveal folder")
+                                        .icon(IconName::ExternalLink)
+                                        .on_click(move |_, _, cx| {
+                                            ent_reveal.update(cx, |this, cx| {
+                                                this.reveal_project(cx);
+                                            });
+                                        }),
+                                )
+                            })
                             .child(
                                 h_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .gap(px(6.0))
+                                    .gap_1p5()
                                     .items_center()
+                                    .child(if is_dir {
+                                        Icon::new(if is_expanded {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .xsmall()
+                                        .text_color(theme.muted_foreground)
+                                        .into_any_element()
+                                    } else {
+                                        div().w_3().into_any_element()
+                                    })
                                     .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child(if is_dir {
-                                                if is_expanded { "▾" } else { "▸" }
+                                        Icon::new(if is_dir {
+                                            if is_expanded {
+                                                IconName::FolderOpen
                                             } else {
-                                                "·"
-                                            }),
+                                                IconName::Folder
+                                            }
+                                        } else {
+                                            IconName::File
+                                        })
+                                        .small()
+                                        .text_color(theme.muted_foreground),
                                     )
                                     .child(
                                         div()
@@ -574,6 +666,7 @@ impl Render for FilesView {
                                         .icon(IconName::Copy)
                                         .tooltip("Copy path")
                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
                                             this.copy_entry_path(&path_for_copy, cx);
                                         })),
                                 )

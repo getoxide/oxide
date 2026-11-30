@@ -8,13 +8,13 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::component::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AppContext as _, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions, px, size,
 };
 use oxide_app_lib::editor::workbench::CodeWorkbenchView;
 use oxide_app_lib::init_app;
+use oxide_app_lib::shortcuts::{ShortcutActionId, ShortcutsGlobal};
 use oxide_app_lib::storage::UiStorage;
 use oxide_app_lib::theme::{OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
 use oxide_app_lib::workspace::model::RightTool;
@@ -42,7 +42,7 @@ fn workspace_shell_vertical_slice_flows(cx: &mut TestAppContext) {
             |window, cx| {
                 let shell = cx.new(|cx| WorkspaceShell::new_without_pty(window, cx));
                 shell_slot = Some(shell.clone());
-                cx.new(|cx| Root::new(shell, window, cx))
+                shell
             },
         )
         .expect("open test window")
@@ -55,6 +55,22 @@ fn workspace_shell_vertical_slice_flows(cx: &mut TestAppContext) {
         assert!(window.try_find("workspace-sidebar").is_some());
         assert!(window.try_find("workspace-centre").is_some());
         assert!(window.try_find("workspace-tools-dock").is_none());
+        // Code split must stay closed when no files are open.
+        assert!(window.try_find("code-workbench").is_none());
+
+        // Sidebar and tools dock width persistence + reset.
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.set_sidebar_width(Some(280.4), cx);
+            assert_eq!(m.sidebar_width, Some(280.0));
+            m.set_sidebar_width(None, cx);
+            assert_eq!(m.sidebar_width, None);
+
+            m.set_tools_width(Some(420.6), cx);
+            assert_eq!(m.tools_width, Some(421.0));
+            m.set_tools_width(None, cx);
+            assert_eq!(m.tools_width, None);
+        });
 
         // Toggle right dock open, verify IssuesSurface & PullRequestsSurface mount.
         window.click("titlebar-toggle-dock", cx);
@@ -94,6 +110,13 @@ fn workspace_shell_vertical_slice_flows(cx: &mut TestAppContext) {
         );
         window.click("theme-oxide-dark", cx);
         assert_eq!(OxideTheme::read(cx).appearance.theme_name, THEME_OXIDE_DARK);
+        window.click("appearance-restore-defaults", cx);
+        assert_eq!(OxideTheme::read(cx).appearance.theme_name, THEME_OXIDE_DARK);
+        assert!(
+            !cx.global::<ShortcutsGlobal>()
+                .binding(ShortcutActionId::SaveFile)
+                .is_empty()
+        );
 
         window.click("settings-tab-code", cx);
         window.click("settings-tab-session", cx);
@@ -142,12 +165,12 @@ fn code_workbench_open_edit_and_save_file(cx: &mut TestAppContext) {
                 ..Default::default()
             },
             cx,
-            |window, cx| {
+            |_, cx| {
                 let wb = cx.new(|cx| {
                     CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
                 });
                 workbench_slot = Some(wb.clone());
-                cx.new(|cx| Root::new(wb, window, cx))
+                wb
             },
         )
         .expect("open workbench window")
