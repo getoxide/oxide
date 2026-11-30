@@ -28,7 +28,12 @@ fn fixture() -> Fixture {
     let core = Core::open_with_user_home(tmp.path().join("oxide"), &home).unwrap();
     // A plain bash without the user's startup files, so nothing but the test moves the shell.
     core.set_terminal_settings(TerminalSettings {
-        shell: ShellKind::Bash,
+        // Bash is not on Windows runners; the tests that start a shell there skip it anyway.
+        shell: if cfg!(windows) {
+            ShellKind::Default
+        } else {
+            ShellKind::Bash
+        },
         load_user_config: false,
     })
     .unwrap();
