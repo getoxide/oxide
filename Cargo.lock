@@ -5267,6 +5267,7 @@ dependencies = [
  "crossbeam-channel",
  "flate2",
  "gpui-kit",
+ "lsp-types",
  "minisign-verify",
  "oxide-core",
  "oxide-platform",

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use gpui_kit::{Context, Window};
+use gpui_kit::{App, Context, Window};
 use oxide_core::{ProjectSummary, TerminalPlace};
 
 use super::session::{
@@ -31,6 +31,7 @@ impl RightTool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalTab {
     pub id: u32,
+    pub shell_id: Option<u32>,
     pub project_id: Option<u32>,
     pub folder: Option<String>,
     pub repository: Option<String>,
@@ -71,6 +72,7 @@ impl WorkspaceModel {
                     .into_iter()
                     .map(|t| TerminalTab {
                         id: t.id,
+                        shell_id: None,
                         project_id: t.project_id,
                         folder: None,
                         repository: None,
@@ -89,6 +91,7 @@ impl WorkspaceModel {
             } else {
                 let default_tab = TerminalTab {
                     id: 1,
+                    shell_id: None,
                     project_id: None,
                     folder: None,
                     repository: None,
@@ -214,12 +217,45 @@ impl WorkspaceModel {
     }
 
     pub fn open_terminal(&mut self, project_id: Option<u32>, cx: &mut Context<Self>) {
+        self.open_terminal_with_folder(project_id, None, cx);
+    }
+
+    pub fn open_terminal_at_folder(&mut self, folder: String, cx: &mut Context<Self>) {
+        self.open_terminal_with_folder(None, Some(folder), cx);
+    }
+
+    pub fn open_terminal_for_project(&mut self, project_id: u32, cx: &mut Context<Self>) {
+        self.open_terminal(Some(project_id), cx);
+        run_core(
+            cx,
+            move |core| core.mark_project_used(project_id),
+            |this, result, cx| {
+                if let Ok(updated) = result {
+                    if let Some(existing) = this.projects.iter_mut().find(|p| p.id == updated.id) {
+                        *existing = updated;
+                    } else {
+                        this.projects.push(updated);
+                    }
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+    }
+
+    fn open_terminal_with_folder(
+        &mut self,
+        project_id: Option<u32>,
+        folder: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let id = self.next_tab_id;
         self.next_tab_id = self.next_tab_id.saturating_add(1);
         let tab = TerminalTab {
             id,
+            shell_id: None,
             project_id,
-            folder: None,
+            folder,
             repository: None,
             name: format!("Terminal {id}"),
             custom_name: false,
@@ -250,11 +286,34 @@ impl WorkspaceModel {
         cx.notify();
     }
 
+    pub fn rename_terminal(&mut self, tab_id: u32, new_name: &str, cx: &mut Context<Self>) {
+        let trimmed = new_name.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.name = trimmed;
+            tab.custom_name = true;
+            self.persist_session(&CoreGlobal::read(cx).storage);
+            cx.notify();
+        }
+    }
+
     pub fn close_terminal(&mut self, tab_id: u32, cx: &mut Context<Self>) {
         let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) else {
             return;
         };
-        self.tabs.remove(pos);
+        let removed = self.tabs.remove(pos);
+        if let Some(shell_id) = removed.shell_id {
+            run_core(
+                cx,
+                move |core| {
+                    oxide_core::diag::best_effort("close terminal", core.close_terminal(shell_id));
+                },
+                |_, _, _| {},
+            )
+            .detach();
+        }
         if self.selected_tab_id == Some(tab_id) {
             self.selected_tab_id = if self.tabs.is_empty() {
                 None
@@ -270,20 +329,80 @@ impl WorkspaceModel {
         cx.notify();
     }
 
+    pub fn close_project_terminals(&mut self, project_id: u32, cx: &mut Context<Self>) {
+        let ids: Vec<u32> = self
+            .tabs
+            .iter()
+            .filter(|t| t.project_id == Some(project_id))
+            .map(|t| t.id)
+            .collect();
+        for id in ids {
+            self.close_terminal(id, cx);
+        }
+    }
+
+    pub fn toggle_project_fold(&mut self, project_id: u32, cx: &mut Context<Self>) {
+        if !self.folded_projects.remove(&project_id) {
+            self.folded_projects.insert(project_id);
+        }
+        self.persist_session(&CoreGlobal::read(cx).storage);
+        cx.notify();
+    }
+
+    pub fn add_terminal_as_project(&mut self, tab_id: u32, cx: &mut Context<Self>) {
+        let Some(shell_id) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.shell_id)
+        else {
+            return;
+        };
+        run_core(
+            cx,
+            move |core| core.add_terminal_project(shell_id),
+            move |this, result, cx| {
+                if let Ok(project) = result {
+                    let pid = project.id;
+                    if let Some(existing) = this.projects.iter_mut().find(|p| p.id == pid) {
+                        *existing = project;
+                    } else {
+                        this.projects.push(project);
+                    }
+                    if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.project_id = Some(pid);
+                    }
+                    this.persist_session(&CoreGlobal::read(cx).storage);
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+    }
+
     pub fn step_terminal(&mut self, direction: isize, cx: &mut Context<Self>) {
-        if self.tabs.len() < 2 {
+        let order: Vec<u32> = self.tabs.iter().map(|t| t.id).collect();
+        self.step_terminal_in_order(&order, direction, cx);
+    }
+
+    pub fn step_terminal_in_order(
+        &mut self,
+        order: &[u32],
+        direction: isize,
+        cx: &mut Context<Self>,
+    ) {
+        if order.len() < 2 {
             return;
         }
         let Some(current_id) = self.selected_tab_id else {
             return;
         };
-        let Some(ix) = self.tabs.iter().position(|t| t.id == current_id) else {
+        let Some(ix) = order.iter().position(|&id| id == current_id) else {
             return;
         };
-        let len = self.tabs.len() as isize;
+        let len = order.len() as isize;
         let next = ((ix as isize + direction).rem_euclid(len)) as usize;
-        let next_id = self.tabs[next].id;
-        self.select_terminal(next_id, cx);
+        self.select_terminal(order[next], cx);
     }
 
     pub fn update_terminal_place(
@@ -298,6 +417,65 @@ impl WorkspaceModel {
             tab.repository = place.repository;
             cx.notify();
         }
+    }
+
+    pub fn set_terminal_running(
+        &mut self,
+        tab_id: u32,
+        running: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+            && tab.running != running
+        {
+            tab.running = running;
+            cx.notify();
+        }
+    }
+
+    pub fn set_terminal_shell_id(&mut self, tab_id: u32, shell_id: u32, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.shell_id = Some(shell_id);
+            cx.notify();
+        }
+    }
+
+    pub fn set_split_divider(&mut self, project_id: u32, divider: f32, cx: &mut Context<Self>) {
+        let entry = self.layouts.entry(project_id).or_default();
+        entry.divider = Some(divider);
+        self.persist_layouts(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_maximize_half(&mut self, half: Half, cx: &mut Context<Self>) {
+        let Some(project_id) = self.selected_project().map(|p| p.id) else {
+            return;
+        };
+        let entry = self.layouts.entry(project_id).or_default();
+        entry.maximized = if entry.maximized == Some(half) {
+            None
+        } else {
+            Some(half)
+        };
+        self.last_half.insert(project_id, half);
+        self.persist_layouts(cx);
+        self.persist_session(&CoreGlobal::read(cx).storage);
+        cx.notify();
+    }
+
+    pub fn set_last_half(&mut self, half: Half, cx: &mut Context<Self>) {
+        let Some(project_id) = self.selected_project().map(|p| p.id) else {
+            return;
+        };
+        self.last_half.insert(project_id, half);
+        self.persist_session(&CoreGlobal::read(cx).storage);
+        cx.notify();
+    }
+
+    fn persist_layouts(&self, cx: &App) {
+        CoreGlobal::read(cx)
+            .storage
+            .write(keys::SPLIT_LAYOUTS, &self.layouts);
     }
 
     pub fn request_quit(&self, window: &mut Window, cx: &mut Context<Self>) {

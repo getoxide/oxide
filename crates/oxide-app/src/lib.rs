@@ -2,10 +2,13 @@
 
 pub mod assets;
 pub mod bridge;
+pub mod editor;
 pub mod platform_ui;
+pub mod projects;
 pub mod shortcuts;
 pub mod storage;
 mod system;
+pub mod terminal;
 pub mod theme;
 pub mod updates;
 pub mod workspace;
