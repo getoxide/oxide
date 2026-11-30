@@ -37,7 +37,7 @@ tempfile = "3.27.0"
 thiserror = "2.0.21"
 windows-sys = "0.61.2"
 
-# Tauri integration tests link large binaries. Omit debug symbols to keep the
+# Integration tests link large GPUI binaries. Omit debug symbols to keep the
 # persistent cache small, and reuse incremental work when workspace code changes.
 # The test profile inherits these development settings; release is unaffected.
 [profile.dev]

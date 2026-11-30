@@ -42,8 +42,8 @@ pub fn reveal_in_file_manager(path: &Path) {
     imp::reveal_in_file_manager(path);
 }
 
-/// Shows the "Oxide Dev" icon in the Dock. `tauri dev` runs a bare binary with no bundle, so
-/// macOS would otherwise show a generic icon and the dev build could not be told from a release.
+/// Shows the "Oxide Dev" icon in the Dock when running a bare development binary with no bundle,
+/// so macOS does not show a generic icon and the dev build can be told from a release.
 /// Only macOS has a Dock; elsewhere it does nothing.
 pub fn set_dev_dock_icon(png: &[u8]) {
     imp::set_dev_dock_icon(png);

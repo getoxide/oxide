@@ -1,5 +1,5 @@
-//! Oxide Core: all application logic, with no dependency on Tauri.
-//! The App shell exposes [`Core`] to the webview; tests drive it headless.
+//! Oxide Core: all application logic, with no dependency on the UI framework.
+//! The GPUI App shell calls [`Core`] directly in-process; tests drive it headless.
 
 mod branch;
 mod clock;

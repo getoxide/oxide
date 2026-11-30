@@ -1,7 +1,7 @@
 //! In-app updates (ADR-0021): which feed an install reads, how it was installed, and the update
-//! state Core keeps for the window. The App shell asks the Tauri updater plugin (the only code
-//! that downloads or verifies a package) and reports what it found; for pre-release builds, Core
-//! resolves the newest published release's feed URL from GitHub's releases API.
+//! state Core keeps for the window. The App shell checks and installs native updates (the only
+//! code that downloads or verifies a package) and reports what it found; for pre-release builds,
+//! Core resolves the newest published release's feed URL from GitHub's releases API.
 
 use oxide_platform::sync::LockExt as _;
 use semver::Version;
@@ -33,7 +33,7 @@ pub fn feed_endpoints(feed: &str) -> Vec<&str> {
 pub const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(4 * 60 * 60);
 const RELEASE_PAGE: &str = "https://github.com/getoxide/oxide/releases/tag/";
 
-/// The kind of package the running binary was built into, as Tauri records it in the binary.
+/// The kind of package the running binary was built into, as detected from the bundle layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BundleKind {
     App,
@@ -59,8 +59,8 @@ pub enum InstallChannel {
 }
 
 impl InstallChannel {
-    /// `bundle` is `None` for a binary Tauri did not package. A debug build is always a
-    /// development build: on macOS Tauri reports "app" even for `tauri dev`.
+    /// `bundle` is `None` for a bare binary outside a packaged bundle. A debug build is always a
+    /// development build even when launched from an app bundle.
     pub fn detect(bundle: Option<BundleKind>, debug_build: bool) -> Self {
         if debug_build {
             return Self::Development;

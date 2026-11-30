@@ -115,8 +115,8 @@ pub fn reveal_in_file_manager(path: &Path) {
     );
 }
 
-/// Shows the "Oxide Dev" icon in the Dock. `tauri dev` runs a bare binary with no bundle, so
-/// macOS would otherwise show a generic icon and the dev build could not be told from a release.
+/// Shows the "Oxide Dev" icon in the Dock when running a bare development binary with no bundle,
+/// so macOS does not show a generic icon and the dev build can be told from a release.
 pub fn set_dev_dock_icon(png: &[u8]) {
     use objc2::AllocAnyThread;
     use objc2::MainThreadMarker;
