@@ -503,9 +503,12 @@ export function App() {
                   <div className="empty-state">
                     <TerminalIcon size={24} />
                     <p>No terminal open.</p>
-                    <button className="btn primary" onClick={() => openTerminalIn(null)}>
+                    <button className="btn primary" onClick={() => overlays.current?.openPicker()}>
                       <PlusIcon size={14} /> New terminal
                     </button>
+                    {shortcuts.newTerminalPicker && (
+                      <p>or press <kbd>{formatShortcut(shortcuts.newTerminalPicker)}</kbd></p>
+                    )}
                   </div>
                 </main>
               )}

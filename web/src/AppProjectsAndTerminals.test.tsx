@@ -157,6 +157,8 @@ const openIn = async (project: string) => {
 const openHome = async () => {
   if (q('main[aria-label="No terminal"]')) {
     await click(q('main[aria-label="No terminal"] button.primary'));
+    await click(all('[role="option"]').find((node) => node.querySelector(".palette-name")?.textContent?.trim() === "Home")!);
+    await settle();
     return;
   }
   const projectless = all("#sidebar-terminals .terminal-row").find((row) => row.querySelector(".terminal-item-context.muted"));
@@ -206,6 +208,20 @@ it("opens one Terminal on the home folder at launch when nothing was saved", asy
   await settle();
   expect(rows()).toEqual([["~", "Terminal 1"]]);
   expect(visibleTerminals().map((node) => [node.dataset.context, node.dataset.project])).toEqual([["1", ""]]);
+});
+
+it("leaves the empty state with New terminal and its shortcut when the last Terminal closes, and opens nothing by itself", async () => {
+  await openIn("Project Alpha");
+  await click(label("Close Terminal 1"));
+  await settle();
+  expect(all(".terminal-stub")).toHaveLength(0);
+  const empty = q('main[aria-label="No terminal"]')!;
+  expect(empty.textContent).toContain("No terminal open.");
+  expect(empty.querySelector("kbd")?.textContent).toBe("Ctrl+N");
+  await click(empty.querySelector("button.primary"));
+  expect(q('[role="dialog"][aria-label="New Terminal picker"]')).not.toBeNull();
+  expect(q('[role="option"][aria-selected="true"] .palette-name')?.textContent?.trim()).toBe("Home");
+  expect(all(".terminal-stub")).toHaveLength(0);
 });
 
 it("opens a Terminal on the home folder from the empty centre, with its folder muted above its name", async () => {
