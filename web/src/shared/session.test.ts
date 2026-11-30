@@ -14,20 +14,20 @@ it("is on by default and restores the Terminals, open Code workspaces and halves
   writeSession({
     terminals: {
       tabs: [
-        { id: 4, projectId: 2, name: "server", customName: true, running: "npm run dev" },
-        { id: 7, projectId: 1, name: "Terminal 1", customName: false, running: "vim" },
+        { id: 4, projectId: 2, folder: "/beta", repository: null, name: "server", customName: true, running: "npm run dev" },
+        { id: 7, projectId: null, folder: "/home/me", repository: null, name: "Terminal 1", customName: false, running: "vim" },
       ],
-      selected: { 1: 7, 2: 4 }, nextId: 8,
+      selectedId: 7, nextId: 8,
     },
     code: [1], lastHalf: { 1: "code" },
   });
   expect(readSession()).toEqual({
     terminals: {
       tabs: [
-        { id: 4, projectId: 2, name: "server", customName: true, running: null },
-        { id: 7, projectId: 1, name: "Terminal 1", customName: false, running: null },
+        { id: 4, projectId: 2, folder: null, repository: null, name: "server", customName: true, running: null },
+        { id: 7, projectId: null, folder: null, repository: null, name: "Terminal 1", customName: false, running: null },
       ],
-      selected: { 1: 7, 2: 4 }, nextId: 8,
+      selectedId: 7, nextId: 8,
     },
     code: [1], lastHalf: { 1: "code" },
   });
@@ -41,16 +41,16 @@ const legacySnapshot = {
   code: [2], lastHalf: { 2: "code" },
 };
 
-it("converts a session saved per Project into one list, keeping names, the selection and the halves", () => {
+it("converts a session saved per Project into one list, keeping names, the first Project's selection and the halves", () => {
   localStorage.setItem("oxide:session:v1", JSON.stringify(legacySnapshot));
   const expected = {
     terminals: {
       tabs: [
-        { id: 1, projectId: 1, name: "Terminal 1", customName: false, running: null },
-        { id: 2, projectId: 1, name: "api", customName: true, running: null },
-        { id: 3, projectId: 2, name: "Terminal 1", customName: false, running: null },
+        { id: 1, projectId: 1, folder: null, repository: null, name: "Terminal 1", customName: false, running: null },
+        { id: 2, projectId: 1, folder: null, repository: null, name: "api", customName: true, running: null },
+        { id: 3, projectId: 2, folder: null, repository: null, name: "Terminal 1", customName: false, running: null },
       ],
-      selected: { 1: 2, 2: 3 }, nextId: 4,
+      selectedId: 2, nextId: 4,
     },
     code: [2], lastHalf: { 2: "code" },
   };
@@ -108,12 +108,12 @@ it("ignores a hand-edited or corrupt snapshot", () => {
   localStorage.setItem("oxide:session:v2", JSON.stringify({
     terminals: {
       tabs: [{ id: 9, projectId: 1, name: "" }, { id: 2, projectId: 1, name: "ok" }, { id: 2, projectId: 1, name: "twin" }, { id: 3, projectId: "x", name: "a" }, { id: 12, projectId: 1, name: "late" }, "x"],
-      selected: { 1: 9, y: 2 }, nextId: 10,
+      selectedId: 9, nextId: 10,
     },
     code: ["a", 2], lastHalf: { 2: "nope" },
   }));
   expect(readSession()).toEqual({
-    terminals: { tabs: [{ id: 2, projectId: 1, name: "ok", customName: true, running: null }], selected: {}, nextId: 10 },
+    terminals: { tabs: [{ id: 2, projectId: 1, folder: null, repository: null, name: "ok", customName: true, running: null }], selectedId: null, nextId: 10 },
     code: [2], lastHalf: {},
   });
 });
@@ -121,7 +121,7 @@ it("ignores a hand-edited or corrupt snapshot", () => {
 it("ignores a hand-edited or corrupt snapshot from the previous version", () => {
   localStorage.setItem("oxide:session:v1", JSON.stringify({ terminals: { x: 1, 2: { tabs: [{ id: 9, name: "" }, { id: 1, name: "ok" }], nextId: 2, selectedId: 7 } }, code: ["a", 2], lastHalf: { 2: "nope" } }));
   expect(readSession()).toEqual({
-    terminals: { tabs: [{ id: 1, projectId: 2, name: "ok", customName: true, running: null }], selected: { 2: 1 }, nextId: 2 },
+    terminals: { tabs: [{ id: 1, projectId: 2, folder: null, repository: null, name: "ok", customName: true, running: null }], selectedId: 1, nextId: 2 },
     code: [2], lastHalf: {},
   });
 });

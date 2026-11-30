@@ -5,8 +5,12 @@
  */
 export interface TerminalTab {
   id: number;
-  /** The Project the Terminal belongs to. */
-  projectId: number;
+  /** The Project the Terminal belongs to, as Core last reported it; `null` outside every Project. */
+  projectId: number | null;
+  /** The folder its shell is in, once Core has reported it. */
+  folder: string | null;
+  /** Outside every Project: the root of the Git repository it is in, which Add as Project registers. */
+  repository: string | null;
   name: string;
   /** The user named it: a running program never takes the name's place. */
   customName: boolean;
@@ -60,28 +64,22 @@ export function terminalTitle(tab: TerminalTab): string {
   return tab.customName ? tab.name : programName(tab.running) ?? tab.name;
 }
 
-/** Every Terminal in one list, in the order they were created. */
+/** Every Terminal in one list, in the order they were created, and the one selected. */
 export interface Terminals {
   tabs: TerminalTab[];
-  /** Each Project's selected Terminal. */
-  selected: Record<number, number>;
+  selectedId: number | null;
   /** The id the next Terminal takes: ids are never reused, so nothing saved under one is inherited. */
   nextId: number;
 }
 
-/** One Project's Terminals, in creation order, and the one it has selected. */
-export interface ProjectTerminals {
-  tabs: TerminalTab[];
-  selectedId: number | null;
+/** Where Core says a Terminal is (ADR-0023). */
+export interface TerminalPlace {
+  folder: string;
+  projectId: number | null;
+  repository: string | null;
 }
 
-export const emptyTerminals: Terminals = { tabs: [], selected: {}, nextId: 1 };
-
-export function projectTerminals(state: Terminals, projectId: number): ProjectTerminals {
-  const tabs = state.tabs.filter((tab) => tab.projectId === projectId);
-  const selectedId = state.selected[projectId];
-  return { tabs, selectedId: tabs.some((tab) => tab.id === selectedId) ? selectedId : null };
-}
+export const emptyTerminals: Terminals = { tabs: [], selectedId: null, nextId: 1 };
 
 const DEFAULT_NAME = /^Terminal (\d+)$/;
 
@@ -93,32 +91,29 @@ export function nextTerminalName(tabs: readonly TerminalTab[]): string {
   return `Terminal ${number}`;
 }
 
-/** Opens a terminal in the Project and selects it. Only an explicit user action calls this. */
-export function openTerminal(state: Terminals, projectId: number): Terminals {
-  const tab: TerminalTab = { id: state.nextId, projectId, name: nextTerminalName(state.tabs), customName: false, running: null };
-  return { tabs: [...state.tabs, tab], selected: { ...state.selected, [projectId]: tab.id }, nextId: state.nextId + 1 };
+/**
+ * Opens a Terminal in the Project, or in the home folder with `null`, and selects it. Only an
+ * explicit user action calls this. Its place is the Project's until Core reports one.
+ */
+export function openTerminal(state: Terminals, projectId: number | null): Terminals {
+  const tab: TerminalTab = {
+    id: state.nextId, projectId, folder: null, repository: null, name: nextTerminalName(state.tabs), customName: false, running: null,
+  };
+  return { tabs: [...state.tabs, tab], selectedId: tab.id, nextId: state.nextId + 1 };
 }
 
 export function selectTerminal(state: Terminals, tabId: number): Terminals {
-  const tab = state.tabs.find((candidate) => candidate.id === tabId);
-  if (!tab || state.selected[tab.projectId] === tabId) return state;
-  return { ...state, selected: { ...state.selected, [tab.projectId]: tabId } };
+  if (state.selectedId === tabId || !state.tabs.some((tab) => tab.id === tabId)) return state;
+  return { ...state, selectedId: tabId };
 }
 
-/** Closing the selected terminal selects its neighbour in the same Project; other terminals never change. */
+/** Closing the selected Terminal selects the next one, or else the one before; other Terminals never change. */
 export function closeTerminal(state: Terminals, tabId: number): Terminals {
-  const tab = state.tabs.find((candidate) => candidate.id === tabId);
-  if (!tab) return state;
-  const siblings = state.tabs.filter((candidate) => candidate.projectId === tab.projectId);
-  const index = siblings.indexOf(tab);
-  const rest = siblings.filter((candidate) => candidate.id !== tabId);
-  const selected = { ...state.selected };
-  if (selected[tab.projectId] === tabId) {
-    const neighbour = rest[index] ?? rest[index - 1];
-    if (neighbour) selected[tab.projectId] = neighbour.id;
-    else delete selected[tab.projectId];
-  }
-  return { ...state, tabs: state.tabs.filter((candidate) => candidate.id !== tabId), selected };
+  const index = state.tabs.findIndex((tab) => tab.id === tabId);
+  if (index < 0) return state;
+  const tabs = state.tabs.filter((tab) => tab.id !== tabId);
+  const selectedId = state.selectedId === tabId ? (tabs[index] ?? tabs[index - 1])?.id ?? null : state.selectedId;
+  return { ...state, tabs, selectedId };
 }
 
 const updateTab = (state: Terminals, tabId: number, change: Partial<TerminalTab>): Terminals =>
@@ -138,10 +133,9 @@ export function setRunning(state: Terminals, tabId: number, running: string | nu
   return updateTab(state, tabId, { running });
 }
 
-/** Closing a Project ends its terminals: they are forgotten, so their views unmount. */
-export function closeProjectTerminals(state: Terminals, projectId: number): Terminals {
-  if (!state.tabs.some((tab) => tab.projectId === projectId)) return state;
-  const selected = { ...state.selected };
-  delete selected[projectId];
-  return { ...state, tabs: state.tabs.filter((tab) => tab.projectId !== projectId), selected };
+/** Core reported where the Terminal is now: its folder, its Project and the repository around it. */
+export function setPlace(state: Terminals, tabId: number, place: TerminalPlace): Terminals {
+  const tab = state.tabs.find((candidate) => candidate.id === tabId);
+  if (!tab || (tab.folder === place.folder && tab.projectId === place.projectId && tab.repository === place.repository)) return state;
+  return updateTab(state, tabId, { folder: place.folder, projectId: place.projectId, repository: place.repository });
 }

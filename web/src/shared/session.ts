@@ -70,15 +70,15 @@ function readTerminals(value: unknown): Terminals | null {
   const nextId = value.nextId;
   const tabs: TerminalTab[] = [];
   for (const tab of value.tabs) {
-    if (!isRecord(tab) || !isId(tab.id) || tab.id >= nextId || !isId(tab.projectId)) continue;
+    if (!isRecord(tab) || !isId(tab.id) || tab.id >= nextId || !(tab.projectId === null || isId(tab.projectId))) continue;
     if (typeof tab.name !== "string" || tab.name.trim() === "" || tabs.some((other) => other.id === tab.id)) continue;
-    tabs.push({ id: tab.id, projectId: tab.projectId, name: tabName(tab.name), customName: tab.customName !== false, running: null });
+    tabs.push({
+      id: tab.id, projectId: tab.projectId, folder: null, repository: null,
+      name: tabName(tab.name), customName: tab.customName !== false, running: null,
+    });
   }
-  const selected: Record<number, number> = {};
-  if (isRecord(value.selected))
-    for (const [key, tabId] of Object.entries(value.selected))
-      if (tabs.some((tab) => tab.id === tabId && tab.projectId === Number(key))) selected[Number(key)] = tabId as number;
-  return { tabs, selected, nextId };
+  const selectedId = tabs.some((tab) => tab.id === value.selectedId) ? value.selectedId as number : null;
+  return { tabs, selectedId, nextId };
 }
 
 /**
@@ -89,7 +89,7 @@ function readTerminals(value: unknown): Terminals | null {
 function convertLegacySession(value: unknown): SessionSnapshot | null {
   if (!isRecord(value) || !isRecord(value.terminals)) return null;
   const tabs: TerminalTab[] = [];
-  const selected: Record<number, number> = {};
+  let selectedId: number | null = null;
   const moves: [from: string, to: string][] = [];
   for (const [key, project] of Object.entries(value.terminals)) {
     const projectId = Number(key);
@@ -100,17 +100,17 @@ function convertLegacySession(value: unknown): SessionSnapshot | null {
     for (const tab of oldTabs) {
       const id = tabs.length + 1;
       tabs.push({
-        id, projectId, name: tabName(tab.name),
+        id, projectId, folder: null, repository: null, name: tabName(tab.name),
         // Snapshots from before the flag: a name other than the tab's own default was given by hand.
         customName: typeof tab.customName === "boolean" ? tab.customName : tab.name !== `Terminal ${tab.id}`,
         running: null,
       });
       moves.push([`${projectId}:${tab.id}`, terminalKey(id)]);
-      if (tab.id === project.selectedId) selected[projectId] = id;
+      // The first Project's selected Terminal stays selected.
+      if (tab.id === project.selectedId && selectedId === null) selectedId = id;
     }
-    const first = tabs.find((tab) => tab.projectId === projectId);
-    if (first && selected[projectId] === undefined) selected[projectId] = first.id;
   }
+  selectedId ??= tabs[0]?.id ?? null;
   for (const [from, to] of moves) {
     for (const keyOf of [storageKeys.terminalSession, storageKeys.terminalHistory]) {
       const saved = readJson(keyOf(from));
@@ -119,7 +119,7 @@ function convertLegacySession(value: unknown): SessionSnapshot | null {
       else writeJson(keyOf(to), saved);
     }
   }
-  return { terminals: { tabs, selected, nextId: tabs.length + 1 }, ...readHalves(value) };
+  return { terminals: { tabs, selectedId, nextId: tabs.length + 1 }, ...readHalves(value) };
 }
 
 export function readSession(): SessionSnapshot | null {
@@ -140,10 +140,10 @@ export function readSession(): SessionSnapshot | null {
 
 export function writeSession(snapshot: SessionSnapshot): void {
   if (!restoreSessionEnabled()) return;
-  const { tabs, selected, nextId } = snapshot.terminals;
+  const { tabs, selectedId, nextId } = snapshot.terminals;
   const terminals = {
     tabs: tabs.map(({ id, projectId, name, customName }) => ({ id, projectId, name, customName })),
-    selected, nextId,
+    selectedId, nextId,
   };
   writeJson(storageKeys.session, { terminals, code: snapshot.code, lastHalf: snapshot.lastHalf });
 }
