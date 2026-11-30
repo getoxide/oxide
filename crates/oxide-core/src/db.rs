@@ -12,7 +12,8 @@ use crate::error::{Error, Result};
 ///
 /// It sets `application_id` to 1331185988 ("OXID"). A database written before the baseline
 /// existed has 0 there, which is how [`open_app`] recognises it and calls [`adopt_legacy`].
-pub const MIGRATIONS: &[&str] = &["
+pub const MIGRATIONS: &[&str] = &[
+    "
     PRAGMA application_id = 1331185988;
     CREATE TABLE projects (
         id INTEGER PRIMARY KEY,
@@ -31,7 +32,15 @@ pub const MIGRATIONS: &[&str] = &["
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
     );
-"];
+",
+    "
+    -- When the user last opened or selected one of the Project's Terminals; NULL while never
+    -- used. Seeded from when a Project was first opened, so the Projects that used to be open
+    -- lead the New Terminal picker. `opened_at` is no longer read.
+    ALTER TABLE projects ADD COLUMN last_used_at TEXT;
+    UPDATE projects SET last_used_at = opened_at WHERE opened_at IS NOT NULL;
+",
+];
 
 /// Brings a database written before the baseline schema existed to the baseline, in place,
 /// keeping its Projects and the remembered selection. Everything else it holds belonged to
@@ -322,7 +331,103 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 2);
-        assert!(!directory.path().join("oxide.db.bak-1").exists());
+        // Reopening at the current version backs nothing up.
+        let current = MIGRATIONS.len();
+        assert!(
+            !directory
+                .path()
+                .join(format!("oxide.db.bak-{current}"))
+                .exists()
+        );
+    }
+
+    #[test]
+    fn last_use_is_seeded_from_when_a_project_was_first_opened() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("oxide.db");
+        drop(open(&path, &MIGRATIONS[..1]).unwrap());
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "INSERT INTO projects (id, name, path, created_at, hidden, opened_at, acted_upon)
+                     VALUES (1, 'open', '/open', '2026-01-01T00:00:00.000Z', 0, '2026-03-03T00:00:00.000Z', 1);
+                 INSERT INTO projects (id, name, path, created_at) VALUES (2, 'scanned', '/scanned', '2026-01-02T00:00:00.000Z');
+                 INSERT INTO app_state (key, value) VALUES ('terminal_settings', '{}');",
+            )
+            .unwrap();
+        }
+
+        let migrated = open_app(&path).unwrap();
+
+        let rows = |conn: &Connection| -> Vec<(
+            i64,
+            String,
+            String,
+            i64,
+            Option<String>,
+            i64,
+            Option<String>,
+        )> {
+            let mut statement = conn
+                .prepare(
+                    "SELECT id, name, created_at, hidden, opened_at, acted_upon, last_used_at
+                     FROM projects ORDER BY id",
+                )
+                .unwrap();
+            statement
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                })
+                .unwrap()
+                .map(|row| row.unwrap())
+                .collect()
+        };
+        assert_eq!(
+            rows(&migrated),
+            vec![
+                (
+                    1,
+                    "open".into(),
+                    "2026-01-01T00:00:00.000Z".into(),
+                    0,
+                    Some("2026-03-03T00:00:00.000Z".into()),
+                    1,
+                    Some("2026-03-03T00:00:00.000Z".into())
+                ),
+                (
+                    2,
+                    "scanned".into(),
+                    "2026-01-02T00:00:00.000Z".into(),
+                    0,
+                    None,
+                    0,
+                    None
+                ),
+            ]
+        );
+        let settings: String = migrated
+            .query_row(
+                "SELECT value FROM app_state WHERE key = 'terminal_settings'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(settings, "{}");
+        assert!(directory.path().join("oxide.db.bak-1").exists());
+        let before = rows(&migrated);
+        drop(migrated);
+
+        let again = open_app(&path).unwrap();
+        assert_eq!(rows(&again), before);
+        assert!(!directory.path().join("oxide.db.bak-2").exists());
     }
 
     #[test]
