@@ -99,21 +99,28 @@ pub struct ProjectSummary {
     pub hidden: bool,
     /// The folder no longer exists; the record and its data are kept.
     pub missing: bool,
+    /// When one of its Terminals was last opened or selected (an ISO 8601 UTC time, which sorts
+    /// as text); `None` while never used.
+    pub last_used: Option<String>,
 }
 
-type ProjectRow = (u32, String, String, bool);
+/// The columns [`parse_project_row`] reads, in order.
+const PROJECT_COLUMNS: &str = "id, name, path, hidden, last_used_at";
+
+type ProjectRow = (u32, String, String, bool, Option<String>);
 
 fn parse_project_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectRow> {
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
 }
 
-fn build_project_summary((id, name, path, hidden): ProjectRow) -> ProjectSummary {
+fn build_project_summary((id, name, path, hidden, last_used): ProjectRow) -> ProjectSummary {
     ProjectSummary {
         id,
         name,
         missing: !Path::new(&path).exists(),
         path,
         hidden,
+        last_used,
     }
 }
 
@@ -433,6 +440,9 @@ impl Core {
         )?);
         let summary = session.summary.clone();
         self.terminals.lock_recover().insert(id, session);
+        if let Some(project_id) = project_id {
+            self.mark_project_used(project_id)?;
+        }
         Ok(summary)
     }
 
@@ -555,8 +565,9 @@ impl Core {
     pub fn list_projects(&self) -> Result<Vec<ProjectSummary>> {
         let rows: Vec<ProjectRow> = {
             let db = self.db.lock_recover();
-            let mut stmt =
-                db.prepare("SELECT id, name, path, hidden FROM projects ORDER BY id DESC")?;
+            let mut stmt = db.prepare(&format!(
+                "SELECT {PROJECT_COLUMNS} FROM projects ORDER BY id DESC"
+            ))?;
             let rows = stmt.query_map([], parse_project_row)?;
             rows.collect::<std::result::Result<_, _>>()?
         };
@@ -660,6 +671,24 @@ impl Core {
         Ok(project)
     }
 
+    /// Records that one of the Project's Terminals was opened or selected just now, which moves
+    /// it to the top of the New Terminal picker. Fails for an unknown Project id.
+    pub fn mark_project_used(&self, project_id: u32) -> Result<ProjectSummary> {
+        let changed = {
+            let db = self.db.lock_recover();
+            db.execute(
+                "UPDATE projects SET last_used_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 WHERE id = ?1",
+                [project_id],
+            )?
+        };
+        if changed == 0 {
+            // Like every other lookup of an unknown Project id.
+            return Err(rusqlite::Error::QueryReturnedNoRows.into());
+        }
+        self.project(project_id)
+    }
+
     /// Records that the user did something in the Project (a prompt, a terminal command, Pull or
     /// Push), which lets Oxide fetch its remote on its own from then on.
     pub fn mark_project_acted_upon(&self, project_id: u32) -> Result<()> {
@@ -685,7 +714,7 @@ impl Core {
         let row = {
             let db = self.db.lock_recover();
             db.query_row(
-                "SELECT id, name, path, hidden FROM projects WHERE id = ?1",
+                &format!("SELECT {PROJECT_COLUMNS} FROM projects WHERE id = ?1"),
                 [id],
                 parse_project_row,
             )?
