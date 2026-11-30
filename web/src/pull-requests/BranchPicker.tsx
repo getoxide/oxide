@@ -56,15 +56,18 @@ export function BranchPicker({
   );
 }
 
-function BranchList({
+/** A filterable list of branches; `describe` adds a line of state and a class to each. */
+export function BranchList({
   label,
   value,
   branches,
+  describe,
   onChoose,
 }: {
   label: string;
   value: string;
   branches: string[];
+  describe?: (branch: string) => { text: string; className: string; blocked?: string };
   onChoose: (branch: string) => void;
 }) {
   const id = useId();
@@ -89,7 +92,7 @@ function BranchList({
       document.getElementById(`${id}-${next}`)?.scrollIntoView?.({ block: "nearest" });
     } else if (event.key === "Enter" && at >= 0) {
       event.preventDefault();
-      onChoose(shown[at]);
+      if (!describe?.(shown[at]).blocked) onChoose(shown[at]);
     }
   }
 
@@ -115,23 +118,30 @@ function BranchList({
         tabIndex={filtered ? -1 : 0}
         aria-activedescendant={!filtered && at >= 0 ? `${id}-${at}` : undefined}
       >
-        {shown.map((branch, i) => (
-          <li
-            key={branch}
-            id={`${id}-${i}`}
-            role="option"
-            aria-selected={branch === value}
-            className={i === at ? "active" : undefined}
-            title={branch}
-            onPointerMove={() => setActive(i)}
-            onClick={() => onChoose(branch)}
-          >
-            <span className="branch-list-check" aria-hidden>
-              {branch === value && <CheckIcon size={14} />}
-            </span>
-            <span className="branch-list-name">{branch}</span>
-          </li>
-        ))}
+        {shown.map((branch, i) => {
+          const state = describe?.(branch);
+          return (
+            <li
+              key={branch}
+              id={`${id}-${i}`}
+              role="option"
+              aria-selected={branch === value}
+              className={[i === at ? "active" : "", state?.className ?? ""].filter(Boolean).join(" ") || undefined}
+              aria-disabled={state?.blocked ? true : undefined}
+              title={state ? `${branch}: ${state.blocked ?? state.text}` : branch}
+              onPointerMove={() => setActive(i)}
+              onClick={() => {
+                if (!state?.blocked) onChoose(branch);
+              }}
+            >
+              <span className="branch-list-check" aria-hidden>
+                {branch === value && <CheckIcon size={14} />}
+              </span>
+              <span className="branch-list-name">{branch}</span>
+              {state && <span className="branch-list-state">{state.text}</span>}
+            </li>
+          );
+        })}
       </ul>
       {shown.length === 0 && <p className="branch-list-empty">No branch matches.</p>}
     </div>

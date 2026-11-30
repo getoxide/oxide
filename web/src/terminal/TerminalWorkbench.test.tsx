@@ -601,3 +601,118 @@ describe("output faster than frames", () => {
     expect(writes.join("").includes("TAIL"), "the newest output reached xterm").toBe(true);
   });
 });
+
+it("shows the Terminal's branch and asks the remote while visible", async () => {
+  const calls: Array<{ name: string; args: unknown }> = [];
+  let branches: Channel<unknown>;
+  mockIPC((name, args) => {
+    calls.push({ name, args });
+    if (name === "start_block_terminal") { branches = (args as { onBranch: Channel<unknown> }).onBranch; return { id: 7 }; }
+    return name === "check_terminal_branch_remote" ? false : null;
+  });
+  await act(async () => root.render(<TerminalWorkbench projectId={1} rootPath="/test" contextKey="1" visible />));
+  await settle();
+  expect(container.querySelector(".terminal-branch-chip")).toBeNull();
+
+  await act(async () => branches.onmessage({
+    name: "feat/x", commit: "abc1234", defaultBranch: "main", upstream: "origin/feat/x", upstreamGone: false,
+    ahead: 2, behind: 0, behindDefault: 0, dirty: true, added: 0, removed: 0, operation: null, onGithub: true,
+  }));
+  await settle();
+  const chip = container.querySelector(".terminal-branch-chip")!;
+  expect(chip.textContent).toBe("feat/x↑2");
+  expect(chip.classList.contains("tone-dirty")).toBe(true);
+  expect(chip.getAttribute("aria-label")).toBe("On branch feat/x, tracking origin/feat/x\nUncommitted changes\n2 commits to push. Switch branch");
+  expect(calls.filter((c) => c.name === "check_terminal_branch_remote").map((c) => c.args)).toEqual([{ terminalId: 7 }]);
+
+  await act(async () => branches.onmessage(null));
+  await settle();
+  expect(container.querySelector(".terminal-branch-chip")).toBeNull();
+});
+
+it("does not ask the remote while hidden", async () => {
+  const calls: string[] = [];
+  let branches: Channel<unknown>;
+  mockIPC((name, args) => {
+    calls.push(name);
+    if (name === "start_block_terminal") { branches = (args as { onBranch: Channel<unknown> }).onBranch; return { id: 7 }; }
+    return null;
+  });
+  await act(async () => root.render(<TerminalWorkbench projectId={1} rootPath="/test" contextKey="1" visible={false} />));
+  await settle();
+  await act(async () => branches.onmessage({
+    name: "main", commit: "abc1234", defaultBranch: "main", upstream: "origin/main", upstreamGone: false,
+    ahead: 0, behind: 0, behindDefault: 0, dirty: false, added: 0, removed: 0, operation: null, onGithub: false,
+  }));
+  await settle();
+  expect(calls).not.toContain("check_terminal_branch_remote");
+});
+
+it("lists the branches with their states from the chip and switches to the one chosen", async () => {
+  const calls: Array<{ name: string; args: unknown }> = [];
+  let branches: Channel<unknown>;
+  mockIPC((name, args) => {
+    calls.push({ name, args });
+    if (name === "start_block_terminal") { branches = (args as { onBranch: Channel<unknown> }).onBranch; return { id: 7 }; }
+    if (name === "terminal_branches") return [
+      { name: "main", upstream: "origin/main", remoteOnly: false, upstreamGone: false, ahead: 0, behind: 0, checkedOutAt: null },
+      { name: "feat/y", upstream: "origin/feat/y", remoteOnly: false, upstreamGone: false, ahead: 0, behind: 2, checkedOutAt: null },
+      { name: "feat/z", upstream: null, remoteOnly: true, upstreamGone: false, ahead: 0, behind: 0, checkedOutAt: null },
+      { name: "busy", upstream: null, remoteOnly: false, upstreamGone: false, ahead: 0, behind: 0, checkedOutAt: "/w/busy" },
+    ];
+    return null;
+  });
+  await act(async () => root.render(<TerminalWorkbench projectId={1} rootPath="/test" contextKey="1" visible />));
+  await settle();
+  await act(async () => branches.onmessage({
+    name: "main", commit: "abc1234", defaultBranch: "main", upstream: "origin/main", upstreamGone: false,
+    ahead: 0, behind: 0, behindDefault: 0, dirty: true, added: 0, removed: 0, operation: null, onGithub: false,
+  }));
+  await settle();
+
+  await act(async () => container.querySelector<HTMLButtonElement>(".terminal-branch-chip")!.click());
+  await settle();
+  const rows = Array.from(document.querySelectorAll<HTMLElement>('[role="option"]'));
+  expect(rows.map((row) => [row.textContent, row.className])).toEqual([
+    ["mainUncommitted changes", "active tone-dirty"],
+    ["feat/y↓2 to pull", "tone-behind"],
+    ["feat/zOnly on origin", "tone-remote"],
+    ["busyOpen in another folder", "tone-elsewhere"],
+  ]);
+  expect(rows[3].getAttribute("aria-disabled")).toBe("true");
+  await act(async () => rows[3].click());
+  expect(calls.some((c) => c.name === "switch_terminal_branch")).toBe(false);
+
+  await act(async () => rows[1].click());
+  await settle();
+  expect(calls.filter((c) => c.name === "switch_terminal_branch").map((c) => c.args)).toEqual([{ terminalId: 7, name: "feat/y" }]);
+  expect(document.querySelector('[role="option"]')).toBeNull();
+});
+
+it("says why a switch failed inside the branch menu and keeps the list to pick another", async () => {
+  let branches: Channel<unknown>;
+  mockIPC((name, args) => {
+    if (name === "start_block_terminal") { branches = (args as { onBranch: Channel<unknown> }).onBranch; return { id: 7 }; }
+    if (name === "terminal_branches") return [
+      { name: "main", upstream: "origin/main", remoteOnly: false, upstreamGone: false, ahead: 0, behind: 0, checkedOutAt: null },
+      { name: "b", upstream: null, remoteOnly: false, upstreamGone: false, ahead: 0, behind: 0, checkedOutAt: null },
+    ];
+    if (name === "switch_terminal_branch") throw { message: "Your uncommitted changes would be overwritten by `b`. Commit or stash them, then switch." };
+    return null;
+  });
+  await act(async () => root.render(<TerminalWorkbench projectId={1} rootPath="/test" contextKey="1" visible />));
+  await settle();
+  await act(async () => branches.onmessage({
+    name: "main", commit: "abc1234", defaultBranch: "main", upstream: "origin/main", upstreamGone: false,
+    ahead: 0, behind: 0, behindDefault: 0, dirty: true, added: 0, removed: 0, operation: null, onGithub: false,
+  }));
+  await settle();
+  await act(async () => container.querySelector<HTMLButtonElement>(".terminal-branch-chip")!.click());
+  await settle();
+  await act(async () => document.querySelectorAll<HTMLElement>('[role="option"]')[1].click());
+  await settle();
+
+  expect(document.querySelector(".terminal-branch-error")!.textContent).toBe("Your uncommitted changes would be overwritten by `b`. Commit or stash them, then switch.");
+  expect(document.querySelectorAll('[role="option"]')).toHaveLength(2);
+  expect(container.querySelector(".editor-error"), "not in the Terminal's own error bar").toBeNull();
+});

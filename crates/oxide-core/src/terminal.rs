@@ -1,3 +1,4 @@
+use crate::branch::BranchTracker;
 use crate::place::{KnownProjects, PlaceTracker};
 use crate::{Error, Result};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, unbounded};
@@ -34,6 +35,9 @@ pub struct TerminalSession {
     block_token: Arc<Mutex<Option<String>>>,
     /// Where the Terminal is, worked out again each time `live_cwd` moves.
     pub place: Arc<PlaceTracker>,
+    /// The branch of the repository it is in, worked out again at each prompt and whenever the
+    /// repository's Git folder changes.
+    pub branch: Arc<BranchTracker>,
 }
 
 enum SessionCommand {
@@ -174,11 +178,13 @@ impl TerminalSession {
         let output_token = Arc::clone(&block_token);
         let (commands, receiver) = unbounded();
         let place = Arc::new(PlaceTracker::new(&start_cwd, projects));
+        let branch = Arc::new(BranchTracker::new(&start_cwd));
         let output = OutputState {
             subscribers: output_subscribers,
             cwd: output_cwd,
             block_token: output_token,
             place: Arc::clone(&place),
+            branch: Arc::clone(&branch),
         };
         std::thread::spawn(move || read_output(reader, &output));
         std::thread::spawn(move || {
@@ -232,6 +238,7 @@ impl TerminalSession {
             live_cwd,
             block_token,
             place,
+            branch,
         })
     }
 
@@ -385,6 +392,7 @@ struct OutputState {
     cwd: Arc<Mutex<String>>,
     block_token: Arc<Mutex<Option<String>>>,
     place: Arc<PlaceTracker>,
+    branch: Arc<BranchTracker>,
 }
 
 fn read_output(mut reader: Box<dyn Read + Send>, state: &OutputState) {
@@ -430,6 +438,8 @@ fn follow(state: &OutputState, marker: ShellMarker) {
     if Path::new(&folder).is_absolute() && Path::new(&folder).is_dir() {
         *state.cwd.lock_recover() = folder.clone();
         state.place.moved_to(&folder);
+        // Also in the same folder: the command may have committed, switched branch or edited.
+        state.branch.look(&folder);
     }
 }
 
@@ -540,6 +550,7 @@ mod tests {
             cwd: Arc::new(Mutex::new("start".into())),
             block_token: Arc::new(Mutex::new(token.map(str::to_string))),
             place: Arc::new(PlaceTracker::new("start", Arc::default())),
+            branch: Arc::new(BranchTracker::new("start")),
         }
     }
 

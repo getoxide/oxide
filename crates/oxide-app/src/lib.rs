@@ -251,6 +251,104 @@ impl From<oxide_core::TerminalPlace> for TerminalPlace {
         }
     }
 }
+/// A Git command that is half done and waits for the user.
+#[derive(Debug, Clone, Copy, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum GitOperation {
+    Merge,
+    Rebase,
+    CherryPick,
+    Revert,
+    Bisect,
+}
+
+impl From<oxide_core::GitOperation> for GitOperation {
+    fn from(operation: oxide_core::GitOperation) -> Self {
+        match operation {
+            oxide_core::GitOperation::Merge => Self::Merge,
+            oxide_core::GitOperation::Rebase => Self::Rebase,
+            oxide_core::GitOperation::CherryPick => Self::CherryPick,
+            oxide_core::GitOperation::Revert => Self::Revert,
+            oxide_core::GitOperation::Bisect => Self::Bisect,
+        }
+    }
+}
+
+/// The branch of the repository a Terminal is in and how it stands against `origin`.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalBranch {
+    /// The checked-out branch; `None` while HEAD is detached.
+    pub name: Option<String>,
+    /// HEAD's abbreviated commit; `None` before the first commit.
+    pub commit: Option<String>,
+    pub default_branch: Option<String>,
+    pub upstream: Option<String>,
+    /// The upstream was deleted on the remote.
+    pub upstream_gone: bool,
+    pub ahead: u32,
+    pub behind: u32,
+    /// Commits on `origin/<default>` that HEAD lacks.
+    pub behind_default: u32,
+    /// Uncommitted changes, untracked files included.
+    pub dirty: bool,
+    /// Lines the uncommitted changes add, new files included.
+    pub added: u32,
+    /// Lines the uncommitted changes remove.
+    pub removed: u32,
+    pub operation: Option<GitOperation>,
+    pub on_github: bool,
+}
+
+impl From<oxide_core::TerminalBranch> for TerminalBranch {
+    fn from(branch: oxide_core::TerminalBranch) -> Self {
+        Self {
+            name: branch.name,
+            commit: branch.commit,
+            default_branch: branch.default_branch,
+            upstream: branch.upstream,
+            upstream_gone: branch.upstream_gone,
+            ahead: branch.ahead,
+            behind: branch.behind,
+            behind_default: branch.behind_default,
+            dirty: branch.dirty,
+            added: branch.added,
+            removed: branch.removed,
+            operation: branch.operation.map(Into::into),
+            on_github: branch.on_github,
+        }
+    }
+}
+
+/// A branch a Terminal's repository can switch to, with how it stands against its upstream.
+#[derive(Debug, Clone, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchChoice {
+    pub name: String,
+    pub upstream: Option<String>,
+    /// Only `origin` has it; switching creates it locally.
+    pub remote_only: bool,
+    pub upstream_gone: bool,
+    pub ahead: u32,
+    pub behind: u32,
+    /// Checked out in another folder of the repository, so it cannot be switched to here.
+    pub checked_out_at: Option<String>,
+}
+
+impl From<oxide_core::BranchChoice> for BranchChoice {
+    fn from(choice: oxide_core::BranchChoice) -> Self {
+        Self {
+            name: choice.name,
+            upstream: choice.upstream,
+            remote_only: choice.remote_only,
+            upstream_gone: choice.upstream_gone,
+            ahead: choice.ahead,
+            behind: choice.behind,
+            checked_out_at: choice.checked_out_at,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalCompletion {
@@ -324,8 +422,9 @@ fn set_terminal_settings(
 }
 
 /// Starts a shell in the Project's folder, or in the user's home folder without a Project; starts
-/// a process. Its output streams on `on_output`, and its place (folder, Project, repository) on
-/// `on_place`: at once, then on every change.
+/// a process. Its output streams on `on_output`, its place (folder, Project, repository) on
+/// `on_place` and the branch of the repository it is in (`None` outside one) on `on_branch`:
+/// each at once, then on every change. Reading the branch starts `git` (read-only).
 #[tauri::command]
 #[specta::specta]
 #[allow(clippy::needless_pass_by_value)]
@@ -334,10 +433,19 @@ fn start_block_terminal(
     project_id: Option<u32>,
     on_output: tauri::ipc::Channel<Vec<u8>>,
     on_place: tauri::ipc::Channel<TerminalPlace>,
+    on_branch: tauri::ipc::Channel<Option<TerminalBranch>>,
 ) -> Result<Terminal, AppError> {
     let terminal = core.start_block_terminal(project_id)?;
     let rx = core.subscribe_terminal(terminal.id)?;
     let places = core.subscribe_terminal_place(terminal.id)?;
+    let branches = core.subscribe_terminal_branch(terminal.id)?;
+    std::thread::spawn(move || {
+        while let Ok(branch) = branches.recv() {
+            if on_branch.send(branch.map(Into::into)).is_err() {
+                break;
+            }
+        }
+    });
     std::thread::spawn(move || {
         while let Ok(chunk) = rx.recv() {
             if on_output.send(chunk).is_err() {
@@ -353,6 +461,68 @@ fn start_block_terminal(
         }
     });
     Ok(terminal.into())
+}
+
+/// Asks `origin` whether the Terminal's branch or the default branch moved and fetches when one
+/// did; the new state then arrives on the Terminal's `on_branch`. Starts `git` and contacts the
+/// network, only for a Terminal at the checkout of a Project the user has acted in. Returns
+/// whether it fetched; fails for an unknown Terminal.
+#[tauri::command]
+#[specta::specta]
+async fn check_terminal_branch_remote(
+    core: State<'_, Arc<Core>>,
+    terminal_id: u32,
+) -> Result<bool, AppError> {
+    let core = Arc::clone(core.inner());
+    tauri::async_runtime::spawn_blocking(
+        move || Ok(core.check_terminal_branch_remote(terminal_id)?),
+    )
+    .await
+    .map_err(|error| AppError {
+        message: error.to_string(),
+    })?
+}
+
+/// The branches the repository a Terminal is in can switch to, local ones first, each with its
+/// state. Starts `git` (read-only); fails for an unknown Terminal or one outside a repository.
+#[tauri::command]
+#[specta::specta]
+async fn terminal_branches(
+    core: State<'_, Arc<Core>>,
+    terminal_id: u32,
+) -> Result<Vec<BranchChoice>, AppError> {
+    let core = Arc::clone(core.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(core
+            .terminal_branches(terminal_id)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    })
+    .await
+    .map_err(|error| AppError {
+        message: error.to_string(),
+    })?
+}
+
+/// Checks out `name` in the repository a Terminal is in, as `git switch` would; the new branch
+/// then arrives on the Terminal's `on_branch`. Starts `git` with the user's hooks and writes
+/// the checkout. `name` is validated in Core and must name a local branch or one on `origin`.
+#[tauri::command]
+#[specta::specta]
+async fn switch_terminal_branch(
+    core: State<'_, Arc<Core>>,
+    terminal_id: u32,
+    name: String,
+) -> Result<(), AppError> {
+    let core = Arc::clone(core.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(core.switch_terminal_branch(terminal_id, &name)?)
+    })
+    .await
+    .map_err(|error| AppError {
+        message: error.to_string(),
+    })?
 }
 
 #[tauri::command]
@@ -1709,6 +1879,9 @@ pub fn builder() -> Builder<tauri::Wry> {
         mark_project_used,
         previous_selection,
         start_block_terminal,
+        check_terminal_branch_remote,
+        terminal_branches,
+        switch_terminal_branch,
         available_shells,
         terminal_settings,
         set_terminal_settings,

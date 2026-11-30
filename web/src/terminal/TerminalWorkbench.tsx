@@ -17,7 +17,9 @@ import {
 } from "./TerminalCommandBlock";
 import { TerminalInput, type TerminalInputHandle } from "./TerminalInput";
 import { readablePath } from "./headerLines";
-import { commands, type TerminalPlace_Deserialize } from "../bindings";
+import { commands, type TerminalBranch_Deserialize, type TerminalPlace_Deserialize } from "../bindings";
+import { checksRemote, type TerminalBranch } from "./branchChip";
+import { TerminalBranchChip } from "./TerminalBranchChip";
 import type { TerminalPlace } from "./terminalTabs";
 import { BlockParser, type CommandHistory } from "./terminalBlocks";
 import { takeQueuedOutput } from "./terminalOutput";
@@ -54,6 +56,8 @@ const OUTPUT_LIMIT = 256 * 1024;
  *  draws no frames, and a program keeps writing meanwhile. */
 const QUEUED_OUTPUT_LIMIT = 1024 * 1024;
 const now = () => Date.now();
+/** How often a visible Terminal asks `origin` whether its branch or the default branch moved. */
+export const REMOTE_CHECK_MS = 5 * 60 * 1000;
 
 function loadHistory(key: string): CommandHistory[] {
   const value = readJson(storageKeys.terminalHistory(key));
@@ -104,6 +108,8 @@ export function TerminalWorkbench({
   const [error, setError] = useState<string | null>(null);
   const [closed, setClosed] = useState(false);
   const [generation, setGeneration] = useState(0);
+  const [branch, setBranch] = useState<TerminalBranch | null>(null);
+  const canCheckRemote = checksRemote(branch);
   const [cwd, setCwd] = useState(readablePath(restored?.cwd ?? startFolder ?? rootPath ?? "~"));
   const reportPlace = useRef(onPlaceChange);
   useEffect(() => { reportPlace.current = onPlaceChange; });
@@ -164,6 +170,10 @@ export function TerminalWorkbench({
       else void commands.writeTerminal(id, [...new TextEncoder().encode(text)]);
     };
     const channel = new Channel<number[]>();
+    const branches = new Channel<TerminalBranch_Deserialize | null>();
+    branches.onmessage = (next) => {
+      if (active) setBranch(next ?? null);
+    };
     const places = new Channel<TerminalPlace_Deserialize>();
     places.onmessage = (place) => {
       if (active) reportPlace.current?.({ folder: place.folder, projectId: place.projectId ?? null, repository: place.repository ?? null });
@@ -256,7 +266,7 @@ export function TerminalWorkbench({
       } else if (frame === null) frame = requestAnimationFrame(flush);
     };
     void commands
-      .startBlockTerminal(projectRef.current, channel, places)
+      .startBlockTerminal(projectRef.current, channel, places, branches)
       .then(async (result) => {
         if (result.status === "error") throw new Error(result.error.message);
         id = result.data.id;
@@ -287,6 +297,16 @@ export function TerminalWorkbench({
     };
     // A mode switch or a change of Project must never start a new shell.
   }, [generation]);
+
+  // While it is on screen, a Terminal asks `origin` now and then whether there is something to
+  // fetch; Core fetches only for a Project the user has acted in, and the branch follows by itself.
+  useEffect(() => {
+    if (!visible || sessionId === null || !canCheckRemote) return;
+    const check = () => void commands.checkTerminalBranchRemote(sessionId);
+    check();
+    const timer = window.setInterval(check, REMOTE_CHECK_MS);
+    return () => window.clearInterval(timer);
+  }, [visible, sessionId, canCheckRemote]);
 
   useEffect(() => {
     writeJson(storageKeys.terminalHistory(contextKey), history);
@@ -481,6 +501,7 @@ export function TerminalWorkbench({
         <span className="mono" title={cwd}>
           {cwd}
         </span>
+        <TerminalBranchChip branch={branch} terminalId={sessionId} disabled={running || closed} />
         {headerAction && <span className="workbench-terminal-actions">{headerAction}</span>}
       </header>
       <div
@@ -549,6 +570,7 @@ export function TerminalWorkbench({
             className="btn sm"
             onClick={() => {
               setSessionId(null);
+              setBranch(null);
               shellCwd.current = null;
               setCwd(readablePath(rootPath ?? "~"));
               setGeneration((n) => n + 1);
