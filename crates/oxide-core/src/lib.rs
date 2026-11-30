@@ -131,6 +131,9 @@ pub struct Core {
     /// Terminals whose Project has already been marked acted upon, so a keystroke does not
     /// write the database again.
     acted_terminals: Mutex<HashSet<u32>>,
+    /// Background closes of terminals already taken out of Core, joined at shutdown so no
+    /// shell outlives it.
+    closing_terminals: Mutex<Vec<std::thread::JoinHandle<()>>>,
     language_servers: language_server::LanguageServers,
     dirty_editors: Mutex<HashSet<String>>,
     git: git::GitState,
@@ -195,6 +198,7 @@ impl Core {
             next_terminal_id: AtomicU32::new(1),
             terminal_projects: Mutex::new(HashMap::new()),
             acted_terminals: Mutex::new(HashSet::new()),
+            closing_terminals: Mutex::new(Vec::new()),
             language_servers: language_server::LanguageServers::default(),
             dirty_editors: Mutex::new(HashSet::new()),
             git: git::GitState::default(),
@@ -208,16 +212,47 @@ impl Core {
     /// their processes are gone. Safe to call more than once; also runs when Core is dropped.
     pub fn shutdown(&self) {
         self.language_servers.shutdown();
-        let terminals: Vec<_> = self
-            .terminals
-            .lock_recover()
-            .drain()
-            .map(|(_, session)| session)
-            .collect();
-        for session in terminals {
-            session.close();
+        self.close_all_terminals();
+        let closing: Vec<_> = self.closing_terminals.lock_recover().drain(..).collect();
+        for handle in closing {
+            diag::best_effort(
+                "join terminal close",
+                handle.join().map_err(|_| "the closing thread panicked"),
+            );
         }
-        self.terminal_projects.lock_recover().clear();
+    }
+
+    /// Ends every terminal of every Project and returns once their shells are gone. Each
+    /// terminal's output stream ends with it.
+    pub fn close_all_terminals(&self) {
+        close_sessions(&self.take_all_terminals());
+    }
+
+    /// Takes every terminal out of Core at once, so none can be written to or listed, and ends
+    /// their shells on a background thread: a shell that ignores the hangup takes up to its
+    /// grace period to end, and the caller may be the UI thread. For when nothing shows the
+    /// terminals anymore, such as a window whose page reloaded: they would otherwise run on
+    /// unseen. A terminal started afterwards is not affected. Shutdown waits for the closes.
+    pub fn close_all_terminals_in_background(&self) {
+        let sessions = self.take_all_terminals();
+        if sessions.is_empty() {
+            return;
+        }
+        let handle = std::thread::spawn(move || close_sessions(&sessions));
+        let mut closing = self.closing_terminals.lock_recover();
+        closing.retain(|handle| !handle.is_finished());
+        closing.push(handle);
+    }
+
+    fn take_all_terminals(&self) -> Vec<Arc<TerminalSession>> {
+        let taken: Vec<_> = self.terminals.lock_recover().drain().collect();
+        let mut projects = self.terminal_projects.lock_recover();
+        let mut acted = self.acted_terminals.lock_recover();
+        for (id, _) in &taken {
+            projects.remove(id);
+            acted.remove(id);
+        }
+        taken.into_iter().map(|(_, session)| session).collect()
     }
 
     /// Installs the operating-system side of Core: opening links and revealing folders.
@@ -454,7 +489,8 @@ impl Core {
     }
 
     /// Starts a shell with Command blocks in the Project's folder. Core owns the PTY process
-    /// until it is explicitly closed, its Project closes or Core shuts down.
+    /// until it is explicitly closed, its Project closes, every terminal is closed or Core
+    /// shuts down.
     pub fn start_block_terminal(&self, project_id: u32) -> Result<TerminalSummary> {
         let settings = self.terminal_settings()?;
         let cwd = self.checkout_path(project_id)?;
@@ -1093,6 +1129,15 @@ impl Core {
             _ => PathBuf::from(root),
         }
     }
+}
+
+/// Ends the shells together, so their grace periods overlap instead of adding up.
+fn close_sessions(sessions: &[Arc<TerminalSession>]) {
+    std::thread::scope(|scope| {
+        for session in sessions {
+            scope.spawn(|| session.close());
+        }
+    });
 }
 
 impl Drop for Core {

@@ -522,3 +522,44 @@ describe("following output", () => {
     expect(view.box.top).toBe(3400);
   });
 });
+
+describe("output faster than frames", () => {
+  /** Frames the test draws by hand; none are drawn unless it asks, as in a hidden window. */
+  function manualFrames() {
+    let queued = new Map<number, FrameRequestCallback>();
+    let nextId = 0;
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      queued.set(++nextId, callback);
+      return nextId;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => { queued.delete(id); });
+    return async () => {
+      const due = [...queued.values()];
+      queued = new Map();
+      await act(async () => { for (const callback of due) callback(0); });
+      await settle();
+    };
+  }
+  const kib = (count: number, fill: string) => fill.repeat(count * 1024);
+
+  it("shows a burst of output, and the end of its command, in the next frame however large it is", async () => {
+    const shell = await openShell();
+    await shell.submit("cat big.log");
+    await shell.start();
+    const frame = manualFrames();
+    await shell.output(kib(500, "a") + "LAST LINE\r\n");
+    await shell.end(0);
+    await frame();
+    expect(writes.join("").includes("LAST LINE"), "the burst's last line reached xterm").toBe(true);
+    expect(blocks()[0].textContent).toMatch(/\d+ ms/);
+  });
+
+  it("keeps handling output while no frame is drawn, so a hidden window does not queue it all", async () => {
+    const shell = await openShell();
+    await shell.submit("claude");
+    await shell.start();
+    manualFrames();
+    for (let chunk = 1; chunk <= 48; chunk++) await shell.output(chunk === 48 ? kib(64, "b").slice(4) + "TAIL" : kib(64, "b"));
+    expect(writes.join("").includes("TAIL"), "the newest output reached xterm").toBe(true);
+  });
+});

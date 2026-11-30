@@ -12,6 +12,7 @@ use oxide_core::{Core, ProjectSummary};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tauri::menu::{Menu, PredefinedMenuItem, Submenu};
+use tauri::webview::PageLoadEvent;
 use tauri::{Emitter, Manager, State};
 use tauri_specta::{Builder, collect_commands};
 
@@ -1755,6 +1756,11 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(builder.invoke_handler())
         .menu(build_menu)
+        .on_page_load(|webview, payload| {
+            if let Some(core) = webview.try_state::<Arc<Core>>() {
+                page_loaded(&core, webview.label(), payload.event());
+            }
+        })
         .on_window_event(|window, event| {
             if window.label() != MAIN_WINDOW {
                 return;
@@ -1841,6 +1847,17 @@ pub fn run() {
     });
 }
 
+/// A page starting in the main window replaces the one that showed the terminals: a reload, or
+/// WebKit restarting a web content process it killed. The old page's cleanup never ran, so its
+/// shells would run on as orphans, each forwarding output nobody reads. Tauri reports
+/// `Started` when the new page commits, before its scripts can start a terminal, so
+/// only the old page's terminals are taken; their shells end off the UI thread.
+fn page_loaded(core: &Core, webview: &str, event: PageLoadEvent) {
+    if webview == MAIN_WINDOW && event == PageLoadEvent::Started {
+        core.close_all_terminals_in_background();
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CloseAction {
     Hide,
@@ -1892,6 +1909,28 @@ mod tests {
     fn exit_request_only_prompts_while_main_window_exists() {
         assert!(should_prompt_on_exit_request(true));
         assert!(!should_prompt_on_exit_request(false));
+    }
+
+    #[test]
+    fn a_new_page_in_the_main_window_closes_the_previous_pages_terminals() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Core::open(dir.path().join("home")).unwrap();
+        let folder = dir.path().join("project");
+        std::fs::create_dir_all(folder.join(".git")).unwrap();
+        let project = core.add_project(&folder.to_string_lossy()).unwrap().id;
+        let shown = core.start_block_terminal(project).unwrap();
+
+        page_loaded(&core, MAIN_WINDOW, PageLoadEvent::Finished);
+        page_loaded(&core, "other", PageLoadEvent::Started);
+        core.write_terminal(shown.id, b"")
+            .expect("a finished load, or another window's page, leaves the terminal running");
+
+        page_loaded(&core, MAIN_WINDOW, PageLoadEvent::Started);
+        assert!(
+            core.write_terminal(shown.id, b"").is_err(),
+            "the new page cannot show the old page's terminal, so it is closed"
+        );
+        core.quit();
     }
 
     #[test]
