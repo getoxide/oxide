@@ -133,6 +133,14 @@ it.each(["clear", "CLS", "Clear-Host"])("%s clears completed blocks without repl
   expect(JSON.parse(localStorage.getItem("oxide:terminal-history:1")!)).toEqual([expect.objectContaining({ command: "echo hello", exitCode: 0 })]);
 });
 
+it("keeps its shell when the Terminal's Project changes", async () => {
+  const shell = await openShell();
+  await act(async () => root.render(<TerminalWorkbench projectId={2} rootPath="/other" contextKey="1" visible />));
+  await settle();
+  expect(shell.calls.filter((name) => name === "start_block_terminal")).toHaveLength(1);
+  expect(shell.calls).not.toContain("close_terminal");
+});
+
 it("shows a Running indicator while a command runs and only its duration once it succeeds", async () => {
   const shell = await openShell();
   now = 1_000;

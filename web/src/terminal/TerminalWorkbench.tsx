@@ -95,6 +95,10 @@ export function TerminalWorkbench({
   const [cwd, setCwd] = useState(readablePath(restored?.cwd ?? rootPath));
   const [fullscreen, setFullscreen] = useState<string | null>(null);
   const launched = useRef(new Set<string>());
+  // Read when a shell starts: the Terminal's Project can change while its shell runs, and only an
+  // explicit restart starts a new one.
+  const projectRef = useRef(projectId);
+  useLayoutEffect(() => { projectRef.current = projectId; });
   const [running, setRunning] = useState(false);
   // Interrupt replaces the command line only once a command has run past the indicator delay.
   const showRunning = useRunningIndicator(running);
@@ -232,7 +236,7 @@ export function TerminalWorkbench({
       } else if (frame === null) frame = requestAnimationFrame(flush);
     };
     void commands
-      .startBlockTerminal(projectId, channel)
+      .startBlockTerminal(projectRef.current, channel)
       .then(async (result) => {
         if (result.status === "error") throw new Error(result.error.message);
         id = result.data.id;
@@ -260,8 +264,8 @@ export function TerminalWorkbench({
       if (frame !== null) cancelAnimationFrame(frame);
       if (id !== null) void commands.closeTerminal(id);
     };
-    // A mode switch must never start a new shell.
-  }, [projectId, generation]);
+    // A mode switch or a change of Project must never start a new shell.
+  }, [generation]);
 
   useEffect(() => {
     writeJson(storageKeys.terminalHistory(contextKey), history);
