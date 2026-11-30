@@ -7,6 +7,8 @@ import {
 import { emptyTerminals } from "../terminal/terminalTabs";
 
 beforeEach(() => localStorage.clear());
+/** The keys a Terminal's blocks, folder and history are saved under. */
+const savedTerminalKeys = () => Object.keys(localStorage).filter((key) => /^oxide:terminal-(session|history):/.test(key)).sort();
 const block = (command: string, output = "out") => ({ command, output, exitCode: 0, at: 1, completedAt: 2 });
 
 it("is on by default and restores the Terminals, open Code workspaces and halves", () => {
@@ -54,10 +56,52 @@ it("converts a session saved per Project into one list, keeping names, the first
     },
     code: [2], lastHalf: { 2: "code" }, folded: [],
   };
-  expect(readSession()).toEqual(expected);
+  // Each Project's selected Terminal, so the one of the Project selected last can be chosen instead.
+  expect(readSession()).toEqual({ ...expected, previousSelection: { 1: 2, 2: 3 } });
   // Converted once: the old snapshot is gone and the next launch reads the new one.
   expect(localStorage.getItem("oxide:session:v1")).toBeNull();
   expect(readSession()).toEqual(expected);
+});
+
+it("leaves no saved data under the previous version's keys after converting its session, even of Terminals it dropped", () => {
+  localStorage.setItem("oxide:session:v1", JSON.stringify(legacySnapshot));
+  localStorage.setItem("oxide:terminal-session:7:1", JSON.stringify({ cwd: "/gone", blocks: [] }));
+  localStorage.setItem("oxide:terminal-history:7:1", JSON.stringify([]));
+  readSession();
+  expect(savedTerminalKeys().filter((key) => key.includes(":", "oxide:terminal-session:".length))).toEqual([]);
+});
+
+it("forgets the saved data of a malformed previous session", () => {
+  localStorage.setItem("oxide:session:v1", JSON.stringify({ terminals: "x" }));
+  localStorage.setItem("oxide:terminal-session:1:1", JSON.stringify({ cwd: "/alpha", blocks: [] }));
+  localStorage.setItem("oxide:terminal-history:1:1", JSON.stringify([]));
+  expect(readSession()).toBeNull();
+  expect(savedTerminalKeys()).toEqual([]);
+});
+
+it("counts a saved session with no Terminal as nothing to restore", () => {
+  writeSession({ terminals: { tabs: [], selectedId: null, nextId: 5 }, code: [1], lastHalf: {}, folded: [] });
+  expect(readSession()).toBeNull();
+});
+
+it("forgets what Terminals saved under their ids when there is nothing to restore, since ids start again at 1", () => {
+  localStorage.setItem("oxide:terminal-session:1", JSON.stringify({ cwd: "/alpha", blocks: [] }));
+  localStorage.setItem("oxide:terminal-history:1", JSON.stringify([{ command: "ls", at: 1 }]));
+  expect(readSession()).toBeNull();
+  expect(savedTerminalKeys()).toEqual([]);
+  localStorage.setItem("oxide:terminal-history:1", JSON.stringify([{ command: "ls", at: 1 }]));
+  setRestoreSession(false);
+  expect(savedTerminalKeys()).toEqual([]);
+  localStorage.setItem("oxide:terminal-history:1", JSON.stringify([{ command: "ls", at: 1 }]));
+  expect(readSession()).toBeNull();
+  expect(savedTerminalKeys()).toEqual([]);
+});
+
+it("forgets a closed Terminal's history with its blocks", () => {
+  writeTerminalSession(terminalKey(2), { cwd: null, blocks: [block("ls")] });
+  localStorage.setItem("oxide:terminal-history:2", JSON.stringify([{ command: "ls", at: 1 }]));
+  forgetTerminalSession(terminalKey(2));
+  expect(savedTerminalKeys()).toEqual([]);
 });
 
 it("moves each Terminal's saved blocks, folder and history from its Project-and-Terminal key to its own id", () => {
@@ -145,7 +189,7 @@ it("ignores a hand-edited or corrupt snapshot from the previous version", () => 
   localStorage.setItem("oxide:session:v1", JSON.stringify({ terminals: { x: 1, 2: { tabs: [{ id: 9, name: "" }, { id: 1, name: "ok" }], nextId: 2, selectedId: 7 } }, code: ["a", 2], lastHalf: { 2: "nope" } }));
   expect(readSession()).toEqual({
     terminals: { tabs: [{ id: 1, projectId: 2, folder: null, repository: null, name: "ok", customName: true, running: null }], selectedId: 1, nextId: 2 },
-    code: [2], lastHalf: {}, folded: [],
+    code: [2], lastHalf: {}, folded: [], previousSelection: {},
   });
 });
 

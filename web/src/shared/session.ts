@@ -16,6 +16,12 @@ export interface SessionSnapshot {
   lastHalf: Record<number, Half>;
   /** Projects whose group is folded in the Terminals view. */
   folded: number[];
+  /**
+   * Only right after converting the previous version's session: the Terminal each Project had
+   * selected, by Project, so the one of the Project selected last (which Core remembers) can be
+   * chosen. Never saved.
+   */
+  previousSelection?: Record<number, number>;
 }
 
 /** What one Terminal brings back: the folder its shell was in and its last Command blocks. */
@@ -34,7 +40,12 @@ export interface TerminalSession {
 /** Recent blocks kept per Terminal, and the tail of output kept per block. */
 export const SESSION_BLOCKS = 10;
 export const SESSION_OUTPUT = 16 * 1024;
-const TERMINAL_PREFIX = storageKeys.terminalSession("");
+const TERMINAL_PREFIXES = [storageKeys.terminalSession(""), storageKeys.terminalHistory("")];
+
+/** Forgets the blocks, folder and history every Terminal saved. */
+function forgetEveryTerminal(): void {
+  for (const prefix of TERMINAL_PREFIXES) removeKeysWithPrefix(prefix);
+}
 
 export function restoreSessionEnabled(): boolean {
   return readJson(storageKeys.restoreSession) !== false;
@@ -46,7 +57,7 @@ export function setRestoreSession(enabled: boolean): void {
   if (!enabled) {
     removeKey(storageKeys.session);
     removeKey(storageKeys.legacySession);
-    removeKeysWithPrefix(TERMINAL_PREFIX);
+    forgetEveryTerminal();
   }
 }
 
@@ -93,12 +104,14 @@ function readTerminals(value: unknown): Terminals | null {
 /**
  * The snapshot of the version that kept Terminals per Project, with their blocks, folder and history
  * under a Project-and-Terminal key: converted once into one list, each Terminal numbered anew in
- * Project order, and its saved data moved to its own key.
+ * Project order, and its saved data moved to its own key; whatever else was saved under the old
+ * keys is forgotten.
  */
 function convertLegacySession(value: unknown): SessionSnapshot | null {
   if (!isRecord(value) || !isRecord(value.terminals)) return null;
   const tabs: TerminalTab[] = [];
   let selectedId: number | null = null;
+  const previousSelection: Record<number, number> = {};
   const moves: [from: string, to: string][] = [];
   for (const [key, project] of Object.entries(value.terminals)) {
     const projectId = Number(key);
@@ -115,23 +128,36 @@ function convertLegacySession(value: unknown): SessionSnapshot | null {
         running: null,
       });
       moves.push([`${projectId}:${tab.id}`, terminalKey(id)]);
-      // The first Project's selected Terminal stays selected.
-      if (tab.id === project.selectedId && selectedId === null) selectedId = id;
+      if (tab.id === project.selectedId) {
+        previousSelection[projectId] = id;
+        // Until Core says which Project was selected last, the first Project's selected Terminal is.
+        selectedId ??= id;
+      }
     }
   }
   selectedId ??= tabs[0]?.id ?? null;
-  for (const [from, to] of moves) {
-    for (const keyOf of [storageKeys.terminalSession, storageKeys.terminalHistory]) {
-      const saved = readJson(keyOf(from));
-      removeKey(keyOf(from));
-      if (saved === null) removeKey(keyOf(to));
-      else writeJson(keyOf(to), saved);
-    }
-  }
-  return { terminals: { tabs, selectedId, nextId: tabs.length + 1 }, ...readHalves(value), folded: [] };
+  const kept = moves.flatMap(([from, to]) =>
+    [storageKeys.terminalSession, storageKeys.terminalHistory].map((keyOf) => [keyOf(to), readJson(keyOf(from))] as const));
+  forgetEveryTerminal();
+  for (const [key, saved] of kept) if (saved !== null) writeJson(key, saved);
+  return { terminals: { tabs, selectedId, nextId: tabs.length + 1 }, ...readHalves(value), folded: [], previousSelection };
 }
 
+/**
+ * The session to restore at launch, or `null` with nothing to restore: Session restore off, nothing
+ * saved, a snapshot that is not one, or one with no Terminal. Then ids start again at 1, so what
+ * Terminals saved under their ids is forgotten first.
+ */
 export function readSession(): SessionSnapshot | null {
+  const session = savedSession();
+  if (session === null || session.terminals.tabs.length === 0) {
+    forgetEveryTerminal();
+    return null;
+  }
+  return session;
+}
+
+function savedSession(): SessionSnapshot | null {
   if (!restoreSessionEnabled()) return null;
   const value = readJson(storageKeys.session);
   if (value === null) {
@@ -179,9 +205,10 @@ export function writeTerminalSession(context: string, session: TerminalSession):
   });
 }
 
-/** A closed Terminal leaves nothing behind. */
+/** A closed Terminal leaves nothing behind: neither its blocks and folder nor its history. */
 export function forgetTerminalSession(context: string): void {
   removeKey(storageKeys.terminalSession(context));
+  removeKey(storageKeys.terminalHistory(context));
 }
 
 /** The line that moves a fresh shell to `cwd`: typed before any block, so its output is never shown. */

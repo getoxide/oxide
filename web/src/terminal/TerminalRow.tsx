@@ -23,6 +23,8 @@ interface Props {
   /** New terminal here: in the same Project, or the same folder. */
   onNewTerminal?: () => void;
   onOpenFiles?: () => void;
+  /** Its Project's folder is missing: New terminal here and Open Files show, disabled. */
+  folderMissing?: boolean;
   /** Add as Project: offered outside every Project, in a Git repository. */
   onAddProject?: () => void;
   onClose: () => void;
@@ -34,7 +36,7 @@ interface Props {
  * the name selected. Enter or leaving the field keeps the name, Escape restores it.
  */
 export function TerminalRow({
-  name, baseName, context = null, current, accent = false, running, onSelect, onRename, onNewTerminal, onOpenFiles, onAddProject, onClose,
+  name, baseName, context = null, current, accent = false, running, onSelect, onRename, onNewTerminal, onOpenFiles, folderMissing = false, onAddProject, onClose,
 }: Props) {
   const [editing, setEditing] = useState(false);
   const item = useRef<HTMLButtonElement>(null);
@@ -78,8 +80,8 @@ export function TerminalRow({
     <li className={`terminal-row${context ? " two-line" : ""}${editing ? " renaming" : ""}`} data-selected={accent || undefined}
       onContextMenu={(event) => showContextMenu(event, [
         { label: "Rename", run: () => setEditing(true) },
-        ...(onNewTerminal ? [{ label: "New terminal here", run: onNewTerminal }] : []),
-        ...(onOpenFiles ? [{ label: "Open Files", run: onOpenFiles }] : []),
+        ...(onNewTerminal ? [{ label: "New terminal here", run: onNewTerminal, disabled: folderMissing }] : []),
+        ...(onOpenFiles ? [{ label: "Open Files", run: onOpenFiles, disabled: folderMissing }] : []),
         ...(onAddProject ? [{ label: "Add as Project", run: onAddProject }] : []),
         { label: "Close terminal", run: onClose, separatorBefore: true },
       ])}>

@@ -95,6 +95,8 @@ export function App() {
   // Projects whose Code half is open; a Project's Code workspace stays mounted either way.
   const [codeShown, setCodeShown] = useState<Record<number, boolean>>({});
   const filesSeen = useRef(new Set<number>());
+  // Core's id for each Terminal's shell, which Add as Project names (ADR-0016: ids, never paths).
+  const shellIds = useRef(new Map<number, number>());
   // Whether the sidebar shows the Files view (of the selected Terminal's Project) instead of the Terminals view. Not persisted.
   const [filesOpen, setFilesOpen] = useState(false);
 
@@ -149,19 +151,19 @@ export function App() {
 
   // The selected Terminal, and its Project: the Files view, Code workspace, Issues and Pull request follow it.
   const selectedTab = terminals.tabs.find((tab) => tab.id === terminals.selectedId) ?? null;
-  const selected = projects?.find((project) => project.id === selectedTab?.projectId && !project.hidden) ?? null;
+  const selectedProject = projects?.find((project) => project.id === selectedTab?.projectId && !project.hidden) ?? null;
   const entries = sidebarEntries(terminals.tabs, projects ?? []);
   // A folded group unfolds when one of its Terminals gets selected, so the selection is never hidden.
-  const selection = `${selectedTab?.id ?? null}:${selected?.id ?? null}`;
+  const selection = `${selectedTab?.id ?? null}:${selectedProject?.id ?? null}`;
   const [seenSelection, setSeenSelection] = useState(selection);
   if (seenSelection !== selection) {
     setSeenSelection(selection);
-    if (selected && folded.includes(selected.id)) setFolded(folded.filter((id) => id !== selected.id));
+    if (selectedProject && folded.includes(selectedProject.id)) setFolded(folded.filter((id) => id !== selectedProject.id));
   }
 
   // Warm the selected Project's GitHub Surfaces in the background, on launch and on every switch.
   // A missing folder has no repository to ask about.
-  const preloadId = selected && !selected.missing ? selected.id : null;
+  const preloadId = selectedProject && !selectedProject.missing ? selectedProject.id : null;
   useEffect(() => {
     if (preloadId !== null) void preloadGithub(preloadId);
   }, [preloadId]);
@@ -190,6 +192,19 @@ export function App() {
     else openTerminalIn(null, tab.folder);
   }, [openTerminalIn]);
 
+  /**
+   * Tells Core the Project was used, which orders the New Terminal picker. Only selecting one of
+   * its Terminals counts here: Core marks it itself when it starts a Terminal there, and a
+   * Terminal moving into it with cd does not count.
+   */
+  const markUsed = useCallback((projectId: number) => {
+    void commands.markProjectUsed(projectId).then((result) => {
+      if (result.status !== "ok") return;
+      const used = result.data;
+      setProjects((previous) => previous?.map((project) => project.id === used.id ? { ...project, lastUsed: used.lastUsed } : project) ?? previous);
+    });
+  }, []);
+
   const selectTab = useCallback((tab: TerminalTab) => {
     setShowSettings(false);
     setFilesOpen(false);
@@ -197,9 +212,10 @@ export function App() {
       const projectId = tab.projectId;
       setLayouts((previous) => restoreSplit(previous, projectId));
       chooseHalf(projectId, "terminal");
+      markUsed(projectId);
     }
     setTerminals((previous) => selectTerminal(previous, tab.id));
-  }, [chooseHalf]);
+  }, [chooseHalf, markUsed]);
 
   const closeTab = useCallback((tabId: number) => {
     forgetTerminalSession(terminalKey(tabId));
@@ -227,19 +243,19 @@ export function App() {
 
   const openHomeTerminal = useCallback(() => openTerminalIn(null), [openTerminalIn]);
 
-  // Selecting a Terminal (or its moving into a Project) tells Core the Project was used, which
-  // orders the New Terminal picker.
-  const usedProjectId = selected?.id ?? null;
+  // Right after converting the previous version's session, the Terminal of the Project that
+  // version had selected (Core remembers which) is selected, unless the user chose one already.
   useEffect(() => {
-    if (usedProjectId === null) return;
-    let active = true;
-    void commands.markProjectUsed(usedProjectId).then((result) => {
-      if (!active || result.status !== "ok" || !result.data) return;
-      const used = result.data;
-      setProjects((previous) => previous?.map((project) => project.id === used.id ? { ...project, lastUsed: used.lastUsed } : project) ?? previous);
+    const byProject = session?.previousSelection;
+    if (!byProject) return;
+    const initial = session.terminals.selectedId;
+    void commands.previousSelection().then((result) => {
+      if (result.status !== "ok" || result.data === null) return;
+      const tabId = byProject[result.data];
+      if (tabId === undefined) return;
+      setTerminals((previous) => previous.selectedId === initial ? selectTerminal(previous, tabId) : previous);
     });
-    return () => { active = false; };
-  }, [usedProjectId, selectedTab?.id]);
+  }, [session]);
 
   /** Registers the repository a projectless Terminal is in; Core then moves the Terminal into it. */
   const addAsProject = useCallback(async (tab: TerminalTab) => {
@@ -255,9 +271,6 @@ export function App() {
     setProjects((previous) => [project, ...(previous?.filter((p) => p.id !== project.id) ?? [])]);
   }, []);
 
-  // Core's id for each Terminal's shell, which Add as Project names (ADR-0016: ids, never paths).
-  const shellIds = useRef(new Map<number, number>());
-
   const movePlace = useCallback((tabId: number, place: TerminalPlace) => {
     setTerminals((previous) => setPlace(previous, tabId, place));
   }, []);
@@ -268,12 +281,12 @@ export function App() {
   }, [terminals, codeProjects, codeShown, lastHalf, folded]);
 
   const openCodeFile = (path: string) => {
-    if (!selected) return;
-    setCodeRequest({ id: ++codeSequence.current, path, projectId: selected.id });
-    setCodeProjects((previous) => previous.includes(selected.id) ? previous : [...previous, selected.id]);
-    setCodeShown((previous) => ({ ...previous, [selected.id]: true }));
-    setLayouts((previous) => restoreSplit(previous, selected.id));
-    chooseHalf(selected.id, "code");
+    if (!selectedProject) return;
+    setCodeRequest({ id: ++codeSequence.current, path, projectId: selectedProject.id });
+    setCodeProjects((previous) => previous.includes(selectedProject.id) ? previous : [...previous, selectedProject.id]);
+    setCodeShown((previous) => ({ ...previous, [selectedProject.id]: true }));
+    setLayouts((previous) => restoreSplit(previous, selectedProject.id));
+    chooseHalf(selectedProject.id, "code");
     setShowSettings(false);
   };
 
@@ -296,12 +309,12 @@ export function App() {
       setToolReset((previous) => ({ ...previous, [name]: (previous[name] ?? 0) + 1 }));
     }
     setActiveTool(name);
-    setVisitedTools((previous) => selected ? { ...previous, [`${selected.id}:${name}`]: true } : previous);
+    setVisitedTools((previous) => selectedProject ? { ...previous, [`${selectedProject.id}:${name}`]: true } : previous);
     setShowTools(true);
     setShowSettings(false);
   };
-  if (dockVisible && selected && !visitedTools[`${selected.id}:${activeTool}`]) {
-    setVisitedTools({ ...visitedTools, [`${selected.id}:${activeTool}`]: true });
+  if (dockVisible && selectedProject && !visitedTools[`${selectedProject.id}:${activeTool}`]) {
+    setVisitedTools({ ...visitedTools, [`${selectedProject.id}:${activeTool}`]: true });
   }
 
   const revealProject = async (projectId: number) => {
@@ -312,19 +325,19 @@ export function App() {
   const centreHidden = showSettings;
   const shortcuts = useShortcuts();
   const hasTerminals = selectedTab !== null;
-  const projectLayout = layoutOf(layouts, selected?.id ?? -1);
-  const bothHalves = splitMode({ terminals: hasTerminals, code: selected !== null && codeShown[selected.id] === true });
+  const projectLayout = layoutOf(layouts, selectedProject?.id ?? -1);
+  const bothHalves = splitMode({ terminals: hasTerminals, code: selectedProject !== null && codeShown[selectedProject.id] === true });
   const narrow = centreSize.width < NARROW_CENTRE;
-  const forced = shownHalf(centreSize.width, projectLayout.maximized, lastHalf[selected?.id ?? -1] ?? "terminal");
+  const forced = shownHalf(centreSize.width, projectLayout.maximized, lastHalf[selectedProject?.id ?? -1] ?? "terminal");
   const mode = visibleMode(bothHalves, forced);
   const split = centreSplit(centreSize.width, dragDivider ?? projectLayout.divider);
   const halfButton = (half: Half) => {
-    if (!selected || bothHalves !== "split" || mode !== "split" && mode !== half) return null;
+    if (!selectedProject || bothHalves !== "split" || mode !== "split" && mode !== half) return null;
     if (narrow && projectLayout.maximized === null) return null;
     const maximized = projectLayout.maximized === half;
     const name = half === "terminal" ? "Terminal" : "Code";
     const text = maximized ? "Restore Terminal and Code" : `Maximize ${name}`;
-    const projectId = selected.id;
+    const projectId = selectedProject.id;
     return (
       <button className="icon-btn sm half-toggle" aria-label={text} title={titleWithShortcut(text, shortcuts.toggleMaximizeHalf)}
         onClick={() => setLayouts((previous) => maximized ? restoreSplit(previous, projectId) : maximizeHalf(previous, projectId, half))}>
@@ -352,7 +365,7 @@ export function App() {
         if (next) setShowSettings(false);
         return next;
       }),
-      newTerminal: () => openTerminalIn(selected && !selected.missing ? selected.id : null),
+      newTerminal: () => openTerminalIn(selectedProject && !selectedProject.missing ? selectedProject.id : null),
       closeTerminal: () => {
         if (selectedTab) closeTab(selectedTab.id);
       },
@@ -360,16 +373,16 @@ export function App() {
       nextTerminal: () => stepTerminal(1),
       openFiles: () => {
         setShowSidebar(true);
-        if (selected && !selected.missing) openFiles(selected);
+        if (selectedProject && !selectedProject.missing) openFiles(selectedProject);
         else { setShowSettings(false); setFilesOpen(true); }
       },
       openIssues: () => selectTool("Issues"),
       openPullRequests: () => selectTool("Pull request"),
       toggleMaximizeHalf: () => {
-        if (!selected || bothHalves !== "split") return;
-        const activeHalf = lastHalf[selected.id] ?? "terminal";
+        if (!selectedProject || bothHalves !== "split") return;
+        const activeHalf = lastHalf[selectedProject.id] ?? "terminal";
         setLayouts((previous) =>
-          projectLayout.maximized !== null ? restoreSplit(previous, selected.id) : maximizeHalf(previous, selected.id, activeHalf),
+          projectLayout.maximized !== null ? restoreSplit(previous, selectedProject.id) : maximizeHalf(previous, selectedProject.id, activeHalf),
         );
       },
     });
@@ -450,7 +463,7 @@ export function App() {
             folded={folded}
             onFold={fold}
             selectedTab={selectedTab}
-            selected={selected}
+            selectedProject={selectedProject}
             settingsOpen={showSettings}
             filesOpen={filesOpen}
             onRevealProject={(project) => void revealProject(project.id)}
@@ -514,29 +527,29 @@ export function App() {
               )}
             </div>
             <div className="centre-half centre-code-half" role="region" aria-label="Code" tabIndex={-1} ref={codeHalfRef} hidden={mode === "terminal"}>
-              {mode === "split" && selected && (
+              {mode === "split" && selectedProject && (
                 <ResizeHandle label="Resize Terminal and Code" controls="centre-terminal-half" axis="x" edge="start"
                   {...split} onResize={setDragDivider}
-                  onCommit={(value) => { setDragDivider(null); setLayouts((previous) => setDivider(previous, selected.id, value)); }}
-                  onReset={() => { setDragDivider(null); setLayouts((previous) => setDivider(previous, selected.id, null)); }}
+                  onCommit={(value) => { setDragDivider(null); setLayouts((previous) => setDivider(previous, selectedProject.id, value)); }}
+                  onReset={() => { setDragDivider(null); setLayouts((previous) => setDivider(previous, selectedProject.id, null)); }}
                   onCancel={() => setDragDivider(null)} />
               )}
               {codeProjects.map((projectId) => {
                 const project = projects?.find((candidate) => candidate.id === projectId);
                 if (!project) return null;
                 return (
-                  <Suspense key={projectId} fallback={mode !== "terminal" && projectId === selected?.id ? <Skeleton kind="code" label="Loading Code…" /> : null}>
+                  <Suspense key={projectId} fallback={mode !== "terminal" && projectId === selectedProject?.id ? <Skeleton kind="code" label="Loading Code…" /> : null}>
                     <ProjectCode
                       reportOpenFiles={reportOpenFiles}
                       failOpenFile={failOpenFile}
                       projectId={projectId}
                       rootPath={project.path}
                       contextKey={`${projectId}:main`}
-                      visible={!centreHidden && mode !== "terminal" && projectId === selected?.id}
+                      visible={!centreHidden && mode !== "terminal" && projectId === selectedProject?.id}
                       showExplorer={false}
                       onChanged={() => {}}
                       openRequest={codeRequest?.projectId === projectId ? codeRequest : null}
-                      headerAction={projectId === selected?.id ? halfButton("code") : null}
+                      headerAction={projectId === selectedProject?.id ? halfButton("code") : null}
                     />
                   </Suspense>
                 );
@@ -558,22 +571,22 @@ export function App() {
               ))}
             </div>
           </nav>
-          {selected && visitedTools[`${selected.id}:Pull request`] && (
+          {selectedProject && visitedTools[`${selectedProject.id}:Pull request`] && (
             <div className="surface-content" hidden={activeTool !== "Pull request"}>
               <Suspense fallback={<Skeleton kind="list" label="Loading pull requests…" />}>
-                <PullRequestPanel projectId={selected.id} refreshKey={0} resetKey={toolReset["Pull request"] ?? 0} active={dockVisible && activeTool === "Pull request"} onChanged={() => {}} />
+                <PullRequestPanel projectId={selectedProject.id} refreshKey={0} resetKey={toolReset["Pull request"] ?? 0} active={dockVisible && activeTool === "Pull request"} onChanged={() => {}} />
               </Suspense>
             </div>
           )}
-          {selected && visitedTools[`${selected.id}:Issues`] && (
+          {selectedProject && visitedTools[`${selectedProject.id}:Issues`] && (
             <div className="surface-content" hidden={activeTool !== "Issues"}>
               <Suspense fallback={<Skeleton kind="list" label="Loading issues…" />}>
-                <IssuesSurface projectId={selected.id} resetKey={toolReset["Issues"] ?? 0} active={dockVisible && activeTool === "Issues"} />
+                <IssuesSurface projectId={selectedProject.id} resetKey={toolReset["Issues"] ?? 0} active={dockVisible && activeTool === "Issues"} />
               </Suspense>
             </div>
           )}
-          {!selected && selectedTab && <NotInProject />}
-          {!selected && !selectedTab && (
+          {!selectedProject && selectedTab && <NotInProject />}
+          {!selectedProject && !selectedTab && (
             <section className="surface-empty">
               <RepoIcon size={32} />
               <p className="surface-empty-title">Open a Terminal in a Project to use its tools.</p>
@@ -595,7 +608,7 @@ interface SidebarProps {
   onFold: (projectId: number, folded: boolean) => void;
   selectedTab: TerminalTab | null;
   /** The selected Terminal's Project, which carries the accent. */
-  selected: Project | null;
+  selectedProject: Project | null;
   settingsOpen: boolean;
   filesOpen: boolean;
   onRevealProject: (project: Project) => void;
@@ -615,11 +628,11 @@ interface SidebarProps {
 
 /** The Terminals, grouped by the Project they are in (ADR-0023); or, in the Files view, the selected Terminal's Project's files. */
 function Sidebar({
-  projects, entries, folded, onFold: fold, selectedTab, selected, settingsOpen, filesOpen, onOpenFiles, onCloseFiles, onOpenFile,
+  projects, entries, folded, onFold: fold, selectedTab, selectedProject, settingsOpen, filesOpen, onOpenFiles, onCloseFiles, onOpenFile,
   onRevealProject, onNewTerminal, onNewTerminalBeside, onSelectTerminal, onRenameTerminal, onCloseTerminal, onAddProject,
   onOpenPicker, onOpenSettings, shortcuts,
 }: SidebarProps) {
-  const selectedProjectId = selected?.id ?? null;
+  const selectedProjectId = selectedProject?.id ?? null;
   const selectedTabId = selectedTab?.id ?? null;
   // Where focus goes once the view has switched: the back button, or back to the sidebar's list.
   const pendingFocus = useRef<"back" | "list" | null>(null);
@@ -635,7 +648,7 @@ function Sidebar({
   const backToTerminals = () => { pendingFocus.current = "list"; onCloseFiles(); };
 
   const projectMenu = (project: Project, tabs: TerminalTab[]) => [
-    { label: "New terminal here", hint: formatShortcut(shortcuts.newTerminal) || undefined, disabled: project.missing, run: () => { fold(project.id, false); onNewTerminal(project); } },
+    { label: "New terminal here", disabled: project.missing, run: () => { fold(project.id, false); onNewTerminal(project); } },
     { label: "Open Files", hint: formatShortcut(shortcuts.openFiles) || undefined, disabled: project.missing, run: () => openFilesView(project) },
     { label: revealInFileManagerLabel(), disabled: project.missing, run: () => onRevealProject(project), separatorBefore: true },
     { label: "Copy path", run: () => copyTextToClipboard(readablePath(project.path)) },
@@ -651,8 +664,9 @@ function Sidebar({
       accent={!grouped && project !== null && project.id === selectedProjectId}
       onSelect={() => onSelectTerminal(tab)}
       onRename={(name) => onRenameTerminal(tab.id, name)}
-      onNewTerminal={grouped || project?.missing ? undefined : () => onNewTerminalBeside(tab, project)}
-      onOpenFiles={!grouped && project && !project.missing ? () => openFilesView(project) : undefined}
+      onNewTerminal={grouped ? undefined : () => onNewTerminalBeside(tab, project)}
+      onOpenFiles={!grouped && project ? () => openFilesView(project) : undefined}
+      folderMissing={project?.missing ?? false}
       onAddProject={!grouped && !project && tab.repository ? () => onAddProject(tab) : undefined}
       onClose={() => onCloseTerminal(tab.id)} />
   );
@@ -661,16 +675,16 @@ function Sidebar({
     <div className="sidebar">
       {filesOpen && (
         <nav className="sidebar-view sidebar-files" id="sidebar-files" aria-label="Files">
-          <button ref={backButton} type="button" className="files-heading" aria-label={`Back to Terminals from ${selected?.name ?? "Files"}`}
-            title={selected ? readablePath(selected.path) : undefined} onClick={backToTerminals}>
+          <button ref={backButton} type="button" className="files-heading" aria-label={`Back to Terminals from ${selectedProject?.name ?? "Files"}`}
+            title={selectedProject ? readablePath(selectedProject.path) : undefined} onClick={backToTerminals}>
             <ArrowLeftIcon size={14} className="files-heading-back" />
-            <span className="project-name">{selected?.name ?? "Files"}</span>
+            <span className="project-name">{selectedProject?.name ?? "Files"}</span>
             <span className="files-heading-terminals" aria-hidden="true">· Terminals</span>
           </button>
           <div className="surface-content">
-            {selected ? (
+            {selectedProject ? (
               <Suspense fallback={<Skeleton kind="tree" label="Loading files…" />}>
-                <FilesPanel key={selected.id} projectId={selected.id} rootPath={selected.path} revision={0} onOpenFile={onOpenFile} />
+                <FilesPanel key={selectedProject.id} projectId={selectedProject.id} rootPath={selectedProject.path} revision={0} onOpenFile={onOpenFile} />
               </Suspense>
             ) : <NotInProject />}
           </div>
@@ -715,7 +729,7 @@ function Sidebar({
                       {!expanded && <span className="project-count" aria-label={`${tabs.length} terminals`}>{tabs.length}</span>}
                     </button>
                     <div className="project-actions">
-                      <button className="row-action project-add" aria-label={`New terminal in ${project.name}`} title={titleWithShortcut("New terminal", shortcuts.newTerminal)}
+                      <button className="row-action project-add" aria-label={`New terminal in ${project.name}`} title="New terminal"
                         disabled={project.missing}
                         onClick={() => { fold(project.id, false); onNewTerminal(project); }}>
                         <PlusIcon size={14} />

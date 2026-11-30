@@ -16,6 +16,8 @@ const githubAvailability = vi.hoisted(() => ({ current: "ready" }));
 /** Every mount and unmount of a TerminalWorkbench: the real one starts its shell on mount and kills it on unmount. */
 const terminalLifecycle = vi.hoisted(() => [] as string[]);
 /** Each Terminal view's place callback and start folder, by context key: a test moves a Terminal as Core would. */
+/** Core starting a Terminal's shell: in a Project, that marks the Project used. */
+const shellStarted = vi.hoisted(() => ({ current: (projectId: number | null) => { void projectId; } }));
 const terminalViews = vi.hoisted(() => new Map<string, { move: (place: { folder: string; projectId: number | null; repository: string | null }) => void; startFolder: string | null }>());
 vi.mock("./shared/QuitDialog", () => ({ QuitDialog: () => null }));
 vi.mock("./terminal/TerminalWorkbench", () => ({
@@ -26,6 +28,7 @@ vi.mock("./terminal/TerminalWorkbench", () => ({
   }) => {
     useEffect(() => {
       terminalLifecycle.push(`mount ${contextKey}`);
+      shellStarted.current(projectId);
       // Core's shell ids start at 100 here, so a test can tell them from the sidebar's ids.
       onShellStart?.(100 + Number(contextKey));
       return () => { terminalLifecycle.push(`unmount ${contextKey}`); };
@@ -83,6 +86,9 @@ const projects = [
 /** Core's record of when each Project was last used, as `mark_project_used` sets it. */
 let lastUsed: Map<number, string>;
 let clock: number;
+/** The Project Core remembers as selected by the version that kept Terminals per Project. */
+const previousSelection = { current: null as number | null };
+const markUsed = (projectId: number) => lastUsed.set(projectId, `2026-11-30T00:00:${String(++clock).padStart(2, "0")}.000Z`);
 const known = () => projects.map((project) => ({ ...project, lastUsed: lastUsed.get(project.id) ?? null }));
 
 beforeEach(async () => {
@@ -96,8 +102,8 @@ beforeEach(async () => {
   calls = [];
   lastUsed = new Map();
   clock = 0;
-  // A saved session with no Terminal, so each test starts from the empty sidebar.
-  localStorage.setItem("oxide:session:v2", JSON.stringify({ terminals: { tabs: [], selectedId: null, nextId: 1 }, code: [], lastHalf: {} }));
+  previousSelection.current = null;
+  shellStarted.current = (projectId) => { if (projectId !== null) markUsed(projectId); };
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -107,11 +113,12 @@ beforeEach(async () => {
       case "list_projects": case "rescan_projects": return known();
       case "mark_project_used": {
         const { projectId } = args as { projectId: number };
-        lastUsed.set(projectId, `2026-11-30T00:00:${String(++clock).padStart(2, "0")}.000Z`);
+        markUsed(projectId);
         return known().find((project) => project.id === projectId);
       }
       case "issues_state": return { availability: githubAvailability.current, guidance: null };
       case "list_issues": case "list_pull_requests": return [];
+      case "previous_selection": return previousSelection.current;
       case "add_terminal_project": return { id: 3, name: "tool", path: "/tools/tool", hidden: false, missing: false };
       case "plugin:event|listen": return 1;
       default: return null;
@@ -119,6 +126,11 @@ beforeEach(async () => {
   });
   await act(async () => root.render(<App />));
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+  // Launching opens one Terminal on the home folder; closing it starts each test from the empty
+  // sidebar, so the Terminals a test opens take ids from 2.
+  await act(async () => q<HTMLButtonElement>('[aria-label="Close Terminal 1"]')!.click());
+  calls = [];
+  terminalLifecycle.length = 0;
 });
 afterEach(async () => {
   await act(async () => root.unmount());
@@ -210,6 +222,12 @@ it("opens one Terminal on the home folder at launch when nothing was saved", asy
   expect(visibleTerminals().map((node) => [node.dataset.context, node.dataset.project])).toEqual([["1", ""]]);
 });
 
+it("opens one Terminal on the home folder at launch when the saved session has no Terminal", async () => {
+  await reload();
+  expect(rows()).toEqual([["~", "Terminal 1"]]);
+  expect(visibleTerminals().map((node) => node.dataset.project)).toEqual([""]);
+});
+
 it("leaves the empty state with New terminal and its shortcut when the last Terminal closes, and opens nothing by itself", async () => {
   await openIn("Project Alpha");
   await click(label("Close Terminal 1"));
@@ -229,7 +247,7 @@ it("opens a Terminal on the home folder from the empty centre, with its folder m
   expect(all(".terminal-stub").map((node) => node.dataset.project)).toEqual([""]);
   expect(rows()).toEqual([["~", "Terminal 1"]]);
   expect(q(".terminal-item-context")!.classList.contains("muted")).toBe(true);
-  await move(1, "/Users/me/Desktop", null);
+  await move(2, "/Users/me/Desktop", null);
   expect(rows()).toEqual([["~/Desktop", "Terminal 1"]]);
   expect(host.textContent).not.toContain("No terminal open");
 });
@@ -257,12 +275,12 @@ it("moves a Terminal into the Project it cds into and back out, without restarti
   await openHome();
   await openIn("Project Alpha");
   expect(rows()).toEqual([["~", "Terminal 1"], ["Project Alpha", "Terminal 2"]]);
-  await move(1, "/alpha/src", 1);
+  await move(2, "/alpha/src", 1);
   expect(groupNames()).toEqual(["Project Alpha"]);
   expect(terminalNames("Project Alpha")).toEqual(["Terminal 1", "Terminal 2"]);
-  await move(1, "/Users/me", null);
+  await move(2, "/Users/me", null);
   expect(rows()).toEqual([["~", "Terminal 1"], ["Project Alpha", "Terminal 2"]]);
-  expect(terminalLifecycle).toEqual(["mount 1", "mount 2"]);
+  expect(terminalLifecycle).toEqual(["mount 2", "mount 3"]);
 });
 
 it("keeps creation order and places a group where its oldest Terminal is", async () => {
@@ -270,7 +288,7 @@ it("keeps creation order and places a group where its oldest Terminal is", async
   await openIn("Project Beta");
   await openIn("Project Alpha");
   await openHome();
-  await move(4, "/beta", 2);
+  await move(5, "/beta", 2);
   expect(all("#sidebar-terminals .project-list > li").map((node) =>
     node.classList.contains("project-node") ? `[${node.querySelector(".project-name")!.textContent}]` : node.querySelector(".terminal-item-title")!.textContent))
     .toEqual(["Terminal 1", "[Project Beta]", "Terminal 3"]);
@@ -290,7 +308,7 @@ it("folds a group, shows its count, and unfolds it when one of its Terminals is 
   expect(header().getAttribute("aria-expanded")).toBe("false");
   expect(headerOf("Project Alpha").querySelector(".project-count")?.textContent).toBe("2");
   await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "PageDown", ctrlKey: true, bubbles: true, cancelable: true })); });
-  expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["2"]);
+  expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["3"]);
   expect(header().getAttribute("aria-expanded")).toBe("true");
 });
 
@@ -340,21 +358,21 @@ it("offers Rename, New terminal here, Open Files and Close terminal on a Project
 it("offers Add as Project on a projectless row only inside a Git repository, and the Terminal joins the new Project", async () => {
   await openHome();
   expect(await menuOf(rowNamed("Terminal 1"))).toEqual(["Rename", "New terminal here", "Close terminal"]);
-  await move(1, "/tools/tool/src", null, "/tools/tool");
+  await move(2, "/tools/tool/src", null, "/tools/tool");
   expect(await menuOf(rowNamed("Terminal 1"))).toEqual(["Rename", "New terminal here", "Add as Project", "Close terminal"]);
   await click(all('[role="menuitem"]').find((node) => menuLabel(node) === "Add as Project")!);
   await settle();
-  expect(calls.filter((call) => call.command === "add_terminal_project").map((call) => call.args)).toEqual([{ terminalId: 101 }]);
-  await move(1, "/tools/tool/src", 3);
+  expect(calls.filter((call) => call.command === "add_terminal_project").map((call) => call.args)).toEqual([{ terminalId: 102 }]);
+  await move(2, "/tools/tool/src", 3);
   expect(rows()).toEqual([["tool", "Terminal 1"]]);
 });
 
 it("opens New terminal here beside a projectless Terminal in that Terminal's folder", async () => {
   await openHome();
-  await move(1, "/Users/me/Desktop", null);
+  await move(2, "/Users/me/Desktop", null);
   await fromMenu(rowNamed("Terminal 1"), "New terminal here");
   expect(all(".terminal-stub").map((node) => node.dataset.project)).toEqual(["", ""]);
-  expect(terminalViews.get("2")?.startFolder).toBe("/Users/me/Desktop");
+  expect(terminalViews.get("3")?.startFolder).toBe("/Users/me/Desktop");
 });
 
 it("renames a terminal by double-clicking it", async () => {
@@ -374,20 +392,20 @@ it("switches Terminals without unmounting any, and closes one with its shell", a
   await openIn("Project Alpha");
   await openIn("Project Alpha");
   const before = all(".terminal-stub");
-  expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["3"]);
+  expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["4"]);
   await click(itemNamed("Terminal 2"));
   expect(all(".terminal-stub")).toEqual(before);
-  expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["2"]);
-  await click(label("Close Terminal 2"));
-  expect(all(".terminal-stub").map((node) => node.dataset.context)).toEqual(["1", "3"]);
   expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["3"]);
+  await click(label("Close Terminal 2"));
+  expect(all(".terminal-stub").map((node) => node.dataset.context)).toEqual(["2", "4"]);
+  expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["4"]);
 });
 
 it("forgets a closed Terminal's saved blocks", async () => {
   await openIn("Project Alpha");
-  localStorage.setItem("oxide:terminal-session:1", JSON.stringify({ cwd: null, blocks: [] }));
+  localStorage.setItem("oxide:terminal-session:2", JSON.stringify({ cwd: null, blocks: [] }));
   await click(label("Close Terminal 1"));
-  expect(localStorage.getItem("oxide:terminal-session:1")).toBeNull();
+  expect(localStorage.getItem("oxide:terminal-session:2")).toBeNull();
 });
 
 it("names new Terminals across all Projects, reusing the lowest free number", async () => {
@@ -516,14 +534,15 @@ it("only checks readiness, and lists nothing, while the GitHub CLI is not ready"
   expect(host.textContent).not.toContain("gh auth login");
 });
 
-it("does not preload GitHub, or offer Files, for a Project whose folder is missing", async () => {
+it("does not preload GitHub for a Project whose folder is missing, and shows its row's Project actions disabled", async () => {
   await openIn("Project Beta");
   projects[1].missing = true;
   try {
     clearQueryCache();
     await reload();
     expect(githubCalls(2)).toEqual([]);
-    expect(await menuOf(rowNamed("Terminal 1"))).toEqual(["Rename", "Close terminal"]);
+    expect(await menuOf(rowNamed("Terminal 1"))).toEqual(["Rename", "New terminal here", "Open Files", "Close terminal"]);
+    expect(all('[role="menuitem"]').filter((node) => (node as HTMLButtonElement).disabled).map(menuLabel)).toEqual(["New terminal here", "Open Files"]);
   } finally {
     projects[1].missing = false;
   }
@@ -557,7 +576,7 @@ it("keeps the open file when switching between the Project's Terminals", async (
   expect(host.textContent).not.toContain("Back to terminals");
   await click(itemNamed("Terminal 1"));
   expect(codeVisible()).toBe(true);
-  expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["1"]);
+  expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["2"]);
 });
 
 it("hides the Code half for a projectless Terminal and brings the Project's files back, mounted, with its Terminal", async () => {
@@ -670,7 +689,7 @@ it("with session restore on, reopens the Terminals with their names, their Proje
   expect(terminalNames("Project Alpha")).toEqual(["Terminal 2", "Terminal 3"]);
   expect(rows()).toEqual([["~", "Terminal 1"], ["Terminal 2"], ["Terminal 3"]]);
   expect(all(".terminal-stub").map((node) => node.dataset.project)).toEqual(["", "1", "1"]);
-  expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["2"]);
+  expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["3"]);
   expect(all(".code-stub").map((node) => node.dataset.project)).toEqual(["1"]);
 });
 
@@ -724,6 +743,26 @@ it("restores a session saved by the previous version, per Project, with its Term
   expect(rows()).toEqual([["Terminal 1"], ["api"], ["Project Beta", "Terminal 1"]]);
   expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["2"]);
   expect(JSON.parse(localStorage.getItem("oxide:terminal-session:3")!)).toEqual({ cwd: "/beta/src", blocks: [] });
+});
+
+it("keeps the Terminal of the Project selected last in the previous version selected", async () => {
+  await act(async () => root.unmount());
+  localStorage.removeItem("oxide:session:v2");
+  localStorage.setItem("oxide:session:v1", JSON.stringify({
+    terminals: {
+      1: { tabs: [{ id: 1, name: "Terminal 1", customName: false }, { id: 2, name: "api", customName: true }], selectedId: 2, nextId: 3 },
+      2: { tabs: [{ id: 1, name: "Terminal 1", customName: false }, { id: 2, name: "web", customName: true }], selectedId: 2, nextId: 3 },
+    },
+    code: [], lastHalf: {},
+  }));
+  previousSelection.current = 2;
+  root = createRoot(host);
+  await act(async () => root.render(<App />));
+  await settle();
+  expect(itemNamed("web").getAttribute("aria-current")).toBe("true");
+  expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["4"]);
+  await reload();
+  expect(calls.some((call) => call.command === "previous_selection")).toBe(false);
 });
 
 it("restores the split when the hidden half is chosen explicitly", async () => {
@@ -797,13 +836,27 @@ it("lists the Projects in the picker by last use: opening or selecting one of th
   expect(pickerOptions().slice(0, 3)).toEqual(["Home", "Project Beta", "Project Alpha"]);
 });
 
+it("tells Core a Project was used when one of its Terminals is selected, not when a Terminal cds into it or opens there", async () => {
+  const marked = () => calls.filter((call) => call.command === "mark_project_used").map((call) => (call.args as { projectId: number }).projectId);
+  await openHome();
+  await move(2, "/alpha/src", 1);
+  await settle();
+  expect(marked()).toEqual([]);
+  // Core marks the Project when it starts the Terminal's shell.
+  await openIn("Project Beta");
+  expect(marked()).toEqual([]);
+  await click(itemNamed("Terminal 1"));
+  await settle();
+  expect(marked()).toEqual([1]);
+});
+
 it("opens a Terminal without the picker with Mod+Shift+T: in the selected Terminal's Project, or on ~ when it has none", async () => {
   await openHome();
-  await move(1, "/Users/me/Desktop", null);
+  await move(2, "/Users/me/Desktop", null);
   await pressKey({ key: "T", ctrlKey: true, shiftKey: true });
   expect(q('[role="dialog"][aria-label="New Terminal picker"]')).toBeNull();
   expect(rows()).toEqual([["~/Desktop", "Terminal 1"], ["~", "Terminal 2"]]);
-  expect(terminalViews.get("2")!.startFolder).toBeNull();
+  expect(terminalViews.get("3")!.startFolder).toBeNull();
   await openIn("Project Alpha");
   await pressKey({ key: "T", ctrlKey: true, shiftKey: true });
   expect(terminalNames("Project Alpha")).toEqual(["Terminal 3", "Terminal 4"]);
@@ -817,16 +870,16 @@ it("moves through every Terminal in sidebar order with Mod+PageUp and Mod+PageDo
   await fromMenu(rowNamed("Terminal 2"), "New terminal here");
   // Sidebar order: Terminal 1, [Project Alpha: Terminal 2, Terminal 4], Terminal 3.
   const visible = () => visibleTerminals().map((node) => node.dataset.context);
+  expect(visible()).toEqual(["5"]);
+  await pressKey({ key: "PageDown", ctrlKey: true });
   expect(visible()).toEqual(["4"]);
   await pressKey({ key: "PageDown", ctrlKey: true });
-  expect(visible()).toEqual(["3"]);
-  await pressKey({ key: "PageDown", ctrlKey: true });
-  expect(visible()).toEqual(["1"]);
-  await pressKey({ key: "PageDown", ctrlKey: true });
   expect(visible()).toEqual(["2"]);
-  await pressKey({ key: "PageUp", ctrlKey: true });
-  await pressKey({ key: "PageUp", ctrlKey: true });
+  await pressKey({ key: "PageDown", ctrlKey: true });
   expect(visible()).toEqual(["3"]);
+  await pressKey({ key: "PageUp", ctrlKey: true });
+  await pressKey({ key: "PageUp", ctrlKey: true });
+  expect(visible()).toEqual(["4"]);
 });
 
 it("does nothing when a former Oxide shortcut is pressed", async () => {

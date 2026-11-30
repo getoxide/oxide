@@ -25,6 +25,7 @@ export const commands = {
 	/**
 	 *  Registers the Git repository the Terminal is in, outside every Project, as a Project; the
 	 *  Terminal joins it. Takes the Terminal's id, never a path (ADR-0016).
+	 *  Off the main thread: it resolves folders and writes the database.
 	 */
 	addTerminalProject: (terminalId: number) => typedError<Project_Serialize, AppError>(__TAURI_INVOKE("add_terminal_project", { terminalId })),
 	/**
@@ -32,6 +33,11 @@ export const commands = {
 	 *  Takes the Project's id; an unknown id fails.
 	 */
 	markProjectUsed: (projectId: number) => typedError<Project_Serialize, AppError>(__TAURI_INVOKE("mark_project_used", { projectId })),
+	/**
+	 *  The Project the version that kept Terminals per Project last had selected, if it still
+	 *  exists: read once, to convert that version's saved session. Returns an id, never a path.
+	 */
+	previousSelection: () => typedError<number | null, AppError>(__TAURI_INVOKE("previous_selection")),
 	/**
 	 *  Starts a shell in the Project's folder, or in the user's home folder without a Project; starts
 	 *  a process. Its output streams on `on_output`, and its place (folder, Project, repository) on

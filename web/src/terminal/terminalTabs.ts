@@ -1,3 +1,5 @@
+import type { TerminalPlace_Serialize } from "../bindings";
+
 /**
  * A Terminal: a plain shell, shown in the sidebar and the centre. Its id is its identity (its view,
  * saved Command blocks, history and session are keyed by it alone), so moving it to another Project
@@ -68,16 +70,16 @@ export function terminalTitle(tab: TerminalTab): string {
 export interface Terminals {
   tabs: TerminalTab[];
   selectedId: number | null;
-  /** The id the next Terminal takes: ids are never reused, so nothing saved under one is inherited. */
+  /**
+   * The id the next Terminal takes. Within a session ids are never reused; they start again at 1
+   * only when there is no session to restore, after what Terminals saved under their ids is
+   * forgotten (`readSession`), so nothing saved under one is inherited.
+   */
   nextId: number;
 }
 
-/** Where Core says a Terminal is (ADR-0023). */
-export interface TerminalPlace {
-  folder: string;
-  projectId: number | null;
-  repository: string | null;
-}
+/** Where Core says a Terminal is (ADR-0023): the shape Core sends, every field present. */
+export type TerminalPlace = TerminalPlace_Serialize;
 
 export const emptyTerminals: Terminals = { tabs: [], selectedId: null, nextId: 1 };
 

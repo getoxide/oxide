@@ -166,11 +166,25 @@ fn mark_project_used(core: State<'_, Arc<Core>>, project_id: u32) -> Result<Proj
 
 /// Registers the Git repository the Terminal is in, outside every Project, as a Project; the
 /// Terminal joins it. Takes the Terminal's id, never a path (ADR-0016).
+/// Off the main thread: it resolves folders and writes the database.
+#[tauri::command]
+#[specta::specta]
+async fn add_terminal_project(
+    core: State<'_, Arc<Core>>,
+    terminal_id: u32,
+) -> Result<Project, AppError> {
+    git_blocking(&core, move |core| core.add_terminal_project(terminal_id))
+        .await
+        .map(Project::from)
+}
+
+/// The Project the version that kept Terminals per Project last had selected, if it still
+/// exists: read once, to convert that version's saved session. Returns an id, never a path.
 #[tauri::command]
 #[specta::specta]
 #[allow(clippy::needless_pass_by_value)]
-fn add_terminal_project(core: State<'_, Arc<Core>>, terminal_id: u32) -> Result<Project, AppError> {
-    Ok(core.add_terminal_project(terminal_id)?.into())
+fn previous_selection(core: State<'_, Arc<Core>>) -> Result<Option<u32>, AppError> {
+    Ok(core.previous_selection()?)
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Type)]
@@ -1693,6 +1707,7 @@ pub fn builder() -> Builder<tauri::Wry> {
         reveal_in_finder,
         add_terminal_project,
         mark_project_used,
+        previous_selection,
         start_block_terminal,
         available_shells,
         terminal_settings,
