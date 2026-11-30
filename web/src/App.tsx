@@ -109,6 +109,11 @@ export function App() {
   useEffect(() => { writeJson(storageKeys.splitLayouts, layouts); }, [layouts]);
   // The half each Project chose last (Code after opening a file, Terminal after choosing a Terminal).
   const [lastHalf, setLastHalf] = useState<Record<number, Half>>(() => session?.lastHalf ?? {});
+  // Folded groups in the Terminals view, by Project; groups start unfolded.
+  const [folded, setFolded] = useState<number[]>(() => session?.folded ?? []);
+  const fold = useCallback((projectId: number, folding: boolean) => {
+    setFolded((previous) => folding ? [...previous.filter((id) => id !== projectId), projectId] : previous.filter((id) => id !== projectId));
+  }, []);
   const chooseHalf = useCallback((projectId: number, half: Half) => {
     setLastHalf((previous) => previous[projectId] === half ? previous : { ...previous, [projectId]: half });
   }, []);
@@ -145,6 +150,13 @@ export function App() {
   const selectedTab = terminals.tabs.find((tab) => tab.id === terminals.selectedId) ?? null;
   const selected = projects?.find((project) => project.id === selectedTab?.projectId && !project.hidden) ?? null;
   const entries = sidebarEntries(terminals.tabs, projects ?? []);
+  // A folded group unfolds when one of its Terminals gets selected, so the selection is never hidden.
+  const selection = `${selectedTab?.id ?? null}:${selected?.id ?? null}`;
+  const [seenSelection, setSeenSelection] = useState(selection);
+  if (seenSelection !== selection) {
+    setSeenSelection(selection);
+    if (selected && folded.includes(selected.id)) setFolded(folded.filter((id) => id !== selected.id));
+  }
 
   // Warm the selected Project's GitHub Surfaces in the background, on launch and on every switch.
   // A missing folder has no repository to ask about.
@@ -251,8 +263,8 @@ export function App() {
 
   // Saved on every change for the next launch; a Code workspace not yet reported counts as open.
   useEffect(() => {
-    writeSession({ terminals, code: codeProjects.filter((id) => codeShown[id] !== false), lastHalf, folded: [] });
-  }, [terminals, codeProjects, codeShown, lastHalf]);
+    writeSession({ terminals, code: codeProjects.filter((id) => codeShown[id] !== false), lastHalf, folded });
+  }, [terminals, codeProjects, codeShown, lastHalf, folded]);
 
   const openCodeFile = (path: string) => {
     if (!selected) return;
@@ -434,6 +446,8 @@ export function App() {
           <Sidebar
             projects={projects}
             entries={entries}
+            folded={folded}
+            onFold={fold}
             selectedTab={selectedTab}
             selected={selected}
             settingsOpen={showSettings}
@@ -572,6 +586,9 @@ export function App() {
 interface SidebarProps {
   projects: Project[] | null;
   entries: SidebarEntry[];
+  /** Projects whose group is folded. */
+  folded: number[];
+  onFold: (projectId: number, folded: boolean) => void;
   selectedTab: TerminalTab | null;
   /** The selected Terminal's Project, which carries the accent. */
   selected: Project | null;
@@ -594,23 +611,12 @@ interface SidebarProps {
 
 /** The Terminals, grouped by the Project they are in (ADR-0023); or, in the Files view, the selected Terminal's Project's files. */
 function Sidebar({
-  projects, entries, selectedTab, selected, settingsOpen, filesOpen, onOpenFiles, onCloseFiles, onOpenFile,
+  projects, entries, folded, onFold: fold, selectedTab, selected, settingsOpen, filesOpen, onOpenFiles, onCloseFiles, onOpenFile,
   onRevealProject, onNewTerminal, onNewTerminalBeside, onSelectTerminal, onRenameTerminal, onCloseTerminal, onAddProject,
   onOpenPicker, onOpenSettings, shortcuts,
 }: SidebarProps) {
-  // Folded groups, by Project. Groups start unfolded; not persisted yet.
-  const [collapsed, setCollapsed] = useState<number[]>([]);
-  const fold = (projectId: number, folded: boolean) =>
-    setCollapsed((previous) => folded ? [...previous.filter((id) => id !== projectId), projectId] : previous.filter((id) => id !== projectId));
-  // A folded group unfolds when one of its Terminals gets selected, so the selection is never hidden.
   const selectedProjectId = selected?.id ?? null;
   const selectedTabId = selectedTab?.id ?? null;
-  const selection = `${selectedTabId}:${selectedProjectId}`;
-  const [seenSelection, setSeenSelection] = useState(selection);
-  if (seenSelection !== selection) {
-    setSeenSelection(selection);
-    if (selectedProjectId !== null && collapsed.includes(selectedProjectId)) setCollapsed(collapsed.filter((id) => id !== selectedProjectId));
-  }
   // Where focus goes once the view has switched: the back button, or back to the sidebar's list.
   const pendingFocus = useRef<"back" | "list" | null>(null);
   const backButton = useRef<HTMLButtonElement>(null);
@@ -686,7 +692,7 @@ function Sidebar({
             {entries.map((entry) => {
               if (entry.kind === "terminal") return row(entry.tab, entry.project, false);
               const { project, tabs } = entry;
-              const expanded = !collapsed.includes(project.id);
+              const expanded = !folded.includes(project.id);
               return (
                 <li key={`project-${project.id}`} className={`project-node${project.missing ? " missing" : ""}`}>
                   <div className="project-row" data-selected={project.id === selectedProjectId || undefined}

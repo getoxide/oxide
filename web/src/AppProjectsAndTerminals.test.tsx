@@ -645,6 +645,18 @@ it("with session restore on, reopens the Terminals with their names, their Proje
   expect(all(".code-stub").map((node) => node.dataset.project)).toEqual(["1"]);
 });
 
+it("with session restore on, keeps a folded group folded across a reload", async () => {
+  await openIn("Project Alpha");
+  await fromMenu(rowNamed("Terminal 1"), "New terminal here");
+  await openIn("Project Beta");
+  await fromMenu(rowNamed("Terminal 3"), "New terminal here");
+  await click(headerOf("Project Alpha").querySelector(".project")!);
+  await reload();
+  expect(headerOf("Project Alpha").querySelector(".project")!.getAttribute("aria-expanded")).toBe("false");
+  expect(headerOf("Project Alpha").querySelector(".project-count")?.textContent).toBe("2");
+  expect(headerOf("Project Beta").querySelector(".project")!.getAttribute("aria-expanded")).toBe("true");
+});
+
 it("restores a session saved by the previous version, per Project, with its Terminals and names", async () => {
   await act(async () => root.unmount());
   localStorage.removeItem("oxide:session:v2");
