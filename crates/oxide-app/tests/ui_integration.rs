@@ -56,10 +56,12 @@ fn workspace_shell_vertical_slice_flows(cx: &mut TestAppContext) {
         assert!(window.try_find("workspace-centre").is_some());
         assert!(window.try_find("workspace-tools-dock").is_none());
 
-        // Toggle right dock open and switch to Pull request surface.
+        // Toggle right dock open, verify IssuesSurface & PullRequestsSurface mount.
         window.click("titlebar-toggle-dock", cx);
         assert!(window.try_find("workspace-tools-dock").is_some());
+        assert!(window.try_find("issues-surface").is_some());
         window.click("dock-tab-prs", cx);
+        assert!(window.try_find("prs-surface").is_some());
         assert_eq!(
             shell.read(cx).model().read(cx).active_tool,
             RightTool::PullRequests
@@ -81,9 +83,10 @@ fn workspace_shell_vertical_slice_flows(cx: &mut TestAppContext) {
         window.click("files-back-to-terminals", cx);
         assert!(window.try_find("files-view").is_none());
 
-        // Open Settings and toggle Oxide Light <-> Oxide Dark.
+        // Open Settings, verify sections & restore-session toggle, and toggle Oxide Light <-> Dark.
         window.click("sidebar-settings", cx);
         assert!(window.try_find("workspace-settings-centre").is_some());
+        assert!(window.try_find("settings-view").is_some());
         window.click("theme-oxide-light", cx);
         assert_eq!(
             OxideTheme::read(cx).appearance.theme_name,
@@ -91,6 +94,14 @@ fn workspace_shell_vertical_slice_flows(cx: &mut TestAppContext) {
         );
         window.click("theme-oxide-dark", cx);
         assert_eq!(OxideTheme::read(cx).appearance.theme_name, THEME_OXIDE_DARK);
+
+        window.click("settings-tab-code", cx);
+        window.click("settings-tab-session", cx);
+        window.click("settings-restore-session", cx);
+        window.click("settings-restore-session", cx);
+        window.click("settings-tab-shortcuts", cx);
+        window.click("settings-tab-updates", cx);
+
         window.click("settings-close", cx);
         assert!(window.try_find("workspace-centre").is_some());
 

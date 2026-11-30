@@ -3,8 +3,12 @@
 pub mod assets;
 pub mod bridge;
 pub mod editor;
+pub mod issues;
 pub mod platform_ui;
 pub mod projects;
+pub mod pull_requests;
+pub mod settings;
+pub mod shared;
 pub mod shortcuts;
 pub mod storage;
 mod system;

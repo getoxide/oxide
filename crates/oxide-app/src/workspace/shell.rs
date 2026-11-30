@@ -20,11 +20,14 @@ use gpui_kit::{
 use super::model::{RightTool, TerminalTab, WorkspaceModel};
 use super::panel_layout::{LayoutPriority, workspace_layout};
 use super::split_layout::{Half, SplitMode, centre_split, shown_half, split_mode, visible_mode};
-use crate::bridge::{CoreGlobal, run_core};
+use crate::bridge::run_core;
 use crate::editor::files_view::FilesView;
 use crate::editor::workbench::CodeWorkbenchView;
+use crate::issues::surface::IssuesSurface;
 use crate::platform_ui::{TitlebarProps, render_titlebar};
 use crate::projects::picker_dialog::{NewTerminalPicker, PickerCallbacks};
+use crate::pull_requests::surface::PullRequestsSurface;
+use crate::settings::view::SettingsView;
 use crate::shortcuts::{
     CloseTerminal, CloseWindow, NewTerminal, NewTerminalPicker as NewTerminalPickerAction,
     NextTerminal, OpenFiles, OpenIssues, OpenPullRequests, OpenSettings, PreviousTerminal, Quit,
@@ -35,7 +38,7 @@ use crate::terminal::session_view::TerminalSessionView;
 use crate::terminal::sidebar_entries::{
     SidebarEntry, readable_path, sidebar_entries, sidebar_order, terminal_display_title,
 };
-use crate::theme::{OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT, apply_theme};
+use crate::theme::OxideTheme;
 use crate::updates::{self, UpdatesGlobal};
 
 /// Main window shell coordinating the titlebar, sidebar, centre workbench, and right tools dock.
@@ -44,6 +47,9 @@ pub struct WorkspaceShell {
     terminal_views: HashMap<u32, Entity<TerminalSessionView>>,
     code_views: HashMap<u32, Entity<CodeWorkbenchView>>,
     files_view: Entity<FilesView>,
+    issues_view: Entity<IssuesSurface>,
+    prs_view: Entity<PullRequestsSurface>,
+    settings_view: Entity<SettingsView>,
     renaming_tab: Option<(u32, Entity<InputState>, Subscription)>,
     auto_start_terminals: bool,
     focus_handle: FocusHandle,
@@ -83,6 +89,29 @@ impl WorkspaceShell {
             )
         });
 
+        let shell_weak_code = cx.entity().downgrade();
+        let model_for_issues = model.clone();
+        let issues_view = cx.new(|cx| IssuesSurface::new(model_for_issues, window, cx));
+        let model_for_prs = model.clone();
+        let prs_view = cx.new(|cx| PullRequestsSurface::new(model_for_prs, window, cx));
+        let model_for_settings_close = model.clone();
+        let settings_view = cx.new(|cx| {
+            SettingsView::new(
+                Rc::new(move |_, cx| {
+                    model_for_settings_close.update(cx, |m, cx| m.toggle_settings(cx));
+                }),
+                Rc::new(move |window, cx| {
+                    let _updated = shell_weak_code.update(cx, |shell, cx| {
+                        let views: Vec<_> = shell.code_views.values().cloned().collect();
+                        for cv in views {
+                            cv.update(cx, |view, cx| view.reload_settings(window, cx));
+                        }
+                    });
+                }),
+                cx,
+            )
+        });
+
         let _subscriptions = vec![
             cx.observe(&model, |_, _, cx| cx.notify()),
             cx.observe(&update_model, |_, _, cx| cx.notify()),
@@ -100,6 +129,9 @@ impl WorkspaceShell {
             terminal_views: HashMap::new(),
             code_views: HashMap::new(),
             files_view,
+            issues_view,
+            prs_view,
+            settings_view,
             renaming_tab: None,
             auto_start_terminals,
             focus_handle,
@@ -227,14 +259,22 @@ impl WorkspaceShell {
             let _ = self.ensure_terminal_view(&tab, window, cx);
         }
         if let Some(project) = selected_project {
-            let _ = self.ensure_code_view(project.id, project.path.clone(), cx);
+            let pid = project.id;
+            let _ = self.ensure_code_view(pid, project.path.clone(), cx);
             self.files_view.update(cx, |fv, cx| {
-                fv.set_project(Some(project.id), project.name, Some(project.path), cx);
+                fv.set_project(Some(pid), project.name, Some(project.path), cx);
             });
+            self.issues_view
+                .update(cx, |iv, cx| iv.set_project(Some(pid), cx));
+            self.prs_view
+                .update(cx, |pv, cx| pv.set_project(Some(pid), cx));
         } else {
             self.files_view.update(cx, |fv, cx| {
                 fv.set_project(None, String::new(), None, cx);
             });
+            self.issues_view
+                .update(cx, |iv, cx| iv.set_project(None, cx));
+            self.prs_view.update(cx, |pv, cx| pv.set_project(None, cx));
         }
     }
 
@@ -829,8 +869,6 @@ impl WorkspaceShell {
 
     fn render_centre(&self, centre_width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let m = self.model.read(cx);
-        let is_dark = OxideTheme::read(cx).palette.is_dark;
-        let model_close_settings = self.model.clone();
 
         if m.show_settings {
             return v_flex()
@@ -840,62 +878,7 @@ impl WorkspaceShell {
                 .min_w_0()
                 .h_full()
                 .bg(cx.theme().background)
-                .p_6()
-                .gap_4()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .justify_between()
-                        .items_center()
-                        .child(div().text_lg().font_semibold().child("Settings"))
-                        .child(
-                            Button::new("settings-close")
-                                .ghost()
-                                .small()
-                                .icon(IconName::Close)
-                                .on_click(move |_, _, cx| {
-                                    model_close_settings.update(cx, |m, cx| m.toggle_settings(cx));
-                                }),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child("Theme:")
-                        .child(
-                            Button::new("theme-oxide-dark")
-                                .small()
-                                .selected(is_dark)
-                                .label(THEME_OXIDE_DARK)
-                                .on_click(|_, _, cx| {
-                                    let storage = CoreGlobal::read(cx).storage.clone();
-                                    let mut next = OxideTheme::read(cx).appearance.clone();
-                                    next.theme_name = THEME_OXIDE_DARK.to_string();
-                                    oxide_core::diag::best_effort(
-                                        "save appearance",
-                                        next.save(&storage),
-                                    );
-                                    apply_theme(next, cx);
-                                }),
-                        )
-                        .child(
-                            Button::new("theme-oxide-light")
-                                .small()
-                                .selected(!is_dark)
-                                .label(THEME_OXIDE_LIGHT)
-                                .on_click(|_, _, cx| {
-                                    let storage = CoreGlobal::read(cx).storage.clone();
-                                    let mut next = OxideTheme::read(cx).appearance.clone();
-                                    next.theme_name = THEME_OXIDE_LIGHT.to_string();
-                                    oxide_core::diag::best_effort(
-                                        "save appearance",
-                                        next.save(&storage),
-                                    );
-                                    apply_theme(next, cx);
-                                }),
-                        ),
-                );
+                .child(self.settings_view.clone());
         }
 
         let active_tab_id = m.selected_tab_id;
@@ -1067,12 +1050,14 @@ impl WorkspaceShell {
                     ),
             )
             .child(
-                v_flex().flex_1().p_4().child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!("{} surface", m.active_tool.label())),
-                ),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(match m.active_tool {
+                        RightTool::Issues => self.issues_view.clone().into_any_element(),
+                        RightTool::PullRequests => self.prs_view.clone().into_any_element(),
+                    }),
             )
     }
 }
