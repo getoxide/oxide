@@ -686,6 +686,26 @@ it("with session restore on, keeps a folded group folded across a reload", async
   expect(headerOf("Project Beta").querySelector(".project")!.getAttribute("aria-expanded")).toBe("true");
 });
 
+it("with session restore on, brings a Terminal whose Project is gone back projectless, starting outside any Project", async () => {
+  await act(async () => root.unmount());
+  localStorage.setItem("oxide:session:v2", JSON.stringify({
+    terminals: {
+      tabs: [{ id: 1, projectId: 9, name: "Terminal 1", customName: false }, { id: 2, projectId: 1, name: "api", customName: true }],
+      selectedId: 1, nextId: 3,
+    },
+    code: [], lastHalf: {}, folded: [9],
+  }));
+  root = createRoot(host);
+  await act(async () => root.render(<App />));
+  await settle();
+  expect(rows()).toEqual([["~", "Terminal 1"], ["Project Alpha", "api"]]);
+  expect(all(".terminal-stub").map((node) => node.dataset.project)).toEqual(["", "1"]);
+  expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["1"]);
+  await move(1, "/beta/src", 2);
+  expect(rows()).toEqual([["Project Beta", "Terminal 1"], ["Project Alpha", "api"]]);
+  expect(JSON.parse(localStorage.getItem("oxide:session:v2")!).folded).toEqual([]);
+});
+
 it("restores a session saved by the previous version, per Project, with its Terminals and names", async () => {
   await act(async () => root.unmount());
   localStorage.removeItem("oxide:session:v2");
