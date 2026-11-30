@@ -96,6 +96,8 @@ beforeEach(async () => {
   calls = [];
   lastUsed = new Map();
   clock = 0;
+  // A saved session with no Terminal, so each test starts from the empty sidebar.
+  localStorage.setItem("oxide:session:v2", JSON.stringify({ terminals: { tabs: [], selectedId: null, nextId: 1 }, code: [], lastHalf: {} }));
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -194,6 +196,16 @@ it("lists no Project without a Terminal: the sidebar starts empty and the picker
   ]));
   expect(host.querySelector(".status-dot")).toBeNull();
   expect(host.textContent).not.toMatch(/Model|Effort|Usage/);
+});
+
+it("opens one Terminal on the home folder at launch when nothing was saved", async () => {
+  await act(async () => root.unmount());
+  localStorage.clear();
+  root = createRoot(host);
+  await act(async () => root.render(<App />));
+  await settle();
+  expect(rows()).toEqual([["~", "Terminal 1"]]);
+  expect(visibleTerminals().map((node) => [node.dataset.context, node.dataset.project])).toEqual([["1", ""]]);
 });
 
 it("opens a Terminal on the home folder from the empty centre, with its folder muted above its name", async () => {
@@ -616,7 +628,7 @@ it("gives each Project its own divider, restored when one of its Terminals is se
   expect(dividerNow()).toBe(alphaMoved);
 });
 
-it("with session restore off, keeps the divider and the maximized half across a reload, but no Terminals or files", async () => {
+it("with session restore off, keeps the divider and the maximized half across a reload, and opens one Terminal on ~ with no files", async () => {
   localStorage.setItem("oxide:restore-session:v1", "false");
   await openIn("Project Alpha");
   await openFile();
@@ -624,10 +636,11 @@ it("with session restore off, keeps the divider and the maximized half across a 
   const moved = dividerNow();
   await click(label("Maximize Terminal"));
   await reload();
-  expect(all(".terminal-stub")).toHaveLength(0);
+  expect(rows()).toEqual([["~", "Terminal 1"]]);
+  expect(all(".terminal-stub").map((node) => node.dataset.project)).toEqual([""]);
   await openIn("Project Alpha");
   expect(all(".code-stub")).toHaveLength(0);
-  await openFile();
+  await openFile("Terminal 2");
   expect(dividerNow()).toBe(moved);
 });
 

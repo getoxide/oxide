@@ -86,7 +86,8 @@ export function App() {
   const [projects, setProjects] = useState<Project[] | null>(null);
   // With session restore on, the Terminals, Code workspaces and halves of the last session.
   const [session] = useState(readSession);
-  const [terminals, setTerminals] = useState<Terminals>(() => session?.terminals ?? emptyTerminals);
+  // With nothing to restore, one Terminal opens on the home folder, so the user can start typing.
+  const [terminals, setTerminals] = useState<Terminals>(() => session?.terminals ?? openTerminal(emptyTerminals, null));
   const [openError, setOpenError] = useState<string | null>(null);
   const [codeRequest, setCodeRequest] = useState<(CodeOpenRequest & { projectId: number }) | null>(null);
   // A restored Code workspace reopens its own files and then reports them, which shows the Code half.
