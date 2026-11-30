@@ -3,6 +3,35 @@
 use crate::imp::system as imp;
 use std::path::Path;
 
+/// How the running Oxide binary was packaged, when installed from a release bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetectedBundle {
+    App,
+    Nsis,
+    AppImage,
+    Deb,
+    Rpm,
+}
+
+/// Detects the installed bundle kind for the running executable, or `None` for a bare/dev binary.
+pub fn detected_bundle_kind() -> Option<DetectedBundle> {
+    imp::detected_bundle_kind()
+}
+
+/// Installs a verified update package payload and optionally relaunches the updated app.
+///
+/// - macOS: unpacks `.app.tar.gz`, atomically replaces the current `.app` bundle, and relaunches if requested.
+/// - Linux: atomically replaces `$APPIMAGE` and relaunches if requested.
+/// - Windows: writes the verified NSIS installer to a private temp file and launches it with `/S`.
+pub fn install_update_package(payload: &[u8], relaunch: bool) -> std::io::Result<()> {
+    imp::install_update_package(payload, relaunch)
+}
+
+/// Spawns a fresh instance of the currently running application.
+pub fn relaunch_current_app() -> std::io::Result<()> {
+    imp::relaunch_current_app()
+}
+
 /// Opens `url` in the default browser. Core passes only links it has checked.
 pub fn open_url(url: &str) {
     imp::open_url(url);
