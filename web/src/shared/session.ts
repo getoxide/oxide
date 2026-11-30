@@ -1,15 +1,15 @@
 import { readJson, removeKey, removeKeysWithPrefix, storageKeys, writeJson } from "./storage";
 import type { Half } from "./splitLayout";
-import type { TerminalsByProject } from "../terminal/terminalTabs";
+import type { TerminalTab, Terminals } from "../terminal/terminalTabs";
 
 /**
  * Session restore: with the setting on, Oxide reopens what was open when it quit. The Terminals
- * of each Project come back with their names, their folder and their recent Command blocks (in
+ * come back with their names, their folder and their recent Command blocks (in
  * new shells: programs that were running are not), and the Code workspaces with their files.
  * Everything lives in the webview's storage, like the rest of the layout.
  */
 export interface SessionSnapshot {
-  terminals: TerminalsByProject;
+  terminals: Terminals;
   /** Projects whose Code workspace had files open. */
   code: number[];
   lastHalf: Record<number, Half>;
@@ -42,6 +42,7 @@ export function setRestoreSession(enabled: boolean): void {
   writeJson(storageKeys.restoreSession, enabled);
   if (!enabled) {
     removeKey(storageKeys.session);
+    removeKey(storageKeys.legacySession);
     removeKeysWithPrefix(TERMINAL_PREFIX);
   }
 }
@@ -50,42 +51,100 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 const isId = (value: unknown): value is number => Number.isInteger(value) && (value as number) > 0;
 
-export function readSession(): SessionSnapshot | null {
-  if (!restoreSessionEnabled()) return null;
-  const value = readJson(storageKeys.session);
-  if (!isRecord(value) || !isRecord(value.terminals)) return null;
-  const terminals: TerminalsByProject = {};
-  for (const [key, project] of Object.entries(value.terminals)) {
-    const projectId = Number(key);
-    if (!isId(projectId) || !isRecord(project) || !Array.isArray(project.tabs) || !isId(project.nextId)) continue;
-    const tabs = project.tabs
-      .filter((tab): tab is { id: number; name: string; customName?: unknown } => isRecord(tab) && isId(tab.id) && typeof tab.name === "string" && tab.name.trim() !== "")
-      .filter((tab) => tab.id < (project.nextId as number))
-      .map((tab) => ({
-        id: tab.id,
-        name: tab.name.slice(0, 200),
-        // Snapshots from before the flag: a name other than the tab's own default was given by hand.
-        customName: typeof tab.customName === "boolean" ? tab.customName : tab.name !== `Terminal ${tab.id}`,
-        running: null,
-      }));
-    const selectedId = tabs.some((tab) => tab.id === project.selectedId) ? (project.selectedId as number) : tabs[0]?.id ?? null;
-    terminals[projectId] = { tabs, selectedId, nextId: project.nextId };
-  }
+/** The key a Terminal's saved blocks, folder and history live under: its id alone. */
+export const terminalKey = (terminalId: number): string => String(terminalId);
+
+const tabName = (value: string) => value.slice(0, 200);
+
+function readHalves(value: Record<string, unknown>): Pick<SessionSnapshot, "code" | "lastHalf"> {
   const code = Array.isArray(value.code) ? value.code.filter(isId) : [];
   const lastHalf: Record<number, Half> = {};
   if (isRecord(value.lastHalf))
     for (const [key, half] of Object.entries(value.lastHalf))
       if (isId(Number(key)) && (half === "terminal" || half === "code")) lastHalf[Number(key)] = half;
-  return { terminals, code, lastHalf };
+  return { code, lastHalf };
+}
+
+function readTerminals(value: unknown): Terminals | null {
+  if (!isRecord(value) || !Array.isArray(value.tabs) || !isId(value.nextId)) return null;
+  const nextId = value.nextId;
+  const tabs: TerminalTab[] = [];
+  for (const tab of value.tabs) {
+    if (!isRecord(tab) || !isId(tab.id) || tab.id >= nextId || !isId(tab.projectId)) continue;
+    if (typeof tab.name !== "string" || tab.name.trim() === "" || tabs.some((other) => other.id === tab.id)) continue;
+    tabs.push({ id: tab.id, projectId: tab.projectId, name: tabName(tab.name), customName: tab.customName !== false, running: null });
+  }
+  const selected: Record<number, number> = {};
+  if (isRecord(value.selected))
+    for (const [key, tabId] of Object.entries(value.selected))
+      if (tabs.some((tab) => tab.id === tabId && tab.projectId === Number(key))) selected[Number(key)] = tabId as number;
+  return { tabs, selected, nextId };
+}
+
+/**
+ * The snapshot of the version that kept Terminals per Project, with their blocks, folder and history
+ * under a Project-and-Terminal key: converted once into one list, each Terminal numbered anew in
+ * Project order, and its saved data moved to its own key.
+ */
+function convertLegacySession(value: unknown): SessionSnapshot | null {
+  if (!isRecord(value) || !isRecord(value.terminals)) return null;
+  const tabs: TerminalTab[] = [];
+  const selected: Record<number, number> = {};
+  const moves: [from: string, to: string][] = [];
+  for (const [key, project] of Object.entries(value.terminals)) {
+    const projectId = Number(key);
+    if (!isId(projectId) || !isRecord(project) || !Array.isArray(project.tabs) || !isId(project.nextId)) continue;
+    const oldTabs = project.tabs
+      .filter((tab): tab is { id: number; name: string; customName?: unknown } => isRecord(tab) && isId(tab.id) && typeof tab.name === "string" && tab.name.trim() !== "")
+      .filter((tab) => tab.id < (project.nextId as number));
+    for (const tab of oldTabs) {
+      const id = tabs.length + 1;
+      tabs.push({
+        id, projectId, name: tabName(tab.name),
+        // Snapshots from before the flag: a name other than the tab's own default was given by hand.
+        customName: typeof tab.customName === "boolean" ? tab.customName : tab.name !== `Terminal ${tab.id}`,
+        running: null,
+      });
+      moves.push([`${projectId}:${tab.id}`, terminalKey(id)]);
+      if (tab.id === project.selectedId) selected[projectId] = id;
+    }
+    const first = tabs.find((tab) => tab.projectId === projectId);
+    if (first && selected[projectId] === undefined) selected[projectId] = first.id;
+  }
+  for (const [from, to] of moves) {
+    for (const keyOf of [storageKeys.terminalSession, storageKeys.terminalHistory]) {
+      const saved = readJson(keyOf(from));
+      removeKey(keyOf(from));
+      if (saved === null) removeKey(keyOf(to));
+      else writeJson(keyOf(to), saved);
+    }
+  }
+  return { terminals: { tabs, selected, nextId: tabs.length + 1 }, ...readHalves(value) };
+}
+
+export function readSession(): SessionSnapshot | null {
+  if (!restoreSessionEnabled()) return null;
+  const value = readJson(storageKeys.session);
+  if (value === null) {
+    const legacy = readJson(storageKeys.legacySession);
+    if (legacy === null) return null;
+    const converted = convertLegacySession(legacy);
+    removeKey(storageKeys.legacySession);
+    if (converted) writeSession(converted);
+    return converted;
+  }
+  if (!isRecord(value)) return null;
+  const terminals = readTerminals(value.terminals);
+  return terminals && { terminals, ...readHalves(value) };
 }
 
 export function writeSession(snapshot: SessionSnapshot): void {
   if (!restoreSessionEnabled()) return;
-  const terminals = Object.fromEntries(Object.entries(snapshot.terminals).map(([id, project]) => [id, {
-    tabs: project.tabs.map(({ id: tabId, name, customName }) => ({ id: tabId, name, customName })),
-    selectedId: project.selectedId,
-    nextId: project.nextId,
-  }]));
+  const { tabs, selected, nextId } = snapshot.terminals;
+  const terminals = {
+    tabs: tabs.map(({ id, projectId, name, customName }) => ({ id, projectId, name, customName })),
+    selected, nextId,
+  };
   writeJson(storageKeys.session, { terminals, code: snapshot.code, lastHalf: snapshot.lastHalf });
 }
 

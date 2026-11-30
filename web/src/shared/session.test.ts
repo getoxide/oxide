@@ -2,8 +2,9 @@
 import { beforeEach, expect, it } from "vitest";
 import {
   changeDirectoryLine, forgetTerminalSession, readSession, readTerminalSession, restoreSessionEnabled,
-  setRestoreSession, writeSession, writeTerminalSession, SESSION_BLOCKS, SESSION_OUTPUT,
+  setRestoreSession, terminalKey, writeSession, writeTerminalSession, SESSION_BLOCKS, SESSION_OUTPUT,
 } from "./session";
+import { emptyTerminals } from "../terminal/terminalTabs";
 
 beforeEach(() => localStorage.clear());
 const block = (command: string, output = "out") => ({ command, output, exitCode: 0, at: 1, completedAt: 2 });
@@ -11,18 +12,71 @@ const block = (command: string, output = "out") => ({ command, output, exitCode:
 it("is on by default and restores the Terminals, open Code workspaces and halves", () => {
   expect(restoreSessionEnabled()).toBe(true);
   writeSession({
-    terminals: { 1: { tabs: [{ id: 2, name: "server", customName: true, running: "npm run dev" }, { id: 1, name: "Terminal 1", customName: false, running: "vim" }], selectedId: 2, nextId: 3 } },
+    terminals: {
+      tabs: [
+        { id: 4, projectId: 2, name: "server", customName: true, running: "npm run dev" },
+        { id: 7, projectId: 1, name: "Terminal 1", customName: false, running: "vim" },
+      ],
+      selected: { 1: 7, 2: 4 }, nextId: 8,
+    },
     code: [1], lastHalf: { 1: "code" },
   });
   expect(readSession()).toEqual({
-    terminals: { 1: { tabs: [{ id: 2, name: "server", customName: true, running: null }, { id: 1, name: "Terminal 1", customName: false, running: null }], selectedId: 2, nextId: 3 } },
+    terminals: {
+      tabs: [
+        { id: 4, projectId: 2, name: "server", customName: true, running: null },
+        { id: 7, projectId: 1, name: "Terminal 1", customName: false, running: null },
+      ],
+      selected: { 1: 7, 2: 4 }, nextId: 8,
+    },
     code: [1], lastHalf: { 1: "code" },
   });
 });
 
+const legacySnapshot = {
+  terminals: {
+    1: { tabs: [{ id: 1, name: "Terminal 1", customName: false }, { id: 3, name: "api", customName: true }], selectedId: 3, nextId: 4 },
+    2: { tabs: [{ id: 1, name: "Terminal 1", customName: false }], selectedId: 1, nextId: 2 },
+  },
+  code: [2], lastHalf: { 2: "code" },
+};
+
+it("converts a session saved per Project into one list, keeping names, the selection and the halves", () => {
+  localStorage.setItem("oxide:session:v1", JSON.stringify(legacySnapshot));
+  const expected = {
+    terminals: {
+      tabs: [
+        { id: 1, projectId: 1, name: "Terminal 1", customName: false, running: null },
+        { id: 2, projectId: 1, name: "api", customName: true, running: null },
+        { id: 3, projectId: 2, name: "Terminal 1", customName: false, running: null },
+      ],
+      selected: { 1: 2, 2: 3 }, nextId: 4,
+    },
+    code: [2], lastHalf: { 2: "code" },
+  };
+  expect(readSession()).toEqual(expected);
+  // Converted once: the old snapshot is gone and the next launch reads the new one.
+  expect(localStorage.getItem("oxide:session:v1")).toBeNull();
+  expect(readSession()).toEqual(expected);
+});
+
+it("moves each Terminal's saved blocks, folder and history from its Project-and-Terminal key to its own id", () => {
+  localStorage.setItem("oxide:session:v1", JSON.stringify(legacySnapshot));
+  localStorage.setItem("oxide:terminal-session:1:3", JSON.stringify({ cwd: "/alpha/web", blocks: [block("npm run dev")] }));
+  localStorage.setItem("oxide:terminal-session:2:1", JSON.stringify({ cwd: "/beta", blocks: [block("ls")] }));
+  localStorage.setItem("oxide:terminal-history:2:1", JSON.stringify([{ command: "ls", at: 1 }]));
+  readSession();
+  expect(readTerminalSession(terminalKey(2))).toEqual({ cwd: "/alpha/web", blocks: [block("npm run dev")] });
+  expect(readTerminalSession(terminalKey(3))).toEqual({ cwd: "/beta", blocks: [block("ls")] });
+  expect(readTerminalSession(terminalKey(1))).toBeNull();
+  expect(JSON.parse(localStorage.getItem(`oxide:terminal-history:${terminalKey(3)}`)!)).toEqual([{ command: "ls", at: 1 }]);
+  for (const key of ["oxide:terminal-session:1:3", "oxide:terminal-session:2:1", "oxide:terminal-history:2:1"])
+    expect(localStorage.getItem(key)).toBeNull();
+});
+
 it("tells a name given by hand from the default one in a snapshot saved before the flag", () => {
   localStorage.setItem("oxide:session:v1", JSON.stringify({ terminals: { 1: { tabs: [{ id: 1, name: "Terminal 1" }, { id: 2, name: "backend" }], nextId: 3, selectedId: 1 } }, code: [], lastHalf: {} }));
-  expect(readSession()!.terminals[1].tabs.map((tab) => tab.customName)).toEqual([false, true]);
+  expect(readSession()!.terminals.tabs.map((tab) => tab.customName)).toEqual([false, true]);
 });
 
 it("keeps a Terminal's folder and only its recent blocks, each with the tail of its output", () => {
@@ -37,10 +91,12 @@ it("keeps a Terminal's folder and only its recent blocks, each with the tail of 
 });
 
 it("forgets everything when turned off, and saves nothing while off", () => {
-  writeSession({ terminals: {}, code: [], lastHalf: {} });
+  writeSession({ terminals: emptyTerminals, code: [], lastHalf: {} });
+  localStorage.setItem("oxide:session:v1", JSON.stringify(legacySnapshot));
   writeTerminalSession("1:1", { cwd: null, blocks: [block("ls")] });
   setRestoreSession(false);
   expect(localStorage.getItem("oxide:session:v1")).toBeNull();
+  expect(localStorage.getItem("oxide:session:v2")).toBeNull();
   expect(localStorage.getItem("oxide:terminal-session:1:1")).toBeNull();
   writeTerminalSession("1:1", { cwd: null, blocks: [block("ls")] });
   expect(localStorage.getItem("oxide:terminal-session:1:1")).toBeNull();
@@ -49,8 +105,25 @@ it("forgets everything when turned off, and saves nothing while off", () => {
 });
 
 it("ignores a hand-edited or corrupt snapshot", () => {
+  localStorage.setItem("oxide:session:v2", JSON.stringify({
+    terminals: {
+      tabs: [{ id: 9, projectId: 1, name: "" }, { id: 2, projectId: 1, name: "ok" }, { id: 2, projectId: 1, name: "twin" }, { id: 3, projectId: "x", name: "a" }, { id: 12, projectId: 1, name: "late" }, "x"],
+      selected: { 1: 9, y: 2 }, nextId: 10,
+    },
+    code: ["a", 2], lastHalf: { 2: "nope" },
+  }));
+  expect(readSession()).toEqual({
+    terminals: { tabs: [{ id: 2, projectId: 1, name: "ok", customName: true, running: null }], selected: {}, nextId: 10 },
+    code: [2], lastHalf: {},
+  });
+});
+
+it("ignores a hand-edited or corrupt snapshot from the previous version", () => {
   localStorage.setItem("oxide:session:v1", JSON.stringify({ terminals: { x: 1, 2: { tabs: [{ id: 9, name: "" }, { id: 1, name: "ok" }], nextId: 2, selectedId: 7 } }, code: ["a", 2], lastHalf: { 2: "nope" } }));
-  expect(readSession()).toEqual({ terminals: { 2: { tabs: [{ id: 1, name: "ok", customName: true, running: null }], selectedId: 1, nextId: 2 } }, code: [2], lastHalf: {} });
+  expect(readSession()).toEqual({
+    terminals: { tabs: [{ id: 1, projectId: 2, name: "ok", customName: true, running: null }], selected: { 2: 1 }, nextId: 2 },
+    code: [2], lastHalf: {},
+  });
 });
 
 it("quotes the folder for the shell", () => {

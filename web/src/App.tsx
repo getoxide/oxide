@@ -39,11 +39,11 @@ import { runEditCommand, type EditCommand } from "./terminal/editCommand";
 import { TerminalWorkbench } from "./terminal/TerminalWorkbench";
 import { TerminalRow } from "./terminal/TerminalRow";
 import {
-  closeProjectTerminals, closeTerminal, openTerminal, renameTerminal, selectTerminal, setRunning, terminalTitle,
-  emptyTerminals, type TerminalsByProject,
+  closeProjectTerminals, closeTerminal, openTerminal, projectTerminals, renameTerminal, selectTerminal, setRunning, terminalTitle,
+  emptyTerminals, type Terminals,
 } from "./terminal/terminalTabs";
 import type { CodeOpenRequest } from "./editor/codeOpen";
-import { forgetTerminalSession, readSession, writeSession } from "./shared/session";
+import { forgetTerminalSession, readSession, terminalKey, writeSession } from "./shared/session";
 import {
   DEFAULT_SHORTCUTS,
   formatShortcut,
@@ -88,7 +88,7 @@ export function App() {
   const [selectedId, setSelectedId] = useState<number | null>(null);
   // With session restore on, the Terminals, Code workspaces and halves of the last session.
   const [session] = useState(readSession);
-  const [terminals, setTerminals] = useState<TerminalsByProject>(() => session?.terminals ?? {});
+  const [terminals, setTerminals] = useState<Terminals>(() => session?.terminals ?? emptyTerminals);
   const [openError, setOpenError] = useState<string | null>(null);
   const [codeRequest, setCodeRequest] = useState<(CodeOpenRequest & { projectId: number }) | null>(null);
   // A restored Code workspace reopens its own files and then reports them, which shows the Code half.
@@ -154,7 +154,7 @@ export function App() {
 
   // Derived, so it always reflects the latest list and disappears when the Project is hidden.
   const selected = projects?.find((project) => project.id === selectedId && !project.hidden) ?? null;
-  const projectTerminals = selected ? terminals[selected.id] ?? emptyTerminals : emptyTerminals;
+  const selectedTerminals = projectTerminals(terminals, selected?.id ?? -1);
 
   // Remember the Project the user is looking at, once the last session has been restored.
   useEffect(() => {
@@ -210,7 +210,7 @@ export function App() {
     const closed = await commands.setProjectOpen(projectId, false);
     if (closed.status === "error") return closed.error.message;
     // Core ended the Project's terminals; dropping their state unmounts their views.
-    for (const tab of terminals[projectId]?.tabs ?? []) forgetTerminalSession(`${projectId}:${tab.id}`);
+    for (const tab of projectTerminals(terminals, projectId).tabs) forgetTerminalSession(terminalKey(tab.id));
     setTerminals((previous) => closeProjectTerminals(previous, projectId));
     setCodeProjects((previous) => previous.filter((id) => id !== projectId));
     setCodeShown((previous) => ({ ...previous, [projectId]: false }));
@@ -278,7 +278,7 @@ export function App() {
 
   const centreHidden = showSettings;
   const shortcuts = useShortcuts();
-  const hasTerminals = projectTerminals.tabs.length > 0;
+  const hasTerminals = selectedTerminals.tabs.length > 0;
   const projectLayout = layoutOf(layouts, selected?.id ?? -1);
   const bothHalves = splitMode({ terminals: hasTerminals, code: selected !== null && codeShown[selected.id] === true });
   const narrow = centreSize.width < NARROW_CENTRE;
@@ -299,7 +299,6 @@ export function App() {
       </button>
     );
   };
-  const projectsWithTerminals = Object.entries(terminals).filter(([, state]) => state.tabs.length > 0);
 
   const shortcutHandlers = useRef<() => Partial<Record<ShortcutActionId, () => void>>>(() => ({}));
   useLayoutEffect(() => {
@@ -316,32 +315,32 @@ export function App() {
         if (selected && !selected.missing) newTerminal(selected);
       },
       closeTerminal: () => {
-        if (!selected || projectTerminals.selectedId === null) return;
-        const tabId = projectTerminals.selectedId;
-        forgetTerminalSession(`${selected.id}:${tabId}`);
-        setTerminals((previous) => closeTerminal(previous, selected.id, tabId));
+        if (!selected || selectedTerminals.selectedId === null) return;
+        const tabId = selectedTerminals.selectedId;
+        forgetTerminalSession(terminalKey(tabId));
+        setTerminals((previous) => closeTerminal(previous, tabId));
       },
       previousTerminal: () => {
-        if (!selected || projectTerminals.tabs.length < 2 || projectTerminals.selectedId === null) return;
-        const index = projectTerminals.tabs.findIndex((tab) => tab.id === projectTerminals.selectedId);
-        const nextIndex = (index - 1 + projectTerminals.tabs.length) % projectTerminals.tabs.length;
-        const tab = projectTerminals.tabs[nextIndex];
+        if (!selected || selectedTerminals.tabs.length < 2 || selectedTerminals.selectedId === null) return;
+        const index = selectedTerminals.tabs.findIndex((tab) => tab.id === selectedTerminals.selectedId);
+        const nextIndex = (index - 1 + selectedTerminals.tabs.length) % selectedTerminals.tabs.length;
+        const tab = selectedTerminals.tabs[nextIndex];
         setShowSettings(false);
         setFilesProjectId(null);
         setLayouts((previous) => restoreSplit(previous, selected.id));
         chooseHalf(selected.id, "terminal");
-        setTerminals((previous) => selectTerminal(previous, selected.id, tab.id));
+        setTerminals((previous) => selectTerminal(previous, tab.id));
       },
       nextTerminal: () => {
-        if (!selected || projectTerminals.tabs.length < 2 || projectTerminals.selectedId === null) return;
-        const index = projectTerminals.tabs.findIndex((tab) => tab.id === projectTerminals.selectedId);
-        const nextIndex = (index + 1) % projectTerminals.tabs.length;
-        const tab = projectTerminals.tabs[nextIndex];
+        if (!selected || selectedTerminals.tabs.length < 2 || selectedTerminals.selectedId === null) return;
+        const index = selectedTerminals.tabs.findIndex((tab) => tab.id === selectedTerminals.selectedId);
+        const nextIndex = (index + 1) % selectedTerminals.tabs.length;
+        const tab = selectedTerminals.tabs[nextIndex];
         setShowSettings(false);
         setFilesProjectId(null);
         setLayouts((previous) => restoreSplit(previous, selected.id));
         chooseHalf(selected.id, "terminal");
-        setTerminals((previous) => selectTerminal(previous, selected.id, tab.id));
+        setTerminals((previous) => selectTerminal(previous, tab.id));
       },
       openFiles: () => {
         if (!selected || selected.missing) return;
@@ -449,12 +448,12 @@ export function App() {
               setSelectedId(project.id);
               setLayouts((previous) => restoreSplit(previous, project.id));
               chooseHalf(project.id, "terminal");
-              setTerminals((previous) => selectTerminal(previous, project.id, tabId));
+              setTerminals((previous) => selectTerminal(previous, tabId));
             }}
-            onRenameTerminal={(project, tabId, name) => setTerminals((previous) => renameTerminal(previous, project.id, tabId, name))}
-            onCloseTerminal={(project, tabId) => {
-              forgetTerminalSession(`${project.id}:${tabId}`);
-              setTerminals((previous) => closeTerminal(previous, project.id, tabId));
+            onRenameTerminal={(tabId, name) => setTerminals((previous) => renameTerminal(previous, tabId, name))}
+            onCloseTerminal={(tabId) => {
+              forgetTerminalSession(terminalKey(tabId));
+              setTerminals((previous) => closeTerminal(previous, tabId));
             }}
             onOpenPalette={() => overlays.current?.openPalette()}
             onOpenSettings={() => setShowSettings(true)}
@@ -469,27 +468,26 @@ export function App() {
             style={{ "--terminal-half": `${split.value}px` } as CSSProperties}>
             <div className="centre-half centre-terminal-half" id="centre-terminal-half" hidden={mode === "code"}>
               {/* Every terminal stays mounted while hidden, so scrollback and running processes survive switching.
-                  One flat list keyed by Project and tab: a nested array would be matched by index, so a Project
-                  entering or leaving the list would remount, and kill, the terminals of the Projects after it. */}
-              {projectsWithTerminals.flatMap(([id, state]) => state.tabs.map((tab) => {
-                const projectId = Number(id);
-                const project = projects?.find((candidate) => candidate.id === projectId);
+                  One flat list keyed by the Terminal's own id: neither another Terminal coming or going nor
+                  its Project changing remounts, and kills, its shell. */}
+              {terminals.tabs.map((tab) => {
+                const project = projects?.find((candidate) => candidate.id === tab.projectId);
                 if (!project) return null;
-                const visible = !centreHidden && mode !== "code" && projectId === selected?.id && tab.id === state.selectedId;
+                const visible = !centreHidden && mode !== "code" && tab.projectId === selected?.id && tab.id === selectedTerminals.selectedId;
                 return (
-                  <main key={`${projectId}:${tab.id}`} className="centre terminal-tab-panel" aria-label={`Terminal ${terminalTitle(tab)}`} hidden={!visible}>
+                  <main key={tab.id} className="centre terminal-tab-panel" aria-label={`Terminal ${terminalTitle(tab)}`} hidden={!visible}>
                     <TerminalWorkbench
-                      projectId={projectId}
+                      projectId={tab.projectId}
                       rootPath={project.path}
-                      contextKey={`${projectId}:${tab.id}`}
+                      contextKey={terminalKey(tab.id)}
                       visible={visible}
                       headerAction={visible ? halfButton("terminal") : null}
                       onNewTerminal={project.missing ? undefined : () => newTerminal(project)}
-                      onRunningChange={(command) => setTerminals((previous) => setRunning(previous, projectId, tab.id, command))}
+                      onRunningChange={(command) => setTerminals((previous) => setRunning(previous, tab.id, command))}
                     />
                   </main>
                 );
-              }))}
+              })}
               {!selected && (
                 <main className="centre centre-empty" aria-label="Terminal">
                   <div className="empty-state">
@@ -587,7 +585,7 @@ export function App() {
 interface SidebarProps {
   projects: Project[] | null;
   selected: Project | null;
-  terminals: TerminalsByProject;
+  terminals: Terminals;
   settingsOpen: boolean;
   onSelectProject: (project: Project) => void;
   onCloseProject: (projectId: number) => Promise<string | null>;
@@ -598,8 +596,8 @@ interface SidebarProps {
   onOpenFile: (path: string) => void;
   onNewTerminal: (project: Project) => void;
   onSelectTerminal: (project: Project, tabId: number) => void;
-  onRenameTerminal: (project: Project, tabId: number, name: string) => void;
-  onCloseTerminal: (project: Project, tabId: number) => void;
+  onRenameTerminal: (tabId: number, name: string) => void;
+  onCloseTerminal: (tabId: number) => void;
   onOpenPalette: () => void;
   onOpenSettings: () => void;
   shortcuts: ResolvedShortcuts;
@@ -681,7 +679,7 @@ function Sidebar({
           )}
           <ul className="project-list">
             {shown.map((project) => {
-              const state = terminals[project.id] ?? emptyTerminals;
+              const state = projectTerminals(terminals, project.id);
               const isSelected = project.id === selected?.id;
               const expanded = !collapsed.includes(project.id);
               return (
@@ -732,9 +730,9 @@ function Sidebar({
                         <TerminalRow key={tab.id} name={terminalTitle(tab)} baseName={tab.name} running={tab.running}
                           current={!settingsOpen && isSelected && tab.id === state.selectedId}
                           onSelect={() => onSelectTerminal(project, tab.id)}
-                          onRename={(name) => onRenameTerminal(project, tab.id, name)}
+                          onRename={(name) => onRenameTerminal(tab.id, name)}
                           onNewTerminal={project.missing ? undefined : () => onNewTerminal(project)}
-                          onClose={() => onCloseTerminal(project, tab.id)} />
+                          onClose={() => onCloseTerminal(tab.id)} />
                       ))}
                     </ul>
                   </Collapsible>

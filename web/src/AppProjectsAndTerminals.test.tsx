@@ -153,20 +153,20 @@ it("opens several terminals in the same Project and switches without unmounting 
   expect(terminalNames("Project Alpha")).toEqual(["Terminal 1", "Terminal 2", "Terminal 3"]);
   const before = all(".terminal-stub");
   expect(before).toHaveLength(3);
-  expect(visibleTerminals()[0].dataset.context).toBe("1:3");
+  expect(visibleTerminals()[0].dataset.context).toBe("3");
 
   await click(all('[aria-label="Terminals of Project Alpha"] .terminal-item')[0]);
 
   expect(all(".terminal-stub")).toEqual(before);
-  expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["1:1"]);
+  expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["1"]);
 });
 
 it("keeps each Project's terminals apart and shows the selected one", async () => {
   await newTerminal("Project Alpha");
   await newTerminal("Project Beta");
-  expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["2:1"]);
+  expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["2"]);
   await click(all(".project")[0]);
-  expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["1:1"]);
+  expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["1"]);
   expect(all(".terminal-stub")).toHaveLength(2);
 });
 
@@ -174,10 +174,10 @@ it("never restarts another Project's running terminals when a Project gains its 
   await newTerminal("Project Beta");
   // Alpha sorts before Beta, so its first terminal enters the list ahead of Beta's.
   await newTerminal("Project Alpha");
-  await click(label("Close Terminal 1"));
+  await click(label("Close Terminal 2"));
   expect(terminalNames("Project Alpha")).toEqual([]);
-  expect(terminalLifecycle.filter((entry) => entry.endsWith(" 2:1"))).toEqual(["mount 2:1"]);
-  expect(all(".terminal-stub").map((node) => node.dataset.context)).toEqual(["2:1"]);
+  expect(terminalLifecycle.filter((entry) => entry.endsWith(" 1"))).toEqual(["mount 1"]);
+  expect(all(".terminal-stub").map((node) => node.dataset.context)).toEqual(["1"]);
 });
 
 it("renames a terminal by double-clicking it", async () => {
@@ -199,7 +199,7 @@ it("closes a terminal from the sidebar and unmounts its shell", async () => {
   await click(label("Close Terminal 2"));
   expect(terminalNames("Project Alpha")).toEqual(["Terminal 1"]);
   expect(all(".terminal-stub")).toHaveLength(1);
-  expect(visibleTerminals()[0].dataset.context).toBe("1:1");
+  expect(visibleTerminals()[0].dataset.context).toBe("1");
 });
 
 it("closing a Project ends its terminals and asks Core to keep it known but closed", async () => {
@@ -376,7 +376,7 @@ it("keeps the open file when switching Terminals and removes Back to terminals",
   expect(host.textContent).not.toContain("Back to terminals");
   await click(all('[aria-label="Terminals of Project Alpha"] .terminal-item')[0]);
   expect(codeVisible()).toBe(true);
-  expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["1:1"]);
+  expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["1"]);
 });
 
 it("shows the Code workspace full width without Terminals, then splits when a Terminal opens", async () => {
@@ -491,7 +491,7 @@ it("with session restore on, reopens the Terminals with their names and the Code
   await openFile(0);
   await reload();
   expect(terminalNames("Project Alpha")).toEqual(["Terminal 1", "Terminal 2"]);
-  expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["1:2"]);
+  expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["2"]);
   expect(all(".code-stub").map((node) => node.dataset.project)).toEqual(["1"]);
   await newTerminal("Project Alpha");
   expect(terminalNames("Project Alpha")).toEqual(["Terminal 1", "Terminal 2", "Terminal 3"]);
@@ -506,9 +506,44 @@ it("opens a Terminal in a Project at once with the + beside its name", async () 
 
 it("forgets a closed Terminal's saved blocks", async () => {
   await newTerminal("Project Alpha");
-  localStorage.setItem("oxide:terminal-session:1:1", JSON.stringify({ cwd: null, blocks: [] }));
+  localStorage.setItem("oxide:terminal-session:1", JSON.stringify({ cwd: null, blocks: [] }));
   await click(label("Close Terminal 1"));
-  expect(localStorage.getItem("oxide:terminal-session:1:1")).toBeNull();
+  expect(localStorage.getItem("oxide:terminal-session:1")).toBeNull();
+});
+
+it("names new Terminals across all Projects, reusing the lowest free number", async () => {
+  await newTerminal("Project Alpha");
+  await newTerminal("Project Beta");
+  expect(terminalNames("Project Alpha")).toEqual(["Terminal 1"]);
+  expect(terminalNames("Project Beta")).toEqual(["Terminal 2"]);
+  await click(all(".project")[0]);
+  await click(label("Close Terminal 1"));
+  await newTerminal("Project Beta");
+  expect(terminalNames("Project Beta")).toEqual(["Terminal 2", "Terminal 1"]);
+});
+
+it("restores a session saved by the previous version, per Project, with its Terminals, names and selection", async () => {
+  await act(async () => root.unmount());
+  // The previous version saved only the per-Project snapshot.
+  localStorage.removeItem("oxide:session:v2");
+  localStorage.setItem("oxide:session:v1", JSON.stringify({
+    terminals: {
+      1: { tabs: [{ id: 1, name: "Terminal 1", customName: false }, { id: 2, name: "api", customName: true }], selectedId: 2, nextId: 3 },
+      2: { tabs: [{ id: 1, name: "Terminal 1", customName: false }], selectedId: 1, nextId: 2 },
+    },
+    code: [], lastHalf: {},
+  }));
+  localStorage.setItem("oxide:terminal-session:2:1", JSON.stringify({ cwd: "/beta/src", blocks: [] }));
+  root = createRoot(host);
+  await act(async () => root.render(<App />));
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+  expect(terminalNames("Project Alpha")).toEqual(["Terminal 1", "api"]);
+  expect(terminalNames("Project Beta")).toEqual(["Terminal 1"]);
+  expect(visibleTerminals().map((node) => node.dataset.context)).toEqual(["2"]);
+  expect(all(".terminal-stub").map((node) => node.dataset.context)).toEqual(["1", "2", "3"]);
+  expect(JSON.parse(localStorage.getItem("oxide:terminal-session:3")!)).toEqual({ cwd: "/beta/src", blocks: [] });
+  await newTerminal("Project Beta");
+  expect(terminalNames("Project Beta")).toEqual(["Terminal 1", "Terminal 2"]);
 });
 
 it("restores the split when the hidden half is chosen explicitly", async () => {
