@@ -6,27 +6,32 @@ import { invoke as __TAURI_INVOKE, Channel } from "@tauri-apps/api/core";
 
 /** Commands */
 export const commands = {
-	listProjects: () => typedError<Project[], AppError>(__TAURI_INVOKE("list_projects")),
+	listProjects: () => typedError<Project_Serialize[], AppError>(__TAURI_INVOKE("list_projects")),
 	/**
 	 *  Scans the scan roots for new repositories, then lists all Projects.
 	 *  The walk runs on a blocking thread, off the main thread and the async runtime.
 	 */
-	rescanProjects: () => typedError<Project[], AppError>(__TAURI_INVOKE("rescan_projects")),
+	rescanProjects: () => typedError<Project_Serialize[], AppError>(__TAURI_INVOKE("rescan_projects")),
 	/**  Registers an existing folder as a Project. */
-	addProject: (path: string) => typedError<Project, AppError>(__TAURI_INVOKE("add_project", { path })),
+	addProject: (path: string) => typedError<Project_Serialize, AppError>(__TAURI_INVOKE("add_project", { path })),
 	/**  Creates `parent/name` with `git init` and registers it as a Project. */
-	createProject: (parent: string, name: string) => typedError<Project, AppError>(__TAURI_INVOKE("create_project", { parent, name })),
+	createProject: (parent: string, name: string) => typedError<Project_Serialize, AppError>(__TAURI_INVOKE("create_project", { parent, name })),
 	/**  Clones a Git URL into `parent` and registers the clone as a Project. */
-	cloneProject: (url: string, parent: string) => typedError<Project, AppError>(__TAURI_INVOKE("clone_project", { url, parent })),
+	cloneProject: (url: string, parent: string) => typedError<Project_Serialize, AppError>(__TAURI_INVOKE("clone_project", { url, parent })),
 	searchGithubRepositories: (query: string) => typedError<GithubRepository[], AppError>(__TAURI_INVOKE("search_github_repositories", { query })),
 	/**  Clones one of the user's GitHub repositories into `parent` and registers it as a Project. */
-	cloneGithubRepository: (nameWithOwner: string, parent: string) => typedError<Project, AppError>(__TAURI_INVOKE("clone_github_repository", { nameWithOwner, parent })),
+	cloneGithubRepository: (nameWithOwner: string, parent: string) => typedError<Project_Serialize, AppError>(__TAURI_INVOKE("clone_github_repository", { nameWithOwner, parent })),
 	revealInFinder: (projectId: number) => typedError<null, AppError>(__TAURI_INVOKE("reveal_in_finder", { projectId })),
 	/**
 	 *  Registers the Git repository the Terminal is in, outside every Project, as a Project; the
 	 *  Terminal joins it. Takes the Terminal's id, never a path (ADR-0016).
 	 */
-	addTerminalProject: (terminalId: number) => typedError<Project, AppError>(__TAURI_INVOKE("add_terminal_project", { terminalId })),
+	addTerminalProject: (terminalId: number) => typedError<Project_Serialize, AppError>(__TAURI_INVOKE("add_terminal_project", { terminalId })),
+	/**
+	 *  Records that a Terminal of the Project was selected, for the New Terminal picker's order.
+	 *  Takes the Project's id; an unknown id fails.
+	 */
+	markProjectUsed: (projectId: number) => typedError<Project_Serialize, AppError>(__TAURI_INVOKE("mark_project_used", { projectId })),
 	/**
 	 *  Starts a shell in the Project's folder, or in the user's home folder without a Project; starts
 	 *  a process. Its output streams on `on_output`, and its place (folder, Project, repository) on
@@ -483,12 +488,26 @@ export type NewPullRequest = {
 	draft: boolean,
 };
 
-export type Project = {
+export type Project = Project_Serialize | Project_Deserialize;
+
+export type Project_Deserialize = {
 	id: number,
 	name: string,
 	path: string,
 	hidden: boolean,
 	missing: boolean,
+	/**  When one of its Terminals was last opened or selected (ISO 8601 UTC); null while never used. */
+	lastUsed?: string | null,
+};
+
+export type Project_Serialize = {
+	id: number,
+	name: string,
+	path: string,
+	hidden: boolean,
+	missing: boolean,
+	/**  When one of its Terminals was last opened or selected (ISO 8601 UTC); null while never used. */
+	lastUsed: string | null,
 };
 
 export type PullRequest = {

@@ -77,9 +77,13 @@ let host: HTMLDivElement;
 let root: Root;
 let calls: { command: string; args: unknown }[];
 const projects = [
-  { id: 1, name: "Project Alpha", path: "/alpha", hidden: false, missing: false },
-  { id: 2, name: "Project Beta", path: "/beta", hidden: false, missing: false },
+  { id: 1, name: "Project Alpha", path: "/alpha", hidden: false, missing: false, lastUsed: null as string | null },
+  { id: 2, name: "Project Beta", path: "/beta", hidden: false, missing: false, lastUsed: null as string | null },
 ];
+/** Core's record of when each Project was last used, as `mark_project_used` sets it. */
+let lastUsed: Map<number, string>;
+let clock: number;
+const known = () => projects.map((project) => ({ ...project, lastUsed: lastUsed.get(project.id) ?? null }));
 
 beforeEach(async () => {
   Object.assign(window, { __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener: () => {} } });
@@ -90,13 +94,20 @@ beforeEach(async () => {
   terminalViews.clear();
   githubAvailability.current = "ready";
   calls = [];
+  lastUsed = new Map();
+  clock = 0;
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
   mockIPC((command, args) => {
     calls.push({ command, args });
     switch (command) {
-      case "list_projects": case "rescan_projects": return projects;
+      case "list_projects": case "rescan_projects": return known();
+      case "mark_project_used": {
+        const { projectId } = args as { projectId: number };
+        lastUsed.set(projectId, `2026-11-30T00:00:${String(++clock).padStart(2, "0")}.000Z`);
+        return known().find((project) => project.id === projectId);
+      }
       case "issues_state": return { availability: githubAvailability.current, guidance: null };
       case "list_issues": case "list_pull_requests": return [];
       case "add_terminal_project": return { id: 3, name: "tool", path: "/tools/tool", hidden: false, missing: false };
@@ -132,11 +143,11 @@ const fromMenu = async (element: Element, entry: string) => {
   expect(item, `menu entry ${entry}`).toBeDefined();
   await click(item!);
 };
-/** Opens a Terminal in a Project, picked in the Project palette. */
+/** Opens a Terminal in a Project, picked in the New Terminal picker. */
 const openIn = async (project: string) => {
-  await click(label("Open a Project"));
+  await click(label("New terminal"));
   const option = all('[role="option"]').find((node) => node.textContent?.includes(project));
-  expect(option, `palette entry ${project}`).toBeDefined();
+  expect(option, `picker entry ${project}`).toBeDefined();
   await click(option!);
   await settle();
 };
@@ -172,12 +183,12 @@ const openFiles = (name: string) => {
   return fromMenu(row.closest(".project-node")?.querySelector(".project-row") ?? row, "Open Files");
 };
 
-it("lists no Project without a Terminal: the sidebar starts empty and the palette still finds them", async () => {
+it("lists no Project without a Terminal: the sidebar starts empty and the picker still finds them", async () => {
   expect(groupNames()).toEqual([]);
   expect(rows()).toEqual([]);
   expect(host.textContent).toContain("No terminals");
   expect(host.textContent).toContain("No terminal open.");
-  await click(label("Open a Project"));
+  await click(label("New terminal"));
   expect(all('[role="option"]').map((node) => node.textContent)).toEqual(expect.arrayContaining([
     expect.stringContaining("Project Alpha"), expect.stringContaining("Project Beta"),
   ]));
@@ -195,7 +206,7 @@ it("opens a Terminal on the home folder from the empty centre, with its folder m
   expect(host.textContent).not.toContain("No terminal open");
 });
 
-it("opens a Terminal in the Project picked in the palette, as one two-line row with no group", async () => {
+it("opens a Terminal in the Project picked in the New Terminal picker, as one two-line row with no group", async () => {
   await openIn("Project Alpha");
   expect(all(".terminal-stub").map((node) => node.dataset.project)).toEqual(["1"]);
   expect(rows()).toEqual([["Project Alpha", "Terminal 1"]]);
@@ -684,12 +695,85 @@ it("opens Settings with Appearance, Terminal, Code, Session, Shortcuts, and GitH
   expect(q('main[aria-label="Settings"]')).toBeNull();
 });
 
+const pressKey = (init: KeyboardEventInit) =>
+  act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init })); });
+const pickerOptions = () => all('[role="dialog"][aria-label="New Terminal picker"] [role="option"] .palette-name').map((node) => node.textContent?.trim());
+
+it("opens the New Terminal picker from the sidebar's top button and with Mod+N, Home highlighted, and Enter opens a Terminal on the home folder", async () => {
+  expect(label("New terminal")!.textContent).toContain("New terminal");
+  expect(q('[aria-label="Open a Project"]')).toBeNull();
+  await pressKey({ key: "n", ctrlKey: true });
+  expect(q('[role="dialog"][aria-label="New Terminal picker"]')).not.toBeNull();
+  expect(q('[role="option"][aria-selected="true"] .palette-name')?.textContent?.trim()).toBe("Home");
+  await act(async () => { q("input.palette-input")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+  await settle();
+  expect(q('[role="dialog"][aria-label="New Terminal picker"]')).toBeNull();
+  expect(all(".terminal-stub").map((node) => node.dataset.project)).toEqual([""]);
+  expect(terminalViews.get("1")!.startFolder).toBeNull();
+  expect(rows()).toEqual([["~", "Terminal 1"]]);
+});
+
+it("closes the New Terminal picker on Esc without opening anything", async () => {
+  await click(label("New terminal"));
+  await act(async () => { q("input.palette-input")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+  expect(q('[role="dialog"][aria-label="New Terminal picker"]')).toBeNull();
+  expect(rows()).toEqual([]);
+});
+
+it("lists the Projects in the picker by last use: opening or selecting one of their Terminals moves them to the top", async () => {
+  await click(label("New terminal"));
+  expect(pickerOptions().slice(0, 3)).toEqual(["Home", "Project Alpha", "Project Beta"]);
+  await act(async () => { q("input.palette-input")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+  await openIn("Project Beta");
+  await click(label("New terminal"));
+  expect(pickerOptions().slice(0, 3)).toEqual(["Home", "Project Beta", "Project Alpha"]);
+  await act(async () => { q("input.palette-input")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+  await openIn("Project Alpha");
+  await click(itemNamed("Terminal 1"));
+  await settle();
+  expect(calls.filter((call) => call.command === "mark_project_used").map((call) => (call.args as { projectId: number }).projectId).at(-1)).toBe(2);
+  await click(label("New terminal"));
+  expect(pickerOptions().slice(0, 3)).toEqual(["Home", "Project Beta", "Project Alpha"]);
+});
+
+it("opens a Terminal without the picker with Mod+Shift+T: in the selected Terminal's Project, or on ~ when it has none", async () => {
+  await openHome();
+  await move(1, "/Users/me/Desktop", null);
+  await pressKey({ key: "T", ctrlKey: true, shiftKey: true });
+  expect(q('[role="dialog"][aria-label="New Terminal picker"]')).toBeNull();
+  expect(rows()).toEqual([["~/Desktop", "Terminal 1"], ["~", "Terminal 2"]]);
+  expect(terminalViews.get("2")!.startFolder).toBeNull();
+  await openIn("Project Alpha");
+  await pressKey({ key: "T", ctrlKey: true, shiftKey: true });
+  expect(terminalNames("Project Alpha")).toEqual(["Terminal 3", "Terminal 4"]);
+  expect(visibleTerminals().map((node) => node.dataset.project)).toEqual(["1"]);
+});
+
+it("moves through every Terminal in sidebar order with Mod+PageUp and Mod+PageDown, across groups and projectless Terminals", async () => {
+  await openHome();
+  await openIn("Project Alpha");
+  await openHome();
+  await fromMenu(rowNamed("Terminal 2"), "New terminal here");
+  // Sidebar order: Terminal 1, [Project Alpha: Terminal 2, Terminal 4], Terminal 3.
+  const visible = () => visibleTerminals().map((node) => node.dataset.context);
+  expect(visible()).toEqual(["4"]);
+  await pressKey({ key: "PageDown", ctrlKey: true });
+  expect(visible()).toEqual(["3"]);
+  await pressKey({ key: "PageDown", ctrlKey: true });
+  expect(visible()).toEqual(["1"]);
+  await pressKey({ key: "PageDown", ctrlKey: true });
+  expect(visible()).toEqual(["2"]);
+  await pressKey({ key: "PageUp", ctrlKey: true });
+  await pressKey({ key: "PageUp", ctrlKey: true });
+  expect(visible()).toEqual(["3"]);
+});
+
 it("does nothing when a former Oxide shortcut is pressed", async () => {
   await openIn("Project Alpha");
   const before = host.innerHTML;
   const callCount = calls.length;
   for (const init of [
-    { key: "n", metaKey: true }, { key: "n", ctrlKey: true }, { key: "N", metaKey: true, shiftKey: true },
+    { key: "O", ctrlKey: true, shiftKey: true }, { key: "O", metaKey: true, shiftKey: true }, { key: "N", metaKey: true, shiftKey: true },
     { key: "m", metaKey: true, shiftKey: true }, { key: "1", metaKey: true }, { key: "1", ctrlKey: true, altKey: true },
     { key: "b", metaKey: true }, { key: ",", metaKey: true }, { key: "ArrowUp", metaKey: true }, { key: "ArrowDown", ctrlKey: true },
     { key: "Enter", metaKey: true, shiftKey: true },
@@ -819,5 +903,5 @@ it("opens a group header's menu from the keyboard, under the focused button", as
 it("does not carry a row's menu entries over to the next right-click", async () => {
   await openIn("Project Beta");
   await menuOf(rowNamed("Terminal 1"));
-  expect(await menuOf(q(".sidebar-footer")!)).toEqual(["Open a Project…", "New terminal", "Settings"]);
+  expect(await menuOf(q(".sidebar-footer")!)).toEqual(["New terminal…", "Settings"]);
 });

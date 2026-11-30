@@ -122,7 +122,7 @@ it("offers Open in Code, Copy path, and Reveal in File Manager on Files view ent
 
   await act(async () => root.render(
     <>
-      <ContextMenu actions={{ openProject: vi.fn(), openSettings: vi.fn() }} />
+      <ContextMenu actions={{ newTerminal: vi.fn(), openSettings: vi.fn() }} />
       <FilesPanel projectId={7} rootPath="/repo" revision={0} onOpenFile={open} />
     </>,
   ));

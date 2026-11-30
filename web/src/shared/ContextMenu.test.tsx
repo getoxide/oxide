@@ -30,15 +30,14 @@ describe("platform labels", () => {
 });
 
 describe("ContextMenu", () => {
-  it("shows Open a Project…, New terminal (when provided), and Settings on general areas", async () => {
-    const openProject = vi.fn();
+  it("shows New terminal… (the New Terminal picker) and Settings on general areas", async () => {
     const newTerminal = vi.fn();
     const openSettings = vi.fn();
 
     await act(async () => {
       root.render(
         <>
-          <ContextMenu actions={{ openProject, newTerminal, openSettings }} />
+          <ContextMenu actions={{ newTerminal, openSettings }} />
           <div data-testid="blank">Blank</div>
         </>,
       );
@@ -46,27 +45,12 @@ describe("ContextMenu", () => {
 
     rightClick(host.querySelector('[data-testid="blank"]')!);
     const items = Array.from(host.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).map((b) => b.querySelector("span")?.textContent ?? b.textContent);
-    expect(items).toEqual(["Open a Project…", "New terminal", "Settings"]);
+    expect(items).toEqual(["New terminal…", "Settings"]);
 
     await act(async () => {
-      host.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')[1]!.click();
+      host.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')[0]!.click();
     });
     expect(newTerminal).toHaveBeenCalledOnce();
-  });
-
-  it("omits New terminal on general areas when no Project is selected", async () => {
-    await act(async () => {
-      root.render(
-        <>
-          <ContextMenu actions={{ openProject: vi.fn(), openSettings: vi.fn() }} />
-          <div data-testid="blank">Blank</div>
-        </>,
-      );
-    });
-
-    rightClick(host.querySelector('[data-testid="blank"]')!);
-    const items = Array.from(host.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).map((b) => b.querySelector("span")?.textContent ?? b.textContent);
-    expect(items).toEqual(["Open a Project…", "Settings"]);
   });
 
   it("supports replaceEdit and separatorBefore for custom editor/terminal menus", async () => {
@@ -74,7 +58,7 @@ describe("ContextMenu", () => {
     await act(async () => {
       root.render(
         <>
-          <ContextMenu actions={{ openProject: vi.fn(), openSettings: vi.fn() }} />
+          <ContextMenu actions={{ newTerminal: vi.fn(), openSettings: vi.fn() }} />
           <textarea
             data-testid="area"
             onContextMenu={(e) =>

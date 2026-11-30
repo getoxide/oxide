@@ -8,8 +8,8 @@ export const formatAccelerator = (accelerator: string) =>
   accelerator.replace("Mod+", currentPlatform() === "macos" ? "⌘" : "Ctrl+");
 
 export interface ContextMenuActions {
-  openProject: () => void;
-  newTerminal?: () => void;
+  /** Opens the New Terminal picker. */
+  newTerminal: () => void;
   openSettings: () => void;
 }
 
@@ -139,8 +139,7 @@ export function ContextMenu({ actions }: { actions: ContextMenuActions }) {
         ? [{ label: "Copy", hint: formatAccelerator("Mod+C"), run: () => runEditCommand("copy") }]
         : [];
   const app: Entry[] = opening.extra.length > 0 ? [] : [
-    { label: "Open a Project…", hint: formatShortcut(shortcuts.openProjectPalette) || undefined, run: actions.openProject },
-    ...(actions.newTerminal ? [{ label: "New terminal", hint: formatShortcut(shortcuts.newTerminal) || undefined, run: actions.newTerminal }] : []),
+    { label: "New terminal…", hint: formatShortcut(shortcuts.newTerminalPicker) || undefined, run: actions.newTerminal },
     { label: "Settings", hint: formatShortcut(shortcuts.openSettings) || undefined, run: actions.openSettings },
   ];
 

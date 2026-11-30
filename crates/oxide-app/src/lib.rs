@@ -30,12 +30,15 @@ impl From<oxide_core::Error> for AppError {
 }
 
 #[derive(Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
 pub struct Project {
     id: u32,
     name: String,
     path: String,
     hidden: bool,
     missing: bool,
+    /// When one of its Terminals was last opened or selected (ISO 8601 UTC); null while never used.
+    last_used: Option<String>,
 }
 
 impl From<ProjectSummary> for Project {
@@ -46,6 +49,7 @@ impl From<ProjectSummary> for Project {
             path: p.path,
             hidden: p.hidden,
             missing: p.missing,
+            last_used: p.last_used,
         }
     }
 }
@@ -149,6 +153,15 @@ async fn clone_github_repository(
 #[allow(clippy::needless_pass_by_value)]
 fn reveal_in_finder(core: State<'_, Arc<Core>>, project_id: u32) -> Result<(), AppError> {
     Ok(core.reveal_in_finder(project_id)?)
+}
+
+/// Records that a Terminal of the Project was selected, for the New Terminal picker's order.
+/// Takes the Project's id; an unknown id fails.
+#[tauri::command]
+#[specta::specta]
+#[allow(clippy::needless_pass_by_value)]
+fn mark_project_used(core: State<'_, Arc<Core>>, project_id: u32) -> Result<Project, AppError> {
+    Ok(core.mark_project_used(project_id)?.into())
 }
 
 /// Registers the Git repository the Terminal is in, outside every Project, as a Project; the
@@ -1679,6 +1692,7 @@ pub fn builder() -> Builder<tauri::Wry> {
         clone_github_repository,
         reveal_in_finder,
         add_terminal_project,
+        mark_project_used,
         start_block_terminal,
         available_shells,
         terminal_settings,

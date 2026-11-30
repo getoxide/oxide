@@ -336,7 +336,7 @@ it("offers context actions on Command blocks and Terminal workbench (Copy, Paste
 
   await act(async () => root.render(
     <>
-      <ContextMenu actions={{ openProject: vi.fn(), newTerminal, openSettings: vi.fn() }} />
+      <ContextMenu actions={{ newTerminal, openSettings: vi.fn() }} />
       <TerminalWorkbench projectId={1} rootPath="/test" contextKey="1" visible onNewTerminal={newTerminal} />
     </>,
   ));

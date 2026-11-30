@@ -20,7 +20,7 @@ import { copyTextToClipboard, currentPlatform, revealInFileManagerLabel } from "
 import { Collapsible } from "./shared/Collapsible";
 import { LinkConfirmDialog } from "./shared/LinkConfirmDialog";
 import { QuitDialog } from "./shared/QuitDialog";
-import { ProjectPalette } from "./projects/ProjectPalette";
+import { NewTerminalPicker } from "./projects/NewTerminalPicker";
 import { SettingsView } from "./settings/SettingsView";
 import { ResizeHandle } from "./shared/ResizeHandle";
 import { UpdateButton } from "./updates/UpdateButton";
@@ -122,7 +122,7 @@ export function App() {
     setProjects((previous) => previous && previous.length === next.length && previous.every((project, index) => {
       const other = next[index];
       return project.id === other.id && project.name === other.name && project.path === other.path &&
-        project.hidden === other.hidden && project.missing === other.missing;
+        project.hidden === other.hidden && project.missing === other.missing && project.lastUsed === other.lastUsed;
     }) ? previous : next);
   }, []);
 
@@ -206,11 +206,27 @@ export function App() {
     setFilesOpen(true);
   }, []);
 
-  /** A Project picked in the palette opens a Terminal in it (until the New Terminal picker). */
+  /** A Project picked (or just registered) in the New Terminal picker gets a Terminal in it. */
   const openProject = useCallback((project: Project) => {
     setProjects((previous) => [{ ...project, hidden: false }, ...(previous?.filter((p) => p.id !== project.id) ?? [])]);
     openTerminalIn(project.id);
   }, [openTerminalIn]);
+
+  const openHomeTerminal = useCallback(() => openTerminalIn(null), [openTerminalIn]);
+
+  // Selecting a Terminal (or its moving into a Project) tells Core the Project was used, which
+  // orders the New Terminal picker.
+  const usedProjectId = selected?.id ?? null;
+  useEffect(() => {
+    if (usedProjectId === null) return;
+    let active = true;
+    void commands.markProjectUsed(usedProjectId).then((result) => {
+      if (!active || result.status !== "ok" || !result.data) return;
+      const used = result.data;
+      setProjects((previous) => previous?.map((project) => project.id === used.id ? { ...project, lastUsed: used.lastUsed } : project) ?? previous);
+    });
+    return () => { active = false; };
+  }, [usedProjectId, selectedTab?.id]);
 
   /** Registers the repository a projectless Terminal is in; Core then moves the Terminal into it. */
   const addAsProject = useCallback(async (tab: TerminalTab) => {
@@ -316,7 +332,7 @@ export function App() {
   useLayoutEffect(() => {
     shortcutHandlers.current = () => ({
       openSettings: () => setShowSettings((previous) => !previous),
-      openProjectPalette: () => overlays.current?.openPalette(),
+      newTerminalPicker: () => overlays.current?.openPicker(),
       toggleSidebar: () => setShowSidebar((previous) => !previous),
       toggleTools: () => setShowTools((previous) => {
         const next = !previous;
@@ -381,13 +397,12 @@ export function App() {
     <div className={`window ${isMac ? "macos" : isWindows ? "windows" : "linux"}`}>
       {isWindows && <WindowResizeHandles />}
       <ContextMenu actions={{
-        openProject: () => overlays.current?.openPalette(),
-        newTerminal: () => openTerminalIn(selected && !selected.missing ? selected.id : null),
+        newTerminal: () => overlays.current?.openPicker(),
         openSettings: () => setShowSettings(true),
       }} />
       <QuitDialog />
       <LinkConfirmDialog />
-      <WorkspaceOverlays ref={overlays} projects={projects ?? []} onProjectsScanned={onProjectsScanned} onOpenProject={openProject} />
+      <WorkspaceOverlays ref={overlays} projects={projects ?? []} onProjectsScanned={onProjectsScanned} onOpenHome={openHomeTerminal} onOpenProject={openProject} />
       <header className="header" data-tauri-drag-region>
         {isWindows && <AppMenu />}
         {!layout.sidebarVisible && (
@@ -433,7 +448,7 @@ export function App() {
             onRenameTerminal={(tabId, name) => setTerminals((previous) => renameTerminal(previous, tabId, name))}
             onCloseTerminal={closeTab}
             onAddProject={(tab) => void addAsProject(tab)}
-            onOpenPalette={() => overlays.current?.openPalette()}
+            onOpenPicker={() => overlays.current?.openPicker()}
             onOpenSettings={() => setShowSettings(true)}
             shortcuts={shortcuts}
           />
@@ -543,9 +558,9 @@ export function App() {
           {!selected && !selectedTab && (
             <section className="surface-empty">
               <RepoIcon size={32} />
-              <p className="surface-empty-title">Open a Project to use its tools.</p>
+              <p className="surface-empty-title">Open a Terminal in a Project to use its tools.</p>
               <p className="surface-empty-description">The right dock holds Issues and Pull request for the selected Terminal's Project.</p>
-              <button className="btn primary" onClick={() => overlays.current?.openPalette()}>Open a Project</button>
+              <button className="btn primary" onClick={() => overlays.current?.openPicker()}>New terminal</button>
             </section>
           )}
         </aside>
@@ -572,7 +587,7 @@ interface SidebarProps {
   onRenameTerminal: (tabId: number, name: string) => void;
   onCloseTerminal: (tabId: number) => void;
   onAddProject: (tab: TerminalTab) => void;
-  onOpenPalette: () => void;
+  onOpenPicker: () => void;
   onOpenSettings: () => void;
   shortcuts: ResolvedShortcuts;
 }
@@ -581,7 +596,7 @@ interface SidebarProps {
 function Sidebar({
   projects, entries, selectedTab, selected, settingsOpen, filesOpen, onOpenFiles, onCloseFiles, onOpenFile,
   onRevealProject, onNewTerminal, onNewTerminalBeside, onSelectTerminal, onRenameTerminal, onCloseTerminal, onAddProject,
-  onOpenPalette, onOpenSettings, shortcuts,
+  onOpenPicker, onOpenSettings, shortcuts,
 }: SidebarProps) {
   // Folded groups, by Project. Groups start unfolded; not persisted yet.
   const [collapsed, setCollapsed] = useState<number[]>([]);
@@ -653,8 +668,8 @@ function Sidebar({
       )}
       <nav className="sidebar-view" id="sidebar-terminals" aria-label="Terminals" hidden={filesOpen} ref={list}>
         <div className="sidebar-actions">
-          <button className="btn grow" onClick={onOpenPalette} aria-label="Open a Project" title={titleWithShortcut("Open a Project", shortcuts.openProjectPalette)}>
-            <RepoIcon size={14} /> Open a Project
+          <button className="btn grow" onClick={onOpenPicker} aria-label="New terminal" title={titleWithShortcut("New terminal", shortcuts.newTerminalPicker)}>
+            <PlusIcon size={14} /> New terminal
           </button>
         </div>
         <div className="sidebar-scroll">
@@ -663,7 +678,7 @@ function Sidebar({
               <TerminalIcon className="sidebar-empty-icon" size={18} />
               <div className="sidebar-empty-copy">
                 <p className="sidebar-empty-title">No terminals</p>
-                <p className="sidebar-empty-hint">Open a Project to start a terminal in it.</p>
+                <p className="sidebar-empty-hint">Open one with New terminal.</p>
               </div>
             </div>
           )}
@@ -824,16 +839,17 @@ function WindowResizeHandles() {
 }
 
 type WorkspaceOverlaysHandle = {
-  openPalette: () => void;
+  openPicker: () => void;
 };
 
-function WorkspaceOverlays({ ref, projects, onProjectsScanned, onOpenProject }: {
+function WorkspaceOverlays({ ref, projects, onProjectsScanned, onOpenHome, onOpenProject }: {
   ref: Ref<WorkspaceOverlaysHandle>;
   projects: Project[];
   onProjectsScanned: (projects: Project[]) => void;
+  onOpenHome: () => void;
   onOpenProject: (project: Project) => void;
 }) {
-  const [showPalette, setShowPalette] = useState(false);
+  const [showPicker, setShowPicker] = useState(false);
   const invoker = useRef<HTMLElement | null>(null);
 
   const restoreFocus = () => {
@@ -842,24 +858,24 @@ function WorkspaceOverlays({ ref, projects, onProjectsScanned, onOpenProject }: 
   };
 
   useImperativeHandle(ref, () => ({
-    openPalette: () => {
+    openPicker: () => {
       invoker.current = document.activeElement as HTMLElement | null;
-      setShowPalette(true);
+      setShowPicker(true);
     },
   }), []);
 
   useEffect(() => {
-    if (!showPalette) return;
+    if (!showPicker) return;
     let active = true;
     void commands.rescanProjects().then((result) => {
       if (active && result.status === "ok") onProjectsScanned(result.data);
     });
     return () => { active = false; };
-  }, [showPalette, onProjectsScanned]);
+  }, [showPicker, onProjectsScanned]);
 
   return <>
-    {showPalette && <ProjectPalette projects={projects} defaultParent="~/Developer"
-      onClose={() => { setShowPalette(false); restoreFocus(); }}
-      onPickProject={onOpenProject} onOpenProject={onOpenProject} />}
+    {showPicker && <NewTerminalPicker projects={projects} defaultParent="~/Developer"
+      onClose={() => { setShowPicker(false); restoreFocus(); }}
+      onOpenHome={onOpenHome} onOpenProject={onOpenProject} />}
   </>;
 }
