@@ -1,0 +1,514 @@
+//! Custom low-level GPUI [`Element`] for GPU-accelerated `vt100::Screen` terminal rendering.
+
+use std::rc::Rc;
+
+use gpui_kit::{
+    App, Bounds, Element, ElementId, Font, FontStyle, FontWeight, GlobalElementId, Hitbox,
+    HitboxBehavior, InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Rgba, SharedString, Size, Style, TextAlign, TextRun, UnderlineStyle,
+    Window, fill, point, px, rgb, size,
+};
+use oxide_core::diag;
+
+use crate::theme::OxideTheme;
+
+pub type TerminalResizeCallback = Rc<dyn Fn(u16, u16, &mut App)>;
+pub type TerminalSelectionCallback = Rc<dyn Fn(Option<((u16, u16), (u16, u16))>, &mut App)>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GridCellPoint {
+    pub row: u16,
+    pub col: u16,
+}
+
+/// Renders a `vt100::Screen` snapshot directly via GPUI quads and shaped text runs.
+pub struct TerminalGridElement {
+    id: ElementId,
+    screen: vt100::Screen,
+    soften_default_fg: bool,
+    failed: bool,
+    show_cursor: bool,
+    fill_height: bool,
+    selection: Option<((u16, u16), (u16, u16))>,
+    on_resize: Option<TerminalResizeCallback>,
+    on_selection: Option<TerminalSelectionCallback>,
+}
+
+impl TerminalGridElement {
+    pub fn new(id: impl Into<ElementId>, screen: vt100::Screen) -> Self {
+        Self {
+            id: id.into(),
+            screen,
+            soften_default_fg: false,
+            failed: false,
+            show_cursor: false,
+            fill_height: false,
+            selection: None,
+            on_resize: None,
+            on_selection: None,
+        }
+    }
+
+    pub fn soften_default_fg(mut self, soften: bool) -> Self {
+        self.soften_default_fg = soften;
+        self
+    }
+
+    pub fn failed(mut self, failed: bool) -> Self {
+        self.failed = failed;
+        self
+    }
+
+    pub fn show_cursor(mut self, show: bool) -> Self {
+        self.show_cursor = show;
+        self
+    }
+
+    pub fn fill_height(mut self, fill: bool) -> Self {
+        self.fill_height = fill;
+        self
+    }
+
+    pub fn selection(mut self, selection: Option<((u16, u16), (u16, u16))>) -> Self {
+        self.selection = selection;
+        self
+    }
+
+    pub fn on_resize(mut self, cb: impl Fn(u16, u16, &mut App) + 'static) -> Self {
+        self.on_resize = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_selection(
+        mut self,
+        cb: impl Fn(Option<((u16, u16), (u16, u16))>, &mut App) + 'static,
+    ) -> Self {
+        self.on_selection = Some(Rc::new(cb));
+        self
+    }
+}
+
+pub struct GridLayoutState {
+    cell_width: Pixels,
+    line_height: Pixels,
+    font_family: SharedString,
+    font_size: Pixels,
+    font_weight: FontWeight,
+}
+
+pub struct GridPrepaintState {
+    hitbox: Hitbox,
+}
+
+fn weight_from_u16(weight: u16) -> FontWeight {
+    match weight {
+        100 => FontWeight::THIN,
+        200 => FontWeight::EXTRA_LIGHT,
+        300 => FontWeight::LIGHT,
+        400 => FontWeight::NORMAL,
+        500 => FontWeight::MEDIUM,
+        600 => FontWeight::SEMIBOLD,
+        700 => FontWeight::BOLD,
+        800 => FontWeight::EXTRA_BOLD,
+        _ => FontWeight::BLACK,
+    }
+}
+
+fn xterm_256_color(index: u8, ansi: &[gpui_kit::Hsla; 16]) -> gpui_kit::Hsla {
+    if index < 16 {
+        return ansi[index as usize];
+    }
+    if index < 232 {
+        let idx = index - 16;
+        let r = idx / 36;
+        let g = (idx % 36) / 6;
+        let b = idx % 6;
+        let to_u8 = |v: u8| if v == 0 { 0u32 } else { 55 + u32::from(v) * 40 };
+        return rgb((to_u8(r) << 16) | (to_u8(g) << 8) | to_u8(b)).into();
+    }
+    let gray = 8 + u32::from(index - 232) * 10;
+    rgb((gray << 16) | (gray << 8) | gray).into()
+}
+
+fn resolve_vt_color(
+    color: vt100::Color,
+    default_color: gpui_kit::Hsla,
+    ansi: &[gpui_kit::Hsla; 16],
+) -> gpui_kit::Hsla {
+    match color {
+        vt100::Color::Default => default_color,
+        vt100::Color::Idx(idx) => xterm_256_color(idx, ansi),
+        vt100::Color::Rgb(r, g, b) => {
+            rgb((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b)).into()
+        }
+    }
+}
+
+fn cell_in_selection(row: u16, col: u16, selection: Option<((u16, u16), (u16, u16))>) -> bool {
+    let Some((a, b)) = selection else {
+        return false;
+    };
+    let (start, end) = if a <= b { (a, b) } else { (b, a) };
+    (row, col) >= start && (row, col) <= end
+}
+
+fn content_row_count(screen: &vt100::Screen) -> u16 {
+    let (rows, cols) = screen.size();
+    let rows = rows.get();
+    let cols = cols.get();
+    let mut last_non_empty = 0u16;
+    for r in 0..rows {
+        let mut has_content = false;
+        for c in 0..cols {
+            if let Some(cell) = screen.cell(r, c)
+                && (cell.has_contents() || cell.bgcolor() != vt100::Color::Default)
+            {
+                has_content = true;
+                break;
+            }
+        }
+        if has_content {
+            last_non_empty = r + 1;
+        }
+    }
+    last_non_empty.max(1)
+}
+
+impl Element for TerminalGridElement {
+    type RequestLayoutState = GridLayoutState;
+    type PrepaintState = GridPrepaintState;
+
+    fn id(&self) -> Option<ElementId> {
+        Some(self.id.clone())
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let theme = OxideTheme::read(cx);
+        let style_spec = theme
+            .appearance
+            .font_style(crate::theme::FontRole::Terminal);
+        let font_family: SharedString = theme
+            .appearance
+            .font_family(crate::theme::FontRole::Terminal)
+            .to_string()
+            .into();
+        let font_size = px(f32::from(style_spec.size));
+        let font_weight = weight_from_u16(style_spec.weight);
+        let line_height = px((f32::from(style_spec.size) * 1.4).round());
+
+        let measure_run = TextRun {
+            len: 1,
+            font: Font {
+                family: font_family.clone(),
+                features: Default::default(),
+                fallbacks: None,
+                weight: font_weight,
+                style: FontStyle::Normal,
+            },
+            color: theme.palette.terminal_fg,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window
+            .text_system()
+            .shape_line("M".into(), font_size, &[measure_run], None);
+        let cell_width = if shaped.width > px(1.) {
+            shaped.width
+        } else {
+            px(f32::from(style_spec.size) * 0.6)
+        };
+
+        let layout_style = if self.fill_height {
+            Style {
+                size: Size {
+                    width: gpui_kit::relative(1.0).into(),
+                    height: gpui_kit::relative(1.0).into(),
+                },
+                ..Default::default()
+            }
+        } else {
+            let rows = content_row_count(&self.screen);
+            Style {
+                size: Size {
+                    width: gpui_kit::relative(1.0).into(),
+                    height: (line_height * f32::from(rows)).into(),
+                },
+                ..Default::default()
+            }
+        };
+
+        let layout_id = window.request_layout(layout_style, vec![], cx);
+        (
+            layout_id,
+            GridLayoutState {
+                cell_width,
+                line_height,
+                font_family,
+                font_size,
+                font_weight,
+            },
+        )
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+
+        if let Some(on_resize) = &self.on_resize
+            && bounds.size.width > px(8.)
+            && bounds.size.height > px(8.)
+        {
+            let cols = (bounds.size.width / layout.cell_width).floor().max(20.0) as u16;
+            let rows = (bounds.size.height / layout.line_height).floor().max(4.0) as u16;
+            let (cur_rows, cur_cols) = self.screen.size();
+            if rows != cur_rows.get() || cols != cur_cols.get() {
+                on_resize(rows, cols, cx);
+            }
+        }
+
+        GridPrepaintState { hitbox }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout: &mut Self::RequestLayoutState,
+        paint_state: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let palette = OxideTheme::read(cx).palette;
+        let bg_default = if self.failed {
+            palette.terminal_failed_bg
+        } else {
+            palette.terminal_bg
+        };
+        let fg_default = if self.soften_default_fg {
+            palette.terminal_soft_fg
+        } else {
+            palette.terminal_fg
+        };
+
+        window.paint_quad(fill(bounds, bg_default));
+
+        let (screen_rows, screen_cols) = self.screen.size();
+        let max_rows = if self.fill_height {
+            screen_rows.get()
+        } else {
+            content_row_count(&self.screen).min(screen_rows.get())
+        };
+        let cols = screen_cols.get();
+        let (cursor_row, cursor_col) = self.screen.cursor_position();
+
+        for row in 0..max_rows {
+            let y = bounds.origin.y + layout.line_height * f32::from(row);
+            if y >= bounds.bottom() {
+                break;
+            }
+            let mut line_text = String::new();
+            let mut runs: Vec<TextRun> = Vec::new();
+
+            for col in 0..cols {
+                let x = bounds.origin.x + layout.cell_width * f32::from(col);
+                let selected = cell_in_selection(row, col, self.selection);
+                let is_cursor = self.show_cursor
+                    && !self.screen.hide_cursor()
+                    && row == cursor_row
+                    && col == cursor_col;
+
+                let cell = self.screen.cell(row, col);
+                let (ch_str, mut fg, mut bg, bold, dim, italic, underline, inverse, wide_cont) =
+                    match cell {
+                        Some(c) => (
+                            if c.has_contents() { c.contents() } else { " " },
+                            resolve_vt_color(c.fgcolor(), fg_default, &palette.terminal_ansi),
+                            resolve_vt_color(c.bgcolor(), bg_default, &palette.terminal_ansi),
+                            c.bold(),
+                            c.dim(),
+                            c.italic(),
+                            c.underline(),
+                            c.inverse(),
+                            c.is_wide_continuation(),
+                        ),
+                        None => (
+                            " ", fg_default, bg_default, false, false, false, false, false, false,
+                        ),
+                    };
+
+                if inverse {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                if dim {
+                    let mut rgb_val: Rgba = fg.to_rgb();
+                    rgb_val.a *= 0.65;
+                    fg = rgb_val.into();
+                }
+
+                if selected {
+                    bg = palette.terminal_selection_bg;
+                }
+                if bg != bg_default {
+                    let cell_bounds =
+                        Bounds::new(point(x, y), size(layout.cell_width, layout.line_height));
+                    window.paint_quad(fill(cell_bounds, bg));
+                }
+                if is_cursor {
+                    let cursor_bounds =
+                        Bounds::new(point(x, y), size(layout.cell_width, layout.line_height));
+                    window.paint_quad(fill(cursor_bounds, palette.terminal_cursor));
+                    fg = bg_default;
+                }
+
+                if wide_cont {
+                    continue;
+                }
+
+                let byte_len = ch_str.len();
+                line_text.push_str(ch_str);
+                let weight = if bold {
+                    FontWeight::BOLD
+                } else {
+                    layout.font_weight
+                };
+                let style = if italic {
+                    FontStyle::Italic
+                } else {
+                    FontStyle::Normal
+                };
+                let underline_style = underline.then_some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(fg),
+                    wavy: false,
+                });
+
+                if let Some(last) = runs.last_mut()
+                    && last.color == fg
+                    && last.font.weight == weight
+                    && last.font.style == style
+                    && last.underline == underline_style
+                {
+                    last.len += byte_len;
+                } else {
+                    runs.push(TextRun {
+                        len: byte_len,
+                        font: Font {
+                            family: layout.font_family.clone(),
+                            features: Default::default(),
+                            fallbacks: None,
+                            weight,
+                            style,
+                        },
+                        color: fg,
+                        background_color: None,
+                        underline: underline_style,
+                        strikethrough: None,
+                    });
+                }
+            }
+
+            if !line_text.trim_end().is_empty() && !runs.is_empty() {
+                let shaped = window.text_system().shape_line(
+                    line_text.into(),
+                    layout.font_size,
+                    &runs,
+                    None,
+                );
+                diag::best_effort(
+                    "paint terminal line",
+                    shaped.paint(
+                        point(bounds.origin.x, y),
+                        layout.line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    ),
+                );
+            }
+        }
+
+        if let Some(on_selection) = &self.on_selection {
+            let hitbox = paint_state.hitbox.clone();
+            let cell_w = layout.cell_width;
+            let line_h = layout.line_height;
+            let origin = bounds.origin;
+            let on_sel_down = Rc::clone(on_selection);
+            let drag_anchor: Rc<std::cell::Cell<Option<(u16, u16)>>> =
+                Rc::new(std::cell::Cell::new(None));
+            let anchor_down = Rc::clone(&drag_anchor);
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if event.button == MouseButton::Left && hitbox.is_hovered(window) && phase.bubble()
+                {
+                    let col = ((event.position.x - origin.x) / cell_w).floor().max(0.0) as u16;
+                    let row = ((event.position.y - origin.y) / line_h).floor().max(0.0) as u16;
+                    anchor_down.set(Some((row, col)));
+                    on_sel_down(None, cx);
+                }
+            });
+
+            let on_sel_move = Rc::clone(on_selection);
+            let anchor_move = Rc::clone(&drag_anchor);
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase.bubble()
+                    && let Some(start) = anchor_move.get()
+                {
+                    let col = ((event.position.x - origin.x) / cell_w).floor().max(0.0) as u16;
+                    let row = ((event.position.y - origin.y) / line_h).floor().max(0.0) as u16;
+                    on_sel_move(Some((start, (row, col))), cx);
+                }
+            });
+
+            let anchor_up = drag_anchor;
+            window.on_mouse_event(move |_: &MouseUpEvent, phase, _, _| {
+                if phase.bubble() {
+                    anchor_up.set(None);
+                }
+            });
+        }
+    }
+}
+
+/// Extracts selected text from a `vt100::Screen` for clipboard copy.
+pub fn selected_text(screen: &vt100::Screen, selection: ((u16, u16), (u16, u16))) -> String {
+    let (a, b) = selection;
+    let (start, end) = if a <= b { (a, b) } else { (b, a) };
+    let (_, cols) = screen.size();
+    let max_col = cols.get().saturating_sub(1);
+    let mut out = Vec::new();
+    for r in start.0..=end.0 {
+        let c_start = if r == start.0 { start.1 } else { 0 };
+        let c_end = if r == end.0 { end.1 } else { max_col };
+        let mut line = String::new();
+        for c in c_start..=c_end {
+            if let Some(cell) = screen.cell(r, c) {
+                line.push_str(if cell.has_contents() {
+                    cell.contents()
+                } else {
+                    " "
+                });
+            }
+        }
+        out.push(line.trim_end().to_string());
+    }
+    out.join("\n")
+}
