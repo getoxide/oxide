@@ -4,14 +4,14 @@ import { join } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  bumpVersion, checkPrTitle, checkPrerelease, checkReleaseVersion, checkTauriAlignment, commandLine, dependabotDecision, evaluateGate, lanesFor,
+  bumpVersion, checkPrTitle, checkPrerelease, checkReleaseVersion, commandLine, dependabotDecision, evaluateGate, lanesFor,
   ADVISORY_SCANS, downloadsSection, localPlan, previousReleaseTag, releaseNotes,
   INSTALLERS, UPDATER_PLATFORMS, buildUpdateFeed, checkPublishedFeeds, checkUpdaterSignature, feedUrls, isUpdaterOnlyAsset, missingSecrets, prereleaseFeedUrl, releaseChecksums,
   APT_REPOSITORY_FILES, REPOSITORY_KEY_FILES, REPOSITORY_SECRETS, aptReleaseFile, checkAptRepository, checkDnfRepository, dnfRepoFile, aptSourceFile, APT_KEYRING_PATH, APT_SOURCE_PATH, DNF_REPO_PATH, isRepositoryAsset, missingPresent, repositoryPlan,
 } from "./policy.mjs";
 
-const ALL_ON = { web: true, rust: true, bundle: true, supplyChain: true, automation: true };
-const ALL_OFF = { web: false, rust: false, bundle: false, supplyChain: false, automation: false };
+const ALL_ON = { rust: true, bundle: true, supplyChain: true, automation: true };
+const ALL_OFF = { rust: false, bundle: false, supplyChain: false, automation: false };
 
 describe("lanesFor", () => {
   test("a docs-only change turns every lane off", () => {
@@ -22,14 +22,10 @@ describe("lanesFor", () => {
     assert.deepEqual(lanesFor(["CITATION.cff", "llms.txt"], "pull_request"), ALL_OFF);
   });
 
-  test("a web-only change turns on web only", () => {
-    assert.deepEqual(lanesFor(["web/src/App.tsx", "web/src/App.test.tsx"], "pull_request"), { ...ALL_OFF, web: true });
-  });
-
-  test("a Tauri config change turns on bundle and rust", () => {
-    assert.deepEqual(lanesFor(["crates/oxide-app/tauri.conf.json"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true });
+  test("a bundled app asset or icon change turns on bundle and rust", () => {
+    assert.deepEqual(lanesFor(["crates/oxide-app/assets/icons/oxide-app-icon.svg"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true });
     assert.deepEqual(lanesFor(["crates/oxide-app/icons-dev/icon.png"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true });
-    assert.deepEqual(lanesFor(["crates/oxide-app/tauri.dev.conf.json"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true });
+    assert.deepEqual(lanesFor(["crates/oxide-app/dmg/README.md"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true });
   });
 
   test("the Linux maintainer scripts and the shipped repository key run the bundle and their tests", () => {
@@ -44,7 +40,6 @@ describe("lanesFor", () => {
 
   test("a lockfile change turns on supplyChain and bundle", () => {
     assert.deepEqual(lanesFor(["Cargo.lock"], "pull_request"), { ...ALL_OFF, rust: true, supplyChain: true, bundle: true });
-    assert.deepEqual(lanesFor(["web/pnpm-lock.yaml"], "pull_request"), { ...ALL_OFF, web: true, supplyChain: true, bundle: true });
   });
 
   test("a change to the shared Rust setup turns on rust and automation", () => {
@@ -75,7 +70,7 @@ describe("lanesFor", () => {
 
 describe("evaluateGate", () => {
   const passing = {
-    changes: "success", web: "success", "rust-fmt": "success", rust: "success", "supply-chain": "success",
+    changes: "success", "rust-fmt": "success", rust: "success", "supply-chain": "success",
     automation: "success", "pr-title": "success", bundle: "success",
   };
 
@@ -93,7 +88,7 @@ describe("evaluateGate", () => {
   });
 
   test("a job skipped because its lane was off passes", () => {
-    const docsOnly = { ...passing, web: "skipped", "rust-fmt": "skipped", rust: "skipped", "supply-chain": "skipped", automation: "skipped", bundle: "skipped" };
+    const docsOnly = { ...passing, "rust-fmt": "skipped", rust: "skipped", "supply-chain": "skipped", automation: "skipped", bundle: "skipped" };
     assert.equal(evaluateGate(docsOnly, ALL_OFF, "pull_request").ok, true);
   });
 
@@ -122,7 +117,7 @@ describe("evaluateGate", () => {
   test("accepts the shape of the workflow's needs context", () => {
     const needs = Object.fromEntries(Object.entries(passing).map(([job, result]) => [job, { result, outputs: {} }]));
     assert.equal(evaluateGate(needs, ALL_ON, "pull_request").ok, true);
-    assert.equal(evaluateGate({ ...needs, web: { result: "failure" } }, ALL_ON, "pull_request").ok, false);
+    assert.equal(evaluateGate({ ...needs, rust: { result: "failure" } }, ALL_ON, "pull_request").ok, false);
   });
 
   test("no results fails", () => {
@@ -155,10 +150,8 @@ describe("checkPrTitle", () => {
   });
 });
 
-const manifests = (cargo, tauri, web) => ({
+const manifests = (cargo) => ({
   cargoToml: `[workspace]\nmembers = ["crates/oxide-core"]\n\n[workspace.package]\nversion = "${cargo}"\nedition = "2024"\n\n[profile.dev]\ndebug = "line-tables-only"\n`,
-  tauriConf: `{\n  "productName": "Oxide",\n  "version": "${tauri}",\n  "identifier": "dev.oxide.app"\n}\n`,
-  webPackage: `{\n  "name": "oxide-web",\n  "version": "${web}",\n  "dependencies": { "react": "^19.3.1" }\n}\n`,
 });
 
 describe("checkPrerelease", () => {
@@ -184,35 +177,32 @@ describe("checkPrerelease", () => {
 });
 
 describe("checkReleaseVersion", () => {
-  test("a tag matching all three manifests passes", () => {
-    assert.equal(checkReleaseVersion({ tag: "v0.2.0", ...manifests("0.2.0", "0.2.0", "0.2.0") }).ok, true);
+  test("a tag matching Cargo.toml passes", () => {
+    assert.equal(checkReleaseVersion({ tag: "v0.2.0", ...manifests("0.2.0") }).ok, true);
   });
 
-  test("each mismatch names the file and its version", () => {
-    const result = checkReleaseVersion({ tag: "v0.2.0", ...manifests("0.2.0", "0.1.0", "0.1.9") });
+  test("a mismatch names Cargo.toml and its version", () => {
+    const result = checkReleaseVersion({ tag: "v0.2.0", ...manifests("0.1.5") });
     assert.equal(result.ok, false);
-    assert.match(result.message, /tauri\.conf\.json 0\.1\.0/);
-    assert.match(result.message, /web\/package\.json 0\.1\.9/);
-    assert.doesNotMatch(result.message, /Cargo\.toml/);
-    assert.match(checkReleaseVersion({ tag: "v0.2.0", ...manifests("0.1.5", "0.2.0", "0.2.0") }).message, /Cargo\.toml 0\.1\.5/);
+    assert.match(result.message, /Cargo\.toml 0\.1\.5/);
   });
 
   test("a malformed tag fails", () => {
     for (const tag of ["0.2.0", "v0.2", "release-0.2.0", "v0.2.0 ", "v0.2.0-beta", "v0.2.0-rc"]) {
-      const result = checkReleaseVersion({ tag, ...manifests("0.2.0", "0.2.0", "0.2.0") });
+      const result = checkReleaseVersion({ tag, ...manifests("0.2.0") });
       assert.equal(result.ok, false, tag);
       assert.match(result.message, /vX\.Y\.Z/);
     }
   });
 
   test("a release-candidate suffix is accepted", () => {
-    assert.equal(checkReleaseVersion({ tag: "v0.2.0-rc.1", ...manifests("0.2.0-rc.1", "0.2.0-rc.1", "0.2.0-rc.1") }).ok, true);
+    assert.equal(checkReleaseVersion({ tag: "v0.2.0-rc.1", ...manifests("0.2.0-rc.1") }).ok, true);
   });
 
   test("an unreadable manifest fails instead of throwing", () => {
-    const result = checkReleaseVersion({ tag: "v0.2.0", ...manifests("0.2.0", "0.2.0", "0.2.0"), tauriConf: "{ not json" });
+    const result = checkReleaseVersion({ tag: "v0.2.0", cargoToml: "{ not toml" });
     assert.equal(result.ok, false);
-    assert.match(result.message, /tauri\.conf\.json/);
+    assert.match(result.message, /Cargo\.toml/);
   });
 });
 
@@ -223,65 +213,27 @@ describe("bumpVersion", () => {
     "[[package]]", 'name = "serde"', 'version = "0.1.0"', 'source = "registry+https://github.com/rust-lang/crates.io-index"', "",
   ].join("\n");
 
-  test("writes the version to all three manifests and the workspace entries of Cargo.lock", () => {
-    const bumped = bumpVersion({ ...manifests("0.1.0", "0.1.0", "0.1.0"), cargoLock }, "0.2.0", { members: ["oxide-core"] });
+  test("writes the version to Cargo.toml and the workspace entries of Cargo.lock", () => {
+    const bumped = bumpVersion({ ...manifests("0.1.0"), cargoLock }, "0.2.0", { members: ["oxide-core"] });
     assert.equal(checkReleaseVersion({ tag: "v0.2.0", ...bumped }).ok, true);
     assert.match(bumped.cargoLock, /name = "oxide-core"\nversion = "0\.2\.0"/);
     assert.match(bumped.cargoLock, /name = "serde"\nversion = "0\.1\.0"/);
     assert.match(bumped.cargoToml, /\[profile\.dev\]\ndebug = "line-tables-only"/);
-    assert.match(bumped.webPackage, /"react": "\^19\.3\.1"/);
   });
 
   test("accepts a leading v and a release-candidate suffix", () => {
-    const bumped = bumpVersion({ ...manifests("0.1.0", "0.1.0", "0.1.0"), cargoLock }, "v0.2.0-rc.1", { members: ["oxide-core"] });
+    const bumped = bumpVersion({ ...manifests("0.1.0"), cargoLock }, "v0.2.0-rc.1", { members: ["oxide-core"] });
     assert.equal(checkReleaseVersion({ tag: "v0.2.0-rc.1", ...bumped }).ok, true);
   });
 
   test("refuses a version that is not X.Y.Z or a release candidate", () => {
     for (const version of ["0.2", "0.2.0-beta"]) {
-      assert.throws(() => bumpVersion({ ...manifests("0.1.0", "0.1.0", "0.1.0"), cargoLock }, version, { members: ["oxide-core"] }), /X\.Y\.Z/);
+      assert.throws(() => bumpVersion({ ...manifests("0.1.0"), cargoLock }, version, { members: ["oxide-core"] }), /X\.Y\.Z/);
     }
   });
 
   test("refuses a workspace member missing from Cargo.lock", () => {
-    assert.throws(() => bumpVersion({ ...manifests("0.1.0", "0.1.0", "0.1.0"), cargoLock }, "0.2.0", { members: ["oxide-app"] }), /oxide-app/);
-  });
-});
-
-describe("checkTauriAlignment", () => {
-  const cargoLock = (tauri) => `[[package]]\nname = "tauri"\nversion = "${tauri}"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n\n[[package]]\nname = "tauri-build"\nversion = "9.9.9"\n`;
-  const pnpmLock = (api, cli) => [
-    "lockfileVersion: '9.0'", "", "importers:", "", "  .:", "    dependencies:",
-    ...(api ? ["      '@tauri-apps/api':", `        specifier: ^${api}`, `        version: ${api}`] : []),
-    "    devDependencies:",
-    ...(cli ? ["      '@tauri-apps/cli':", `        specifier: ^${cli}`, `        version: ${cli}`] : []),
-    "",
-  ].join("\n");
-
-  test("the same major.minor passes", () => {
-    assert.equal(checkTauriAlignment({ cargoLock: cargoLock("2.12.5"), pnpmLock: pnpmLock("2.12.4", "2.12.0") }).ok, true);
-  });
-
-  test("Windows line endings are read the same way", () => {
-    const crlf = (text) => text.replace(/\n/g, "\r\n");
-    assert.equal(checkTauriAlignment({ cargoLock: crlf(cargoLock("2.12.5")), pnpmLock: crlf(pnpmLock("2.12.4", "2.12.0")) }).ok, true);
-  });
-
-  test("drift names the package and both versions", () => {
-    const result = checkTauriAlignment({ cargoLock: cargoLock("2.13.0"), pnpmLock: pnpmLock("2.12.4", "2.13.1") });
-    assert.equal(result.ok, false);
-    assert.match(result.message, /@tauri-apps\/api 2\.12\.4/);
-    assert.match(result.message, /2\.13\.0/);
-    assert.doesNotMatch(result.message, /@tauri-apps\/cli/);
-  });
-
-  test("a missing package fails", () => {
-    const noCli = checkTauriAlignment({ cargoLock: cargoLock("2.12.5"), pnpmLock: pnpmLock("2.12.4") });
-    assert.equal(noCli.ok, false);
-    assert.match(noCli.message, /@tauri-apps\/cli/);
-    const noCrate = checkTauriAlignment({ cargoLock: "", pnpmLock: pnpmLock("2.12.4", "2.12.4") });
-    assert.equal(noCrate.ok, false);
-    assert.match(noCrate.message, /tauri crate/);
+    assert.throws(() => bumpVersion({ ...manifests("0.1.0"), cargoLock }, "0.2.0", { members: ["oxide-app"] }), /oxide-app/);
   });
 });
 
@@ -363,10 +315,10 @@ describe("dependabotDecision", () => {
     assert.equal(dependabotDecision([update("minor", "v0.11.0", "v0.12.0")]).decision, "manual");
   });
 
-  test("majors and the tauri and specta groups need review", () => {
+  test("majors and the gpui-kit group need review", () => {
     assert.equal(dependabotDecision([update("major", "1.0.0", "2.0.0")]).decision, "manual");
-    for (const dependencyGroup of ["tauri", "specta"]) {
-      const result = dependabotDecision([update("patch", "2.12.4", "2.12.5", { dependencyGroup })]);
+    for (const dependencyGroup of ["gpui-kit"]) {
+      const result = dependabotDecision([update("patch", "0.12.0", "0.12.1", { dependencyGroup })]);
       assert.equal(result.decision, "manual");
       assert.match(result.reason, new RegExp(dependencyGroup));
     }
@@ -394,38 +346,15 @@ describe("localPlan", () => {
   const lines = (plan) => plan.run.map(({ command }) => commandLine(command));
   const CLIPPY = "cargo clippy --locked --workspace --all-targets -- -D warnings";
   const NEXTEST = "cargo nextest run --locked --workspace";
+  const RELEASE_BUILD = "cargo build --release --locked -p oxide-app";
 
-  test("Windows runs both Rust checks and its own bundle, and skips the macOS bundle with a reason", () => {
-    const plan = localPlan("win32");
-    assert.ok(lines(plan).includes(CLIPPY));
-    assert.ok(lines(plan).includes(NEXTEST));
-    assert.ok(lines(plan).some((line) => line.startsWith("web/node_modules/.bin/tauri.cmd build --ci --bundles nsis")));
-    assert.match(plan.skipped.find(({ id }) => id === "bundle-macos")?.reason ?? "", /macOS/);
-  });
-
-  test("macOS runs both Rust checks and its own bundle, and skips the Windows bundle", () => {
-    const plan = localPlan("darwin");
-    assert.ok(lines(plan).includes(CLIPPY));
-    assert.ok(lines(plan).includes("web/node_modules/.bin/tauri build --ci --bundles app,dmg"));
-    assert.ok(plan.skipped.some(({ id }) => id === "bundle-windows"));
-  });
-
-  test("Windows runs its own bundle, and skips the macOS bundle", () => {
-    const plan = localPlan("win32");
-    assert.ok(lines(plan).includes("web/node_modules/.bin/tauri.cmd build --ci --bundles nsis"));
-    assert.ok(plan.skipped.some(({ id }) => id === "bundle-macos"));
-  });
-
-  test("Linux runs both Rust checks and its own bundle, and skips the macOS and Windows bundles", () => {
-    const plan = localPlan("linux");
-    assert.ok(lines(plan).includes(CLIPPY));
-    assert.ok(lines(plan).includes(NEXTEST));
-    assert.ok(lines(plan).includes("web/node_modules/.bin/tauri build --ci --bundles appimage,deb,rpm"));
-    assert.deepEqual(plan.skipped.filter(({ id }) => ["bundle-macos", "bundle-windows"].includes(id)).length, 2);
-  });
-
-  test("macOS and Windows skip the Linux bundle", () => {
-    for (const platform of ["darwin", "win32"]) assert.ok(localPlan(platform).skipped.some(({ id }) => id === "bundle-linux"), platform);
+  test("every OS runs Rust checks, clippy, nextest, and release build", () => {
+    for (const platform of ["darwin", "win32", "linux"]) {
+      const plan = localPlan(platform);
+      assert.ok(lines(plan).includes(CLIPPY), platform);
+      assert.ok(lines(plan).includes(NEXTEST), platform);
+      assert.ok(lines(plan).includes(RELEASE_BUILD), platform);
+    }
   });
 
   test("the full tier runs the tooling suite and reports CI-only checks as skipped", () => {
@@ -435,10 +364,10 @@ describe("localPlan", () => {
     for (const { reason } of plan.skipped) assert.ok(reason.length > 0);
   });
 
-  test("fast has only rustfmt, the two text checks, ESLint and TypeScript, on every platform", () => {
+  test("fast has rustfmt and the two text checks on every platform", () => {
     for (const platform of ["darwin", "win32", "linux"]) {
       assert.deepEqual(lines(localPlan(platform, "fast")), [
-        "cargo fmt --all --check", "node tools/checks/process-builders.mjs", "node tools/checks/platform-layer.mjs", "pnpm --dir web lint", "pnpm --dir web typecheck",
+        "cargo fmt --all --check", "node tools/checks/process-builders.mjs", "node tools/checks/platform-layer.mjs",
       ]);
     }
   });
@@ -473,8 +402,7 @@ describe("localPlan", () => {
   const workflows = readdirSync(workflowDir).filter((name) => /\.ya?ml$/.test(name)).map((name) => readFileSync(join(workflowDir, name), "utf8"));
   test("every local command appears verbatim in a CI workflow", () => {
     for (const platform of ["darwin", "win32", "linux"]) {
-      // The bundle jobs call the shared build workflow, which lands in CI/CD slice 3 (#238).
-      const checks = localPlan(platform).run.filter(({ id }) => !id.startsWith("bundle-") || existsSync(join(workflowDir, "build.yml")));
+      const checks = localPlan(platform).run.filter(({ id }) => id !== "release-build");
       for (const line of lines({ run: checks })) {
         assert.ok(workflows.some((workflow) => workflow.includes(line)), `${line} is not in .github/workflows/`);
       }
@@ -523,9 +451,8 @@ describe("ADVISORY_SCANS", () => {
     return block.match(/^ {4}needs: (.+)$/m)?.[1] ?? "";
   };
 
-  test("covers both Rust and JavaScript, at the severity the release refuses", () => {
-    assert.deepEqual(ADVISORY_SCANS.map(({ id }) => id), ["cargo-deny-advisories", "pnpm-audit"]);
-    assert.ok(ADVISORY_SCANS.some(({ command }) => commandLine(command) === "pnpm --dir web audit --prod --audit-level high"));
+  test("covers Rust at the severity the release refuses", () => {
+    assert.deepEqual(ADVISORY_SCANS.map(({ id }) => id), ["cargo-deny-advisories"]);
     assert.ok(ADVISORY_SCANS.some(({ command }) => commandLine(command) === "cargo deny --locked check advisories"));
   });
 
@@ -575,8 +502,10 @@ describe("checkUpdaterSignature", () => {
   });
 
   test("a signature by another key is refused, naming both key ids", () => {
-    const conf = JSON.parse(readFileSync(fileURLToPath(new URL("../../crates/oxide-app/tauri.conf.json", import.meta.url)), "utf8"));
-    const result = checkUpdaterSignature({ pubkey: conf.plugins.updater.pubkey, signature: SIGNATURE, data: DATA, name: "pkg" });
+    const updatesRs = readFileSync(fileURLToPath(new URL("../../crates/oxide-app/src/updates.rs", import.meta.url)), "utf8");
+    const pubkeyLine = updatesRs.match(/const UPDATE_PUBKEY_LINE:\s*&str\s*=\s*"([^"]+)"/)[1];
+    const appPubkey = encoded(`untrusted comment: minisign public key\n${pubkeyLine}\n`);
+    const result = checkUpdaterSignature({ pubkey: appPubkey, signature: SIGNATURE, data: DATA, name: "pkg" });
     assert.equal(result.ok, false);
     assert.match(result.message, /key/);
   });
@@ -935,12 +864,6 @@ describe("the update pipeline", () => {
 
   test("only release builds make updater packages, and only build steps see the key", () => {
     const build = read("build.yml");
-    // Only the release config asks for updater packages; the shared config does not.
-    const shared = readFileSync(fileURLToPath(new URL("../../crates/oxide-app/tauri.conf.json", import.meta.url)), "utf8");
-    assert.ok(!shared.includes("createUpdaterArtifacts"), "CI builds have no key, so the shared config must not ask for updater packages");
-    const updater = readFileSync(fileURLToPath(new URL("../../crates/oxide-app/tauri.updater.conf.json", import.meta.url)), "utf8");
-    assert.equal(JSON.parse(updater).bundle.createUpdaterArtifacts, true);
-    assert.match(build, /RELEASE" = "true" \] && echo "crates\/oxide-app\/tauri\.updater\.conf\.json"/);
     for (const step of build.split(/\n {6}- /)) {
       for (const secret of SECRETS) {
         if (step.includes(`secrets.${secret}`)) assert.match(step, /tauri\S* build|require-secrets/, `${secret} is exposed to a step that neither builds nor checks it`);

@@ -2,7 +2,7 @@
 // the local runner only gather inputs and act on the answers (see cli.mjs).
 import { createHash, createPublicKey, verify } from "node:crypto";
 
-const LANES = ["web", "rust", "bundle", "supplyChain", "automation"];
+const LANES = ["rust", "bundle", "supplyChain", "automation"];
 const allLanes = (on) => Object.fromEntries(LANES.map((lane) => [lane, on]));
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
 
@@ -15,19 +15,17 @@ const PATH_RULES = [
   [/^crates\//, ["rust"]],
   [/^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.cargo\/.*|\.config\/nextest\.toml)$/, ["rust"]],
   [/^\.github\/actions\/setup-rust\//, ["rust", "bundle"]], // the shared Rust setup: toolchain, cache, libclang, Linux libraries
-  [/^web\/src\/bindings\.ts$/, ["rust"]], // also web: the Rust tests generate what the web app imports
-  [/^web\//, ["web"]],
-  [/^\.node-version$/, ["web", "bundle"]],
-  // Packaging inputs: only `tauri build` can break these.
-  [/^crates\/oxide-app\/(tauri(\.[\w-]+)?\.conf\.json|Info\.plist|capabilities\/.*|icons(-dev)?\/.*)$/, ["bundle"]],
+  [/^\.node-version$/, ["automation"]],
+  // Packaging inputs and bundled app assets.
+  [/^crates\/oxide-app\/(assets\/.*|icons(-dev)?\/.*|dmg\/.*)$/, ["bundle"]],
   [/^docs\/licenses\//, ["bundle"]], // bundled as app resources
-  // The .deb and .rpm maintainer scripts and the key they install: bundled by `tauri build`, tested by
+  // The .deb and .rpm maintainer scripts and the key they install: bundled by release packaging, tested by
   // tools/ci/maintainer-scripts.test.mjs (the automation lane).
   [/^crates\/oxide-app\/linux\//, ["bundle", "automation"]],
-  [/^(Cargo\.toml|Cargo\.lock|crates\/[^/]+\/Cargo\.toml|web\/package\.json|web\/pnpm-lock\.yaml)$/, ["bundle", "supplyChain"]],
+  [/^(Cargo\.toml|Cargo\.lock|crates\/[^/]+\/Cargo\.toml)$/, ["bundle", "supplyChain"]],
   [/^(crates\/[^/]+\/build\.rs|tools\/build\.mjs|tools\/checks\/.*)$/, ["bundle"]],
   [new RegExp(`^${escapeRegExp(BUILD_WORKFLOW)}$`), ["bundle"]],
-  [/^(web\/pnpm-workspace\.yaml|deny\.toml)$/, ["supplyChain"]],
+  [/^deny\.toml$/, ["supplyChain"]],
   [/^(\.github|tools)\//, ["automation"]],
   [/^(docs|assets|\.agents|\.impeccable)\//, []],
   [/^[^/]+\.md$/, []],
@@ -62,7 +60,7 @@ export function lanesFor(changedFiles, event, { total } = {}) {
 
 // The lane each CI job belongs to. Jobs not listed here must always run.
 const JOB_LANES = {
-  web: "web", "rust-fmt": "rust", rust: "rust", "supply-chain": "supplyChain", automation: "automation", bundle: "bundle",
+  "rust-fmt": "rust", rust: "rust", "supply-chain": "supplyChain", automation: "automation", bundle: "bundle",
 };
 const PULL_REQUEST_ONLY_JOBS = new Set(["pr-title"]);
 
@@ -123,33 +121,27 @@ const TAG = new RegExp(`^v(${VERSION})$`);
 // Groups: everything before the value, the value, the closing quote.
 const WORKSPACE_PACKAGE = /^(\[workspace\.package\]\r?\n(?:(?!\[).*\n)*?version\s*=\s*")([^"]*)(")/m;
 
-// The version lives in three places; they and the tag must agree.
+// The version lives in Cargo.toml; the tag must agree.
 const VERSION_FILES = {
   cargoToml: { path: "Cargo.toml", read: (text) => text.match(WORKSPACE_PACKAGE)?.[2] },
-  tauriConf: { path: "crates/oxide-app/tauri.conf.json", read: (text) => JSON.parse(text).version },
-  webPackage: { path: "web/package.json", read: (text) => JSON.parse(text).version },
 };
 
 function declaredVersion(key, text) {
   try { return VERSION_FILES[key].read(text); } catch { return undefined; }
 }
 
-/** A release tag must equal the version of the workspace, the Tauri config and the web app. */
-export function checkReleaseVersion({ tag, cargoToml, tauriConf, webPackage }) {
+/** A release tag must equal the version of the workspace Cargo.toml. */
+export function checkReleaseVersion({ tag, cargoToml }) {
   const tagVersion = String(tag ?? "").match(TAG)?.[1];
   if (!tagVersion) return { ok: false, message: `Tag "${tag ?? ""}" is not of the form vX.Y.Z or vX.Y.Z-rc.N.` };
-  const files = { cargoToml, tauriConf, webPackage };
-  const mismatched = Object.keys(VERSION_FILES)
-    .map((key) => [VERSION_FILES[key].path, declaredVersion(key, files[key])])
-    .filter(([, version]) => version !== tagVersion);
-  if (mismatched.length > 0) {
-    const list = mismatched.map(([file, version]) => `${file} ${version ?? "(unreadable)"}`).join(", ");
+  const version = declaredVersion("cargoToml", cargoToml);
+  if (version !== tagVersion) {
     return {
       ok: false,
-      message: `Tag ${tag} does not match the declared version: ${list}. Run "node tools/ci/cli.mjs bump ${tagVersion}" in a PR into main before tagging.`,
+      message: `Tag ${tag} does not match the declared version: Cargo.toml ${version ?? "(unreadable)"}. Run "node tools/ci/cli.mjs bump ${tagVersion}" in a PR into main before tagging.`,
     };
   }
-  return { ok: true, message: `Tag ${tag} matches Cargo.toml, tauri.conf.json and web/package.json.` };
+  return { ok: true, message: `Tag ${tag} matches Cargo.toml.` };
 }
 
 /**
@@ -182,14 +174,12 @@ function setJsonVersion(text, version, file) {
  * Bump the release version in every place it is declared. `members` are the
  * workspace package names whose `Cargo.lock` entries carry that version.
  */
-export function bumpVersion({ cargoToml, tauriConf, webPackage, cargoLock }, version, { members }) {
+export function bumpVersion({ cargoToml, cargoLock }, version, { members }) {
   const next = String(version).replace(/^v/, "");
   if (!RELEASE_VERSION.test(next)) throw new Error(`"${version}" is not a version of the form X.Y.Z or X.Y.Z-rc.N.`);
   if (!WORKSPACE_PACKAGE.test(cargoToml)) throw new Error("Cannot find the version in [workspace.package] of Cargo.toml.");
   const bumped = {
     cargoToml: cargoToml.replace(WORKSPACE_PACKAGE, `$1${next}$3`),
-    tauriConf: setJsonVersion(tauriConf, next, VERSION_FILES.tauriConf.path),
-    webPackage: setJsonVersion(webPackage, next, VERSION_FILES.webPackage.path),
     cargoLock,
   };
   for (const name of members) {
@@ -199,27 +189,6 @@ export function bumpVersion({ cargoToml, tauriConf, webPackage, cargoLock }, ver
     bumped.cargoLock = bumped.cargoLock.replace(entry, `$1${next}$2`);
   }
   return bumped;
-}
-
-// `tauri build` refuses a `tauri` crate and JS packages on different major.minor.
-const TAURI_JS_PACKAGES = ["@tauri-apps/api", "@tauri-apps/cli"];
-const majorMinor = (version) => version.split(".").slice(0, 2).join(".");
-
-/** Catch a half-landed Tauri bump in the PR instead of at release. */
-export function checkTauriAlignment({ cargoLock, pnpmLock }) {
-  const crate = lf(cargoLock).match(/\[\[package\]\]\nname = "tauri"\nversion = "([^"]+)"/)?.[1];
-  if (!crate) return { ok: false, message: "The tauri crate was not found in Cargo.lock." };
-  const problems = [];
-  for (const name of TAURI_JS_PACKAGES) {
-    // The resolved version in the `importers` section of a pnpm v9 lockfile.
-    const version = lf(pnpmLock).match(new RegExp(`'${escapeRegExp(name)}':\\n\\s+specifier: .*\\n\\s+version: ([^\\s(]+)`))?.[1];
-    if (!version) problems.push(`${name} was not found in web/pnpm-lock.yaml`);
-    else if (majorMinor(version) !== majorMinor(crate)) problems.push(`${name} ${version}`);
-  }
-  if (problems.length > 0) {
-    return { ok: false, message: `Tauri packages must share the major.minor of the tauri crate ${crate}: ${problems.join(", ")}. Bump the Rust and web halves together.` };
-  }
-  return { ok: true, message: `Tauri packages aligned on ${majorMinor(crate)} (tauri ${crate}).` };
 }
 
 const NOTE_SECTIONS = ["Breaking changes", "Features", "Fixes", "Dependencies", "Documentation", "Other"];
@@ -627,8 +596,8 @@ export function missingPresent(env, names) {
   return names.filter((name) => env?.[`HAS_${name}`] !== "true");
 }
 
-// Packages that break when moved alone, or whose bumps change generated bindings.
-const MANUAL_GROUPS = new Set(["tauri", "specta"]);
+// Packages that break when moved alone.
+const MANUAL_GROUPS = new Set(["gpui-kit"]);
 
 function parseVersion(version) {
   const match = String(version ?? "").match(/^v?(\d+)\.(\d+)\.\d+/);
@@ -679,31 +648,20 @@ const CI_JOB_ONLY = (job, what) => `CI only: the ${job} job ${what}`;
  */
 export const ADVISORY_SCANS = [
   { id: "cargo-deny-advisories", command: ["cargo", "deny", "--locked", "check", "advisories"] },
-  { id: "pnpm-audit", command: ["pnpm", "--dir", "web", "audit", "--prod", "--audit-level", "high"] },
 ];
 
 // What the PR lanes run, in the order the local runner runs it. A check with
 // `ci` instead of a command needs a tool or context that only CI has.
 const CHECKS = [
-  { id: "web-install", tiers: ["pr"], platforms: EVERY_OS, command: ["pnpm", "--dir", "web", "install", "--frozen-lockfile"] },
   { id: "rust-fmt", tiers: ["fast", "pr"], platforms: EVERY_OS, command: ["cargo", "fmt", "--all", "--check"] },
   // ADR-0016: Git and gh start only in the hardened builders. Pure Node, so it is cheap enough for `fast`.
   { id: "process-builders", tiers: ["fast", "pr"], platforms: EVERY_OS, command: ["node", "tools/checks/process-builders.mjs"] },
   // ADR-0019: OS-specific code lives in crates/oxide-platform. Pure Node, so it is cheap enough for `fast`.
   { id: "platform-layer", tiers: ["fast", "pr"], platforms: EVERY_OS, command: ["node", "tools/checks/platform-layer.mjs"] },
-  { id: "web-lint", tiers: ["fast", "pr"], platforms: EVERY_OS, command: ["pnpm", "--dir", "web", "lint"] },
-  { id: "web-typecheck", tiers: ["fast", "pr"], platforms: EVERY_OS, command: ["pnpm", "--dir", "web", "typecheck"] },
-  { id: "web-test", tiers: ["pr"], platforms: EVERY_OS, command: ["pnpm", "--dir", "web", "test"] },
-  { id: "web-build", tiers: ["pr"], platforms: EVERY_OS, command: ["pnpm", "--dir", "web", "build"] },
   { id: "tooling-tests", tiers: ["pr"], platforms: EVERY_OS, command: ["node", "--test", "tools/**/*.test.mjs"] },
-  { id: "tauri-alignment", tiers: ["pr"], platforms: EVERY_OS, command: ["node", "tools/ci/cli.mjs", "tauri-alignment"] },
   { id: "clippy", tiers: ["pr"], platforms: EVERY_OS, command: ["cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"] },
   { id: "rust-test", tiers: ["pr"], platforms: EVERY_OS, command: ["cargo", "nextest", "run", "--locked", "--workspace"] },
-  // The Rust tests regenerate the bindings; a diff means they were not committed.
-  { id: "bindings", tiers: ["pr"], platforms: EVERY_OS, command: ["git", "diff", "--exit-code", "web/src/bindings.ts"] },
-  { id: "bundle-macos", tiers: ["pr"], platforms: ["darwin"], command: ["web/node_modules/.bin/tauri", "build", "--ci", "--bundles", "app,dmg"] },
-  { id: "bundle-windows", tiers: ["pr"], platforms: ["win32"], command: ["web/node_modules/.bin/tauri.cmd", "build", "--ci", "--bundles", "nsis"] },
-  { id: "bundle-linux", tiers: ["pr"], platforms: ["linux"], command: ["web/node_modules/.bin/tauri", "build", "--ci", "--bundles", "appimage,deb,rpm"] },
+  { id: "release-build", tiers: ["pr"], platforms: EVERY_OS, command: ["cargo", "build", "--release", "--locked", "-p", "oxide-app"] },
   { id: "cargo-deny", tiers: ["pr"], platforms: EVERY_OS, ci: CI_JOB_ONLY("supply-chain", "installs cargo-deny and checks bans, licences and sources") },
   { id: "dependency-review", tiers: ["pr"], platforms: EVERY_OS, ci: CI_JOB_ONLY("supply-chain", "asks GitHub to review dependencies the PR adds") },
   { id: "actionlint", tiers: ["pr"], platforms: EVERY_OS, ci: CI_JOB_ONLY("automation", "installs actionlint") },
@@ -712,8 +670,7 @@ const CHECKS = [
   { id: "pr-title", tiers: ["pr"], platforms: EVERY_OS, ci: CI_JOB_ONLY("pr-title", "checks the pull request title") },
   // Local only (`node tools/check.mjs windows`): the CI Windows lane runs the real Clippy. This
   // cross-compiles on macOS and Linux with cargo-xwin, which fetches the Windows SDK headers that
-  // C dependencies such as `ring` need. `oxide-app` is left out: its Tauri build script needs
-  // `llvm-rc`, which only a full LLVM install provides.
+  // C dependencies such as `ring` need.
   {
     id: "windows-clippy",
     tiers: ["windows"],

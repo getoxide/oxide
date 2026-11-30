@@ -1,7 +1,7 @@
 // Local runner: what the PR lanes run on this OS, with the same commands as CI.
 //
 //   node tools/check.mjs          everything the PR lanes run here (the full tier)
-//   node tools/check.mjs fast     rustfmt, the text checks, ESLint and TypeScript, in seconds
+//   node tools/check.mjs fast     rustfmt and the text checks, in seconds
 //   node tools/check.mjs windows  macOS and Linux: cross-compile for Windows and run Clippy
 //
 // It says what it can't run here and why, and prints every failed command.
