@@ -95,7 +95,7 @@ pub struct ProjectSummary {
     pub id: u32,
     pub name: String,
     pub path: String,
-    /// Left out of the Project palette and groups no Terminal; stays hidden across rescans.
+    /// Left out of the New Terminal picker and groups no Terminal; stays hidden across rescans.
     pub hidden: bool,
     /// The folder no longer exists; the record and its data are kept.
     pub missing: bool,

@@ -7,18 +7,18 @@ A desktop terminal app that knows your GitHub Projects: you open a Project, open
 ## Projects
 
 **Project**:
-A folder on the user's machine holding a Git repository, usually linked to a GitHub repository. The unit everything else belongs to.
+A folder on the user's machine holding a Git repository, usually linked to a GitHub repository. The unit everything else belongs to. Repositories found by the scan of the scan roots are known Projects, so the **New Terminal picker** lists them.
 _Avoid_: Workspace, repo (when meaning the Oxide concept)
-
-**Project palette**:
-The overlay opened from the sidebar's Open a Project button. It searches Projects (clicking a result or pressing Enter opens the pick) and registers new ones: an existing folder, a new folder with `git init`, a clone from a Git URL, or a clone of one of the user's GitHub repositories found through `gh`. Project discovery does not depend on Settings: scan roots are built-in folders.
-_Avoid_: Project switcher, quick open
 
 ## Terminals
 
 **Terminal**:
 A shell session in a folder, shown in the centre of the window and listed in the sidebar. It belongs to the innermost known Project whose folder contains the folder its shell is in, or to no Project; this changes at the shell prompt as the user moves with `cd`, never while a command runs. A projectless Terminal shows its folder (`~`, `~/Desktop`) above its name. New Terminals are named `Terminal N`, numbered across all Terminals. Core owns each shell, never the webview, so switching to another Terminal and back shows the same scrollback and a still-running process keeps running. A Terminal can be renamed in place from the sidebar (double-click, Force Click or Rename on its menu, as a file in the Finder) and closed there. Until it is renamed, its sidebar row shows the program a long-running command runs (`dnf` for `sudo dnf update`) and its default name again once the shell is idle; the name is a label read from the command line, not a status. The shell is the user's own zsh (with their startup files, so aliases, `PATH` and plugins load as in any terminal) where zsh is their login shell, else bash; PowerShell on Windows. Ctrl+C reaches the running program as a key. It is a plain shell that Oxide does not interpret: whatever the user runs in it, an agent CLI included, runs with no Oxide launch flags, prompts, statuses or permissions. Terminals end when the user closes them or when Oxide quits. With **Session restore** on, the next launch reopens them with their names, folder and recent Command blocks, in new shells. See ADR-0018 and ADR-0023.
 _Avoid_: Thread, session, console, tab, Agent terminal
+
+**New Terminal picker**:
+The overlay opened by New terminal (the sidebar's top button or ⌘N). It asks where to open a Terminal: Home first and highlighted, so ⌘N then Enter opens one in the home folder; then the known Projects from most to least recently used (a Project is used when one of its Terminals is opened or selected); then never-used Projects alphabetically. Typing filters it and Esc closes it. At its bottom it registers new Projects (an existing folder, a new folder with `git init`, a clone from a Git URL or of one of the user's GitHub repositories found through `gh`) and opens a Terminal in them. Project discovery does not depend on Settings: scan roots are built-in folders.
+_Avoid_: Project palette, Project switcher, quick open
 
 **Command block**:
 One command entered in a Terminal, grouped with its output and exit status. It belongs to a persistent shell session, so its working directory and shell variables carry into the next Command block.

@@ -149,8 +149,8 @@ Alternatively, remove the quarantine flag from the terminal: `xattr -dr com.appl
 
 <!-- site:quick-start -->
 
-1. Launch Oxide and click **Open a Project**: pick a folder, create one with `git init`, or clone a repository (from a URL, or one of your GitHub repositories through `gh`).
-2. Click **New terminal** on the Project. You get a shell in its folder. Run whatever you want, `claude` or `codex` included.
+1. Launch Oxide and click **New terminal** (or press ⌘N): pick Home or a Project, or add a Project from a folder, create one with `git init`, or clone a repository (from a URL, or one of your GitHub repositories through `gh`).
+2. You get a shell in that folder. Run whatever you want, `claude` or `codex` included.
 3. Open as many terminals as you like and switch between them in the sidebar.
 4. Use the Files button on the Project row for its **Files**, and the right dock for **Issues** and **Pull request**.
 
