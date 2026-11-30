@@ -10,10 +10,6 @@ A desktop terminal app that knows your GitHub Projects: you open a Project, open
 A folder on the user's machine holding a Git repository, usually linked to a GitHub repository. The unit everything else belongs to.
 _Avoid_: Workspace, repo (when meaning the Oxide concept)
 
-**Open Project**:
-A Project the user opened (from the Project palette, by adding or cloning it, or by selecting it), and so listed in the sidebar with its terminals. Repositories found by the scan of the scan roots are known but not open: the Project palette finds them, the sidebar does not list them. Closing a Project (Close project on its row menu) ends its terminals, takes it out of the sidebar and keeps it known.
-_Avoid_: Pinned, recent, favourite Project
-
 **Project palette**:
 The overlay opened from the sidebar's Open a Project button. It searches Projects (clicking a result or pressing Enter opens the pick) and registers new ones: an existing folder, a new folder with `git init`, a clone from a Git URL, or a clone of one of the user's GitHub repositories found through `gh`. Project discovery does not depend on Settings: scan roots are built-in folders.
 _Avoid_: Project switcher, quick open
@@ -21,7 +17,7 @@ _Avoid_: Project switcher, quick open
 ## Terminals
 
 **Terminal**:
-A shell session in a Project's folder, shown in the centre of the window and listed under its Project in the sidebar. A Project holds as many as the user opens; the + beside a Project's name opens one. Core owns each shell, never the webview, so switching to another Terminal and back shows the same scrollback and a still-running process keeps running. A Terminal can be renamed in place from the sidebar (double-click, Force Click or Rename on its menu, as a file in the Finder) and closed there. Until it is renamed, its sidebar row shows the program a long-running command runs (`dnf` for `sudo dnf update`) and its default name again once the shell is idle; the name is a label read from the command line, not a status. The shell is the user's own zsh (with their startup files, so aliases, `PATH` and plugins load as in any terminal) where zsh is their login shell, else bash; PowerShell on Windows. Ctrl+C reaches the running program as a key, so a program that asks for a second Ctrl+C before quitting gets it. It is a plain shell that Oxide does not interpret: whatever the user runs in it, an agent CLI included, runs with no Oxide launch flags, prompts, statuses or permissions. Terminals end when the user closes them, when their Project closes or when Oxide quits. With **Session restore** on, the next launch reopens them with their names, folder and recent Command blocks, in new shells. See ADR-0018.
+A shell session in a folder, shown in the centre of the window and listed in the sidebar. It belongs to the innermost known Project whose folder contains the folder its shell is in, or to no Project; this changes at the shell prompt as the user moves with `cd`, never while a command runs. A projectless Terminal shows its folder (`~`, `~/Desktop`) above its name. New Terminals are named `Terminal N`, numbered across all Terminals. Core owns each shell, never the webview, so switching to another Terminal and back shows the same scrollback and a still-running process keeps running. A Terminal can be renamed in place from the sidebar (double-click, Force Click or Rename on its menu, as a file in the Finder) and closed there. Until it is renamed, its sidebar row shows the program a long-running command runs (`dnf` for `sudo dnf update`) and its default name again once the shell is idle; the name is a label read from the command line, not a status. The shell is the user's own zsh (with their startup files, so aliases, `PATH` and plugins load as in any terminal) where zsh is their login shell, else bash; PowerShell on Windows. Ctrl+C reaches the running program as a key. It is a plain shell that Oxide does not interpret: whatever the user runs in it, an agent CLI included, runs with no Oxide launch flags, prompts, statuses or permissions. Terminals end when the user closes them or when Oxide quits. With **Session restore** on, the next launch reopens them with their names, folder and recent Command blocks, in new shells. See ADR-0018 and ADR-0023.
 _Avoid_: Thread, session, console, tab, Agent terminal
 
 **Command block**:
@@ -35,11 +31,11 @@ One of the two tools in the right dock: Issues or Pull request. They are plain G
 _Avoid_: Tab, pane, widget
 
 **Terminals view**:
-The sidebar's default state: the Open Projects with their Terminals nested under each. A click on a Project name selects it and unfolds its Terminals, and on the active Project's name folds or unfolds them; the active Project is marked with an accent. Its hover/focus Files and `+` buttons open its **Files view** or a new Terminal; Close project is on its row menu.
+The sidebar's default state: the Terminals, in the order they were created. A Project shows up only through its Terminals: with one, as the first line of that Terminal's two-line row; with two or more, as a foldable group headed by its name, placed where its oldest Terminal is. A folded group shows its Terminal count and unfolds when one of its Terminals is selected. The selected Terminal's Project is marked with the accent. A group header offers New terminal here, Open Files, Reveal, Copy path and Close all terminals.
 _Avoid_: Terminals tab, Projects view
 
 **Files view**:
-The sidebar's other state: the file tree of one Project. The Files button on a Project row (or Open Files on its menu) opens it; its header, "← Project name · Terminals", returns to the **Terminals view**. A click selects a file and a double click (or Enter/Space) opens it in the **Code workspace**.
+The sidebar's other state: the file tree of one Project. Open Files on a Project's group or row menu (or its shortcut), for the selected Terminal's Project, opens it; its header, "← Project name · Terminals", returns to the **Terminals view**. A click selects a file and a double click (or Enter/Space) opens it in the **Code workspace**.
 _Avoid_: Files panel, Files Surface, explorer, navigator
 
 **Code workspace**:

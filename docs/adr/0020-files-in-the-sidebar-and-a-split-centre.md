@@ -1,5 +1,7 @@
 # Files in the sidebar and a split Terminal | Code centre
 
+> Partly superseded by [ADR-0023](0023-terminals-follow-their-folder-into-projects.md): the Terminals view lists Terminals grouped by the Project their folder is in, not Open Projects, and the Project row with its Files button and folding name gives way to groups and two-line rows; Files follows the selected Terminal's Project.
+
 Files leaves the right dock and becomes a view of the left sidebar. Opening a file splits the centre into the Terminal (left) and the Code workspace (right), instead of replacing the Terminals. This amends ADR-0018 (the dock no longer holds Files; the Code workspace no longer replaces the centre) and the Files parts of ADR-0009.
 
 ## Background
