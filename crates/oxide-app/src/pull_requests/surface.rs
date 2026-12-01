@@ -2040,7 +2040,6 @@ impl PullRequestsSurface {
                                         .cursor_pointer()
                                         .hover(|s| s.bg(palette.elevated))
                                         .active(|s| s.bg(palette.element_active))
-                                        .active(|s| s.bg(palette.element_active))
                                         .when(self.description_open, |el| {
                                             el.border_b_1().border_color(palette.border)
                                         })
@@ -2272,8 +2271,6 @@ impl PullRequestsSurface {
                                                 .border_color(palette.border)
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(palette.elevated))
-                                                .active(|s| s.bg(palette.element_active))
-                                                .active(|s| s.bg(palette.element_active))
                                                 .active(|s| s.bg(palette.element_active))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.checks_completed_open =

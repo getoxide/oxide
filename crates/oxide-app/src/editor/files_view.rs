@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, scroll::Scrollbar,
     v_flex,
@@ -22,6 +22,7 @@ use gpui_kit::{
 use oxide_core::FileEntry;
 
 use crate::bridge::run_core;
+use crate::shared::menu::context_menu_item;
 use crate::theme::OxideTheme;
 
 #[derive(Clone)]
@@ -700,8 +701,11 @@ impl Render for FilesView {
                                                 let ent_copy = entity_ctx.clone();
                                                 let ent_reveal = entity_ctx.clone();
                                                 let open_cb = Rc::clone(&on_open_ctx);
-                                                menu.item(
-                                                    PopupMenuItem::new(if is_dir {
+                                                menu.item(context_menu_item(
+                                                    SharedString::from(format!(
+                                                        "ctx-file-open-{p_open}"
+                                                    )),
+                                                    if is_dir {
                                                         if is_expanded {
                                                             "Collapse"
                                                         } else {
@@ -709,8 +713,10 @@ impl Render for FilesView {
                                                         }
                                                     } else {
                                                         "Open in Code"
-                                                    })
-                                                    .on_click(move |_, window, cx| {
+                                                    },
+                                                    None,
+                                                    true,
+                                                    move |_, window, cx| {
                                                         if is_dir {
                                                             ent_toggle.update(cx, |this, cx| {
                                                                 this.toggle_dir(
@@ -726,27 +732,35 @@ impl Render for FilesView {
                                                                 cx,
                                                             );
                                                         }
-                                                    }),
-                                                )
-                                                .item(
-                                                    PopupMenuItem::new("Copy path")
-                                                        .icon(IconName::Copy)
-                                                        .on_click(move |_, _, cx| {
-                                                            ent_copy.update(cx, |this, cx| {
-                                                                this.copy_entry_path(&p_copy, cx);
-                                                            });
-                                                        }),
-                                                )
+                                                    },
+                                                ))
+                                                .item(context_menu_item(
+                                                    SharedString::from(format!(
+                                                        "ctx-file-copy-{p_copy}"
+                                                    )),
+                                                    "Copy path",
+                                                    Some(IconName::Copy),
+                                                    true,
+                                                    move |_, _, cx| {
+                                                        ent_copy.update(cx, |this, cx| {
+                                                            this.copy_entry_path(&p_copy, cx);
+                                                        });
+                                                    },
+                                                ))
                                                 .separator()
-                                                .item(
-                                                    PopupMenuItem::new("Reveal folder")
-                                                        .icon(IconName::ExternalLink)
-                                                        .on_click(move |_, _, cx| {
-                                                            ent_reveal.update(cx, |this, cx| {
-                                                                this.reveal_project(cx);
-                                                            });
-                                                        }),
-                                                )
+                                                .item(context_menu_item(
+                                                    SharedString::from(format!(
+                                                        "ctx-file-reveal-{path_for_ctx}"
+                                                    )),
+                                                    "Reveal folder",
+                                                    Some(IconName::ExternalLink),
+                                                    true,
+                                                    move |_, _, cx| {
+                                                        ent_reveal.update(cx, |this, cx| {
+                                                            this.reveal_project(cx);
+                                                        });
+                                                    },
+                                                ))
                                             })
                                             .child(
                                                 h_flex()

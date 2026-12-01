@@ -851,6 +851,7 @@ pub fn render_timeline(props: &TimelineRenderProps<'_>, cx: &mut App) -> AnyElem
                 .text_xs()
                 .text_color(palette.text_accent)
                 .hover(|s| s.underline())
+                .active(|s| s.opacity(0.7))
                 .on_click(move |_, window, cx| {
                     wm.update(cx, |m, cx| m.open_external_link(&url, window, cx));
                 })

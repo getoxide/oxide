@@ -1987,7 +1987,6 @@ impl IssuesSurface {
                                 .cursor_pointer()
                                 .hover(|s| s.bg(palette.elevated))
                                 .active(|s| s.bg(palette.element_active))
-                                .active(|s| s.bg(palette.element_active))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.select_template(Some(tpl_pick.clone()), window, cx);
                                 }))
@@ -2032,7 +2031,6 @@ impl IssuesSurface {
                                 .border_color(palette.border)
                                 .cursor_pointer()
                                 .hover(|s| s.bg(palette.elevated))
-                                .active(|s| s.bg(palette.element_active))
                                 .active(|s| s.bg(palette.element_active))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.select_template(None, window, cx);
@@ -2097,9 +2095,6 @@ impl IssuesSurface {
                                         .rounded(theme.radius)
                                         .cursor_pointer()
                                         .hover(|s| s.bg(palette.elevated))
-                                        .active(|s| s.bg(palette.element_active))
-                                        .active(|s| s.bg(palette.element_active))
-                                        .active(|s| s.bg(palette.element_active))
                                         .active(|s| s.bg(palette.element_active))
                                         .on_click(move |_, window, cx| {
                                             wm.update(cx, |m, cx| {
@@ -2839,8 +2834,6 @@ impl IssuesSurface {
                                     .bg(palette.surface)
                                     .cursor_pointer()
                                     .hover(|s| s.bg(palette.elevated))
-                                    .active(|s| s.bg(palette.element_active))
-                                    .active(|s| s.bg(palette.element_active))
                                     .active(|s| s.bg(palette.element_active))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.open_linked_issue(&p_clone, window, cx);

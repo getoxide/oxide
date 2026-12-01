@@ -8,7 +8,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Editor, EditorState, Input, InputEvent, InputState, Position as EditorPosition, TabSize,
 };
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::{
@@ -31,6 +31,7 @@ use super::lsp::{LanguageServerStatus, LspManager};
 use super::settings::{CodeEditorSettings, LineNumbersOption, WordWrapOption};
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core};
+use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{CODE_CONTEXT, FindInFile, QuickOpen, SaveAllFiles, SaveFile};
 use crate::storage::keys;
 use crate::theme::OxideTheme;
@@ -875,21 +876,33 @@ impl Render for CodeWorkbenchView {
                                         let e1 = ent_ctx.clone();
                                         let e2 = ent_ctx.clone();
                                         let e3 = ent_ctx.clone();
-                                        menu.item(PopupMenuItem::new("Close").on_click(
+                                        menu.item(context_menu_item(
+                                            ("ctx-tab-close", idx),
+                                            "Close",
+                                            None,
+                                            true,
                                             move |_, window, cx| {
                                                 e1.update(cx, |this, cx| {
                                                     this.request_close_tab(&pc1, window, cx);
                                                 });
                                             },
                                         ))
-                                        .item(PopupMenuItem::new("Close others").on_click(
+                                        .item(context_menu_item(
+                                            ("ctx-tab-close-others", idx),
+                                            "Close others",
+                                            None,
+                                            true,
                                             move |_, _, cx| {
                                                 e2.update(cx, |this, cx| {
                                                     this.close_other_tabs(&pc2, cx);
                                                 });
                                             },
                                         ))
-                                        .item(PopupMenuItem::new("Close all").on_click(
+                                        .item(context_menu_item(
+                                            ("ctx-tab-close-all", idx),
+                                            "Close all",
+                                            None,
+                                            true,
                                             move |_, _, cx| {
                                                 e3.update(cx, |this, cx| {
                                                     this.close_all_clean_tabs(cx);
@@ -897,7 +910,11 @@ impl Render for CodeWorkbenchView {
                                             },
                                         ))
                                         .separator()
-                                        .item(PopupMenuItem::new("Copy path").icon(IconName::Copy).on_click(
+                                        .item(context_menu_item(
+                                            ("ctx-tab-copy", idx),
+                                            "Copy path",
+                                            Some(IconName::Copy),
+                                            true,
                                             move |_, _, cx| {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     pc3.clone(),

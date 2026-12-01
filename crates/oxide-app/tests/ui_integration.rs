@@ -8,12 +8,16 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::component::IconName;
+use gpui_kit::component::menu::PopupMenu;
+use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AppContext as _, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions, px, size,
+    AppContext as _, Bounds, Context, Entity, IntoElement, MouseButton, ParentElement as _, Render,
+    Styled as _, TestAppContext, Window, WindowBounds, WindowOptions, div, px, size,
 };
 use oxide_app_lib::editor::workbench::CodeWorkbenchView;
 use oxide_app_lib::init_app;
+use oxide_app_lib::shared::menu::context_menu_item;
 use oxide_app_lib::shortcuts::{ShortcutActionId, ShortcutsGlobal};
 use oxide_app_lib::storage::UiStorage;
 use oxide_app_lib::theme::{OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
@@ -229,4 +233,81 @@ fn code_workbench_open_edit_and_save_file(cx: &mut TestAppContext) {
 
     let on_disk = std::fs::read_to_string(&file_path).expect("read saved file");
     assert_eq!(on_disk, "updated content\n");
+}
+
+#[gpui_kit::test]
+fn context_menu_item_renders_and_dispatches_click(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+
+    struct MenuHost {
+        menu: Entity<PopupMenu>,
+    }
+
+    impl Render for MenuHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().flex().items_start().child(self.menu.clone())
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+    let clicked = Rc::new(Cell::new(0usize));
+    let clicked_cb = Rc::clone(&clicked);
+
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(400.), px(300.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |window, cx| {
+                let menu = PopupMenu::build(window, cx, |menu, _, _| {
+                    menu.item(context_menu_item(
+                        "ctx-test-rename",
+                        "Rename",
+                        None,
+                        true,
+                        move |_, _, _| {
+                            clicked_cb.set(clicked_cb.get() + 1);
+                        },
+                    ))
+                    .item(context_menu_item(
+                        "ctx-test-new",
+                        "New terminal here",
+                        Some(IconName::Plus),
+                        true,
+                        |_, _, _| {},
+                    ))
+                });
+                cx.new(|_| MenuHost { menu })
+            },
+        )
+        .expect("open menu host window")
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let item_bounds = window
+            .try_find("ctx-test-rename")
+            .expect("context menu item rendered")
+            .bounds();
+        let other_bounds = window
+            .try_find("ctx-test-new")
+            .expect("second context menu item rendered")
+            .bounds();
+        assert_eq!(item_bounds.size.width, other_bounds.size.width);
+        let center = item_bounds.center();
+        window.pointer_down(center, MouseButton::Left, cx);
+        window.pointer_up(center, MouseButton::Left, cx);
+    })
+    .unwrap();
+
+    cx.run_until_parked();
+    assert_eq!(clicked.get(), 1);
 }

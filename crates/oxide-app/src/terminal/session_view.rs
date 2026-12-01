@@ -12,7 +12,7 @@ use gpui_kit::component::input::{
     Enter as InputEnter, Escape as InputEscape, IndentInline, Input, InputEvent, InputState,
     MoveDown, MoveUp, OutdentInline, Position, Textarea, TextareaState,
 };
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
@@ -41,6 +41,7 @@ use super::sidebar_entries::readable_path;
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, bridge_channel, run_core};
 use crate::editor::files_view::DraggedFilePath;
+use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{TERMINAL_CONTEXT, TerminalTab, TerminalTabPrev};
 use crate::storage::keys;
 use crate::theme::{OxidePalette, OxideTheme, mix_hsla};
@@ -1823,38 +1824,52 @@ impl Render for TerminalSessionView {
                                 let v_copy = view_ctx_bg.clone();
                                 let v_paste = view_ctx_bg.clone();
                                 let v_clear = view_ctx_bg.clone();
-                                menu.item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
-                                    v_copy.update(cx, |this, cx| {
-                                        let _ = this.copy_selection(cx);
-                                    });
-                                }))
-                                .item(PopupMenuItem::new("Paste").on_click(move |_, window, cx| {
-                                    if let Some(item) = cx.read_from_clipboard()
-                                        && let Some(text) = item.text()
-                                    {
-                                        v_paste.update(cx, |this, cx| {
-                                            if this.running {
-                                                this.write_bytes(text.into_bytes(), cx);
-                                            } else {
-                                                this.composer.update(cx, |input, cx| {
-                                                    input.insert(&text, window, cx);
-                                                });
-                                            }
+                                menu.item(context_menu_item(
+                                    "ctx-term-bg-copy",
+                                    "Copy",
+                                    None,
+                                    false,
+                                    move |_, _, cx| {
+                                        v_copy.update(cx, |this, cx| {
+                                            let _ = this.copy_selection(cx);
                                         });
-                                    }
-                                }))
-                                .separator()
-                                .item(
-                                    PopupMenuItem::new("Clear terminal").on_click(
-                                        move |_, _, cx| {
-                                            v_clear.update(cx, |this, cx| {
-                                                this.blocks.clear();
-                                                this.persist_terminal_state(cx);
-                                                cx.notify();
+                                    },
+                                ))
+                                .item(context_menu_item(
+                                    "ctx-term-bg-paste",
+                                    "Paste",
+                                    None,
+                                    false,
+                                    move |_, window, cx| {
+                                        if let Some(item) = cx.read_from_clipboard()
+                                            && let Some(text) = item.text()
+                                        {
+                                            v_paste.update(cx, |this, cx| {
+                                                if this.running {
+                                                    this.write_bytes(text.into_bytes(), cx);
+                                                } else {
+                                                    this.composer.update(cx, |input, cx| {
+                                                        input.insert(&text, window, cx);
+                                                    });
+                                                }
                                             });
-                                        },
-                                    ),
-                                )
+                                        }
+                                    },
+                                ))
+                                .separator()
+                                .item(context_menu_item(
+                                    "ctx-term-bg-clear",
+                                    "Clear terminal",
+                                    None,
+                                    false,
+                                    move |_, _, cx| {
+                                        v_clear.update(cx, |this, cx| {
+                                            this.blocks.clear();
+                                            this.persist_terminal_state(cx);
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
                             })
                             .child(div().flex_1())
                             .children(self.blocks.iter().enumerate().map(|(ix, block)| {
@@ -1948,14 +1963,22 @@ impl Render for TerminalSessionView {
                                                 let v_copy = view_ctx.clone();
                                                 let v_clear = view_ctx.clone();
                                                 let cmd_copy = block_cmd.clone();
-                                                menu.item(PopupMenuItem::new("Copy").on_click(
+                                                menu.item(context_menu_item(
+                                                    ("ctx-blk-copy", ix),
+                                                    "Copy",
+                                                    None,
+                                                    false,
                                                     move |_, _, cx| {
                                                         v_copy.update(cx, |this, cx| {
                                                             let _ = this.copy_selection(cx);
                                                         });
                                                     },
                                                 ))
-                                                .item(PopupMenuItem::new("Copy command").on_click(
+                                                .item(context_menu_item(
+                                                    ("ctx-blk-copy-cmd", ix),
+                                                    "Copy command",
+                                                    None,
+                                                    false,
                                                     move |_, _, cx| {
                                                         cx.write_to_clipboard(
                                                             ClipboardItem::new_string(
@@ -1965,17 +1988,19 @@ impl Render for TerminalSessionView {
                                                     },
                                                 ))
                                                 .separator()
-                                                .item(
-                                                    PopupMenuItem::new("Clear terminal").on_click(
-                                                        move |_, _, cx| {
-                                                            v_clear.update(cx, |this, cx| {
-                                                                this.blocks.clear();
-                                                                this.persist_terminal_state(cx);
-                                                                cx.notify();
-                                                            });
-                                                        },
-                                                    ),
-                                                )
+                                                .item(context_menu_item(
+                                                    ("ctx-blk-clear", ix),
+                                                    "Clear terminal",
+                                                    None,
+                                                    false,
+                                                    move |_, _, cx| {
+                                                        v_clear.update(cx, |this, cx| {
+                                                            this.blocks.clear();
+                                                            this.persist_terminal_state(cx);
+                                                            cx.notify();
+                                                        });
+                                                    },
+                                                ))
                                             })
                                             .child(
                                                 // The $ hangs in the gutter, so the command keeps its output's text edge.
