@@ -127,6 +127,25 @@ impl WorkspaceShell {
         let issues_view = cx.new(|cx| IssuesSurface::new(model_for_issues, window, cx));
         let model_for_prs = model.clone();
         let prs_view = cx.new(|cx| PullRequestsSurface::new(model_for_prs, window, cx));
+        {
+            let prs_for_issues = prs_view.downgrade();
+            let model_for_open_pr = model.clone();
+            issues_view.update(cx, |iv, _| {
+                iv.set_on_open_pr(Arc::new(move |num, cx| {
+                    model_for_open_pr
+                        .update(cx, |m, cx| m.select_tool(RightTool::PullRequests, cx));
+                    let _updated = prs_for_issues.update(cx, |pv, cx| pv.open_detail(num, cx));
+                }));
+            });
+            let issues_for_prs = issues_view.downgrade();
+            let model_for_open_issue = model.clone();
+            prs_view.update(cx, |pv, _| {
+                pv.set_on_open_issue(Arc::new(move |num, cx| {
+                    model_for_open_issue.update(cx, |m, cx| m.select_tool(RightTool::Issues, cx));
+                    let _updated = issues_for_prs.update(cx, |iv, cx| iv.open_detail(num, cx));
+                }));
+            });
+        }
         let model_for_settings_close = model.clone();
         let settings_view = cx.new(|cx| {
             SettingsView::new(
@@ -293,15 +312,25 @@ impl WorkspaceShell {
     }
 
     fn sync_children(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (tab_ids, selected_tab, selected_project) = {
+        let (tab_ids, selected_tab, selected_project, show_tools, show_settings, active_tool) = {
             let m = self.model.read(cx);
             let ids: Vec<u32> = m.tabs.iter().map(|t| t.id).collect();
             (
                 ids,
                 m.selected_tab().cloned(),
                 m.selected_project().cloned(),
+                m.show_tools,
+                m.show_settings,
+                m.active_tool,
             )
         };
+        let tools_visible = show_tools && !show_settings;
+        self.issues_view.update(cx, |iv, cx| {
+            iv.set_active(tools_visible && active_tool == RightTool::Issues, cx);
+        });
+        self.prs_view.update(cx, |pv, cx| {
+            pv.set_active(tools_visible && active_tool == RightTool::PullRequests, cx);
+        });
         self.terminal_views.retain(|id, _| tab_ids.contains(id));
 
         if let Some(tab) = selected_tab {

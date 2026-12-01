@@ -1,6 +1,7 @@
 //! Sidebar Files view: lazy directory tree, inline file creation, and reveal/copy actions.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -25,6 +26,47 @@ use crate::bridge::run_core;
 struct FlattenedRow {
     entry: FileEntry,
     depth: usize,
+}
+
+/// Drag payload emitted when dragging a file or folder row from [`FilesView`] into a terminal.
+#[derive(Clone, Debug)]
+pub struct DraggedFilePath {
+    pub full_path: PathBuf,
+    pub label: SharedString,
+    pub is_dir: bool,
+}
+
+struct DraggedFileGhost {
+    label: SharedString,
+    is_dir: bool,
+}
+
+impl Render for DraggedFileGhost {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        h_flex()
+            .px_2p5()
+            .py_1()
+            .gap_1p5()
+            .items_center()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .text_color(theme.popover_foreground)
+            .shadow_md()
+            .text_xs()
+            .child(
+                Icon::new(if self.is_dir {
+                    IconName::Folder
+                } else {
+                    IconName::File
+                })
+                .xsmall()
+                .text_color(theme.muted_foreground),
+            )
+            .child(self.label.clone())
+    }
 }
 
 type BackCallback = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -536,13 +578,25 @@ impl Render for FilesView {
                     .overflow_y_scrollbar()
                     .p_1p5()
                     .gap_0p5()
-                    .children(rows.into_iter().enumerate().map(|(idx, row)| {
+                    .children(rows.into_iter().map(|row| {
                         let path = row.entry.path.clone();
                         let name = row.entry.name.clone();
                         let is_dir = row.entry.is_dir;
                         let is_expanded = is_dir && self.expanded.contains(&path);
                         let is_selected = self.selected_path.as_deref() == Some(path.as_str());
                         let indent = px(8.0 + (row.depth as f32) * 14.0);
+                        let full_path = self
+                            .root_path
+                            .as_ref()
+                            .map(|r| PathBuf::from(r).join(&path))
+                            .unwrap_or_else(|| PathBuf::from(&path));
+                        let drag_payload = DraggedFilePath {
+                            full_path,
+                            label: SharedString::from(name.clone()),
+                            is_dir,
+                        };
+                        let row_id = SharedString::from(format!("file-row-{path}"));
+                        let copy_btn_id = SharedString::from(format!("file-copy-{path}"));
                         let path_for_click = path.clone();
                         let path_for_copy = path.clone();
                         let path_for_ctx = path;
@@ -551,7 +605,7 @@ impl Render for FilesView {
                         let entity_ctx = entity.clone();
 
                         h_flex()
-                            .id(("file-row", idx))
+                            .id(row_id)
                             .w_full()
                             .h_8()
                             .pl(indent)
@@ -563,6 +617,12 @@ impl Render for FilesView {
                             .cursor_pointer()
                             .when(is_selected, |el| el.bg(theme.list_active))
                             .hover(|el| el.bg(theme.list_hover))
+                            .on_drag(drag_payload, |drag, _, _, cx| {
+                                cx.new(|_| DraggedFileGhost {
+                                    label: drag.label.clone(),
+                                    is_dir: drag.is_dir,
+                                })
+                            })
                             .on_click(cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {
                                 this.focus_handle.focus(window, cx);
                                 this.selected_path = Some(path_for_click.clone());
@@ -660,7 +720,7 @@ impl Render for FilesView {
                             )
                             .when(is_selected, |el| {
                                 el.child(
-                                    Button::new(("file-copy", idx))
+                                    Button::new(copy_btn_id)
                                         .ghost()
                                         .xsmall()
                                         .icon(IconName::Copy)

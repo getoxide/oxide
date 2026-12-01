@@ -26,6 +26,7 @@ use oxide_core::{Core, diag};
 
 use crate::assets::{OxideAssets, register_bundled_fonts};
 use crate::bridge::CoreGlobal;
+use crate::shared::images::GithubImageCache;
 use crate::shortcuts::{ShortcutsGlobal, apply_keybindings_and_menus};
 use crate::storage::UiStorage;
 use crate::system::HostSystem;
@@ -57,6 +58,8 @@ pub fn init_app(core: &Arc<Core>, storage: UiStorage, cx: &mut App) {
         core: Arc::clone(core),
         storage,
     });
+    let image_cache = GithubImageCache::init(cx);
+    cx.set_global(image_cache);
     cx.set_global(shortcuts);
 
     apply_theme(appearance, cx);

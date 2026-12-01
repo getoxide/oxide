@@ -2,6 +2,7 @@
 //! alternate-screen TUI mode, history/completion, branch chip, and drag-and-drop.
 
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -37,6 +38,7 @@ use super::grid_element::{TerminalGridElement, content_row_count, selected_text}
 use super::sidebar_entries::readable_path;
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, bridge_channel, run_core};
+use crate::editor::files_view::DraggedFilePath;
 use crate::shortcuts::{TERMINAL_CONTEXT, TerminalTab, TerminalTabPrev};
 use crate::storage::keys;
 use crate::theme::{OxidePalette, OxideTheme, mix_hsla};
@@ -988,35 +990,44 @@ impl TerminalSessionView {
         storage.write(&keys::terminal_history(&key), &self.history);
     }
 
+    fn insert_dropped_paths(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(text) = format_dropped_paths_text(paths, cfg!(windows)) else {
+            return;
+        };
+        if self.running || self.fullscreen_parser.screen().alternate_screen() {
+            self.write_bytes(text.into_bytes(), cx);
+            self.focus_handle.focus(window, cx);
+        } else {
+            let current = self.composer.read(cx).value().to_string();
+            let next = merge_composer_dropped_text(&current, &text);
+            self.composer.update(cx, |input, cx| {
+                set_command_line(input, next, window, cx);
+            });
+            self.focus_composer(window, cx);
+        }
+    }
+
     fn on_drop_paths(
         &mut self,
         paths: &ExternalPaths,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let quoted: Vec<String> = paths
-            .paths()
-            .iter()
-            .map(|p| quote_shell_path(p, cfg!(windows)))
-            .collect();
-        if quoted.is_empty() {
-            return;
-        }
-        let text = quoted.join(" ");
-        if self.running {
-            self.write_bytes(text.into_bytes(), cx);
-        } else {
-            let current = self.composer.read(cx).value().to_string();
-            let next = if current.is_empty() || current.ends_with(' ') {
-                format!("{current}{text}")
-            } else {
-                format!("{current} {text}")
-            };
-            self.composer.update(cx, |input, cx| {
-                set_command_line(input, next, window, cx);
-            });
-            self.focus_composer(window, cx);
-        }
+        self.insert_dropped_paths(paths.paths(), window, cx);
+    }
+
+    fn on_drop_sidebar_file(
+        &mut self,
+        dragged: &DraggedFilePath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.insert_dropped_paths(std::slice::from_ref(&dragged.full_path), window, cx);
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1687,7 +1698,14 @@ impl Render for TerminalSessionView {
                     }
                 });
             })
+            .drag_over::<DraggedFilePath>(|style, _, _, cx| {
+                style.border_2().border_color(cx.theme().primary)
+            })
+            .drag_over::<ExternalPaths>(|style, _, _, cx| {
+                style.border_2().border_color(cx.theme().primary)
+            })
             .on_drop(cx.listener(Self::on_drop_paths))
+            .on_drop(cx.listener(Self::on_drop_sidebar_file))
             .size_full()
             .bg(terminal_bg)
             .child(self.render_header(cx))
@@ -2313,5 +2331,58 @@ impl Render for TerminalSessionView {
                         }),
                 )
             })
+    }
+}
+
+fn format_dropped_paths_text(paths: &[PathBuf], windows: bool) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let quoted: Vec<String> = paths.iter().map(|p| quote_shell_path(p, windows)).collect();
+    Some(format!("{} ", quoted.join(" ")))
+}
+
+fn merge_composer_dropped_text(current: &str, dropped_text: &str) -> String {
+    if current.is_empty() || current.ends_with([' ', '\n', '\t']) {
+        format!("{current}{dropped_text}")
+    } else {
+        format!("{current} {dropped_text}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_dropped_paths_with_shell_quoting_and_trailing_space() {
+        let paths = vec![
+            PathBuf::from("/tmp/simple.rs"),
+            PathBuf::from("/tmp/my folder/it's file.txt"),
+        ];
+        let posix = format_dropped_paths_text(&paths, false);
+        assert_eq!(
+            posix.as_deref(),
+            Some("'/tmp/simple.rs' '/tmp/my folder/it'\\''s file.txt' ")
+        );
+        let win = format_dropped_paths_text(&[PathBuf::from("C:\\my dir\\a.txt")], true);
+        assert_eq!(win.as_deref(), Some("'C:\\my dir\\a.txt' "));
+        assert!(format_dropped_paths_text(&[], false).is_none());
+    }
+
+    #[test]
+    fn merges_dropped_text_into_composer_preserving_word_boundary() {
+        assert_eq!(
+            merge_composer_dropped_text("", "'/tmp/a b.rs' "),
+            "'/tmp/a b.rs' "
+        );
+        assert_eq!(
+            merge_composer_dropped_text("cat", "'/tmp/a b.rs' "),
+            "cat '/tmp/a b.rs' "
+        );
+        assert_eq!(
+            merge_composer_dropped_text("cat ", "'/tmp/a b.rs' "),
+            "cat '/tmp/a b.rs' "
+        );
     }
 }
