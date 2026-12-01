@@ -551,21 +551,18 @@ impl WorkspaceShell {
             .group(row_group.clone())
             .relative()
             .w_full()
-            .pl_2()
-            .pr_1p5()
-            .py_1p5()
-            .gap_2()
-            .rounded(cx.theme().radius)
+            .min_h(px(30.0))
+            .px(px(8.0))
+            .py(px(5.0))
+            .gap(px(8.0))
+            .rounded(px(6.0))
             .justify_between()
             .items_center()
             .cursor_pointer()
             .when(is_selected, |row| {
-                row.bg(cx.theme().list_active)
-                    .text_color(palette.text_bright)
+                row.bg(palette.element).text_color(palette.text_bright)
             })
-            .when(!is_selected, |row| {
-                row.hover(|s| s.bg(cx.theme().list_hover))
-            })
+            .when(!is_selected, |row| row.hover(|s| s.bg(palette.elevated)))
             .on_click(
                 cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {
                     if ev.click_count() >= 2 {
@@ -677,11 +674,12 @@ impl WorkspaceShell {
                     .into_any_element()
             } else {
                 Icon::new(IconName::SquareTerminal)
-                    .small()
+                    .size(px(16.0))
+                    .flex_shrink_0()
                     .text_color(if is_selected {
                         palette.text_bright
                     } else {
-                        cx.theme().muted_foreground
+                        palette.text_muted
                     })
                     .into_any_element()
             })
@@ -710,14 +708,16 @@ impl WorkspaceShell {
                         let sub_color = if is_selected && project_id.is_some() {
                             palette.text_accent
                         } else if project_id.is_some() {
-                            cx.theme().muted_foreground
+                            palette.text_muted
                         } else {
                             palette.text_disabled
                         };
                         col.child(
                             div()
-                                .text_xs()
-                                .font_semibold()
+                                .text_size(px(11.0))
+                                .line_height(px(16.0))
+                                .when(project_id.is_some(), |d| d.font_semibold())
+                                .when(project_id.is_none(), |d| d.font_medium())
                                 .truncate()
                                 .text_color(sub_color)
                                 .child(sub),
@@ -725,13 +725,14 @@ impl WorkspaceShell {
                     })
                     .child(
                         div()
-                            .text_sm()
+                            .text_size(px(14.0))
+                            .line_height(px(20.0))
                             .font_medium()
                             .truncate()
                             .text_color(if is_selected {
                                 palette.text_bright
                             } else {
-                                cx.theme().foreground
+                                palette.text_muted
                             })
                             .child(title),
                     )
@@ -740,13 +741,14 @@ impl WorkspaceShell {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .text_sm()
+                    .text_size(px(14.0))
+                    .line_height(px(20.0))
                     .font_medium()
                     .truncate()
                     .text_color(if is_selected {
                         palette.text_bright
                     } else {
-                        cx.theme().foreground
+                        palette.text_muted
                     })
                     .child(title)
                     .into_any_element()
@@ -756,7 +758,7 @@ impl WorkspaceShell {
                     .gap_1()
                     .items_center()
                     .when(is_running, |el| {
-                        el.child(div().w_1p5().h_1p5().rounded_full().bg(palette.text_accent))
+                        el.child(div().size(px(6.0)).rounded_full().bg(palette.text_accent))
                     })
                     .child(
                         div()
@@ -848,18 +850,19 @@ impl WorkspaceShell {
                                     .group(group_name.clone())
                                     .relative()
                                     .w_full()
-                                    .px_2()
-                                    .py_1p5()
-                                    .gap_2()
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .gap(px(8.0))
                                     .items_center()
                                     .justify_between()
-                                    .rounded(cx.theme().radius)
+                                    .rounded(px(6.0))
                                     .cursor_pointer()
                                     .when(is_active_project, |el| {
                                         el.bg(palette.tint(palette.accent, 0.14))
+                                            .hover(|s| s.bg(palette.tint(palette.accent, 0.20)))
                                     })
                                     .when(!is_active_project, |el| {
-                                        el.hover(|s| s.bg(cx.theme().list_hover))
+                                        el.hover(|s| s.bg(palette.elevated))
                                     })
                                     .on_click(move |_, _, cx| {
                                         model_fold.update(cx, |m, cx| {
@@ -951,11 +954,12 @@ impl WorkspaceShell {
                                         h_flex()
                                             .flex_1()
                                             .min_w_0()
-                                            .gap_2()
+                                            .gap(px(8.0))
                                             .items_center()
                                             .child(
                                                 Icon::new(LucideIcon::FolderGit2)
-                                                    .small()
+                                                    .size(px(16.0))
+                                                    .flex_shrink_0()
                                                     .text_color(if is_active_project {
                                                         palette.text_accent
                                                     } else if folded {
@@ -969,8 +973,10 @@ impl WorkspaceShell {
                                                     .flex_1()
                                                     .min_w_0()
                                                     .truncate()
-                                                    .text_xs()
+                                                    .text_size(px(14.0))
+                                                    .line_height(px(20.0))
                                                     .font_semibold()
+                                                    .text_color(palette.text_muted)
                                                     .when(proj_missing, |d| {
                                                         d.line_through()
                                                             .text_color(palette.text_disabled)
@@ -993,7 +999,7 @@ impl WorkspaceShell {
                                             .when(folded, |row| {
                                                 row.child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_size(px(11.0))
                                                         .text_color(palette.text_disabled)
                                                         .group_hover(group_name.clone(), |s| {
                                                             s.opacity(0.0)
@@ -1026,11 +1032,12 @@ impl WorkspaceShell {
                             .when(!child_rows.is_empty(), |col| {
                                 col.child(
                                     v_flex()
-                                        .ml_5()
-                                        .pl_2()
+                                        .ml(px(14.0))
+                                        .my(px(2.0))
+                                        .pl(px(8.0))
                                         .gap_0p5()
                                         .border_l_1()
-                                        .border_color(cx.theme().border)
+                                        .border_color(palette.element_border)
                                         .children(child_rows),
                                 )
                             })
@@ -1059,8 +1066,10 @@ impl WorkspaceShell {
                         .child(
                             Button::new("sidebar-new-terminal-btn")
                                 .outline()
-                                .small()
                                 .w_full()
+                                .h(px(32.0))
+                                .text_size(px(14.0))
+                                .font_medium()
                                 .icon(IconName::Plus)
                                 .label("New terminal")
                                 .tooltip(new_tip)
@@ -1118,26 +1127,34 @@ impl WorkspaceShell {
             })
             .child(
                 h_flex()
+                    .id("sidebar-settings")
+                    .test_support()
                     .w_full()
-                    .h_9()
-                    .px_2()
+                    .h(px(36.0))
+                    .flex_shrink_0()
+                    .px_3()
+                    .gap(px(8.0))
                     .border_t_1()
-                    .border_color(cx.theme().sidebar_border)
+                    .border_color(palette.border)
                     .items_center()
-                    .child(
-                        Button::new("sidebar-settings")
-                            .ghost()
-                            .small()
-                            .w_full()
-                            .justify_start()
-                            .icon(IconName::Settings)
-                            .label("Settings")
-                            .selected(show_settings)
-                            .tooltip(settings_tip)
-                            .on_click(move |_, _, cx| {
-                                model_for_settings.update(cx, |m, cx| m.toggle_settings(cx));
-                            }),
-                    ),
+                    .cursor_pointer()
+                    .text_size(px(12.0))
+                    .text_color(if show_settings {
+                        palette.text_bright
+                    } else {
+                        palette.text_disabled
+                    })
+                    .when(show_settings, |row| row.bg(palette.elevated))
+                    .hover(|s| s.text_color(palette.text))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(settings_tip.clone())
+                            .build(window, cx)
+                    })
+                    .on_click(move |_, _, cx| {
+                        model_for_settings.update(cx, |m, cx| m.toggle_settings(cx));
+                    })
+                    .child(Icon::new(IconName::Settings).size(px(16.0)))
+                    .child("Settings"),
             )
             .child(
                 resize_handle("sidebar-resize-handle", Axis::Horizontal)
