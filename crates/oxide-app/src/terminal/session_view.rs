@@ -7,7 +7,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::button::Button;
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    Enter as InputEnter, Escape as InputEscape, IndentInline, Input, InputEvent, InputState,
+    MoveDown, MoveUp, OutdentInline, Position, Textarea, TextareaState,
+};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::spinner::Spinner;
@@ -16,24 +19,25 @@ use gpui_kit::component::{
     scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, AsyncApp, ClipboardItem, Context, Div, Entity, ExternalPaths,
-    FocusHandle, Focusable as _, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement as _, Render, ScrollHandle, Stateful,
+    AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp, ClipboardItem, Context, Div,
+    Entity, ExternalPaths, FocusHandle, Focusable as _, Hsla, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _, Render, ScrollHandle, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
     div, img, prelude::FluentBuilder as _, px,
 };
 use oxide_core::{BranchChoice, TerminalBranch, TerminalPlace, diag};
 
-use super::agent_icons::detect_cli_agent;
+use super::agent_icons::{CliAgent, detect_cli_agent, detect_cli_agent_in_output};
 use super::block_parser::{BlockEvent, BlockParser, CommandHistory, history_matches};
 use super::branch_chip::{
     BranchBadgeKind, BranchTone, branch_chip_view, checks_remote, choice_state,
 };
+use super::completion_menu::CompletionMenu;
 use super::grid_element::{TerminalGridElement, content_row_count, selected_text};
 use super::sidebar_entries::readable_path;
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, bridge_channel, run_core};
-use crate::shortcuts::TERMINAL_CONTEXT;
+use crate::shortcuts::{TERMINAL_CONTEXT, TerminalTab, TerminalTabPrev};
 use crate::storage::keys;
 use crate::theme::{OxidePalette, OxideTheme, mix_hsla};
 use crate::workspace::session::{
@@ -58,6 +62,8 @@ pub struct CommandBlock {
     pub output: String,
     pub parser: Arc<std::sync::Mutex<vt100::Parser>>,
     pub exit_code: Option<i32>,
+    /// The agent CLI this block ran, known from its command or from what it printed.
+    pub agent: Option<CliAgent>,
     pub started: bool,
     pub ended: bool,
     pub truncated: bool,
@@ -80,6 +86,7 @@ fn nz(v: u16) -> std::num::NonZeroU16 {
 impl CommandBlock {
     fn new(token: String, command: String, _rows: u16, cols: u16) -> Self {
         Self {
+            agent: detect_cli_agent(Some(&command)),
             token,
             command,
             output: String::new(),
@@ -106,6 +113,8 @@ impl CommandBlock {
         let mut parser = vt100::Parser::new(nz(200), nz(cols), 1000);
         parser.process(block.output.as_bytes());
         Self {
+            agent: detect_cli_agent(Some(&block.command))
+                .or_else(|| detect_cli_agent_in_output(&block.output)),
             token: format!("restored-{}", block.at),
             command: block.command,
             output: block.output,
@@ -123,6 +132,30 @@ impl CommandBlock {
             drag_anchor: Rc::new(Cell::new(None)),
         }
     }
+}
+
+/// Puts `value` in the command line with the caret after it, where typing goes on (`set_value`
+/// alone leaves a multi-line editor's caret at the start).
+fn set_command_line(
+    input: &mut TextareaState,
+    value: impl Into<String>,
+    window: &mut Window,
+    cx: &mut Context<TextareaState>,
+) {
+    let value = value.into();
+    // Columns count characters; one past the end is clamped to it.
+    let line = u32::try_from(value.matches('\n').count()).unwrap_or(u32::MAX);
+    let col = u32::try_from(
+        value
+            .rsplit('\n')
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+    input.set_value(value, window, cx);
+    input.set_cursor_position(Position::new(line, col), window, cx);
 }
 
 fn now_ms() -> i64 {
@@ -187,7 +220,8 @@ pub struct TerminalSessionView {
     fullscreen_selection: Option<((u16, u16), (u16, u16))>,
     drag_anchor: Rc<Cell<Option<(u16, u16)>>>,
     scroll_handle: ScrollHandle,
-    completion_matches: Vec<String>,
+    /// The candidates Tab offered for the command line's word, while they are open.
+    completion: Option<CompletionMenu>,
     pty_rows: u16,
     pty_cols: u16,
     block_parser: BlockParser,
@@ -270,7 +304,15 @@ impl TerminalSessionView {
                         }
                     }
                     InputEvent::Change => {
-                        this.completion_matches.clear();
+                        // Typing (anything but the menu putting its choice in) closes the menu.
+                        let value = state.read(cx).value();
+                        if this
+                            .completion
+                            .as_ref()
+                            .is_some_and(|menu| menu.line() != value.as_str())
+                        {
+                            this.completion = None;
+                        }
                         // Typing brings the command line's end into view, as a terminal does.
                         this.scroll_handle.scroll_to_bottom();
                         cx.notify();
@@ -336,7 +378,7 @@ impl TerminalSessionView {
             fullscreen_selection: None,
             drag_anchor: Rc::new(Cell::new(None)),
             scroll_handle: ScrollHandle::new(),
-            completion_matches: Vec::new(),
+            completion: None,
             pty_rows,
             pty_cols,
             block_parser: BlockParser::default(),
@@ -556,6 +598,9 @@ impl TerminalSessionView {
                             parser.process(text.as_bytes());
                         }
                         block.screen_cache = None;
+                        if block.agent.is_none() {
+                            block.agent = detect_cli_agent_in_output(&text);
+                        }
                         block.output.push_str(&text);
                         if block.output.len() > OUTPUT_LIMIT {
                             let cut = block.output.len() - OUTPUT_LIMIT;
@@ -582,6 +627,9 @@ impl TerminalSessionView {
                         if let Some(block) = self.blocks.iter_mut().find(|b| b.token == token) {
                             block.ended = true;
                             block.exit_code = Some(exit_code);
+                            if block.agent.is_none() {
+                                block.agent = detect_cli_agent_in_output(&block.output);
+                            }
                             block.completed_at_ms = now_ms();
                         }
                         if !cwd.is_empty() {
@@ -688,7 +736,7 @@ impl TerminalSessionView {
 
         self.active_token = Some(token.clone());
         self.history_open = false;
-        self.completion_matches.clear();
+        self.completion = None;
         self.set_running(true, command.clone(), cx);
         self.composer.update(cx, |input, cx| {
             input.set_value("", window, cx);
@@ -761,12 +809,16 @@ impl TerminalSessionView {
     }
 
     fn request_tab_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_completion(window.window_handle(), cx);
+    }
+
+    fn request_completion(&mut self, window_handle: AnyWindowHandle, cx: &mut Context<Self>) {
         let Some(id) = self.shell_id else {
             return;
         };
         let line = self.composer.read(cx).value().to_string();
-        let cursor = line.chars().count();
-        let window_handle = window.window_handle();
+        let cursor = line.encode_utf16().count();
+        let sent = line.clone();
         run_core(
             cx,
             move |core| core.complete_terminal(id, &line, cursor),
@@ -774,34 +826,53 @@ impl TerminalSessionView {
                 let Ok(completion) = result else {
                     return;
                 };
-                if completion.matches.len() == 1 {
-                    this.completion_matches.clear();
-                    let match_item = &completion.matches[0];
-                    let current = this.composer.read(cx).value().to_string();
-                    let chars: Vec<char> = current.chars().collect();
-                    let replace_from = completion.replacement_index.min(chars.len());
-                    let replace_to =
-                        (replace_from + completion.replacement_length).min(chars.len());
-                    let prefix: String = chars[..replace_from].iter().collect();
-                    let suffix: String = chars[replace_to..].iter().collect();
-                    let next = format!("{prefix}{}{suffix}", match_item.text);
+                // The line changed while the shell was asked: this answer is for another line.
+                if this.composer.read(cx).value() != sent.as_str() {
+                    return;
+                }
+                let items = completion.matches.into_iter().map(|m| m.text).collect();
+                let Some(mut menu) = CompletionMenu::new(
+                    &sent,
+                    completion.replacement_index,
+                    completion.replacement_length,
+                    items,
+                ) else {
+                    return;
+                };
+                if menu.word_is_complete() {
+                    let next = menu.next_word_line();
                     let _updated = window_handle.update(cx, |_, window, cx| {
                         this.composer.update(cx, |input, cx| {
-                            input.set_value(next, window, cx);
+                            set_command_line(input, next, window, cx);
                         });
                     });
-                } else if !completion.matches.is_empty() {
-                    this.completion_matches = completion
-                        .matches
-                        .iter()
-                        .take(16)
-                        .map(|m| m.text.clone())
-                        .collect();
-                    cx.notify();
+                    this.request_completion(window_handle, cx);
+                    return;
                 }
+                if menu.is_single() {
+                    menu.select(0);
+                }
+                let next = menu.line();
+                this.completion = (!menu.is_single()).then_some(menu);
+                let _updated = window_handle.update(cx, |_, window, cx| {
+                    this.composer.update(cx, |input, cx| {
+                        set_command_line(input, next, window, cx);
+                    });
+                });
+                cx.notify();
             },
         )
         .detach();
+    }
+
+    /// Puts the menu's current choice in the command line.
+    fn show_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(line) = self.completion.as_ref().map(CompletionMenu::line) {
+            self.composer.update(cx, |input, cx| {
+                set_command_line(input, line, window, cx);
+            });
+        }
+        cx.notify();
     }
 
     fn inline_suggestion(&self, cx: &App) -> Option<String> {
@@ -942,7 +1013,7 @@ impl TerminalSessionView {
                 format!("{current} {text}")
             };
             self.composer.update(cx, |input, cx| {
-                input.set_value(next, window, cx);
+                set_command_line(input, next, window, cx);
             });
             self.focus_composer(window, cx);
         }
@@ -1019,12 +1090,6 @@ impl TerminalSessionView {
             return;
         }
 
-        if key == "tab" && !m.control && !m.platform && !m.alt {
-            self.request_tab_completion(window, cx);
-            cx.stop_propagation();
-            return;
-        }
-
         if key == "right"
             && !m.control
             && !m.platform
@@ -1032,8 +1097,20 @@ impl TerminalSessionView {
             && let Some(suggestion) = self.inline_suggestion(cx)
         {
             self.composer.update(cx, |input, cx| {
-                input.set_value(suggestion, window, cx);
+                set_command_line(input, suggestion, window, cx);
             });
+            cx.stop_propagation();
+            return;
+        }
+
+        if (key == "up" || key == "down")
+            && !m.control
+            && !m.platform
+            && !m.alt
+            && let Some(menu) = self.completion.as_mut()
+        {
+            menu.step(key == "up");
+            self.show_completion(window, cx);
             cx.stop_propagation();
             return;
         }
@@ -1045,7 +1122,7 @@ impl TerminalSessionView {
             if let Some(item) = self.history.iter().rev().nth(self.history_ix - 1) {
                 let cmd = item.command.clone();
                 self.composer.update(cx, |input, cx| {
-                    input.set_value(cmd, window, cx);
+                    set_command_line(input, cmd, window, cx);
                 });
             }
             cx.notify();
@@ -1059,7 +1136,7 @@ impl TerminalSessionView {
                 if let Some(item) = self.history.iter().rev().nth(self.history_ix - 1) {
                     let cmd = item.command.clone();
                     self.composer.update(cx, |input, cx| {
-                        input.set_value(cmd, window, cx);
+                        set_command_line(input, cmd, window, cx);
                     });
                 }
             } else {
@@ -1074,11 +1151,33 @@ impl TerminalSessionView {
             return;
         }
 
-        if key == "escape" && (self.history_open || !self.completion_matches.is_empty()) {
+        if key == "escape" && self.history_open {
             self.history_open = false;
-            self.completion_matches.clear();
             cx.notify();
             cx.stop_propagation();
+        }
+    }
+
+    /// Tab completes the command line, or goes to the running program; Shift+Tab goes to the
+    /// program only. Neither moves focus out of the Terminal.
+    fn on_tab(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running || self.fullscreen_parser.screen().alternate_screen() {
+            self.write_bytes(
+                if back {
+                    b"\x1b[Z".to_vec()
+                } else {
+                    b"\t".to_vec()
+                },
+                cx,
+            );
+            self.scroll_handle.scroll_to_bottom();
+        } else if let Some(menu) = self.completion.as_mut() {
+            menu.step(back);
+            self.show_completion(window, cx);
+        } else if !back {
+            // Tab completes the word being typed, or lists what can come next when there is
+            // none yet; the suggested command shown after the cursor is the Right arrow's.
+            self.request_tab_completion(window, cx);
         }
     }
 
@@ -1110,7 +1209,13 @@ impl TerminalSessionView {
         let chip = branch_chip_view(self.branch.as_ref());
         let agent = self
             .running
-            .then(|| detect_cli_agent(Some(&self.running_command)))
+            .then(|| {
+                self.active_token
+                    .as_ref()
+                    .and_then(|token| self.blocks.iter().find(|b| &b.token == token))
+                    .and_then(|b| b.agent)
+                    .or_else(|| detect_cli_agent(Some(&self.running_command)))
+            })
             .flatten();
         let palette = OxideTheme::read(cx).palette;
         let mono = cx.theme().mono_font_family.clone();
@@ -1523,6 +1628,56 @@ impl Render for TerminalSessionView {
             .key_context(TERMINAL_CONTEXT)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            // The command line's own Tab binding (indent) and the window's (focus traversal)
+            // would take Tab before the Terminal sees it.
+            // A capture listener does not stop the action by itself: without stop_propagation the
+            // Terminal's own Tab binding would run as well, and complete the line twice.
+            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                this.on_tab(false, window, cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &OutdentInline, window, cx| {
+                this.on_tab(true, window, cx);
+                cx.stop_propagation();
+            }))
+            // With the menu open, Enter keeps the chosen candidate and Escape goes back to the
+            // word as typed; neither runs the command.
+            // The editor moves its caret with the arrows before the Terminal sees them; with the
+            // menu open they move through the candidates instead.
+            .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                if let Some(menu) = this.completion.as_mut() {
+                    menu.step(true);
+                    this.show_completion(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                if let Some(menu) = this.completion.as_mut() {
+                    menu.step(false);
+                    this.show_completion(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &InputEnter, _, cx| {
+                if this.completion.take().is_some() {
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &InputEscape, window, cx| {
+                if let Some(menu) = this.completion.as_mut() {
+                    menu.unselect();
+                    this.show_completion(window, cx);
+                    this.completion = None;
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TerminalTab, window, cx| {
+                this.on_tab(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &TerminalTabPrev, window, cx| {
+                this.on_tab(true, window, cx);
+            }))
             .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, window, cx| {
                 view_focus_click.update(cx, |this, cx| {
                     if is_running_or_alt {
@@ -1676,8 +1831,10 @@ impl Render for TerminalSessionView {
                                 // Ended without a zero exit status, or the shell went away before it reported one.
                                 // Leaving an agent CLI (Claude Code, Codex, …) or anything else with Ctrl+C is
                                 // how one ends it, not a failure.
-                                let quiet_exit = block.exit_code == Some(130)
-                                    || detect_cli_agent(Some(&block.command)).is_some();
+                                let quiet_exit =
+                                    block.exit_code == Some(130) || block.agent.is_some();
+                                // A finished agent session shows one line, not its whole interface.
+                                let ended_agent = block.agent.filter(|_| finished);
                                 let failed = finished && block.exit_code != Some(0) && !quiet_exit;
                                 let screen = block.screen_cache.clone().unwrap_or_else(|| {
                                     let guard = oxide_core::LockExt::lock_recover(&*block.parser);
@@ -1824,7 +1981,28 @@ impl Render for TerminalSessionView {
                                                         )
                                                     }),
                                             )
-                                            .when(block.truncated, |el| {
+                                            .when_some(ended_agent, |el, agent| {
+                                                el.child(
+                                                    h_flex()
+                                                        .ml(px(34.))
+                                                        .mr(px(20.))
+                                                        .pb(px(8.))
+                                                        .gap(px(6.))
+                                                        .items_center()
+                                                        .text_size(px(12.))
+                                                        .text_color(palette.text_muted)
+                                                        .child(
+                                                            img(agent.asset_path)
+                                                                .size(px(12.))
+                                                                .flex_none(),
+                                                        )
+                                                        .child(format!(
+                                                            "{} session ended",
+                                                            agent.name
+                                                        )),
+                                                )
+                                            })
+                                            .when(block.truncated && ended_agent.is_none(), |el| {
                                                 el.child(
                                                     div()
                                                         .mt(px(6.))
@@ -1837,32 +2015,36 @@ impl Render for TerminalSessionView {
                                                         ),
                                                 )
                                             })
-                                            .when(!block.output.is_empty(), |el| {
-                                                let grid = TerminalGridElement::new(
-                                                    ("block-grid", ix),
-                                                    screen,
-                                                )
-                                                .content_rows(block.content_rows)
-                                                .soften_default_fg(true)
-                                                .failed(failed)
-                                                .selection(block.selection)
-                                                .drag_anchor(anchor)
-                                                .on_selection(move |next_sel, cx| {
-                                                    view_sel.update(cx, |this, cx| {
-                                                        if let Some(b) = this.blocks.get_mut(ix) {
-                                                            b.selection = next_sel;
-                                                            cx.notify();
-                                                        }
+                                            .when(
+                                                !block.output.is_empty() && ended_agent.is_none(),
+                                                |el| {
+                                                    let grid = TerminalGridElement::new(
+                                                        ("block-grid", ix),
+                                                        screen,
+                                                    )
+                                                    .content_rows(block.content_rows)
+                                                    .soften_default_fg(true)
+                                                    .failed(failed)
+                                                    .selection(block.selection)
+                                                    .drag_anchor(anchor)
+                                                    .on_selection(move |next_sel, cx| {
+                                                        view_sel.update(cx, |this, cx| {
+                                                            if let Some(b) = this.blocks.get_mut(ix)
+                                                            {
+                                                                b.selection = next_sel;
+                                                                cx.notify();
+                                                            }
+                                                        });
                                                     });
-                                                });
-                                                el.child(
-                                                    div()
-                                                        .pl(px(34.))
-                                                        .pr(px(20.))
-                                                        .pb(px(8.))
-                                                        .child(grid),
-                                                )
-                                            }),
+                                                    el.child(
+                                                        div()
+                                                            .pl(px(34.))
+                                                            .pr(px(20.))
+                                                            .pb(px(8.))
+                                                            .child(grid),
+                                                    )
+                                                },
+                                            ),
                                     )
                                     .when(show_restored_divider, |col| {
                                         col.child(
@@ -1966,22 +2148,26 @@ impl Render for TerminalSessionView {
                     .and_then(|s| s.strip_prefix(current.as_str()))
                     .filter(|rest| !rest.is_empty())
                     .map(str::to_string);
-                let menu_rows: Vec<AnyElement> = if !self.completion_matches.is_empty() {
-                    self.completion_matches
+                let menu_rows: Vec<AnyElement> = if let Some(menu) = &self.completion {
+                    menu.items
                         .iter()
                         .enumerate()
                         .map(|(ix, item)| {
-                            let text = item.clone();
-                            menu_option(("completion-item", ix), false, &palette)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.completion_matches.clear();
-                                    this.composer.update(cx, |input, cx| {
-                                        input.set_value(text.clone(), window, cx);
-                                    });
-                                    cx.notify();
-                                }))
-                                .child(div().flex_1().min_w_0().truncate().child(item.clone()))
-                                .into_any_element()
+                            menu_option(
+                                ("completion-item", ix),
+                                menu.selected == Some(ix),
+                                &palette,
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(menu) = this.completion.as_mut() {
+                                    menu.select(ix);
+                                }
+                                this.show_completion(window, cx);
+                                this.completion = None;
+                                this.focus_composer(window, cx);
+                            }))
+                            .child(div().flex_1().min_w_0().truncate().child(item.clone()))
+                            .into_any_element()
                         })
                         .collect()
                 } else if self.history_open {
@@ -1999,7 +2185,7 @@ impl Render for TerminalSessionView {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.history_open = false;
                                     this.composer.update(cx, |input, cx| {
-                                        input.set_value(cmd.clone(), window, cx);
+                                        set_command_line(input, cmd.clone(), window, cx);
                                     });
                                     cx.notify();
                                 }))

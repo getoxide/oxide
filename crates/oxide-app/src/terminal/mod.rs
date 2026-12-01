@@ -3,6 +3,7 @@
 pub mod agent_icons;
 pub mod block_parser;
 pub mod branch_chip;
+pub mod completion_menu;
 pub mod grid_element;
 pub mod session_view;
 pub mod sidebar_entries;
