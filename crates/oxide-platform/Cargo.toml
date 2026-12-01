@@ -13,6 +13,7 @@ crossbeam-channel = { workspace = true }
 portable-pty = "0.9.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

@@ -5,7 +5,7 @@ import { assertBuildSpace } from "./checks/build-space.mjs";
 import { withBuildSession } from "./checks/build-session.mjs";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
-const command = ["web/node_modules/.bin/tauri", "build", ...process.argv.slice(2)];
+const command = ["cargo", "build", "--release", "--locked", "-p", "oxide-app", ...process.argv.slice(2)];
 try {
   assertBuildSpace(repoRoot);
   process.exitCode = withBuildSession(repoRoot, process.env, (session) => {

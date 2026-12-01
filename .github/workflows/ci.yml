@@ -32,7 +32,6 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      web: ${{ steps.lanes.outputs.web }}
       rust: ${{ steps.lanes.outputs.rust }}
       bundle: ${{ steps.lanes.outputs.bundle }}
       supplyChain: ${{ steps.lanes.outputs.supplyChain }}
@@ -60,29 +59,6 @@ jobs:
           CHANGED_FILES_TOTAL: ${{ github.event.pull_request.changed_files }}
         # Fails open: without a list, every lane runs.
         run: node tools/ci/cli.mjs lanes "${RUNNER_TEMP}/changed-files.txt"
-
-  web:
-    name: web
-    needs: changes
-    if: needs.changes.outputs.web == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          package_json_file: web/package.json
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: .node-version
-          package-manager-cache: false
-      - run: pnpm --dir web install --frozen-lockfile
-      - run: pnpm --dir web typecheck
-      - run: pnpm --dir web lint
-      - run: pnpm --dir web test
-      - run: pnpm --dir web build
 
   rust-fmt:
     name: rust-fmt
@@ -126,7 +102,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # No Node and no frontend build: debug builds don't embed web/dist.
+      # Pure Rust workspace: no Node frontend build required.
       - uses: ./.github/actions/setup-rust
         with:
           save-cache: ${{ github.ref == 'refs/heads/main' }}
@@ -135,13 +111,6 @@ jobs:
           tool: cargo-nextest@0.9.150
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo nextest run --locked --workspace --profile ci
-      - name: Bindings are committed
-        # The Rust tests regenerate web/src/bindings.ts; a diff means it was not committed.
-        run: |
-          git diff --exit-code web/src/bindings.ts || {
-            echo "::error file=web/src/bindings.ts::web/src/bindings.ts is stale. Regenerate it with 'cargo test -p oxide-app --test bindings_and_capabilities' and commit it."
-            exit 1
-          }
       - name: Flaky tests
         if: always()
         run: |
@@ -170,11 +139,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version-file: .node-version
-          package-manager-cache: false
-      - run: node tools/ci/cli.mjs tauri-alignment
       - name: Install the pinned toolchain (rust-toolchain.toml)
         run: rustup toolchain install --no-self-update
       - uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
@@ -190,10 +154,7 @@ jobs:
           allow-licenses: >-
             MIT, MIT-0, Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-2-Clause, BSD-3-Clause, ISC, 0BSD,
             Unicode-3.0, Unicode-DFS-2016, Zlib, MPL-2.0, CC0-1.0, Unlicense, BSL-1.0, BlueOak-1.0.0,
-            CC-BY-4.0, Python-2.0, CDLA-Permissive-2.0, LicenseRef-bad-apache-2.0mit
-          # OFL-1.1 is accepted for the bundled fonts only (#412); their licence texts ship in the app.
-          allow-dependencies-licenses: >-
-            pkg:npm/@fontsource-variable/inter, pkg:npm/@fontsource-variable/jetbrains-mono
+            CC-BY-4.0, Python-2.0, CDLA-Permissive-2.0, LicenseRef-bad-apache-2.0mit, NCSA
 
   automation:
     name: automation
@@ -263,7 +224,7 @@ jobs:
           - { label: windows-arm64, platform: windows-aarch64 }
           - { label: linux, platform: linux-x64 }
           - { label: linux-arm64, platform: linux-aarch64 }
-    # Unsigned release-profile bundles: a debug `cargo test` never runs `tauri build`.
+    # Unsigned release-profile bundles: verify native GPUI packaging.
     uses: ./.github/workflows/build.yml
     with:
       platform: ${{ matrix.platform }}
@@ -272,7 +233,7 @@ jobs:
   gate:
     name: gate
     if: always()
-    needs: [changes, web, rust-fmt, rust, supply-chain, automation, pr-title, bundle]
+    needs: [changes, rust-fmt, rust, supply-chain, automation, pr-title, bundle]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

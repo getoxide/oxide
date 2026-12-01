@@ -1,0 +1,273 @@
+//! Cosmetic CLI agent detection and embedded icon lookup (ADR-0018).
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CliAgent {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub asset_path: &'static str,
+}
+
+const WRAPPERS: &[&str] = &[
+    "sudo", "doas", "env", "command", "builtin", "exec", "nohup", "time", "nice",
+];
+const RUNNERS: &[&str] = &["npx", "pnpx", "bunx", "uvx", "dlx"];
+const RUNNER_VALUE_FLAGS: &[&str] = &["-p", "--package", "--from", "-c", "--call"];
+
+fn wrapper_value_flags(wrapper: &str) -> &'static [&'static str] {
+    match wrapper {
+        "sudo" => &["-u", "-g", "-C", "-D", "-h", "-p", "-U", "-r", "-t"],
+        "doas" => &["-u", "-C"],
+        "env" => &["-u", "-C", "-S"],
+        "nice" => &["-n"],
+        _ => &[],
+    }
+}
+
+fn agent_for_token(token: &str) -> Option<CliAgent> {
+    match token {
+        "agy" | "antigravity" | "antigravity-cli" | "@google/antigravity" => Some(CliAgent {
+            id: "antigravity",
+            name: "Antigravity",
+            asset_path: "agent-icons/antigravity.svg",
+        }),
+        "claude" | "claude-cli" | "claude-code" | "@anthropic-ai/claude-code" => Some(CliAgent {
+            id: "claude",
+            name: "Claude Code",
+            asset_path: "agent-icons/claude.svg",
+        }),
+        "codex" | "codex-cli" | "@openai/codex" => Some(CliAgent {
+            id: "codex",
+            name: "OpenAI Codex",
+            asset_path: "agent-icons/codex.svg",
+        }),
+        "gemini" | "gemini-cli" | "@google/gemini-cli" => Some(CliAgent {
+            id: "gemini",
+            name: "Gemini CLI",
+            asset_path: "agent-icons/gemini.svg",
+        }),
+        "copilot" | "@github/copilot" | "@githubnext/github-copilot-cli" => Some(CliAgent {
+            id: "copilot",
+            name: "GitHub Copilot",
+            asset_path: "agent-icons/copilot.svg",
+        }),
+        "aider" | "aider-chat" => Some(CliAgent {
+            id: "aider",
+            name: "Aider",
+            asset_path: "agent-icons/aider.png",
+        }),
+        "opencode" | "opencode-ai" => Some(CliAgent {
+            id: "opencode",
+            name: "OpenCode",
+            asset_path: "agent-icons/opencode.svg",
+        }),
+        "goose" => Some(CliAgent {
+            id: "goose",
+            name: "Goose",
+            asset_path: "agent-icons/goose.svg",
+        }),
+        "amp" | "@sourcegraph/amp" => Some(CliAgent {
+            id: "amp",
+            name: "Amp",
+            asset_path: "agent-icons/amp.svg",
+        }),
+        "agent" | "cursor-agent" | "cursor" => Some(CliAgent {
+            id: "cursor",
+            name: "Cursor",
+            asset_path: "agent-icons/cursor.svg",
+        }),
+        "cline" => Some(CliAgent {
+            id: "cline",
+            name: "Cline",
+            asset_path: "agent-icons/cline.svg",
+        }),
+        "droid" => Some(CliAgent {
+            id: "droid",
+            name: "Factory Droid",
+            asset_path: "agent-icons/droid.svg",
+        }),
+        "kiro" | "kiro-cli" => Some(CliAgent {
+            id: "kiro",
+            name: "Kiro",
+            asset_path: "agent-icons/kiro.svg",
+        }),
+        "qwen" | "qwen-code" | "@qwen-code/qwen-code" => Some(CliAgent {
+            id: "qwen",
+            name: "Qwen Code",
+            asset_path: "agent-icons/qwen.svg",
+        }),
+        "vibe" | "mistral-vibe" => Some(CliAgent {
+            id: "vibe",
+            name: "Mistral Vibe",
+            asset_path: "agent-icons/vibe.svg",
+        }),
+        "pi" | "pi-coding-agent" | "@mariozechner/pi-coding-agent" => Some(CliAgent {
+            id: "pi",
+            name: "Pi",
+            asset_path: "agent-icons/pi.svg",
+        }),
+        "kimi" | "kimi-cli" => Some(CliAgent {
+            id: "kimi",
+            name: "Kimi",
+            asset_path: "agent-icons/kimi.svg",
+        }),
+        "crush" => Some(CliAgent {
+            id: "crush",
+            name: "Crush",
+            asset_path: "agent-icons/crush.svg",
+        }),
+        "roo" | "roo-code" => Some(CliAgent {
+            id: "roo",
+            name: "Roo Code",
+            asset_path: "agent-icons/roo.svg",
+        }),
+        "kilo" | "kilocode" | "@kilocode/cli" => Some(CliAgent {
+            id: "kilo",
+            name: "Kilo Code",
+            asset_path: "agent-icons/kilo.svg",
+        }),
+        "auggie" | "augment" | "@augmentcode/auggie" => Some(CliAgent {
+            id: "augment",
+            name: "Augment",
+            asset_path: "agent-icons/augment.svg",
+        }),
+        "openhands" => Some(CliAgent {
+            id: "openhands",
+            name: "OpenHands",
+            asset_path: "agent-icons/openhands.svg",
+        }),
+        _ => None,
+    }
+}
+
+fn normalize_token(raw: &str) -> String {
+    let unquoted = raw.trim_matches(|c| c == '"' || c == '\'');
+    if unquoted.starts_with('@')
+        && let Some(slash) = unquoted.find('/')
+    {
+        let tail = &unquoted[slash + 1..];
+        let trimmed = match tail.find('@') {
+            Some(at) => &unquoted[..slash + 1 + at],
+            None => unquoted,
+        };
+        return trimmed.to_ascii_lowercase();
+    }
+    let base = unquoted
+        .split(['/', '\\'])
+        .rfind(|seg| !seg.is_empty())
+        .unwrap_or("");
+    let lower = base.to_ascii_lowercase();
+    for ext in [".exe", ".cmd", ".bat"] {
+        if let Some(stripped) = lower.strip_suffix(ext) {
+            return stripped.to_string();
+        }
+    }
+    lower
+}
+
+fn is_env_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Detects common CLI coding agents from a command string for cosmetic icon display.
+pub fn detect_cli_agent(command: Option<&str>) -> Option<CliAgent> {
+    let command = command?;
+    let line = command.lines().find(|l| !l.trim().is_empty())?;
+    let segment = line
+        .split("||")
+        .next()
+        .unwrap_or(line)
+        .split("&&")
+        .next()
+        .unwrap_or(line)
+        .split(['|', ';', '&'])
+        .next()
+        .unwrap_or(line)
+        .trim_start_matches(|c: char| c.is_whitespace() || c == '(' || c == '{');
+    let words: Vec<&str> = segment.split_whitespace().collect();
+    let mut index = 0;
+
+    while index < words.len() {
+        let word = words[index];
+        if is_env_assignment(word) {
+            index += 1;
+            continue;
+        }
+        let base = normalize_token(word);
+        if WRAPPERS.contains(&base.as_str()) {
+            index += 1;
+            let value_flags = wrapper_value_flags(&base);
+            while index < words.len() && words[index].starts_with('-') {
+                index += if value_flags.contains(&words[index]) {
+                    2
+                } else {
+                    1
+                };
+            }
+            continue;
+        }
+        break;
+    }
+
+    let head = words.get(index)?;
+    let normalized = normalize_token(head);
+    if RUNNERS.contains(&normalized.as_str()) {
+        let mut next = index + 1;
+        while next < words.len() && words[next].starts_with('-') {
+            next += if RUNNER_VALUE_FLAGS.contains(&words[next]) {
+                2
+            } else {
+                1
+            };
+        }
+        let pkg = words
+            .get(next)
+            .map(|w| normalize_token(w))
+            .unwrap_or_default();
+        return agent_for_token(&pkg);
+    }
+
+    if normalized == "gh"
+        && words
+            .get(index + 1)
+            .is_some_and(|w| w.eq_ignore_ascii_case("copilot"))
+    {
+        return agent_for_token("copilot");
+    }
+
+    if normalized == "q"
+        && words
+            .get(index + 1)
+            .is_some_and(|w| w.eq_ignore_ascii_case("chat"))
+    {
+        return agent_for_token("kiro");
+    }
+
+    agent_for_token(&normalized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_agents_through_wrappers_and_runners() {
+        assert_eq!(
+            detect_cli_agent(Some("env FOO=1 npx -y @anthropic-ai/claude-code@latest"))
+                .map(|a| a.id),
+            Some("claude")
+        );
+        assert_eq!(
+            detect_cli_agent(Some("gh copilot suggest")).map(|a| a.id),
+            Some("copilot")
+        );
+        assert_eq!(detect_cli_agent(Some("cargo test")), None);
+    }
+}

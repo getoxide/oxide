@@ -67,22 +67,22 @@ test("successful bundles stay in Cargo's output directory without per-run copies
     mkdirSync(join(release, "bundle"), { recursive: true });
     writeFileSync(join(release, "bundle", "Oxide.dmg"), "installer");
     writeFileSync(join(release, "oxide-app"), "binary");
-    session.reportOutputs(["web/node_modules/.bin/tauri", "build", "--target", "aarch64-apple-darwin"]);
+    session.reportOutputs(["cargo", "build", "--release", "--target", "aarch64-apple-darwin"]);
     assert.ok(messages.some((message) => message.includes(release)));
   }, (message) => messages.push(message));
   assert.equal(readFileSync(join(root, "target", "aarch64-apple-darwin", "release", "bundle", "Oxide.dmg"), "utf8"), "installer");
   assert.deepEqual(readdirSync(join(root, "target")), ["aarch64-apple-darwin"]);
 });
 
-test("debug and custom-profile app builds report their actual output directory", (t) => {
+test("custom-profile app builds report their actual output directory", (t) => {
   const root = fixture(t);
-  for (const [flags, profile] of [[ ["--debug"], "debug" ], [ ["--profile=custom"], "custom" ]]) {
+  for (const [flags, profile] of [[ ["--profile=custom"], "custom" ]]) {
     const messages = [];
     withBuildSession(root, {}, (session) => {
       const output = join(session.target, profile);
       mkdirSync(output);
       writeFileSync(join(output, "oxide-app.exe"), "binary");
-      session.reportOutputs(["tauri", "build", ...flags]);
+      session.reportOutputs(["cargo", "build", "--release", ...flags]);
       assert.ok(messages.some((message) => message.includes(output)));
     }, (message) => messages.push(message));
   }
@@ -103,7 +103,7 @@ test("missing final outputs report an error while retaining the cache", (t) => {
   const root = fixture(t);
   assert.throws(() => withBuildSession(root, {}, (session) => {
     writeFileSync(join(session.target, "dependency.rlib"), "reusable");
-    session.reportOutputs(["tauri", "build"]);
+    session.reportOutputs(["cargo", "build", "--release"]);
   }, silent), /No final app binary or bundle.*cache retained/);
   assert.equal(readFileSync(join(root, "target", "dependency.rlib"), "utf8"), "reusable");
 });

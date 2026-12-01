@@ -62,6 +62,7 @@ fn os_tool_for(family: OsFamily, system_root: Option<&str>, name: &str) -> PathB
             "sh" => "/bin/sh",
             "security" => "/usr/bin/security",
             "ps" => "/bin/ps",
+            "tar" => "/usr/bin/tar",
             other => other,
         }
         .into(),

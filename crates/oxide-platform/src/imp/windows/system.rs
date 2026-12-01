@@ -1,9 +1,42 @@
 //! Native system integration on Windows: ShellExecute and Explorer.
 
 use crate::diag;
+use crate::system::DetectedBundle;
+use std::io::Write as _;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
+
+pub fn detected_bundle_kind() -> Option<DetectedBundle> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    dir.join("uninstall.exe")
+        .is_file()
+        .then_some(DetectedBundle::Nsis)
+}
+
+pub fn install_update_package(payload: &[u8], relaunch: bool) -> std::io::Result<()> {
+    let mut temp = tempfile::Builder::new()
+        .prefix("oxide-update-")
+        .suffix(".exe")
+        .tempfile()?;
+    temp.write_all(payload)?;
+    temp.as_file().sync_all()?;
+    let (_, installer_path) = temp.keep().map_err(|err| err.error)?;
+    let mut cmd = crate::command::resolved_command(&installer_path);
+    cmd.arg("/P");
+    if !relaunch {
+        cmd.arg("/NR");
+    }
+    let _child = cmd.spawn()?;
+    Ok(())
+}
+
+pub fn relaunch_current_app() -> std::io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let _child = crate::command::resolved_command(exe).spawn()?;
+    Ok(())
+}
 
 /// `ShellExecuteW`, then `rundll32` if it fails.
 pub fn open_url(url: &str) {

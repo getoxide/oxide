@@ -15,15 +15,15 @@ The full rules are in [docs/agents/git-workflow.md](docs/agents/git-workflow.md)
 
 ## Local checks
 
-One cross-platform command runs what the pull request lanes of CI run on your OS, with the same commands (it works in PowerShell too). The CI workflow (`.github/workflows/ci.yml`) runs these lanes on every pull request, and its `gate` job is the one required check. The Rust jobs need no Node and no `web/dist`.
+One cross-platform command runs what the pull request lanes of CI run on your OS, with the same commands (it works in PowerShell too). The CI workflow (`.github/workflows/ci.yml`) runs these lanes on every pull request, and its `gate` job is the one required check.
 
 ```sh
 node tools/check.mjs        # everything the PR lanes run on this OS
-node tools/check.mjs fast   # rustfmt, the text checks, ESLint and TypeScript, in seconds
+node tools/check.mjs fast   # rustfmt and the text/tooling checks, in seconds
 node tools/check.mjs windows # macOS or Linux: cross-compile for Windows and run Clippy
 ```
 
-The full tier installs the web dependencies from the lockfile, then runs formatting, ESLint, TypeScript, Vitest, the production web build, the tooling tests, the Tauri alignment check, Clippy, the Rust tests, the committed-bindings check and this OS's app bundle. It prints what it can't run here and why (for example the macOS bundle on Windows, or cargo-deny, which CI installs). On Linux, install the WebKitGTK libraries listed in the README first, and lists every failed command at the end so you can rerun it directly.
+The full tier runs formatting, the platform-layer and process-builder checks, the tooling tests, Clippy, the Rust tests, and this OS's release build. It prints what it can't run here and why (for example the macOS build on Windows, or cargo-deny, which CI installs), and lists every failed command at the end so you can rerun it directly.
 
 The Rust tests run with [cargo-nextest](https://nexte.st), as in CI. Install it once with `cargo install --locked cargo-nextest`.
 
@@ -39,7 +39,7 @@ The pipeline's decisions (which lanes a change needs, the merge gate, PR titles,
 
 ### Trying updates locally
 
-A development build never checks for updates. A debug build (`tauri dev`) can be pointed at a local feed, so the Update button can be tried without a release: set `OXIDE_UPDATE_FEED` to the feed address and `OXIDE_UPDATE_CHANNEL` to `in-app` (or `apt`, `dnf`, `none`). A release build ignores both, and a test keeps their code out of it ([ADR-0016](docs/adr/0016-security-boundaries.md)).
+A development build never checks for updates. A debug build (`cargo run -p oxide-app`) can be pointed at a local feed, so the Update button can be tried without a release: set `OXIDE_UPDATE_FEED` to the feed address and `OXIDE_UPDATE_CHANNEL` to `in-app` (or `apt`, `dnf`, `none`). A release build ignores both, and a test keeps their code out of it ([ADR-0016](docs/adr/0016-security-boundaries.md)).
 
 ```sh
 # a feed that offers 99.0.0 to this platform (the signature is only checked when installing)
@@ -47,10 +47,10 @@ mkdir /tmp/oxide-feed && cat > /tmp/oxide-feed/latest.json <<'JSON'
 {"version":"99.0.0","pub_date":"2030-01-01T00:00:00Z","platforms":{"darwin-aarch64":{"url":"http://127.0.0.1:8099/x.tar.gz","signature":"test"},"linux-x86_64":{"url":"http://127.0.0.1:8099/x.AppImage","signature":"test"},"windows-x86_64":{"url":"http://127.0.0.1:8099/x.exe","signature":"test"}}}
 JSON
 (cd /tmp/oxide-feed && python3 -m http.server 8099 &)
-OXIDE_UPDATE_CHANNEL=in-app OXIDE_UPDATE_FEED=http://127.0.0.1:8099/latest.json web/node_modules/.bin/tauri dev
+OXIDE_UPDATE_CHANNEL=in-app OXIDE_UPDATE_FEED=http://127.0.0.1:8099/latest.json cargo run -p oxide-app
 ```
 
-Use a version equal to the running one to see no button, and stop the server to see that a failed check shows nothing in the window. To install from a local feed, sign the package with a throwaway key (`tauri signer generate`, `tauri signer sign`) and run `tauri dev` with that key's public key in a `--config` override of `plugins.updater.pubkey`. The real update key is a `release` environment secret and never leaves it.
+Use a version equal to the running one to see no button, and stop the server to see that a failed check shows nothing in the window. The real update key is a `release` environment secret and never leaves it.
 
 ### Local build disk usage
 
@@ -60,18 +60,19 @@ within changed workspace crates. This reduces repeated compilation without
 limiting worker counts. Release settings are unchanged; CI explicitly disables
 incremental compilation through its existing environment setting.
 
-The local check runner (`node tools/check.mjs`), app build
-(`pnpm --dir web build:app`) and direct Cargo commands share the persistent
+The local check runner (`node tools/check.mjs`), release app build
+(`node tools/build.mjs`) and direct Cargo commands share the persistent
 `target/` directory. Set `CARGO_TARGET_DIR` to use another location; the runners
 use that directory directly. Successful and failed runs retain their cache.
 Cargo coordinates concurrent compilations using its build-directory lock.
 Keep toolchain, feature and compiler settings consistent to maximize reuse.
 Development and release builds still require separate artifacts.
 
-App binaries and bundles remain in Cargo's standard output directories, such as
-`target/release/oxide-app` and `target/release/bundle/`. Extra Tauri build flags
-can follow `build:app`; `--debug`, `--profile` and `--target` determine the output
-directory. The runner prints its exact location and does not make per-run copies.
+App binaries remain in Cargo's standard output directories, such as
+`target/release/oxide-app` (and platform packaging directories when bundled).
+Extra Cargo build flags can follow `node tools/build.mjs`; `--debug`, `--profile`
+and `--target` determine the output directory. The runner prints its exact
+location and does not make per-run copies.
 
 The runners check artifact size before and after each compilation or bundle.
 Above 12 GiB they warn once per run and retain the reusable cache. Set
@@ -93,16 +94,6 @@ full debugger information. `CARGO_INCREMENTAL=0` disables incremental caching.
 Changing these settings can require recompilation; debug builds normally omit
 source locations and local-variable information.
 
-### Regenerating the TypeScript bindings
-
-`web/src/bindings.ts` is generated from the Rust command signatures by [tauri-specta](https://github.com/specta-rs/tauri-specta). After changing a Tauri command or a type it exposes, regenerate and commit the file:
-
-```sh
-cargo test -p oxide-app --test bindings_and_capabilities
-```
-
-Running the app in development mode regenerates it too. Commit it whenever it changes.
-
 ### Live language-install tests
 
 Language support is downloaded only after the user presses Install, and CI never touches the network for it. The live tests download the real language servers and are `#[ignore]`d. Run them by hand when you change the pinned downloads:
@@ -117,13 +108,11 @@ Use the issue forms ([bug report](https://github.com/getoxide/oxide/issues/new?t
 
 ## Dependencies and supply-chain policy
 
-**Dependabot** (`.github/dependabot.yml`) watches Cargo, the pnpm web app, GitHub Actions and the Rust toolchain every Monday at 07:00 (Europe/Rome). Version updates wait out a cooldown first, so a broken or hijacked release is usually pulled before it reaches us: 3 days for patches, 7 for minors and 14 for majors (7 flat for Actions and the toolchain, and 7 for npm patches to match pnpm's `minimumReleaseAge`). Security updates skip the cooldown. Related packages move together in groups (`tauri`, `specta`, `react`, `lint`, `build-test`, `xterm`, `monaco`, `actions`), and the remaining minor and patch updates share one group per ecosystem. Titles are `chore(deps): …` or `chore(deps-dev): …`, with the `dependencies` label. The `references/` submodules are ignored.
+**Dependabot** (`.github/dependabot.yml`) watches Cargo, GitHub Actions and the Rust toolchain every Monday at 07:00 (Europe/Rome). Version updates wait out a cooldown first, so a broken or hijacked release is usually pulled before it reaches us: 3 days for patches, 7 for minors and 14 for majors (7 flat for Actions and the toolchain). Security updates skip the cooldown. Related packages move together in groups (`gpui-kit`, `actions`), and the remaining minor and patch updates share one group per ecosystem. Titles are `chore(deps): …` or `chore(deps-dev): …`, with the `dependencies` label. The `references/` submodules are ignored.
 
-**Auto-merge.** The *Dependabot auto-merge* workflow acts only on PRs authored by `dependabot[bot]`. `dependabotDecision` in `tools/ci/policy.mjs` decides: patches, and minors of packages at 1.0 or later, may auto-merge (squash) once `gate` is green. Majors, 0.x minors, 0.0.x patches, the `tauri` and `specta` groups, and anything unreadable get the `manual-review` label and a comment. Auto-merge needs a GitHub App installed only on this repository (Contents, Pull requests and Workflows: read and write), whose ID and private key are the **Dependabot** secrets `AUTOMERGE_APP_ID` and `AUTOMERGE_APP_PRIVATE_KEY`. The App token is needed because a merge made with `GITHUB_TOKEN` triggers no `main` run, so the commit would never get a `gate` result. Without those secrets the workflow only labels and comments, and you merge by hand.
+**Auto-merge.** The *Dependabot auto-merge* workflow acts only on PRs authored by `dependabot[bot]`. `dependabotDecision` in `tools/ci/policy.mjs` decides: patches, and minors of packages at 1.0 or later, may auto-merge (squash) once `gate` is green. Majors, 0.x minors, 0.0.x patches, the `gpui-kit` group, and anything unreadable get the `manual-review` label and a comment. Auto-merge needs a GitHub App installed only on this repository (Contents, Pull requests and Workflows: read and write), whose ID and private key are the **Dependabot** secrets `AUTOMERGE_APP_ID` and `AUTOMERGE_APP_PRIVATE_KEY`. The App token is needed because a merge made with `GITHUB_TOKEN` triggers no `main` run, so the commit would never get a `gate` result. Without those secrets the workflow only labels and comments, and you merge by hand.
 
-**Licences, sources and advisories.** `deny.toml` is the policy: a licence allowlist (MPL-2.0 and Unlicense are allowed with a stated reason), wildcard versions denied, crates.io as the only source. The `supply-chain` CI job runs `cargo deny check bans licenses sources`, and dependency review applies the same licences to npm and rejects new high or critical advisories. The daily *Advisories* workflow runs `cargo deny check advisories` over the whole tree and opens, or comments on, one `needs-triage` issue when it fails. It is not a PR check, so a new advisory against an untouched crate never blocks unrelated work. Run `cargo deny check` locally (`cargo install --locked cargo-deny`).
-
-**pnpm.** `web/pnpm-workspace.yaml` sets `minimumReleaseAge` to 7 days, so `pnpm add` and `pnpm update` refuse fresher versions, and keeps `allowBuilds` as the explicit list of packages allowed to run install scripts (empty today). A dependency that gains an install script fails `pnpm install` until you review it and add it.
+**Licences, sources and advisories.** `deny.toml` is the policy: a licence allowlist (MPL-2.0 and Unlicense are allowed with a stated reason), wildcard versions denied, crates.io as the only source. The `supply-chain` CI job runs `cargo deny check bans licenses sources`, and dependency review rejects new high or critical advisories. The daily *Advisories* workflow runs `cargo deny check advisories` over the whole tree and opens, or comments on, one `needs-triage` issue when it fails. It is not a PR check, so a new advisory against an untouched crate never blocks unrelated work. Run `cargo deny check` locally (`cargo install --locked cargo-deny`).
 
 ## Coding agents
 
@@ -132,6 +121,6 @@ Oxide is developed with coding agents. [AGENTS.md](AGENTS.md) is the single sour
 
 ## Releasing Oxide
 
-Only the two Release Managers, `cavallinilorenzo` and `itsmrma`, release. In short: merge a `chore(release): vX.Y.Z` PR (bump all three manifests with `node tools/ci/cli.mjs bump X.Y.Z`), wait for `gate` on the `main` run, push an annotated `vX.Y.Z` tag, approve the `release` deployment, smoke test the draft, then click Publish. The pipeline builds and signs every platform (macOS, Windows x64 and arm64, Linux x64 and arm64) from scratch and creates a **draft**; nothing reaches users until a Release Manager publishes it. Rollback is rolling forward with a patch release.
+Only the two Release Managers, `cavallinilorenzo` and `itsmrma`, release. In short: merge a `chore(release): vX.Y.Z` PR (bump `Cargo.toml` and `Cargo.lock` with `node tools/ci/cli.mjs bump X.Y.Z`), wait for `gate` on the `main` run, push an annotated `vX.Y.Z` tag, approve the `release` deployment, smoke test the draft, then click Publish. The pipeline builds and signs every platform (macOS, Windows x64 and arm64, Linux x64 and arm64) from scratch and creates a **draft**; nothing reaches users until a Release Manager publishes it. Rollback is rolling forward with a patch release.
 
 The full runbook, the roles and how they are enforced, the signing secrets and the rehearsal procedure are in [docs/devops.md](docs/devops.md#release-runbook). The decisions behind them are in [ADR-0008](docs/adr/0008-continuous-delivery-with-human-published-releases.md).

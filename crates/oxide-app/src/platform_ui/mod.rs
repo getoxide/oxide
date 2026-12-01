@@ -1,0 +1,215 @@
+//! Platform-adapted window titlebar and chrome built on `gpui-kit`'s [`TitleBar`].
+
+use std::rc::Rc;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::AppMenuBar;
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::{
+    ActiveTheme as _, IconName, Selectable as _, Sizable as _, StyledExt as _, TitleBar, h_flex,
+    v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, div, px,
+};
+
+use crate::shortcuts::{ShortcutActionId, ShortcutsGlobal};
+
+pub type TitlebarAction = Box<dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App) + 'static>;
+
+pub struct TitlebarProps<'a> {
+    pub sidebar_visible: bool,
+    pub dock_visible: bool,
+    pub error_text: Option<&'a str>,
+    pub update_available_version: Option<&'a str>,
+    pub menu_bar: Option<Entity<AppMenuBar>>,
+    pub on_toggle_sidebar: TitlebarAction,
+    pub on_toggle_dock: TitlebarAction,
+    pub on_click_update: TitlebarAction,
+    pub on_dismiss_error: TitlebarAction,
+    pub on_close_window: TitlebarAction,
+}
+
+/// Renders the native-feeling custom titlebar across macOS, Linux, and Windows.
+pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl IntoElement {
+    let shortcuts = cx.global::<ShortcutsGlobal>();
+    let show_sidebar_tip =
+        shortcuts.title_with_shortcut("Show sidebar", ShortcutActionId::ToggleSidebar);
+    let hide_sidebar_tip =
+        shortcuts.title_with_shortcut("Hide sidebar", ShortcutActionId::ToggleSidebar);
+    let toggle_dock_tip =
+        shortcuts.title_with_shortcut("Issues and Pull requests", ShortcutActionId::ToggleTools);
+
+    let on_toggle_sidebar = Rc::new(props.on_toggle_sidebar);
+    let on_toggle_dock = Rc::new(props.on_toggle_dock);
+    let on_click_update = Rc::new(props.on_click_update);
+    let on_dismiss_error = Rc::new(props.on_dismiss_error);
+    let on_close_window = Rc::new(props.on_close_window);
+
+    let mut bar = TitleBar::new()
+        .bg(cx.theme().title_bar)
+        .border_b_1()
+        .border_color(cx.theme().title_bar_border);
+
+    if !cfg!(target_os = "macos") {
+        let on_close = on_close_window.clone();
+        bar = bar.on_close_window(move |_, window, cx| {
+            on_close(window, cx);
+        });
+    }
+
+    bar.child(
+        h_flex()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .gap_2()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .when(!cfg!(target_os = "macos"), |row| {
+                        row.when_some(props.menu_bar.clone(), |r, menu| r.child(menu))
+                    })
+                    .child(if props.sidebar_visible {
+                        let on_toggle = on_toggle_sidebar.clone();
+                        Button::new("sidebar-collapse")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::PanelLeftClose)
+                            .tooltip(hide_sidebar_tip)
+                            .on_click(move |_, window, cx| {
+                                on_toggle(window, cx);
+                            })
+                    } else {
+                        let on_toggle = on_toggle_sidebar.clone();
+                        Button::new("titlebar-show-sidebar")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::PanelLeftOpen)
+                            .tooltip(show_sidebar_tip)
+                            .on_click(move |_, window, cx| {
+                                on_toggle(window, cx);
+                            })
+                    })
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if cfg!(debug_assertions) {
+                                "Oxide Dev"
+                            } else {
+                                "Oxide"
+                            }),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .when_some(props.error_text, |row, err| {
+                        let on_dismiss = on_dismiss_error.clone();
+                        let err_str = err.to_string();
+                        row.child(
+                            h_flex()
+                                .id("titlebar-error")
+                                .items_center()
+                                .gap_1()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(cx.theme().radius)
+                                .bg(cx.theme().danger.opacity(0.12))
+                                .child(
+                                    div()
+                                        .id("titlebar-error-text")
+                                        .text_xs()
+                                        .text_color(cx.theme().danger)
+                                        .max_w(px(320.))
+                                        .truncate()
+                                        .tooltip(move |window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(
+                                                err_str.clone(),
+                                            )
+                                            .build(window, cx)
+                                        })
+                                        .child(err.to_string()),
+                                )
+                                .child(
+                                    Button::new("titlebar-error-dismiss")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .on_click(move |_, window, cx| {
+                                            on_dismiss(window, cx);
+                                        }),
+                                ),
+                        )
+                    })
+                    .when_some(props.update_available_version, |row, version| {
+                        let on_update = on_click_update.clone();
+                        let version_owned = version.to_string();
+                        row.child(
+                            Popover::new("titlebar-update-popover")
+                                .trigger(
+                                    Button::new("titlebar-update")
+                                        .primary()
+                                        .xsmall()
+                                        .label(format!("Update {version}")),
+                                )
+                                .content(move |_, _, cx| {
+                                    let on_install = on_update.clone();
+                                    v_flex()
+                                        .w(px(260.))
+                                        .gap_2()
+                                        .p_2()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_semibold()
+                                                .child(format!("Oxide {version_owned} available")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child(
+                                                    "Download, verify, and install this update.",
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex().justify_end().child(
+                                                Button::new("titlebar-update-install")
+                                                    .primary()
+                                                    .small()
+                                                    .label("Install update")
+                                                    .on_click(move |_, window, cx| {
+                                                        on_install(window, cx);
+                                                    }),
+                                            ),
+                                        )
+                                        .into_any_element()
+                                }),
+                        )
+                    })
+                    .child({
+                        let on_dock = on_toggle_dock.clone();
+                        Button::new("titlebar-toggle-dock")
+                            .ghost()
+                            .xsmall()
+                            .selected(props.dock_visible)
+                            .icon(if props.dock_visible {
+                                IconName::PanelRightClose
+                            } else {
+                                IconName::PanelRightOpen
+                            })
+                            .tooltip(toggle_dock_tip)
+                            .on_click(move |_, window, cx| {
+                                on_dock(window, cx);
+                            })
+                    }),
+            ),
+    )
+}
