@@ -37,8 +37,6 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
     let shortcuts = cx.global::<ShortcutsGlobal>();
     let show_sidebar_tip =
         shortcuts.title_with_shortcut("Show sidebar", ShortcutActionId::ToggleSidebar);
-    let hide_sidebar_tip =
-        shortcuts.title_with_shortcut("Hide sidebar", ShortcutActionId::ToggleSidebar);
     let toggle_dock_tip =
         shortcuts.title_with_shortcut("Issues and Pull requests", ShortcutActionId::ToggleTools);
 
@@ -73,38 +71,19 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                     .when(!cfg!(target_os = "macos"), |row| {
                         row.when_some(props.menu_bar.clone(), |r, menu| r.child(menu))
                     })
-                    .child(if props.sidebar_visible {
+                    .when(!props.sidebar_visible, |row| {
                         let on_toggle = on_toggle_sidebar.clone();
-                        Button::new("sidebar-collapse")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::PanelLeftClose)
-                            .tooltip(hide_sidebar_tip)
-                            .on_click(move |_, window, cx| {
-                                on_toggle(window, cx);
-                            })
-                    } else {
-                        let on_toggle = on_toggle_sidebar.clone();
-                        Button::new("titlebar-show-sidebar")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::PanelLeftOpen)
-                            .tooltip(show_sidebar_tip)
-                            .on_click(move |_, window, cx| {
-                                on_toggle(window, cx);
-                            })
-                    })
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(if cfg!(debug_assertions) {
-                                "Oxide Dev"
-                            } else {
-                                "Oxide"
-                            }),
-                    ),
+                        row.child(
+                            Button::new("titlebar-show-sidebar")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::PanelLeftOpen)
+                                .tooltip(show_sidebar_tip)
+                                .on_click(move |_, window, cx| {
+                                    on_toggle(window, cx);
+                                }),
+                        )
+                    }),
             )
             .child(
                 h_flex()

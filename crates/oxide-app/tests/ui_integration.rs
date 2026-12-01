@@ -84,7 +84,10 @@ fn workspace_shell_vertical_slice_flows(cx: &mut TestAppContext) {
         );
 
         // Collapse and restore sidebar.
-        window.click("sidebar-collapse", cx);
+        // The titlebar has no hide button any more (only the shortcut hides the sidebar), so toggle the model.
+        let toggle_model = shell.read(cx).model().clone();
+        toggle_model.update(cx, |m, cx| m.toggle_sidebar(cx));
+        window.render_frame(cx);
         assert!(window.try_find("workspace-sidebar").is_none());
         window.click("titlebar-show-sidebar", cx);
         assert!(window.try_find("workspace-sidebar").is_some());
