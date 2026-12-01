@@ -17,8 +17,8 @@ use gpui_kit::{
     Window, div, px, relative,
 };
 use oxide_core::{
-    AvailableShell, GithubAccountStatus, InstallChannel, InstallLocation, ShellKind,
-    TerminalSettings, UpdateOperation,
+    AvailableShell, GithubAccountStatus, InstallChannel, InstallLocation, TerminalSettings,
+    UpdateOperation,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -1471,7 +1471,6 @@ impl SettingsView {
         if let Some(err) = self.terminal_error.clone() {
             rows.push(block(error_text(p, err)));
         }
-        let _ = ShellKind::Default;
         card(p, rows)
     }
 
@@ -2141,7 +2140,7 @@ impl SettingsView {
             }),
         )];
 
-        if !development && let Some(avail) = state.available.clone() {
+        if !development && state.available.is_some() {
             let pkg_cmd = package_manager_command(state.channel);
             let pct: Option<f32> = match state.operation {
                 UpdateOperation::Downloading { downloaded, total } => total
@@ -2168,7 +2167,6 @@ impl SettingsView {
                 && state.install_location != InstallLocation::MoveToApplications
                 && !installed
                 && matches!(state.operation, UpdateOperation::Idle);
-            let _ = avail;
             rows.push(block(
                 v_flex()
                     .gap(px(10.0))
