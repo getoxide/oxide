@@ -1,3 +1,4 @@
-//! Full 7-section Settings surface (Appearance, Terminal, Code, Session, Shortcuts, GitHub, Updates).
+//! The Settings page: Appearance, Terminal, Code, Session, Shortcuts, GitHub and Updates.
 
+pub mod components;
 pub mod view;

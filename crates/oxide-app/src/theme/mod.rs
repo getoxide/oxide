@@ -1,7 +1,7 @@
 //! Oxide Titanium theme system, typography preferences, and `gpui-kit` Theme synchronization.
 
 use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Global, Hsla, Rgba, px, rgb};
+use gpui_kit::{App, Global, Hsla, Rgba, WindowAppearance, px, rgb};
 use serde::{Deserialize, Serialize};
 
 use crate::storage::{UiStorage, keys};
@@ -10,6 +10,8 @@ pub const DEFAULT_UI_FONT: &str = "Inter";
 pub const DEFAULT_MONO_FONT: &str = "JetBrains Mono";
 pub const THEME_OXIDE_DARK: &str = "Oxide Dark";
 pub const THEME_OXIDE_LIGHT: &str = "Oxide Light";
+/// Follows the operating system: Oxide Dark or Oxide Light, whichever the system is using.
+pub const THEME_SYSTEM: &str = "System";
 
 const FAILED_TINT: f32 = 0.10;
 const OUTPUT_SOFTEN: f32 = 0.18;
@@ -113,14 +115,22 @@ impl Appearance {
                 return Err("Each font needs a family name (up to 300 characters).");
             }
         }
-        if self.theme_name != THEME_OXIDE_DARK && self.theme_name != THEME_OXIDE_LIGHT {
-            return Err("Select Oxide Dark or Oxide Light.");
+        if !matches!(
+            self.theme_name.as_str(),
+            THEME_OXIDE_DARK | THEME_OXIDE_LIGHT | THEME_SYSTEM
+        ) {
+            return Err("Select System, Oxide Dark or Oxide Light.");
         }
         Ok(())
     }
 
-    pub fn is_dark(&self) -> bool {
-        self.theme_name != THEME_OXIDE_LIGHT
+    /// Whether the theme is dark; `system_dark` decides for the System theme.
+    pub fn is_dark(&self, system_dark: bool) -> bool {
+        match self.theme_name.as_str() {
+            THEME_OXIDE_LIGHT => false,
+            THEME_SYSTEM => system_dark,
+            _ => true,
+        }
     }
 
     pub fn font_family(&self, role: FontRole) -> &str {
@@ -392,8 +402,8 @@ impl OxideTheme {
         cx.global::<Self>()
     }
 
-    pub fn from_appearance(appearance: Appearance) -> Self {
-        let palette = if appearance.is_dark() {
+    pub fn from_appearance(appearance: Appearance, system_dark: bool) -> Self {
+        let palette = if appearance.is_dark(system_dark) {
             OxidePalette::dark()
         } else {
             OxidePalette::light()
@@ -407,7 +417,11 @@ impl OxideTheme {
 
 /// Applies `appearance` to both [`OxideTheme`] and `gpui-kit`'s global [`Theme`].
 pub fn apply_theme(appearance: Appearance, cx: &mut App) {
-    let state = OxideTheme::from_appearance(appearance);
+    let system_dark = matches!(
+        cx.window_appearance(),
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    );
+    let state = OxideTheme::from_appearance(appearance, system_dark);
     let palette = state.palette;
     let mode = if palette.is_dark {
         ThemeMode::Dark
