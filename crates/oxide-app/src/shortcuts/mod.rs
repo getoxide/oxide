@@ -374,8 +374,14 @@ fn normalize_key_name(raw: &str) -> Option<String> {
 
 /// Formats a canonical shortcut string for tooltips, menus, and Settings.
 pub fn format_shortcut(binding: &str, is_mac: bool) -> String {
+    let parts = format_shortcut_parts(binding, is_mac);
+    parts.join(if is_mac { "" } else { "+" })
+}
+
+/// The visible keys of a shortcut, one entry per key cap (modifiers first, then the key).
+pub fn format_shortcut_parts(binding: &str, is_mac: bool) -> Vec<String> {
     let Some(parsed) = ParsedShortcut::parse(binding) else {
-        return String::new();
+        return Vec::new();
     };
     let key_label = if is_mac {
         match parsed.key.as_str() {
@@ -416,7 +422,7 @@ pub fn format_shortcut(binding: &str, is_mac: bool) -> String {
             parts.push("⌘".to_string());
         }
         parts.push(key_label);
-        parts.join("")
+        parts
     } else {
         if parsed.mod_key || parsed.ctrl {
             parts.push("Ctrl".to_string());
@@ -431,7 +437,7 @@ pub fn format_shortcut(binding: &str, is_mac: bool) -> String {
             parts.push("Shift".to_string());
         }
         parts.push(key_label);
-        parts.join("+")
+        parts
     }
 }
 
