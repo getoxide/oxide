@@ -1,7 +1,8 @@
 //! Retained per-tab [`TerminalSessionView`] entity owning PTY streaming, Command blocks,
 //! alternate-screen TUI mode, history/completion, branch chip, and drag-and-drop.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,7 +12,7 @@ use gpui_kit::component::input::{
     Enter as InputEnter, Escape as InputEscape, IndentInline, Input, InputEvent, InputState,
     MoveDown, MoveUp, OutdentInline, Position, Textarea, TextareaState,
 };
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
@@ -33,10 +34,14 @@ use super::branch_chip::{
     BranchBadgeKind, BranchTone, branch_chip_view, checks_remote, choice_state,
 };
 use super::completion_menu::CompletionMenu;
-use super::grid_element::{TerminalGridElement, content_row_count, selected_text};
+use super::grid_element::{
+    LineShapeCache, TerminalGridElement, TerminalLineCache, content_row_count, selected_text,
+};
 use super::sidebar_entries::readable_path;
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, bridge_channel, run_core};
+use crate::editor::files_view::DraggedFilePath;
+use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{TERMINAL_CONTEXT, TerminalTab, TerminalTabPrev};
 use crate::storage::keys;
 use crate::theme::{OxidePalette, OxideTheme, mix_hsla};
@@ -77,6 +82,8 @@ pub struct CommandBlock {
     pub content_rows: u16,
     /// Where a drag that selects in this block started.
     pub drag_anchor: Rc<Cell<Option<(u16, u16)>>>,
+    /// Per-row shaped line cache for 120Hz scrolling of static blocks.
+    pub line_cache: LineShapeCache,
 }
 
 fn nz(v: u16) -> std::num::NonZeroU16 {
@@ -106,6 +113,7 @@ impl CommandBlock {
             screen_cache: None,
             content_rows: 1,
             drag_anchor: Rc::new(Cell::new(None)),
+            line_cache: Rc::new(RefCell::new(TerminalLineCache::default())),
         }
     }
 
@@ -130,6 +138,7 @@ impl CommandBlock {
             screen_cache: None,
             content_rows: 1,
             drag_anchor: Rc::new(Cell::new(None)),
+            line_cache: Rc::new(RefCell::new(TerminalLineCache::default())),
         }
     }
 }
@@ -598,6 +607,7 @@ impl TerminalSessionView {
                             parser.process(text.as_bytes());
                         }
                         block.screen_cache = None;
+                        block.line_cache.borrow_mut().clear();
                         if block.agent.is_none() {
                             block.agent = detect_cli_agent_in_output(&text);
                         }
@@ -794,6 +804,7 @@ impl TerminalSessionView {
             };
             if rewrapped {
                 block.screen_cache = None;
+                block.line_cache.borrow_mut().clear();
                 block.selection = None;
             }
         }
@@ -988,35 +999,44 @@ impl TerminalSessionView {
         storage.write(&keys::terminal_history(&key), &self.history);
     }
 
+    fn insert_dropped_paths(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(text) = format_dropped_paths_text(paths, cfg!(windows)) else {
+            return;
+        };
+        if self.running || self.fullscreen_parser.screen().alternate_screen() {
+            self.write_bytes(text.into_bytes(), cx);
+            self.focus_handle.focus(window, cx);
+        } else {
+            let current = self.composer.read(cx).value().to_string();
+            let next = merge_composer_dropped_text(&current, &text);
+            self.composer.update(cx, |input, cx| {
+                set_command_line(input, next, window, cx);
+            });
+            self.focus_composer(window, cx);
+        }
+    }
+
     fn on_drop_paths(
         &mut self,
         paths: &ExternalPaths,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let quoted: Vec<String> = paths
-            .paths()
-            .iter()
-            .map(|p| quote_shell_path(p, cfg!(windows)))
-            .collect();
-        if quoted.is_empty() {
-            return;
-        }
-        let text = quoted.join(" ");
-        if self.running {
-            self.write_bytes(text.into_bytes(), cx);
-        } else {
-            let current = self.composer.read(cx).value().to_string();
-            let next = if current.is_empty() || current.ends_with(' ') {
-                format!("{current}{text}")
-            } else {
-                format!("{current} {text}")
-            };
-            self.composer.update(cx, |input, cx| {
-                set_command_line(input, next, window, cx);
-            });
-            self.focus_composer(window, cx);
-        }
+        self.insert_dropped_paths(paths.paths(), window, cx);
+    }
+
+    fn on_drop_sidebar_file(
+        &mut self,
+        dragged: &DraggedFilePath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.insert_dropped_paths(std::slice::from_ref(&dragged.full_path), window, cx);
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1220,7 +1240,11 @@ impl TerminalSessionView {
         let palette = OxideTheme::read(cx).palette;
         let mono = cx.theme().mono_font_family.clone();
         let view_entity = cx.entity();
-        let choices = self.branch_choices.clone();
+        let choices = if self.branch_popover_open {
+            self.branch_choices.clone()
+        } else {
+            Vec::new()
+        };
         let branch_loading = self.branch_loading;
         let branch_error = self.branch_error.clone();
         let current_branch = self.branch.clone();
@@ -1372,10 +1396,11 @@ impl TerminalSessionView {
                                     .gap(px(8.))
                                     .items_center()
                                     .rounded(px(6.))
-                                    .when(selected, |el| el.bg(palette.elevated))
+                                    .when(selected, |el| el.bg(palette.element))
                                     .when(!blocked, |el| {
                                         el.cursor_pointer()
-                                            .hover(|s| s.bg(palette.elevated))
+                                            .hover(|s| s.bg(palette.element_hover))
+                                            .active(|s| s.bg(palette.element_active))
                                             .on_click(move |_, _, cx| {
                                                 view_sw.update(cx, |this, cx| {
                                                     this.switch_branch(branch_name.clone(), cx);
@@ -1520,6 +1545,7 @@ fn menu_option(id: (&'static str, usize), selected: bool, palette: &OxidePalette
         } else {
             palette.text
         })
+        .active(|s| s.bg(palette.element_active))
         .when(selected, |el| el.bg(palette.text_bright.opacity(0.10)))
         .when(!selected, |el| {
             el.hover(|s| s.bg(palette.text_bright.opacity(0.05)))
@@ -1687,7 +1713,14 @@ impl Render for TerminalSessionView {
                     }
                 });
             })
+            .drag_over::<DraggedFilePath>(|style, _, _, cx| {
+                style.border_2().border_color(cx.theme().primary)
+            })
+            .drag_over::<ExternalPaths>(|style, _, _, cx| {
+                style.border_2().border_color(cx.theme().primary)
+            })
             .on_drop(cx.listener(Self::on_drop_paths))
+            .on_drop(cx.listener(Self::on_drop_sidebar_file))
             .size_full()
             .bg(terminal_bg)
             .child(self.render_header(cx))
@@ -1791,38 +1824,52 @@ impl Render for TerminalSessionView {
                                 let v_copy = view_ctx_bg.clone();
                                 let v_paste = view_ctx_bg.clone();
                                 let v_clear = view_ctx_bg.clone();
-                                menu.item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
-                                    v_copy.update(cx, |this, cx| {
-                                        let _ = this.copy_selection(cx);
-                                    });
-                                }))
-                                .item(PopupMenuItem::new("Paste").on_click(move |_, window, cx| {
-                                    if let Some(item) = cx.read_from_clipboard()
-                                        && let Some(text) = item.text()
-                                    {
-                                        v_paste.update(cx, |this, cx| {
-                                            if this.running {
-                                                this.write_bytes(text.into_bytes(), cx);
-                                            } else {
-                                                this.composer.update(cx, |input, cx| {
-                                                    input.insert(&text, window, cx);
-                                                });
-                                            }
+                                menu.item(context_menu_item(
+                                    "ctx-term-bg-copy",
+                                    "Copy",
+                                    None,
+                                    false,
+                                    move |_, _, cx| {
+                                        v_copy.update(cx, |this, cx| {
+                                            let _ = this.copy_selection(cx);
                                         });
-                                    }
-                                }))
-                                .separator()
-                                .item(
-                                    PopupMenuItem::new("Clear terminal").on_click(
-                                        move |_, _, cx| {
-                                            v_clear.update(cx, |this, cx| {
-                                                this.blocks.clear();
-                                                this.persist_terminal_state(cx);
-                                                cx.notify();
+                                    },
+                                ))
+                                .item(context_menu_item(
+                                    "ctx-term-bg-paste",
+                                    "Paste",
+                                    None,
+                                    false,
+                                    move |_, window, cx| {
+                                        if let Some(item) = cx.read_from_clipboard()
+                                            && let Some(text) = item.text()
+                                        {
+                                            v_paste.update(cx, |this, cx| {
+                                                if this.running {
+                                                    this.write_bytes(text.into_bytes(), cx);
+                                                } else {
+                                                    this.composer.update(cx, |input, cx| {
+                                                        input.insert(&text, window, cx);
+                                                    });
+                                                }
                                             });
-                                        },
-                                    ),
-                                )
+                                        }
+                                    },
+                                ))
+                                .separator()
+                                .item(context_menu_item(
+                                    "ctx-term-bg-clear",
+                                    "Clear terminal",
+                                    None,
+                                    false,
+                                    move |_, _, cx| {
+                                        v_clear.update(cx, |this, cx| {
+                                            this.blocks.clear();
+                                            this.persist_terminal_state(cx);
+                                            cx.notify();
+                                        });
+                                    },
+                                ))
                             })
                             .child(div().flex_1())
                             .children(self.blocks.iter().enumerate().map(|(ix, block)| {
@@ -1916,14 +1963,22 @@ impl Render for TerminalSessionView {
                                                 let v_copy = view_ctx.clone();
                                                 let v_clear = view_ctx.clone();
                                                 let cmd_copy = block_cmd.clone();
-                                                menu.item(PopupMenuItem::new("Copy").on_click(
+                                                menu.item(context_menu_item(
+                                                    ("ctx-blk-copy", ix),
+                                                    "Copy",
+                                                    None,
+                                                    false,
                                                     move |_, _, cx| {
                                                         v_copy.update(cx, |this, cx| {
                                                             let _ = this.copy_selection(cx);
                                                         });
                                                     },
                                                 ))
-                                                .item(PopupMenuItem::new("Copy command").on_click(
+                                                .item(context_menu_item(
+                                                    ("ctx-blk-copy-cmd", ix),
+                                                    "Copy command",
+                                                    None,
+                                                    false,
                                                     move |_, _, cx| {
                                                         cx.write_to_clipboard(
                                                             ClipboardItem::new_string(
@@ -1933,17 +1988,19 @@ impl Render for TerminalSessionView {
                                                     },
                                                 ))
                                                 .separator()
-                                                .item(
-                                                    PopupMenuItem::new("Clear terminal").on_click(
-                                                        move |_, _, cx| {
-                                                            v_clear.update(cx, |this, cx| {
-                                                                this.blocks.clear();
-                                                                this.persist_terminal_state(cx);
-                                                                cx.notify();
-                                                            });
-                                                        },
-                                                    ),
-                                                )
+                                                .item(context_menu_item(
+                                                    ("ctx-blk-clear", ix),
+                                                    "Clear terminal",
+                                                    None,
+                                                    false,
+                                                    move |_, _, cx| {
+                                                        v_clear.update(cx, |this, cx| {
+                                                            this.blocks.clear();
+                                                            this.persist_terminal_state(cx);
+                                                            cx.notify();
+                                                        });
+                                                    },
+                                                ))
                                             })
                                             .child(
                                                 // The $ hangs in the gutter, so the command keeps its output's text edge.
@@ -2027,6 +2084,7 @@ impl Render for TerminalSessionView {
                                                     .failed(failed)
                                                     .selection(block.selection)
                                                     .drag_anchor(anchor)
+                                                    .line_cache(Rc::clone(&block.line_cache))
                                                     .on_selection(move |next_sel, cx| {
                                                         view_sel.update(cx, |this, cx| {
                                                             if let Some(b) = this.blocks.get_mut(ix)
@@ -2313,5 +2371,58 @@ impl Render for TerminalSessionView {
                         }),
                 )
             })
+    }
+}
+
+fn format_dropped_paths_text(paths: &[PathBuf], windows: bool) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let quoted: Vec<String> = paths.iter().map(|p| quote_shell_path(p, windows)).collect();
+    Some(format!("{} ", quoted.join(" ")))
+}
+
+fn merge_composer_dropped_text(current: &str, dropped_text: &str) -> String {
+    if current.is_empty() || current.ends_with([' ', '\n', '\t']) {
+        format!("{current}{dropped_text}")
+    } else {
+        format!("{current} {dropped_text}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_dropped_paths_with_shell_quoting_and_trailing_space() {
+        let paths = vec![
+            PathBuf::from("/tmp/simple.rs"),
+            PathBuf::from("/tmp/my folder/it's file.txt"),
+        ];
+        let posix = format_dropped_paths_text(&paths, false);
+        assert_eq!(
+            posix.as_deref(),
+            Some("'/tmp/simple.rs' '/tmp/my folder/it'\\''s file.txt' ")
+        );
+        let win = format_dropped_paths_text(&[PathBuf::from("C:\\my dir\\a.txt")], true);
+        assert_eq!(win.as_deref(), Some("'C:\\my dir\\a.txt' "));
+        assert!(format_dropped_paths_text(&[], false).is_none());
+    }
+
+    #[test]
+    fn merges_dropped_text_into_composer_preserving_word_boundary() {
+        assert_eq!(
+            merge_composer_dropped_text("", "'/tmp/a b.rs' "),
+            "'/tmp/a b.rs' "
+        );
+        assert_eq!(
+            merge_composer_dropped_text("cat", "'/tmp/a b.rs' "),
+            "cat '/tmp/a b.rs' "
+        );
+        assert_eq!(
+            merge_composer_dropped_text("cat ", "'/tmp/a b.rs' "),
+            "cat '/tmp/a b.rs' "
+        );
     }
 }

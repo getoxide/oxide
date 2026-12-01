@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{AppMenuBar, ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::{AppMenuBar, ContextMenuExt as _};
 use gpui_kit::component::resizable::{HandleEdge, resize_handle};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
@@ -32,6 +32,7 @@ use crate::platform_ui::{TitlebarProps, render_titlebar};
 use crate::projects::picker_dialog::{NewTerminalPicker, PickerCallbacks};
 use crate::pull_requests::surface::PullRequestsSurface;
 use crate::settings::view::SettingsView;
+use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
     CloseTerminal, CloseWindow, NewTerminal, NewTerminalPicker as NewTerminalPickerAction,
     NextTerminal, OpenFiles, OpenIssues, OpenPullRequests, OpenSettings, PreviousTerminal, Quit,
@@ -73,6 +74,18 @@ impl Render for DragCentreSplit {
     }
 }
 
+#[derive(Default, PartialEq, Eq)]
+struct LastSyncedChildren {
+    tab_ids: Vec<u32>,
+    selected_tab_id: Option<u32>,
+    selected_project_id: Option<u32>,
+    selected_project_name: String,
+    selected_project_path: String,
+    tools_visible: bool,
+    active_tool: Option<RightTool>,
+    is_max_code: bool,
+}
+
 /// Main window shell coordinating the titlebar, sidebar, centre workbench, and right tools dock.
 pub struct WorkspaceShell {
     model: Entity<WorkspaceModel>,
@@ -84,6 +97,7 @@ pub struct WorkspaceShell {
     settings_view: Entity<SettingsView>,
     menu_bar: Entity<AppMenuBar>,
     renaming_tab: Option<(u32, Entity<InputState>, Subscription)>,
+    last_synced: Option<LastSyncedChildren>,
     auto_start_terminals: bool,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -127,6 +141,25 @@ impl WorkspaceShell {
         let issues_view = cx.new(|cx| IssuesSurface::new(model_for_issues, window, cx));
         let model_for_prs = model.clone();
         let prs_view = cx.new(|cx| PullRequestsSurface::new(model_for_prs, window, cx));
+        {
+            let prs_for_issues = prs_view.downgrade();
+            let model_for_open_pr = model.clone();
+            issues_view.update(cx, |iv, _| {
+                iv.set_on_open_pr(Arc::new(move |num, cx| {
+                    model_for_open_pr
+                        .update(cx, |m, cx| m.select_tool(RightTool::PullRequests, cx));
+                    let _updated = prs_for_issues.update(cx, |pv, cx| pv.open_detail(num, cx));
+                }));
+            });
+            let issues_for_prs = issues_view.downgrade();
+            let model_for_open_issue = model.clone();
+            prs_view.update(cx, |pv, _| {
+                pv.set_on_open_issue(Arc::new(move |num, cx| {
+                    model_for_open_issue.update(cx, |m, cx| m.select_tool(RightTool::Issues, cx));
+                    let _updated = issues_for_prs.update(cx, |iv, cx| iv.open_detail(num, cx));
+                }));
+            });
+        }
         let model_for_settings_close = model.clone();
         let settings_view = cx.new(|cx| {
             SettingsView::new(
@@ -168,6 +201,23 @@ impl WorkspaceShell {
             }),
         ];
 
+        let shell_weak_close = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _updated = shell_weak_close.update(cx, |shell, cx| {
+                shell.model.read(cx).flush_pending_layout(cx);
+            });
+            let dirty_count = crate::bridge::CoreGlobal::read(cx)
+                .core
+                .dirty_editor_count();
+            if dirty_count == 0 {
+                return true;
+            }
+            let _updated = shell_weak_close.update(cx, |shell, cx| {
+                shell.model.update(cx, |m, cx| m.request_quit(window, cx));
+            });
+            false
+        });
+
         let mut shell = Self {
             model,
             terminal_views: HashMap::new(),
@@ -178,6 +228,7 @@ impl WorkspaceShell {
             settings_view,
             menu_bar,
             renaming_tab: None,
+            last_synced: None,
             auto_start_terminals,
             focus_handle,
             _subscriptions,
@@ -293,15 +344,60 @@ impl WorkspaceShell {
     }
 
     fn sync_children(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (tab_ids, selected_tab, selected_project) = {
+        let (
+            tab_ids,
+            selected_tab,
+            selected_project,
+            show_tools,
+            show_settings,
+            active_tool,
+            is_max_code,
+        ) = {
             let m = self.model.read(cx);
             let ids: Vec<u32> = m.tabs.iter().map(|t| t.id).collect();
+            let proj = m.selected_project().cloned();
+            let max_code = proj
+                .as_ref()
+                .and_then(|p| m.layouts.get(&p.id))
+                .is_some_and(|l| l.maximized == Some(Half::Code));
             (
                 ids,
                 m.selected_tab().cloned(),
-                m.selected_project().cloned(),
+                proj,
+                m.show_tools,
+                m.show_settings,
+                m.active_tool,
+                max_code,
             )
         };
+        let tools_visible = show_tools && !show_settings;
+        let snapshot = LastSyncedChildren {
+            tab_ids: tab_ids.clone(),
+            selected_tab_id: selected_tab.as_ref().map(|t| t.id),
+            selected_project_id: selected_project.as_ref().map(|p| p.id),
+            selected_project_name: selected_project
+                .as_ref()
+                .map(|p| p.name.clone())
+                .unwrap_or_default(),
+            selected_project_path: selected_project
+                .as_ref()
+                .map(|p| p.path.clone())
+                .unwrap_or_default(),
+            tools_visible,
+            active_tool: Some(active_tool),
+            is_max_code,
+        };
+        if self.last_synced.as_ref() == Some(&snapshot) {
+            return;
+        }
+        self.last_synced = Some(snapshot);
+
+        self.issues_view.update(cx, |iv, cx| {
+            iv.set_active(tools_visible && active_tool == RightTool::Issues, cx);
+        });
+        self.prs_view.update(cx, |pv, cx| {
+            pv.set_active(tools_visible && active_tool == RightTool::PullRequests, cx);
+        });
         self.terminal_views.retain(|id, _| tab_ids.contains(id));
 
         if let Some(tab) = selected_tab {
@@ -310,12 +406,6 @@ impl WorkspaceShell {
         if let Some(project) = selected_project {
             let pid = project.id;
             let cv = self.ensure_code_view(pid, project.path.clone(), cx);
-            let is_max_code = self
-                .model
-                .read(cx)
-                .layouts
-                .get(&pid)
-                .is_some_and(|l| l.maximized == Some(Half::Code));
             cv.update(cx, |v, cx| v.set_maximized_code(is_max_code, cx));
             self.files_view.update(cx, |fv, cx| {
                 fv.set_project(Some(pid), project.name, Some(project.path), cx);
@@ -563,6 +653,7 @@ impl WorkspaceShell {
                 row.bg(palette.element).text_color(palette.text_bright)
             })
             .when(!is_selected, |row| row.hover(|s| s.bg(palette.elevated)))
+            .active(|s| s.bg(palette.element_active))
             .on_click(
                 cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {
                     if ev.click_count() >= 2 {
@@ -579,81 +670,99 @@ impl WorkspaceShell {
                 let m_add = model_ctx_add.clone();
                 let m_close = model_ctx_close.clone();
                 let f_copy = folder_ctx.clone();
-                menu.item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
-                    let _updated = weak_rename.update(cx, |shell, cx| {
-                        shell.start_rename_tab(tab_id, window, cx);
-                    });
-                }))
+                menu.item(context_menu_item(
+                    ("ctx-term-rename", tab_id),
+                    "Rename",
+                    None,
+                    true,
+                    move |_, window, cx| {
+                        let _updated = weak_rename.update(cx, |shell, cx| {
+                            shell.start_rename_tab(tab_id, window, cx);
+                        });
+                    },
+                ))
                 .when(!indented, |m| {
-                    m.item(
-                        PopupMenuItem::new("New terminal here")
-                            .icon(IconName::Plus)
-                            .on_click(move |_, _, cx| {
-                                m_new.update(cx, |model, cx| {
-                                    model.open_terminal(project_id, cx);
-                                });
-                            }),
-                    )
+                    m.item(context_menu_item(
+                        ("ctx-term-new", tab_id),
+                        "New terminal here",
+                        Some(IconName::Plus),
+                        true,
+                        move |_, _, cx| {
+                            m_new.update(cx, |model, cx| {
+                                model.open_terminal(project_id, cx);
+                            });
+                        },
+                    ))
                     .when(project_id.is_some(), |m2| {
                         let m_files = m_files.clone();
-                        m2.item(
-                            PopupMenuItem::new("Open Files")
-                                .icon(IconName::FolderOpen)
-                                .on_click(move |_, _, cx| {
-                                    m_files.update(cx, |model, cx| {
-                                        model.select_terminal(tab_id, cx);
-                                        model.open_files_view(cx);
-                                    });
-                                }),
-                        )
+                        m2.item(context_menu_item(
+                            ("ctx-term-files", tab_id),
+                            "Open Files",
+                            Some(IconName::FolderOpen),
+                            true,
+                            move |_, _, cx| {
+                                m_files.update(cx, |model, cx| {
+                                    model.select_terminal(tab_id, cx);
+                                    model.open_files_view(cx);
+                                });
+                            },
+                        ))
                     })
                     .when(can_add_project, |m2| {
                         let m_add = m_add.clone();
-                        m2.item(
-                            PopupMenuItem::new("Add as Project")
-                                .icon(IconName::Folder)
-                                .on_click(move |_, _, cx| {
-                                    m_add.update(cx, |model, cx| {
-                                        model.add_terminal_as_project(tab_id, cx);
-                                    });
-                                }),
-                        )
+                        m2.item(context_menu_item(
+                            ("ctx-term-add-proj", tab_id),
+                            "Add as Project",
+                            Some(IconName::Folder),
+                            true,
+                            move |_, _, cx| {
+                                m_add.update(cx, |model, cx| {
+                                    model.add_terminal_as_project(tab_id, cx);
+                                });
+                            },
+                        ))
                     })
                 })
                 .when_some(f_copy, |m, folder| {
-                    m.separator().item(
-                        PopupMenuItem::new("Copy folder path")
-                            .icon(IconName::Copy)
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(folder.clone()));
-                            }),
-                    )
+                    m.separator().item(context_menu_item(
+                        ("ctx-term-copy-folder", tab_id),
+                        "Copy folder path",
+                        Some(IconName::Copy),
+                        true,
+                        move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(folder.clone()));
+                        },
+                    ))
                 })
                 .when_some(project_id, |m, pid| {
-                    m.item(
-                        PopupMenuItem::new("Reveal folder")
-                            .icon(IconName::ExternalLink)
-                            .on_click(move |_, _, cx| {
-                                let core = Arc::clone(&crate::bridge::CoreGlobal::read(cx).core);
-                                cx.background_executor()
-                                    .spawn(async move {
-                                        oxide_core::diag::best_effort(
-                                            "reveal folder",
-                                            core.reveal_in_finder(pid),
-                                        );
-                                    })
-                                    .detach();
-                            }),
-                    )
+                    m.item(context_menu_item(
+                        ("ctx-term-reveal", tab_id),
+                        "Reveal folder",
+                        Some(IconName::ExternalLink),
+                        true,
+                        move |_, _, cx| {
+                            let core = Arc::clone(&crate::bridge::CoreGlobal::read(cx).core);
+                            cx.background_executor()
+                                .spawn(async move {
+                                    oxide_core::diag::best_effort(
+                                        "reveal folder",
+                                        core.reveal_in_finder(pid),
+                                    );
+                                })
+                                .detach();
+                        },
+                    ))
                 })
                 .separator()
-                .item(
-                    PopupMenuItem::new("Close terminal")
-                        .icon(IconName::Close)
-                        .on_click(move |_, _, cx| {
-                            m_close.update(cx, |model, cx| model.close_terminal(tab_id, cx));
-                        }),
-                )
+                .item(context_menu_item(
+                    ("ctx-term-close", tab_id),
+                    "Close terminal",
+                    Some(IconName::Close),
+                    true,
+                    move |_, _, cx| {
+                        m_close.update(cx, |model, cx| model.close_terminal(tab_id, cx));
+                    },
+                ))
             })
             .when(is_selected && !indented && project_id.is_some(), |row| {
                 row.child(
@@ -864,6 +973,7 @@ impl WorkspaceShell {
                                     .when(!is_active_project, |el| {
                                         el.hover(|s| s.bg(palette.elevated))
                                     })
+                                    .active(|s| s.bg(palette.element_active))
                                     .on_click(move |_, _, cx| {
                                         model_fold.update(cx, |m, cx| {
                                             m.toggle_project_fold(pid, cx);
@@ -874,68 +984,80 @@ impl WorkspaceShell {
                                         let m_files = model_ctx_files.clone();
                                         let m_close = model_ctx_close_all.clone();
                                         let p_copy = proj_path.clone();
-                                        menu.item(
-                                            PopupMenuItem::new("New terminal here")
-                                                .icon(IconName::Plus)
-                                                .on_click(move |_, _, cx| {
-                                                    m_new.update(cx, |m, cx| {
-                                                        m.open_terminal_for_project(pid, cx);
-                                                    });
-                                                }),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new("Open Files")
-                                                .icon(IconName::FolderOpen)
-                                                .on_click(move |_, _, cx| {
-                                                    m_files.update(cx, |m, cx| {
-                                                        if let Some(first) = m
-                                                            .tabs
-                                                            .iter()
-                                                            .find(|t| t.project_id == Some(pid))
-                                                            .map(|t| t.id)
-                                                        {
-                                                            m.select_terminal(first, cx);
-                                                        }
-                                                        m.open_files_view(cx);
-                                                    });
-                                                }),
-                                        )
+                                        menu.item(context_menu_item(
+                                            ("ctx-proj-new", pid),
+                                            "New terminal here",
+                                            Some(IconName::Plus),
+                                            true,
+                                            move |_, _, cx| {
+                                                m_new.update(cx, |m, cx| {
+                                                    m.open_terminal_for_project(pid, cx);
+                                                });
+                                            },
+                                        ))
+                                        .item(context_menu_item(
+                                            ("ctx-proj-files", pid),
+                                            "Open Files",
+                                            Some(IconName::FolderOpen),
+                                            true,
+                                            move |_, _, cx| {
+                                                m_files.update(cx, |m, cx| {
+                                                    if let Some(first) = m
+                                                        .tabs
+                                                        .iter()
+                                                        .find(|t| t.project_id == Some(pid))
+                                                        .map(|t| t.id)
+                                                    {
+                                                        m.select_terminal(first, cx);
+                                                    }
+                                                    m.open_files_view(cx);
+                                                });
+                                            },
+                                        ))
+                                        .separator()
+                                        .item(context_menu_item(
+                                            ("ctx-proj-reveal", pid),
+                                            "Reveal folder",
+                                            Some(IconName::ExternalLink),
+                                            true,
+                                            move |_, _, cx| {
+                                                let core = Arc::clone(
+                                                    &crate::bridge::CoreGlobal::read(cx).core,
+                                                );
+                                                cx.background_executor()
+                                                    .spawn(async move {
+                                                        oxide_core::diag::best_effort(
+                                                            "reveal folder",
+                                                            core.reveal_in_finder(pid),
+                                                        );
+                                                    })
+                                                    .detach();
+                                            },
+                                        ))
+                                        .item(context_menu_item(
+                                            ("ctx-proj-copy", pid),
+                                            "Copy path",
+                                            Some(IconName::Copy),
+                                            true,
+                                            move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    p_copy.clone(),
+                                                ));
+                                            },
+                                        ))
                                         .separator()
                                         .item(
-                                            PopupMenuItem::new("Reveal folder")
-                                                .icon(IconName::ExternalLink)
-                                                .on_click(move |_, _, cx| {
-                                                    let core = Arc::clone(
-                                                        &crate::bridge::CoreGlobal::read(cx).core,
-                                                    );
-                                                    cx.background_executor()
-                                                        .spawn(async move {
-                                                            oxide_core::diag::best_effort(
-                                                                "reveal folder",
-                                                                core.reveal_in_finder(pid),
-                                                            );
-                                                        })
-                                                        .detach();
-                                                }),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new("Copy path")
-                                                .icon(IconName::Copy)
-                                                .on_click(move |_, _, cx| {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(p_copy.clone()),
-                                                    );
-                                                }),
-                                        )
-                                        .separator()
-                                        .item(
-                                            PopupMenuItem::new("Close all terminals")
-                                                .icon(IconName::Close)
-                                                .on_click(move |_, _, cx| {
+                                            context_menu_item(
+                                                ("ctx-proj-close-all", pid),
+                                                "Close all terminals",
+                                                Some(IconName::Close),
+                                                true,
+                                                move |_, _, cx| {
                                                     m_close.update(cx, |m, cx| {
                                                         m.close_project_terminals(pid, cx);
                                                     });
-                                                }),
+                                                },
+                                            ),
                                         )
                                     })
                                     .when(is_active_project, |el| {
@@ -1145,7 +1267,8 @@ impl WorkspaceShell {
                         palette.text_disabled
                     })
                     .when(show_settings, |row| row.bg(palette.elevated))
-                    .hover(|s| s.text_color(palette.text))
+                    .hover(|s| s.bg(palette.element_hover).text_color(palette.text))
+                    .active(|s| s.bg(palette.element_active))
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(settings_tip.clone())
                             .build(window, cx)
@@ -1356,7 +1479,11 @@ impl WorkspaceShell {
                             } else {
                                 cx.theme().muted_foreground
                             })
-                            .hover(|s| s.text_color(cx.theme().foreground))
+                            .hover(|s| {
+                                s.bg(palette.element_hover)
+                                    .text_color(cx.theme().foreground)
+                            })
+                            .active(|s| s.bg(palette.element_active))
                             .on_click(move |_, _, cx| {
                                 if active_tool == RightTool::Issues {
                                     issues_view_reset.update(cx, |v, cx| v.reset_to_list(cx));
@@ -1389,7 +1516,11 @@ impl WorkspaceShell {
                             } else {
                                 cx.theme().muted_foreground
                             })
-                            .hover(|s| s.text_color(cx.theme().foreground))
+                            .hover(|s| {
+                                s.bg(palette.element_hover)
+                                    .text_color(cx.theme().foreground)
+                            })
+                            .active(|s| s.bg(palette.element_active))
                             .on_click(move |_, _, cx| {
                                 if active_tool == RightTool::PullRequests {
                                     prs_view_reset.update(cx, |v, cx| v.reset_to_list(cx));
@@ -1453,13 +1584,13 @@ impl Render for WorkspaceShell {
             selected_project_id.and_then(|pid| m.layouts.get(&pid).and_then(|l| l.divider));
         let split_bounds = centre_split(centre_width, split_divider);
         let error_text = m.open_error.clone();
-        let update_version = UpdatesGlobal::read(cx)
-            .model
-            .read(cx)
-            .state()
-            .available
-            .as_ref()
-            .map(|u| u.version.clone());
+        let update_state = UpdatesGlobal::read(cx).model.read(cx).state();
+        let update_version = update_state.available.as_ref().map(|u| u.version.clone());
+        let update_installing = matches!(
+            update_state.operation,
+            oxide_core::UpdateOperation::Downloading { .. }
+                | oxide_core::UpdateOperation::Installing
+        );
 
         let model_sidebar = self.model.clone();
         let model_dock = self.model.clone();
@@ -1498,6 +1629,7 @@ impl Render for WorkspaceShell {
                     dock_visible,
                     error_text: error_text.as_deref(),
                     update_available_version: update_version.as_deref(),
+                    update_installing,
                     menu_bar: if cfg!(target_os = "macos") {
                         None
                     } else {

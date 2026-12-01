@@ -5264,6 +5264,7 @@ dependencies = [
 name = "oxide-app"
 version = "1.0.1"
 dependencies = [
+ "base64 0.23.1",
  "crossbeam-channel",
  "flate2",
  "gpui-kit",

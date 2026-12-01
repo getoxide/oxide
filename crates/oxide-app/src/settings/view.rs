@@ -6,15 +6,16 @@ use std::rc::Rc;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    Icon, IconName, IndexPath, h_flex, scroll::ScrollableElement as _, v_flex,
+    Icon, IconName, IndexPath, Sizable as _, h_flex, scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, FocusHandle,
     FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
-    Window, div, px, relative,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    TestSupportExt as _, Window, div, px, relative,
 };
 use oxide_core::{
     AvailableShell, GithubAccountStatus, InstallChannel, InstallLocation, TerminalSettings,
@@ -239,6 +240,8 @@ pub struct SettingsView {
     installing_tool: Option<String>,
     sign_in_copied: bool,
     github_error: Option<String>,
+    copied_update_cmd: bool,
+    _copy_reset_task: Option<Task<()>>,
 
     focus_handle: FocusHandle,
     record_focus: FocusHandle,
@@ -701,6 +704,8 @@ impl SettingsView {
             installing_tool: None,
             sign_in_copied: false,
             github_error: None,
+            copied_update_cmd: false,
+            _copy_reset_task: None,
             focus_handle: cx.focus_handle(),
             record_focus: cx.focus_handle(),
             on_close,
@@ -1241,6 +1246,7 @@ impl SettingsView {
                     .border_color(p.border)
                     .cursor_pointer()
                     .hover(move |s| s.bg(p.elevated).border_color(p.element_border))
+                    .active(move |s| s.bg(p.element_active).border_color(p.element_border))
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 let name = theme_name.clone();
@@ -1325,7 +1331,8 @@ impl SettingsView {
             ),
             controls()
                 .when(self.system_fonts_loading, |el| {
-                    el.child(note_text(p, "Loading fonts…", 200.0))
+                    el.child(Spinner::new().xsmall())
+                        .child(note_text(p, "Loading fonts…", 200.0))
                 })
                 .when(self.show_all_fonts && self.fonts_error.is_some(), |el| {
                     el.child(note_text(p, self.fonts_error.clone().unwrap_or_default(), 260.0))
@@ -1782,6 +1789,9 @@ impl SettingsView {
                                         .hover(move |s| {
                                             s.bg(p.elevated).border_color(p.element_border)
                                         })
+                                        .active(move |s| {
+                                            s.bg(p.element_active).border_color(p.text_accent)
+                                        })
                                         .text_size(px(12.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(if parts.is_empty() && !recording {
@@ -2132,7 +2142,11 @@ impl SettingsView {
                 el.child(button(
                     p,
                     "updates-check-now",
-                    "Check for updates",
+                    if state.checking {
+                        "Checking…"
+                    } else {
+                        "Check for updates"
+                    },
                     ButtonKind::Normal,
                     busy || !state.channel.checks(),
                     Self::click(cx, |_, _, cx| updates::check_now(cx)),
@@ -2206,13 +2220,29 @@ impl SettingsView {
                                 .child(button(
                                     p,
                                     "updates-copy-cmd",
-                                    "Copy",
+                                    if self.copied_update_cmd {
+                                        "Copied"
+                                    } else {
+                                        "Copy"
+                                    },
                                     ButtonKind::Normal,
                                     false,
-                                    Box::new(move |_, _, cx| {
+                                    Self::click(cx, move |this, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             cmd.to_string(),
                                         ));
+                                        this.copied_update_cmd = true;
+                                        cx.notify();
+                                        this._copy_reset_task =
+                                            Some(cx.spawn(async move |weak, cx| {
+                                                cx.background_executor()
+                                                    .timer(std::time::Duration::from_millis(1500))
+                                                    .await;
+                                                let _updated = weak.update(cx, |this, cx| {
+                                                    this.copied_update_cmd = false;
+                                                    cx.notify();
+                                                });
+                                            }));
                                     }),
                                 )),
                         )
@@ -2279,6 +2309,7 @@ impl Render for SettingsView {
                     .when(!active, |el| {
                         el.hover(move |s| s.bg(p.surface).text_color(p.text))
                     })
+                    .active(move |s| s.bg(p.element_active).text_color(p.text_bright))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_section(sec, window, cx);
                     }))
@@ -2360,7 +2391,8 @@ impl Render for SettingsView {
                                     .justify_center()
                                     .rounded(px(6.0))
                                     .cursor_pointer()
-                                    .hover(move |s| s.bg(p.element))
+                                    .hover(move |s| s.bg(p.element_hover))
+                                    .active(move |s| s.bg(p.element_active))
                                     .on_click(move |_, window, cx| on_close(window, cx))
                                     .child(
                                         Icon::new(IconName::Close)

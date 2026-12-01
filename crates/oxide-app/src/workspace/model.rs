@@ -2,8 +2,9 @@
 //! active selection, panel visibility, split layouts, and session persistence.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
-use gpui_kit::{App, Context, Window};
+use gpui_kit::{App, Context, Task, Window};
 use oxide_core::{ProjectSummary, TerminalPlace};
 
 use super::session::{
@@ -11,6 +12,7 @@ use super::session::{
 };
 use super::split_layout::{Half, ProjectLayouts};
 use crate::bridge::{CoreGlobal, run_core};
+use crate::shared::github_cache::GithubProjectCache;
 use crate::storage::{UiStorage, keys};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +59,7 @@ pub struct WorkspaceModel {
     pub layouts: ProjectLayouts,
     pub last_half: BTreeMap<u32, Half>,
     pub open_error: Option<String>,
+    _layout_save_task: Option<Task<()>>,
 }
 
 impl WorkspaceModel {
@@ -130,6 +133,7 @@ impl WorkspaceModel {
             layouts,
             last_half,
             open_error: None,
+            _layout_save_task: None,
         };
 
         model.load_projects(cx);
@@ -156,6 +160,23 @@ impl WorkspaceModel {
                 Ok(projects) => {
                     this.projects = projects;
                     this.open_error = None;
+                    let mut prefetched = Vec::new();
+                    if let Some(pid) = this.selected_project().map(|p| p.id) {
+                        prefetched.push(pid);
+                        GithubProjectCache::prefetch(pid, cx);
+                    }
+                    for tab in &this.tabs {
+                        if prefetched.len() >= 3 {
+                            break;
+                        }
+                        if let Some(pid) = tab.project_id
+                            && !prefetched.contains(&pid)
+                            && this.projects.iter().any(|p| p.id == pid && !p.hidden)
+                        {
+                            prefetched.push(pid);
+                            GithubProjectCache::prefetch(pid, cx);
+                        }
+                    }
                     cx.notify();
                 }
                 Err(err) => {
@@ -267,6 +288,7 @@ impl WorkspaceModel {
         self.files_open = false;
         if let Some(pid) = project_id {
             self.folded_projects.remove(&pid);
+            GithubProjectCache::prefetch(pid, cx);
         }
         self.persist_session(&CoreGlobal::read(cx).storage);
         cx.notify();
@@ -412,9 +434,13 @@ impl WorkspaceModel {
         cx: &mut Context<Self>,
     ) {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            let changed_pid = tab.project_id != place.project_id;
             tab.folder = Some(place.folder);
             tab.project_id = place.project_id;
             tab.repository = place.repository;
+            if changed_pid && let Some(pid) = place.project_id {
+                GithubProjectCache::prefetch(pid, cx);
+            }
             cx.notify();
         }
     }
@@ -440,6 +466,32 @@ impl WorkspaceModel {
         }
     }
 
+    fn schedule_layout_save(&mut self, cx: &mut Context<Self>) {
+        self._layout_save_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+            let _updated = weak.update(cx, |this, cx| {
+                this._layout_save_task = None;
+                this.flush_pending_layout(cx);
+            });
+        }));
+    }
+
+    /// Immediately persists sidebar/tools/split layout sizes to [`UiStorage`].
+    pub fn flush_pending_layout(&self, cx: &App) {
+        let storage = &CoreGlobal::read(cx).storage;
+        match self.sidebar_width {
+            Some(w) => storage.write(&keys::panel_size("sidebar"), &w),
+            None => storage.remove(&keys::panel_size("sidebar")),
+        }
+        match self.tools_width {
+            Some(w) => storage.write(&keys::panel_size("tools"), &w),
+            None => storage.remove(&keys::panel_size("tools")),
+        }
+        storage.write(keys::SPLIT_LAYOUTS, &self.layouts);
+    }
+
     pub fn set_split_divider(
         &mut self,
         project_id: u32,
@@ -447,8 +499,16 @@ impl WorkspaceModel {
         cx: &mut Context<Self>,
     ) {
         let entry = self.layouts.entry(project_id).or_default();
+        if entry.divider == divider {
+            return;
+        }
         entry.divider = divider;
-        self.persist_layouts(cx);
+        if divider.is_some() {
+            self.schedule_layout_save(cx);
+        } else {
+            self._layout_save_task = None;
+            self.persist_layouts(cx);
+        }
         cx.notify();
     }
 
@@ -458,10 +518,13 @@ impl WorkspaceModel {
             return;
         }
         self.sidebar_width = rounded;
-        let storage = &CoreGlobal::read(cx).storage;
-        match rounded {
-            Some(w) => storage.write(&keys::panel_size("sidebar"), &w),
-            None => storage.remove(&keys::panel_size("sidebar")),
+        if rounded.is_some() {
+            self.schedule_layout_save(cx);
+        } else {
+            self._layout_save_task = None;
+            CoreGlobal::read(cx)
+                .storage
+                .remove(&keys::panel_size("sidebar"));
         }
         cx.notify();
     }
@@ -472,10 +535,13 @@ impl WorkspaceModel {
             return;
         }
         self.tools_width = rounded;
-        let storage = &CoreGlobal::read(cx).storage;
-        match rounded {
-            Some(w) => storage.write(&keys::panel_size("tools"), &w),
-            None => storage.remove(&keys::panel_size("tools")),
+        if rounded.is_some() {
+            self.schedule_layout_save(cx);
+        } else {
+            self._layout_save_task = None;
+            CoreGlobal::read(cx)
+                .storage
+                .remove(&keys::panel_size("tools"));
         }
         cx.notify();
     }
@@ -518,6 +584,7 @@ impl WorkspaceModel {
     }
 
     pub fn request_quit(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_pending_layout(cx);
         let dirty_count = CoreGlobal::read(cx).core.dirty_editor_count();
         if dirty_count == 0 {
             cx.quit();

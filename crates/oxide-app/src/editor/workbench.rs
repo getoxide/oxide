@@ -8,12 +8,12 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Editor, EditorState, Input, InputEvent, InputState, Position as EditorPosition, TabSize,
 };
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
-    scroll::ScrollableElement as _, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _, WindowExt as _, h_flex, scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -31,6 +31,7 @@ use super::lsp::{LanguageServerStatus, LspManager};
 use super::settings::{CodeEditorSettings, LineNumbersOption, WordWrapOption};
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core};
+use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{CODE_CONTEXT, FindInFile, QuickOpen, SaveAllFiles, SaveFile};
 use crate::storage::keys;
 use crate::theme::OxideTheme;
@@ -152,6 +153,7 @@ impl Render for QuickOpenModal {
                     .children(results.into_iter().enumerate().map(|(idx, path)| {
                         let p_click = path.clone();
                         let on_pick = Rc::clone(&self.on_pick);
+                        let palette = OxideTheme::read(cx).palette;
                         h_flex()
                             .id(("qo-row", idx))
                             .px_2p5()
@@ -160,6 +162,7 @@ impl Render for QuickOpenModal {
                             .cursor_pointer()
                             .when(idx == selected, |el| el.bg(theme.list_active))
                             .hover(|el| el.bg(theme.list_hover))
+                            .active(|el| el.bg(palette.element_active))
                             .on_click(move |_, window, cx| {
                                 window.close_dialog(cx);
                                 on_pick(p_click.clone(), window, cx);
@@ -459,6 +462,7 @@ impl CodeWorkbenchView {
             return;
         }
         let dirty = current != tab.saved_content;
+        let was_preview = tab.preview;
         if dirty && tab.preview {
             tab.preview = false;
         }
@@ -470,7 +474,9 @@ impl CodeWorkbenchView {
         }
         self.lsp
             .did_change(rel_path, srv, current, cx, |v| &mut v.lsp);
-        cx.notify();
+        if dirty_changed || (dirty && was_preview) {
+            cx.notify();
+        }
     }
 
     fn sync_lsp_to_tabs(&mut self, cx: &mut Context<Self>) {
@@ -852,6 +858,7 @@ impl Render for CodeWorkbenchView {
                                             .border_color(palette.text_accent)
                                     })
                                     .when(!is_active, |el| el.hover(|h| h.bg(theme.list_hover)))
+                                    .active(|h| h.bg(palette.element_active))
                                     .on_click(cx.listener(
                                         move |this, ev: &gpui_kit::ClickEvent, window, cx| {
                                             this.open_file(
@@ -869,21 +876,33 @@ impl Render for CodeWorkbenchView {
                                         let e1 = ent_ctx.clone();
                                         let e2 = ent_ctx.clone();
                                         let e3 = ent_ctx.clone();
-                                        menu.item(PopupMenuItem::new("Close").on_click(
+                                        menu.item(context_menu_item(
+                                            ("ctx-tab-close", idx),
+                                            "Close",
+                                            None,
+                                            true,
                                             move |_, window, cx| {
                                                 e1.update(cx, |this, cx| {
                                                     this.request_close_tab(&pc1, window, cx);
                                                 });
                                             },
                                         ))
-                                        .item(PopupMenuItem::new("Close others").on_click(
+                                        .item(context_menu_item(
+                                            ("ctx-tab-close-others", idx),
+                                            "Close others",
+                                            None,
+                                            true,
                                             move |_, _, cx| {
                                                 e2.update(cx, |this, cx| {
                                                     this.close_other_tabs(&pc2, cx);
                                                 });
                                             },
                                         ))
-                                        .item(PopupMenuItem::new("Close all").on_click(
+                                        .item(context_menu_item(
+                                            ("ctx-tab-close-all", idx),
+                                            "Close all",
+                                            None,
+                                            true,
                                             move |_, _, cx| {
                                                 e3.update(cx, |this, cx| {
                                                     this.close_all_clean_tabs(cx);
@@ -891,7 +910,11 @@ impl Render for CodeWorkbenchView {
                                             },
                                         ))
                                         .separator()
-                                        .item(PopupMenuItem::new("Copy path").icon(IconName::Copy).on_click(
+                                        .item(context_menu_item(
+                                            ("ctx-tab-copy", idx),
+                                            "Copy path",
+                                            Some(IconName::Copy),
+                                            true,
                                             move |_, _, cx| {
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     pc3.clone(),
@@ -978,6 +1001,7 @@ impl Render for CodeWorkbenchView {
                                 Button::new("code-maximize-toggle")
                                     .ghost()
                                     .xsmall()
+                                    .selected(self.maximized_code)
                                     .icon(if self.maximized_code {
                                         IconName::Minimize
                                     } else {
@@ -1023,6 +1047,8 @@ impl Render for CodeWorkbenchView {
                                     Button::new("lsp-install-notice-btn")
                                         .primary()
                                         .xsmall()
+                                        .loading(self.installing_language.is_some())
+                                        .disabled(self.installing_language.is_some())
                                         .label("Install support")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.install_language_support(srv_install.clone(), cx);
@@ -1221,6 +1247,7 @@ impl Render for CodeWorkbenchView {
                                         .rounded(theme.radius)
                                         .cursor_pointer()
                                         .hover(|el| el.bg(theme.list_hover))
+                                        .active(|el| el.bg(palette.element_active))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.jump_to(&p, line, col, window, cx);
                                         }))
@@ -1278,6 +1305,7 @@ impl Render for CodeWorkbenchView {
                                     Button::new("code-problems-toggle-inner")
                                         .ghost()
                                         .xsmall()
+                                        .selected(self.problems_open)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.problems_open = !this.problems_open;
                                             cx.notify();
@@ -1330,7 +1358,8 @@ impl Render for CodeWorkbenchView {
                                         .child(format!("Ln {}, Col {}", pos.line + 1, pos.character + 1)),
                                 )
                             })
-                            .child(
+                            .child({
+                                let installing = self.installing_language.is_some();
                                 Popover::new("code-language-popover")
                                     .open(self.language_popover_open)
                                     .on_open_change(cx.listener(|this, open: &bool, _, cx| {
@@ -1395,6 +1424,8 @@ impl Render for CodeWorkbenchView {
                                                                             Button::new("lsp-pop-install")
                                                                                 .primary()
                                                                                 .xsmall()
+                                                                                .loading(installing)
+                                                                                .disabled(installing)
                                                                                 .label("Install support")
                                                                                 .on_click(move |_, _, cx| {
                                                                                     v_inst.update(cx, |this, cx| {
@@ -1471,8 +1502,8 @@ impl Render for CodeWorkbenchView {
                                                     )),
                                             )
                                             .into_any_element()
-                                    }),
-                            ),
+                                    })
+                            }),
                     )
             })
     }

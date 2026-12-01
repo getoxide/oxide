@@ -134,6 +134,14 @@ pub fn switch(
         .rounded_full()
         .cursor_pointer()
         .bg(if on { p.accent } else { p.element })
+        .hover(move |s| s.bg(if on { p.accent_hover } else { p.element_hover }))
+        .active(move |s| {
+            s.bg(if on {
+                p.accent_pressed
+            } else {
+                p.element_active
+            })
+        })
         .child(
             div()
                 .absolute()

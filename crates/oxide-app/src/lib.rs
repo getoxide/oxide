@@ -21,11 +21,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui_kit::component::TitleBar;
-use gpui_kit::{App, AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{
+    App, AppContext as _, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
+    WindowDecorations, WindowOptions, point, px, size,
+};
 use oxide_core::{Core, diag};
 
 use crate::assets::{OxideAssets, register_bundled_fonts};
 use crate::bridge::CoreGlobal;
+use crate::shared::github_cache::GithubProjectCache;
+use crate::shared::images::GithubImageCache;
 use crate::shortcuts::{ShortcutsGlobal, apply_keybindings_and_menus};
 use crate::storage::UiStorage;
 use crate::system::HostSystem;
@@ -57,6 +62,10 @@ pub fn init_app(core: &Arc<Core>, storage: UiStorage, cx: &mut App) {
         core: Arc::clone(core),
         storage,
     });
+    let image_cache = GithubImageCache::init(cx);
+    cx.set_global(image_cache);
+    let github_cache = GithubProjectCache::init(cx);
+    cx.set_global(github_cache);
     cx.set_global(shortcuts);
 
     apply_theme(appearance, cx);
@@ -64,15 +73,56 @@ pub fn init_app(core: &Arc<Core>, storage: UiStorage, cx: &mut App) {
     updates::init(core, cx);
 }
 
-/// Builds the default [`WindowOptions`] for the main Oxide window.
+/// Builds the default [`WindowOptions`] for the main Oxide window across macOS, Windows, and Linux.
+///
+/// Uses `WindowBackgroundAppearance::Opaque` rather than `Blurred`/`Transparent` so macOS
+/// `CAMetalLayer` keeps direct-to-display scanout for 120Hz ProMotion and avoids contrast loss.
 pub fn main_window_options() -> WindowOptions {
+    let base = TitleBar::window_options();
+    let (titlebar, window_decorations) = if cfg!(target_os = "macos") {
+        (
+            Some(TitlebarOptions {
+                title: None,
+                appears_transparent: true,
+                // Vertically centered inside `TitleBar::TITLE_BAR_HEIGHT` (34px) and inset 12px
+                // within the 80px left padding reserved by `TitleBar`.
+                traffic_light_position: Some(point(px(12.0), px(9.0))),
+            }),
+            None,
+        )
+    } else if cfg!(target_os = "windows") {
+        (
+            Some(TitlebarOptions {
+                title: None,
+                appears_transparent: true,
+                traffic_light_position: None,
+            }),
+            None,
+        )
+    } else {
+        // Explicit `Client` decorations enable CSD shadows, corner radii, resize hit zones, and
+        // `TitleBar` controls on X11 and SSD-capable Wayland compositors (KDE/Sway/Hyprland).
+        (
+            Some(TitlebarOptions {
+                title: None,
+                appears_transparent: true,
+                traffic_light_position: None,
+            }),
+            Some(WindowDecorations::Client),
+        )
+    };
+
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             Default::default(),
             size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
         ))),
         window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
-        ..TitleBar::window_options()
+        titlebar,
+        window_decorations,
+        window_background: WindowBackgroundAppearance::Opaque,
+        app_id: Some("com.getoxide.oxide".to_string()),
+        ..base
     }
 }
 
@@ -119,4 +169,35 @@ pub fn run() {
                 }),
             );
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn main_window_options_configure_platform_titlebar_and_decorations() {
+        let opts = main_window_options();
+        assert_eq!(opts.app_id.as_deref(), Some("com.getoxide.oxide"));
+        assert_eq!(
+            opts.window_min_size,
+            Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT)))
+        );
+        assert_eq!(opts.window_background, WindowBackgroundAppearance::Opaque);
+        assert!(opts.app_owns_titlebar_drag);
+
+        let tb = opts.titlebar.expect("titlebar options should be set");
+        assert!(tb.appears_transparent);
+
+        if cfg!(target_os = "macos") {
+            assert_eq!(tb.traffic_light_position, Some(point(px(12.0), px(9.0))));
+            assert_eq!(opts.window_decorations, None);
+        } else if cfg!(target_os = "windows") {
+            assert_eq!(tb.traffic_light_position, None);
+            assert_eq!(opts.window_decorations, None);
+        } else {
+            assert_eq!(tb.traffic_light_position, None);
+            assert_eq!(opts.window_decorations, Some(WindowDecorations::Client));
+        }
+    }
 }

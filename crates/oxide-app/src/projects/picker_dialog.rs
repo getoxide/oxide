@@ -478,6 +478,20 @@ impl Render for NewTerminalPicker {
                 PickerStep::Browse => v_flex()
                     .gap_2()
                     .child(Input::new(&self.search_input).id("picker-search"))
+                    .when(self.busy, |col| {
+                        col.child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(Spinner::new().small())
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child("Adding project…"),
+                                ),
+                        )
+                    })
                     .child(
                         v_flex()
                             .max_h(px(320.))
@@ -494,10 +508,12 @@ impl Render for NewTerminalPicker {
                                         .py_1()
                                         .rounded(cx.theme().radius)
                                         .justify_between()
+                                        .cursor_pointer()
                                         .when(selected, |el| el.bg(cx.theme().list_active))
                                         .when(!selected, |el| {
                                             el.hover(|s| s.bg(cx.theme().list_hover))
                                         })
+                                        .active(|s| s.bg(cx.theme().list_active))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             let cb = Arc::clone(&this.callbacks.on_open_home);
                                             window.close_dialog(cx);
@@ -531,10 +547,12 @@ impl Render for NewTerminalPicker {
                                             .rounded(cx.theme().radius)
                                             .justify_between()
                                             .gap_2()
+                                            .cursor_pointer()
                                             .when(selected, |el| el.bg(cx.theme().list_active))
                                             .when(!selected, |el| {
                                                 el.hover(|s| s.bg(cx.theme().list_hover))
                                             })
+                                            .active(|s| s.bg(cx.theme().list_active))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 let cb =
                                                     Arc::clone(&this.callbacks.on_open_project);
@@ -584,11 +602,18 @@ impl Render for NewTerminalPicker {
                                     .py_1()
                                     .rounded(cx.theme().radius)
                                     .gap_2()
-                                    .when(selected, |el| el.bg(cx.theme().list_active))
-                                    .when(!selected, |el| el.hover(|s| s.bg(cx.theme().list_hover)))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.trigger_action(action_id, window, cx);
-                                    }))
+                                    .when(self.busy, |el| el.opacity(0.55))
+                                    .when(!self.busy, |el| {
+                                        el.cursor_pointer()
+                                            .when(selected, |el| el.bg(cx.theme().list_active))
+                                            .when(!selected, |el| {
+                                                el.hover(|s| s.bg(cx.theme().list_hover))
+                                            })
+                                            .active(|s| s.bg(cx.theme().list_active))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.trigger_action(action_id, window, cx);
+                                            }))
+                                    })
                                     .child(Icon::new(IconName::Plus).small())
                                     .child(div().text_sm().child(action.label))
                             })),
@@ -785,6 +810,20 @@ impl Render for NewTerminalPicker {
                             .max_h(px(220.))
                             .overflow_y_scrollbar()
                             .gap_1()
+                            .when(self.busy, |col| {
+                                col.child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(Spinner::new().small())
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Cloning repository…"),
+                                        ),
+                                )
+                            })
                             .when(self.github_loading, |col| {
                                 col.child(
                                     h_flex()
@@ -808,10 +847,19 @@ impl Render for NewTerminalPicker {
                                     .py_1()
                                     .rounded(cx.theme().radius)
                                     .justify_between()
-                                    .hover(|s| s.bg(cx.theme().list_hover))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.clone_github_repo(full_name.clone(), window, cx);
-                                    }))
+                                    .when(self.busy, |el| el.opacity(0.55))
+                                    .when(!self.busy, |el| {
+                                        el.cursor_pointer()
+                                            .hover(|s| s.bg(cx.theme().list_hover))
+                                            .active(|s| s.bg(cx.theme().list_active))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.clone_github_repo(
+                                                    full_name.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                    })
                                     .child(
                                         h_flex()
                                             .gap_2()

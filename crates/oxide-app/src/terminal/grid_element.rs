@@ -1,13 +1,14 @@
 //! Custom low-level GPUI [`Element`] for GPU-accelerated `vt100::Screen` terminal rendering.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui_kit::{
     App, Bounds, CursorStyle, Element, ElementId, Font, FontStyle, FontWeight, GlobalElementId,
-    Hitbox, HitboxBehavior, InspectorElementId, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Rgba, ScrollEvent, SharedString, Size, Style, TextAlign,
-    TextRun, UnderlineStyle, Window, fill, point, px, rgb, size,
+    Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, Rgba, ScrollEvent, ShapedLine, SharedString, Size, Style,
+    TextAlign, TextRun, UnderlineStyle, Window, fill, point, px, rgb, size,
 };
 use oxide_core::diag;
 
@@ -24,6 +25,31 @@ pub struct GridCellPoint {
     pub col: u16,
 }
 
+/// Cached shaped terminal rows so 120Hz scrolling of static blocks skips cell scanning and text shaping.
+#[derive(Default)]
+pub struct TerminalLineCache {
+    font_key: Option<(SharedString, Pixels, FontWeight)>,
+    selection: Option<((u16, u16), (u16, u16))>,
+    failed: bool,
+    soften_default_fg: bool,
+    is_dark: bool,
+    cursor: Option<(u16, u16)>,
+    rows: HashMap<u16, CachedTerminalRow>,
+}
+
+struct CachedTerminalRow {
+    bg_cells: Vec<(u16, Hsla)>,
+    shaped: Option<Rc<ShapedLine>>,
+}
+
+impl TerminalLineCache {
+    pub fn clear(&mut self) {
+        self.rows.clear();
+    }
+}
+
+pub type LineShapeCache = Rc<RefCell<TerminalLineCache>>;
+
 /// Renders a `vt100::Screen` snapshot directly via GPUI quads and shaped text runs.
 type DragAnchorState = Rc<Cell<Option<(u16, u16)>>>;
 
@@ -38,6 +64,7 @@ pub struct TerminalGridElement {
     content_rows: Option<u16>,
     selection: Option<((u16, u16), (u16, u16))>,
     drag_anchor: Option<DragAnchorState>,
+    line_cache: Option<LineShapeCache>,
     on_resize: Option<TerminalResizeCallback>,
     on_selection: Option<TerminalSelectionCallback>,
     on_scroll: Option<TerminalScrollCallback>,
@@ -57,10 +84,16 @@ impl TerminalGridElement {
             content_rows: None,
             selection: None,
             drag_anchor: None,
+            line_cache: None,
             on_resize: None,
             on_selection: None,
             on_scroll: None,
         }
+    }
+
+    pub fn line_cache(mut self, cache: LineShapeCache) -> Self {
+        self.line_cache = Some(cache);
+        self
     }
 
     pub fn on_scroll(mut self, cb: impl Fn(f32, u16, u16, &mut App) + 'static) -> Self {
@@ -152,7 +185,7 @@ fn weight_from_u16(weight: u16) -> FontWeight {
     }
 }
 
-fn xterm_256_color(index: u8, ansi: &[gpui_kit::Hsla; 16]) -> gpui_kit::Hsla {
+fn xterm_256_color(index: u8, ansi: &[Hsla; 16]) -> Hsla {
     if index < 16 {
         return ansi[index as usize];
     }
@@ -168,11 +201,7 @@ fn xterm_256_color(index: u8, ansi: &[gpui_kit::Hsla; 16]) -> gpui_kit::Hsla {
     rgb((gray << 16) | (gray << 8) | gray).into()
 }
 
-fn resolve_vt_color(
-    color: vt100::Color,
-    default_color: gpui_kit::Hsla,
-    ansi: &[gpui_kit::Hsla; 16],
-) -> gpui_kit::Hsla {
+fn resolve_vt_color(color: vt100::Color, default_color: Hsla, ansi: &[Hsla; 16]) -> Hsla {
     match color {
         vt100::Color::Default => default_color,
         vt100::Color::Idx(idx) => xterm_256_color(idx, ansi),
@@ -245,27 +274,51 @@ impl Element for TerminalGridElement {
         let font_weight = weight_from_u16(style_spec.weight);
         let line_height = px((f32::from(style_spec.size) * 1.4).round());
 
-        let measure_run = TextRun {
-            len: 1,
-            font: Font {
-                family: font_family.clone(),
-                features: Default::default(),
-                fallbacks: None,
-                weight: font_weight,
-                style: FontStyle::Normal,
-            },
-            color: theme.palette.terminal_fg,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let shaped = window
-            .text_system()
-            .shape_line("M".into(), font_size, &[measure_run], None);
-        let cell_width = if shaped.width > px(1.) {
-            shaped.width
+        thread_local! {
+            static CELL_WIDTH_CACHE: RefCell<HashMap<(SharedString, u32, FontWeight), Pixels>> =
+                RefCell::new(HashMap::new());
+        }
+        let size_bits = f32::from(font_size).to_bits();
+        let cached_width = CELL_WIDTH_CACHE.with(|cache| {
+            cache
+                .borrow()
+                .get(&(font_family.clone(), size_bits, font_weight))
+                .copied()
+        });
+        let cell_width = if let Some(width) = cached_width {
+            width
         } else {
-            px(f32::from(style_spec.size) * 0.6)
+            let measure_run = TextRun {
+                len: 1,
+                font: Font {
+                    family: font_family.clone(),
+                    features: Default::default(),
+                    fallbacks: None,
+                    weight: font_weight,
+                    style: FontStyle::Normal,
+                },
+                color: theme.palette.terminal_fg,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped =
+                window
+                    .text_system()
+                    .shape_line("M".into(), font_size, &[measure_run], None);
+            let width = if shaped.width > px(1.) {
+                shaped.width
+            } else {
+                px(f32::from(style_spec.size) * 0.6)
+            };
+            CELL_WIDTH_CACHE.with(|cache| {
+                let mut map = cache.borrow_mut();
+                if map.len() > 32 {
+                    map.clear();
+                }
+                map.insert((font_family.clone(), size_bits, font_weight), width);
+            });
+            width
         };
 
         let content_rows = if self.fill_height {
@@ -374,6 +427,32 @@ impl Element for TerminalGridElement {
 
         // Only the rows the scroll area shows: a long output off screen costs nothing per frame.
         let visible = window.content_mask().bounds;
+        let active_cursor =
+            (self.show_cursor && !self.screen.hide_cursor()).then_some((cursor_row, cursor_col));
+        let font_key = (
+            layout.font_family.clone(),
+            layout.font_size,
+            layout.font_weight,
+        );
+        if let Some(cache) = &self.line_cache {
+            let mut guard = cache.borrow_mut();
+            if guard.font_key.as_ref() != Some(&font_key)
+                || guard.selection != self.selection
+                || guard.failed != self.failed
+                || guard.soften_default_fg != self.soften_default_fg
+                || guard.is_dark != palette.is_dark
+                || guard.cursor != active_cursor
+            {
+                guard.rows.clear();
+                guard.font_key = Some(font_key);
+                guard.selection = self.selection;
+                guard.failed = self.failed;
+                guard.soften_default_fg = self.soften_default_fg;
+                guard.is_dark = palette.is_dark;
+                guard.cursor = active_cursor;
+            }
+        }
+
         for row in 0..max_rows {
             let y = bounds.origin.y + layout.line_height * f32::from(row);
             if y >= bounds.bottom() || y >= visible.bottom() {
@@ -382,16 +461,40 @@ impl Element for TerminalGridElement {
             if y + layout.line_height <= visible.top() {
                 continue;
             }
+
+            if let Some(cache) = &self.line_cache
+                && let Some(cached) = cache.borrow().rows.get(&row)
+            {
+                for &(col, bg) in &cached.bg_cells {
+                    let x = bounds.origin.x + layout.cell_width * f32::from(col);
+                    let cell_bounds =
+                        Bounds::new(point(x, y), size(layout.cell_width, layout.line_height));
+                    window.paint_quad(fill(cell_bounds, bg));
+                }
+                if let Some(shaped) = &cached.shaped {
+                    diag::best_effort(
+                        "paint terminal line",
+                        shaped.paint(
+                            point(bounds.origin.x, y),
+                            layout.line_height,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        ),
+                    );
+                }
+                continue;
+            }
+
             let mut line_text = String::new();
             let mut runs: Vec<TextRun> = Vec::new();
+            let mut bg_cells: Vec<(u16, Hsla)> = Vec::new();
 
             for col in 0..cols {
                 let x = bounds.origin.x + layout.cell_width * f32::from(col);
                 let selected = cell_in_selection(row, col, self.selection);
-                let is_cursor = self.show_cursor
-                    && !self.screen.hide_cursor()
-                    && row == cursor_row
-                    && col == cursor_col;
+                let is_cursor = active_cursor == Some((row, col));
 
                 let cell = self.screen.cell(row, col);
                 let (ch_str, mut fg, mut bg, bold, dim, italic, underline, inverse, wide_cont) =
@@ -428,11 +531,13 @@ impl Element for TerminalGridElement {
                     let cell_bounds =
                         Bounds::new(point(x, y), size(layout.cell_width, layout.line_height));
                     window.paint_quad(fill(cell_bounds, bg));
+                    bg_cells.push((col, bg));
                 }
                 if is_cursor {
                     let cursor_bounds =
                         Bounds::new(point(x, y), size(layout.cell_width, layout.line_height));
                     window.paint_quad(fill(cursor_bounds, palette.terminal_cursor));
+                    bg_cells.push((col, palette.terminal_cursor));
                     fg = bg_default;
                 }
 
@@ -483,13 +588,13 @@ impl Element for TerminalGridElement {
                 }
             }
 
-            if !line_text.trim_end().is_empty() && !runs.is_empty() {
-                let shaped = window.text_system().shape_line(
+            let shaped = if !line_text.trim_end().is_empty() && !runs.is_empty() {
+                let shaped = Rc::new(window.text_system().shape_line(
                     line_text.into(),
                     layout.font_size,
                     &runs,
                     None,
-                );
+                ));
                 diag::best_effort(
                     "paint terminal line",
                     shaped.paint(
@@ -501,6 +606,16 @@ impl Element for TerminalGridElement {
                         cx,
                     ),
                 );
+                Some(shaped)
+            } else {
+                None
+            };
+
+            if let Some(cache) = &self.line_cache {
+                cache
+                    .borrow_mut()
+                    .rows
+                    .insert(row, CachedTerminalRow { bg_cells, shaped });
             }
         }
 
