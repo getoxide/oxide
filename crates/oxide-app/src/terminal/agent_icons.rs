@@ -253,9 +253,92 @@ pub fn detect_cli_agent(command: Option<&str>) -> Option<CliAgent> {
     agent_for_token(&normalized)
 }
 
+/// Names an agent CLI may put in the window title, and the agent each one means.
+const TITLE_NAMES: &[(&str, &str)] = &[
+    ("claude", "claude"),
+    ("codex", "codex"),
+    ("gemini", "gemini"),
+    ("copilot", "copilot"),
+    ("aider", "aider"),
+    ("opencode", "opencode"),
+    ("goose", "goose"),
+    ("cursor agent", "cursor"),
+    ("qwen", "qwen"),
+    ("droid", "droid"),
+    ("crush", "crush"),
+    ("kimi", "kimi"),
+    ("antigravity", "antigravity"),
+];
+
+/// Text only an agent's own interface prints, and the agent it means.
+const SCREEN_MARKS: &[(&str, &str)] = &[
+    ("Welcome to Claude Code", "claude"),
+    ("shift+tab to cycle", "claude"),
+    ("OpenAI Codex", "codex"),
+    ("Gemini CLI", "gemini"),
+];
+
+/// The titles a program set with OSC 0, 1 or 2 (ended by BEL or ST).
+fn window_titles(output: &str) -> impl Iterator<Item = &str> {
+    output.split("\x1b]").skip(1).filter_map(|rest| {
+        let (kind, body) = rest.split_once(';')?;
+        if !matches!(kind, "0" | "1" | "2") {
+            return None;
+        }
+        let end = body.find(['\x07', '\x1b']).unwrap_or(body.len());
+        Some(&body[..end])
+    })
+}
+
+/// Recognises an agent CLI from what it printed, whatever the command that started it was
+/// called (an alias, a function, a script): the window title it set, or text only its
+/// interface shows, drawn by a program that took over the terminal (hid the cursor, turned on
+/// bracketed paste or the alternate screen), so a file that merely mentions an agent is not one.
+pub fn detect_cli_agent_in_output(output: &str) -> Option<CliAgent> {
+    for title in window_titles(output) {
+        let title = title.to_ascii_lowercase();
+        if let Some((_, id)) = TITLE_NAMES.iter().find(|(name, _)| title.contains(name)) {
+            return agent_for_token(id);
+        }
+    }
+    let interactive = ["\x1b[?25l", "\x1b[?2004h", "\x1b[?1049h"]
+        .iter()
+        .any(|seq| output.contains(seq));
+    if !interactive {
+        return None;
+    }
+    SCREEN_MARKS
+        .iter()
+        .find(|(mark, _)| output.contains(mark))
+        .and_then(|(_, id)| agent_for_token(id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_agents_from_what_they_print() {
+        assert_eq!(
+            detect_cli_agent_in_output("\x1b]0;✳ Claude Code\x07hello").map(|a| a.id),
+            Some("claude")
+        );
+        assert_eq!(
+            detect_cli_agent_in_output("\x1b]2;codex\x1b\\").map(|a| a.id),
+            Some("codex")
+        );
+        assert_eq!(
+            detect_cli_agent_in_output("\x1b[?25l>> auto mode on (shift+tab to cycle)")
+                .map(|a| a.id),
+            Some("claude")
+        );
+        // A file that only mentions an agent is not one.
+        assert_eq!(
+            detect_cli_agent_in_output("Welcome to Claude Code, see README"),
+            None
+        );
+        assert_eq!(detect_cli_agent_in_output("\x1b]0;zsh\x07ls"), None);
+    }
 
     #[test]
     fn detects_agents_through_wrappers_and_runners() {

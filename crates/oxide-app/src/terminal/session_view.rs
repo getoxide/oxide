@@ -7,41 +7,46 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::button::Button;
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    Enter as InputEnter, Escape as InputEscape, IndentInline, Input, InputEvent, InputState,
+    MoveDown, MoveUp, OutdentInline, Position, Textarea, TextareaState,
+};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::separator::Separator;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex,
     scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::{
-    App, AppContext as _, AsyncApp, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle,
-    Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement as _, Render, ScrollHandle, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, TestSupportExt as _, Window, div, img,
-    prelude::FluentBuilder as _, px,
+    AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp, ClipboardItem, Context, Div,
+    Entity, ExternalPaths, FocusHandle, Focusable as _, Hsla, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _, Render, ScrollHandle, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    div, img, prelude::FluentBuilder as _, px,
 };
 use oxide_core::{BranchChoice, TerminalBranch, TerminalPlace, diag};
 
-use super::agent_icons::detect_cli_agent;
+use super::agent_icons::{CliAgent, detect_cli_agent, detect_cli_agent_in_output};
 use super::block_parser::{BlockEvent, BlockParser, CommandHistory, history_matches};
 use super::branch_chip::{
     BranchBadgeKind, BranchTone, branch_chip_view, checks_remote, choice_state,
 };
-use super::grid_element::{TerminalGridElement, selected_text};
+use super::completion_menu::CompletionMenu;
+use super::grid_element::{TerminalGridElement, content_row_count, selected_text};
 use super::sidebar_entries::readable_path;
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, bridge_channel, run_core};
-use crate::shortcuts::TERMINAL_CONTEXT;
+use crate::shortcuts::{TERMINAL_CONTEXT, TerminalTab, TerminalTabPrev};
 use crate::storage::keys;
-use crate::theme::OxideTheme;
+use crate::theme::{OxidePalette, OxideTheme, mix_hsla};
 use crate::workspace::session::{
     SESSION_BLOCKS, SESSION_OUTPUT, TerminalSession as PersistedTerminalSession,
     TerminalSessionBlock, restore_session_enabled,
 };
 
+/// Above this many branches the branch menu gets a filter field.
+const BRANCH_FILTER_FROM: usize = 8;
 const OUTPUT_LIMIT: usize = 256 * 1024;
 const REMOTE_CHECK_INTERVAL: Duration = Duration::from_secs(300);
 const RUNNING_INDICATOR_DELAY: Duration = Duration::from_millis(250);
@@ -57,6 +62,8 @@ pub struct CommandBlock {
     pub output: String,
     pub parser: Arc<std::sync::Mutex<vt100::Parser>>,
     pub exit_code: Option<i32>,
+    /// The agent CLI this block ran, known from its command or from what it printed.
+    pub agent: Option<CliAgent>,
     pub started: bool,
     pub ended: bool,
     pub truncated: bool,
@@ -64,6 +71,12 @@ pub struct CommandBlock {
     pub at_ms: i64,
     pub completed_at_ms: i64,
     pub selection: Option<((u16, u16), (u16, u16))>,
+    /// The parser's screen as last drawn; cleared when output changes it.
+    pub screen_cache: Option<Rc<vt100::Screen>>,
+    /// Content rows of `screen_cache`, counted when it was taken.
+    pub content_rows: u16,
+    /// Where a drag that selects in this block started.
+    pub drag_anchor: Rc<Cell<Option<(u16, u16)>>>,
 }
 
 fn nz(v: u16) -> std::num::NonZeroU16 {
@@ -73,6 +86,7 @@ fn nz(v: u16) -> std::num::NonZeroU16 {
 impl CommandBlock {
     fn new(token: String, command: String, _rows: u16, cols: u16) -> Self {
         Self {
+            agent: detect_cli_agent(Some(&command)),
             token,
             command,
             output: String::new(),
@@ -89,6 +103,9 @@ impl CommandBlock {
             at_ms: now_ms(),
             completed_at_ms: 0,
             selection: None,
+            screen_cache: None,
+            content_rows: 1,
+            drag_anchor: Rc::new(Cell::new(None)),
         }
     }
 
@@ -96,6 +113,8 @@ impl CommandBlock {
         let mut parser = vt100::Parser::new(nz(200), nz(cols), 1000);
         parser.process(block.output.as_bytes());
         Self {
+            agent: detect_cli_agent(Some(&block.command))
+                .or_else(|| detect_cli_agent_in_output(&block.output)),
             token: format!("restored-{}", block.at),
             command: block.command,
             output: block.output,
@@ -108,8 +127,35 @@ impl CommandBlock {
             at_ms: block.at,
             completed_at_ms: block.completed_at,
             selection: None,
+            screen_cache: None,
+            content_rows: 1,
+            drag_anchor: Rc::new(Cell::new(None)),
         }
     }
+}
+
+/// Puts `value` in the command line with the caret after it, where typing goes on (`set_value`
+/// alone leaves a multi-line editor's caret at the start).
+fn set_command_line(
+    input: &mut TextareaState,
+    value: impl Into<String>,
+    window: &mut Window,
+    cx: &mut Context<TextareaState>,
+) {
+    let value = value.into();
+    // Columns count characters; one past the end is clamped to it.
+    let line = u32::try_from(value.matches('\n').count()).unwrap_or(u32::MAX);
+    let col = u32::try_from(
+        value
+            .rsplit('\n')
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+    input.set_value(value, window, cx);
+    input.set_cursor_position(Position::new(line, col), window, cx);
 }
 
 fn now_ms() -> i64 {
@@ -153,6 +199,8 @@ pub struct TerminalSessionView {
     active_token: Option<String>,
     running: bool,
     show_running: bool,
+    /// A command just ended while the view held focus for it: the command line takes it back.
+    refocus_composer: bool,
     running_command: String,
     closed: bool,
     error: Option<String>,
@@ -163,10 +211,17 @@ pub struct TerminalSessionView {
     branch_popover_open: bool,
     branch_filter: Entity<InputState>,
     fullscreen_parser: vt100::Parser,
+    /// The full-screen parser's screen as last drawn; cleared when it changes.
+    fullscreen_screen: Option<Rc<vt100::Screen>>,
+    /// An empty screen the size of the PTY, which the measuring grid compares its cells against.
+    pty_screen: Rc<vt100::Screen>,
+    /// Wheel lines not yet sent to a full-screen program (trackpads scroll in fractions).
+    wheel_lines: f32,
     fullscreen_selection: Option<((u16, u16), (u16, u16))>,
     drag_anchor: Rc<Cell<Option<(u16, u16)>>>,
     scroll_handle: ScrollHandle,
-    completion_matches: Vec<String>,
+    /// The candidates Tab offered for the command line's word, while they are open.
+    completion: Option<CompletionMenu>,
     pty_rows: u16,
     pty_cols: u16,
     block_parser: BlockParser,
@@ -249,7 +304,17 @@ impl TerminalSessionView {
                         }
                     }
                     InputEvent::Change => {
-                        this.completion_matches.clear();
+                        // Typing (anything but the menu putting its choice in) closes the menu.
+                        let value = state.read(cx).value();
+                        if this
+                            .completion
+                            .as_ref()
+                            .is_some_and(|menu| menu.line() != value.as_str())
+                        {
+                            this.completion = None;
+                        }
+                        // Typing brings the command line's end into view, as a terminal does.
+                        this.scroll_handle.scroll_to_bottom();
                         cx.notify();
                     }
                     _ => {}
@@ -292,6 +357,7 @@ impl TerminalSessionView {
             active_token: None,
             running: false,
             show_running: false,
+            refocus_composer: false,
             running_command: String::new(),
             closed: false,
             error: None,
@@ -302,10 +368,17 @@ impl TerminalSessionView {
             branch_popover_open: false,
             branch_filter,
             fullscreen_parser: vt100::Parser::new(nz(pty_rows), nz(pty_cols), 1000),
+            fullscreen_screen: None,
+            pty_screen: Rc::new(
+                vt100::Parser::new(nz(pty_rows), nz(pty_cols), 0)
+                    .screen()
+                    .clone(),
+            ),
+            wheel_lines: 0.0,
             fullscreen_selection: None,
             drag_anchor: Rc::new(Cell::new(None)),
             scroll_handle: ScrollHandle::new(),
-            completion_matches: Vec::new(),
+            completion: None,
             pty_rows,
             pty_cols,
             block_parser: BlockParser::default(),
@@ -419,8 +492,84 @@ impl TerminalSessionView {
             .detach();
     }
 
+    /// The block list shows its end, so new output should keep it there.
+    fn follows_output(&self) -> bool {
+        let max = self.scroll_handle.max_offset().y;
+        self.scroll_handle.offset().y <= -max + px(4.)
+    }
+
+    /// A command ended: whatever full-screen mode it left on goes with it, as when each command
+    /// has its own terminal. A program killed before it restored the screen would otherwise keep
+    /// the Terminal full-screen with its last frame.
+    fn leave_fullscreen(&mut self) {
+        if self.fullscreen_parser.screen().alternate_screen()
+            || self.fullscreen_parser.screen().mouse_protocol_mode()
+                != vt100::MouseProtocolMode::None
+        {
+            self.fullscreen_parser
+                .process(b"\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h");
+            self.fullscreen_screen = None;
+            self.fullscreen_selection = None;
+        }
+    }
+
+    /// Sends a wheel turn to the full-screen program: as mouse wheel events when it asked for the
+    /// mouse, as arrow keys otherwise (the alternate scroll mode of other terminals).
+    fn scroll_fullscreen(&mut self, lines: f32, row: u16, col: u16, cx: &mut Context<Self>) {
+        self.wheel_lines += lines;
+        let steps = self.wheel_lines.trunc();
+        if steps == 0.0 {
+            return;
+        }
+        self.wheel_lines -= steps;
+        let up = steps > 0.0;
+        let count = steps.abs().min(50.0) as usize;
+        let screen = self.fullscreen_parser.screen();
+        let mut bytes = Vec::new();
+        if screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None {
+            let button: u16 = if up { 64 } else { 65 };
+            let (x, y) = (col.saturating_add(1), row.saturating_add(1));
+            for _ in 0..count {
+                match screen.mouse_protocol_encoding() {
+                    vt100::MouseProtocolEncoding::Sgr => {
+                        bytes.extend_from_slice(format!("\x1b[<{button};{x};{y}M").as_bytes());
+                    }
+                    vt100::MouseProtocolEncoding::Utf8 => {
+                        bytes.extend_from_slice(b"\x1b[M");
+                        for v in [button + 32, x + 32, y + 32] {
+                            let ch = char::from_u32(u32::from(v)).unwrap_or(' ');
+                            let mut buf = [0u8; 4];
+                            bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        }
+                    }
+                    vt100::MouseProtocolEncoding::Default => {
+                        bytes.extend_from_slice(b"\x1b[M");
+                        for v in [button + 32, x + 32, y + 32] {
+                            bytes.push(u8::try_from(v).unwrap_or(u8::MAX));
+                        }
+                    }
+                }
+            }
+        } else if screen.alternate_screen() {
+            let key: &[u8] = match (up, screen.application_cursor()) {
+                (true, true) => b"\x1bOA",
+                (true, false) => b"\x1b[A",
+                (false, true) => b"\x1bOB",
+                (false, false) => b"\x1b[B",
+            };
+            for _ in 0..count {
+                bytes.extend_from_slice(key);
+            }
+        }
+        if !bytes.is_empty() {
+            self.write_bytes(bytes, cx);
+        }
+    }
+
     fn process_pty_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        let follow = self.follows_output();
         self.fullscreen_parser.process(bytes);
+        self.fullscreen_screen = None;
         let decoded = String::from_utf8_lossy(bytes);
         let events = self.block_parser.push(&decoded);
 
@@ -448,6 +597,10 @@ impl TerminalSessionView {
                             let mut parser = oxide_core::LockExt::lock_recover(&*block.parser);
                             parser.process(text.as_bytes());
                         }
+                        block.screen_cache = None;
+                        if block.agent.is_none() {
+                            block.agent = detect_cli_agent_in_output(&text);
+                        }
                         block.output.push_str(&text);
                         if block.output.len() > OUTPUT_LIMIT {
                             let cut = block.output.len() - OUTPUT_LIMIT;
@@ -474,6 +627,9 @@ impl TerminalSessionView {
                         if let Some(block) = self.blocks.iter_mut().find(|b| b.token == token) {
                             block.ended = true;
                             block.exit_code = Some(exit_code);
+                            if block.agent.is_none() {
+                                block.agent = detect_cli_agent_in_output(&block.output);
+                            }
                             block.completed_at_ms = now_ms();
                         }
                         if !cwd.is_empty() {
@@ -484,6 +640,7 @@ impl TerminalSessionView {
                             last.exit_code = Some(exit_code);
                         }
                         self.active_token = None;
+                        self.leave_fullscreen();
                         self.set_running(false, String::new(), cx);
                         self.persist_terminal_state(cx);
                     }
@@ -491,6 +648,7 @@ impl TerminalSessionView {
                 BlockEvent::Closed => {
                     self.closed = true;
                     self.active_token = None;
+                    self.leave_fullscreen();
                     self.set_running(false, String::new(), cx);
                     for b in &mut self.blocks {
                         if !b.ended {
@@ -501,6 +659,9 @@ impl TerminalSessionView {
                 }
             }
         }
+        if follow {
+            self.scroll_handle.scroll_to_bottom();
+        }
         cx.notify();
     }
 
@@ -510,6 +671,7 @@ impl TerminalSessionView {
         self._indicator_task = None;
         if !running {
             self.show_running = false;
+            self.refocus_composer = true;
             (self.on_running_change)(None, cx);
             return;
         }
@@ -574,7 +736,7 @@ impl TerminalSessionView {
 
         self.active_token = Some(token.clone());
         self.history_open = false;
-        self.completion_matches.clear();
+        self.completion = None;
         self.set_running(true, command.clone(), cx);
         self.composer.update(cx, |input, cx| {
             input.set_value("", window, cx);
@@ -615,6 +777,26 @@ impl TerminalSessionView {
         self.fullscreen_parser
             .screen_mut()
             .set_size(nz(rows), nz(cols));
+        self.fullscreen_screen = None;
+        self.pty_screen = Rc::new(vt100::Parser::new(nz(rows), nz(cols), 0).screen().clone());
+        // Each block's output wraps at the Terminal's width again, as a resized terminal does.
+        for block in &mut self.blocks {
+            let rewrapped = {
+                let mut parser = oxide_core::LockExt::lock_recover(&*block.parser);
+                if parser.screen().size().1.get() == cols {
+                    false
+                } else {
+                    let mut next = vt100::Parser::new(nz(200), nz(cols), 1000);
+                    next.process(block.output.as_bytes());
+                    *parser = next;
+                    true
+                }
+            };
+            if rewrapped {
+                block.screen_cache = None;
+                block.selection = None;
+            }
+        }
         let Some(id) = self.shell_id else {
             return;
         };
@@ -627,12 +809,16 @@ impl TerminalSessionView {
     }
 
     fn request_tab_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_completion(window.window_handle(), cx);
+    }
+
+    fn request_completion(&mut self, window_handle: AnyWindowHandle, cx: &mut Context<Self>) {
         let Some(id) = self.shell_id else {
             return;
         };
         let line = self.composer.read(cx).value().to_string();
-        let cursor = line.chars().count();
-        let window_handle = window.window_handle();
+        let cursor = line.encode_utf16().count();
+        let sent = line.clone();
         run_core(
             cx,
             move |core| core.complete_terminal(id, &line, cursor),
@@ -640,34 +826,53 @@ impl TerminalSessionView {
                 let Ok(completion) = result else {
                     return;
                 };
-                if completion.matches.len() == 1 {
-                    this.completion_matches.clear();
-                    let match_item = &completion.matches[0];
-                    let current = this.composer.read(cx).value().to_string();
-                    let chars: Vec<char> = current.chars().collect();
-                    let replace_from = completion.replacement_index.min(chars.len());
-                    let replace_to =
-                        (replace_from + completion.replacement_length).min(chars.len());
-                    let prefix: String = chars[..replace_from].iter().collect();
-                    let suffix: String = chars[replace_to..].iter().collect();
-                    let next = format!("{prefix}{}{suffix}", match_item.text);
+                // The line changed while the shell was asked: this answer is for another line.
+                if this.composer.read(cx).value() != sent.as_str() {
+                    return;
+                }
+                let items = completion.matches.into_iter().map(|m| m.text).collect();
+                let Some(mut menu) = CompletionMenu::new(
+                    &sent,
+                    completion.replacement_index,
+                    completion.replacement_length,
+                    items,
+                ) else {
+                    return;
+                };
+                if menu.word_is_complete() {
+                    let next = menu.next_word_line();
                     let _updated = window_handle.update(cx, |_, window, cx| {
                         this.composer.update(cx, |input, cx| {
-                            input.set_value(next, window, cx);
+                            set_command_line(input, next, window, cx);
                         });
                     });
-                } else if !completion.matches.is_empty() {
-                    this.completion_matches = completion
-                        .matches
-                        .iter()
-                        .take(16)
-                        .map(|m| m.text.clone())
-                        .collect();
-                    cx.notify();
+                    this.request_completion(window_handle, cx);
+                    return;
                 }
+                if menu.is_single() {
+                    menu.select(0);
+                }
+                let next = menu.line();
+                this.completion = (!menu.is_single()).then_some(menu);
+                let _updated = window_handle.update(cx, |_, window, cx| {
+                    this.composer.update(cx, |input, cx| {
+                        set_command_line(input, next, window, cx);
+                    });
+                });
+                cx.notify();
             },
         )
         .detach();
+    }
+
+    /// Puts the menu's current choice in the command line.
+    fn show_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(line) = self.completion.as_ref().map(CompletionMenu::line) {
+            self.composer.update(cx, |input, cx| {
+                set_command_line(input, line, window, cx);
+            });
+        }
+        cx.notify();
     }
 
     fn inline_suggestion(&self, cx: &App) -> Option<String> {
@@ -808,7 +1013,7 @@ impl TerminalSessionView {
                 format!("{current} {text}")
             };
             self.composer.update(cx, |input, cx| {
-                input.set_value(next, window, cx);
+                set_command_line(input, next, window, cx);
             });
             self.focus_composer(window, cx);
         }
@@ -880,12 +1085,7 @@ impl TerminalSessionView {
             && let Some(bytes) = translate_pty_key(event)
         {
             self.write_bytes(bytes, cx);
-            cx.stop_propagation();
-            return;
-        }
-
-        if key == "tab" && !m.control && !m.platform && !m.alt {
-            self.request_tab_completion(window, cx);
+            self.scroll_handle.scroll_to_bottom();
             cx.stop_propagation();
             return;
         }
@@ -897,8 +1097,20 @@ impl TerminalSessionView {
             && let Some(suggestion) = self.inline_suggestion(cx)
         {
             self.composer.update(cx, |input, cx| {
-                input.set_value(suggestion, window, cx);
+                set_command_line(input, suggestion, window, cx);
             });
+            cx.stop_propagation();
+            return;
+        }
+
+        if (key == "up" || key == "down")
+            && !m.control
+            && !m.platform
+            && !m.alt
+            && let Some(menu) = self.completion.as_mut()
+        {
+            menu.step(key == "up");
+            self.show_completion(window, cx);
             cx.stop_propagation();
             return;
         }
@@ -910,7 +1122,7 @@ impl TerminalSessionView {
             if let Some(item) = self.history.iter().rev().nth(self.history_ix - 1) {
                 let cmd = item.command.clone();
                 self.composer.update(cx, |input, cx| {
-                    input.set_value(cmd, window, cx);
+                    set_command_line(input, cmd, window, cx);
                 });
             }
             cx.notify();
@@ -924,7 +1136,7 @@ impl TerminalSessionView {
                 if let Some(item) = self.history.iter().rev().nth(self.history_ix - 1) {
                     let cmd = item.command.clone();
                     self.composer.update(cx, |input, cx| {
-                        input.set_value(cmd, window, cx);
+                        set_command_line(input, cmd, window, cx);
                     });
                 }
             } else {
@@ -939,11 +1151,33 @@ impl TerminalSessionView {
             return;
         }
 
-        if key == "escape" && (self.history_open || !self.completion_matches.is_empty()) {
+        if key == "escape" && self.history_open {
             self.history_open = false;
-            self.completion_matches.clear();
             cx.notify();
             cx.stop_propagation();
+        }
+    }
+
+    /// Tab completes the command line, or goes to the running program; Shift+Tab goes to the
+    /// program only. Neither moves focus out of the Terminal.
+    fn on_tab(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running || self.fullscreen_parser.screen().alternate_screen() {
+            self.write_bytes(
+                if back {
+                    b"\x1b[Z".to_vec()
+                } else {
+                    b"\t".to_vec()
+                },
+                cx,
+            );
+            self.scroll_handle.scroll_to_bottom();
+        } else if let Some(menu) = self.completion.as_mut() {
+            menu.step(back);
+            self.show_completion(window, cx);
+        } else if !back {
+            // Tab completes the word being typed, or lists what can come next when there is
+            // none yet; the suggested command shown after the cursor is the Right arrow's.
+            self.request_tab_completion(window, cx);
         }
     }
 
@@ -975,250 +1209,321 @@ impl TerminalSessionView {
         let chip = branch_chip_view(self.branch.as_ref());
         let agent = self
             .running
-            .then(|| detect_cli_agent(Some(&self.running_command)))
+            .then(|| {
+                self.active_token
+                    .as_ref()
+                    .and_then(|token| self.blocks.iter().find(|b| &b.token == token))
+                    .and_then(|b| b.agent)
+                    .or_else(|| detect_cli_agent(Some(&self.running_command)))
+            })
             .flatten();
         let palette = OxideTheme::read(cx).palette;
+        let mono = cx.theme().mono_font_family.clone();
         let view_entity = cx.entity();
         let choices = self.branch_choices.clone();
         let branch_loading = self.branch_loading;
         let branch_error = self.branch_error.clone();
         let current_branch = self.branch.clone();
         let is_running = self.running;
-        let is_closed = self.closed;
+        let trigger_disabled = self.running || self.closed || self.shell_id.is_none();
         let filter_state = self.branch_filter.clone();
         let popover_open = self.branch_popover_open;
 
         h_flex()
             .w_full()
-            .h_9()
-            .px_4()
-            .gap_2()
-            .justify_between()
+            .h(px(36.))
+            .flex_none()
+            .px(px(20.))
+            .gap(px(8.))
             .items_center()
             .bg(cx.theme().tab_bar)
             .border_b_1()
-            .border_color(cx.theme().border)
+            .border_color(palette.border)
+            .text_size(px(12.))
+            .text_color(palette.text_muted)
+            .child(if let Some(cli_agent) = agent {
+                img(cli_agent.asset_path)
+                    .size_4()
+                    .flex_none()
+                    .into_any_element()
+            } else {
+                Icon::new(IconName::SquareTerminal)
+                    .with_size(px(16.))
+                    .text_color(palette.text_muted)
+                    .into_any_element()
+            })
             .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
+                div()
+                    .flex_none()
+                    .font_medium()
+                    .text_color(palette.text)
+                    .child(self.shell_name.clone()),
+            )
+            .child(
+                div()
                     .min_w_0()
-                    .flex_1()
-                    .child(if let Some(cli_agent) = agent {
-                        img(cli_agent.asset_path)
-                            .size_4()
-                            .flex_shrink_0()
-                            .into_any_element()
-                    } else {
-                        Icon::new(IconName::SquareTerminal)
-                            .small()
-                            .text_color(cx.theme().muted_foreground)
-                            .into_any_element()
-                    })
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(cx.theme().foreground)
-                            .flex_shrink_0()
-                            .child(self.shell_name.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_color(palette.text_disabled)
-                            .truncate()
-                            .child(self.cwd.clone()),
-                    )
-                    .when_some(chip, |row, chip| {
-                        let tone_color = match chip.state.tone {
-                            BranchTone::Operation => palette.error,
-                            BranchTone::Dirty => palette.warning,
-                            BranchTone::Behind => palette.hint,
-                            BranchTone::Ahead => palette.success,
-                            BranchTone::Gone
-                            | BranchTone::Remote
-                            | BranchTone::Local
-                            | BranchTone::Elsewhere => {
-                                cx.theme().muted_foreground
-                            }
-                            BranchTone::Clean => cx.theme().foreground,
-                        };
-                        let is_gone = chip.state.tone == BranchTone::Gone;
-                        let view_for_switch = view_entity.clone();
-                        let view_for_toggle = view_entity.clone();
-                        let trigger_disabled = is_running || is_closed;
-                        row.child(
-                            Popover::new("terminal-branch-popover")
-                                .open(popover_open)
-                                .on_open_change(move |open, _, cx| {
-                                    view_for_toggle.update(cx, |this, cx| {
-                                        this.branch_popover_open = *open;
-                                        if *open {
-                                            this.load_branches(cx);
-                                        }
-                                        cx.notify();
-                                    });
-                                })
-                                .trigger(
-                                    Button::new("terminal-branch-chip")
-                                        .outline()
-                                        .xsmall()
-                                        .disabled(trigger_disabled)
-                                        .border_color(tone_color.opacity(0.45))
-                                        .tooltip(chip.summary)
+                    .truncate()
+                    .font_family(mono.clone())
+                    .text_size(px(11.))
+                    .text_color(palette.text_disabled)
+                    .child(self.cwd.clone()),
+            )
+            .when_some(chip, |row, chip| {
+                let tone = branch_tone_color(chip.state.tone, &palette);
+                let border = tone.map_or(palette.border, |t| mix_hsla(palette.border, t, 0.6));
+                let is_gone = chip.state.tone == BranchTone::Gone;
+                let view_for_switch = view_entity.clone();
+                let view_for_toggle = view_entity.clone();
+                let mono_menu = mono.clone();
+                row.child(
+                    Popover::new("terminal-branch-popover")
+                        .open(popover_open)
+                        .on_open_change(move |open, _, cx| {
+                            view_for_toggle.update(cx, |this, cx| {
+                                this.branch_popover_open = *open;
+                                if *open {
+                                    this.load_branches(cx);
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .w(px(440.))
+                        .p(px(8.))
+                        .trigger(
+                            Button::new("terminal-branch-chip")
+                                .outline()
+                                .xsmall()
+                                .disabled(trigger_disabled)
+                                .h(px(20.))
+                                .px(px(7.))
+                                .border_color(border)
+                                .tooltip(format!("{}\nClick to switch branch", chip.summary))
+                                .child(
+                                    h_flex()
+                                        .min_w_0()
+                                        .gap(px(5.))
+                                        .items_center()
+                                        .text_size(px(11.))
+                                        .text_color(palette.text_muted)
                                         .child(
-                                            h_flex()
-                                                .gap_1()
-                                                .items_center()
-                                                .font_family(cx.theme().mono_font_family.clone())
-                                                .child(
-                                                    Icon::new(if chip.detached {
-                                                        LucideIcon::GitCommitHorizontal
-                                                    } else {
-                                                        LucideIcon::GitBranch
-                                                    })
-                                                    .xsmall()
-                                                    .text_color(tone_color),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .truncate()
-                                                        .max_w(px(180.))
-                                                        .text_color(
-                                                            if chip.state.tone == BranchTone::Clean {
-                                                                cx.theme().foreground
-                                                            } else {
-                                                                tone_color
-                                                            },
-                                                        )
-                                                        .when(is_gone, |d| d.line_through())
-                                                        .child(chip.label.clone()),
-                                                )
-                                                .children(chip.badges.into_iter().map(|badge| {
-                                                    let color = match badge.kind {
-                                                        BranchBadgeKind::Operation
-                                                        | BranchBadgeKind::Gone => palette.warning,
-                                                        BranchBadgeKind::Added
-                                                        | BranchBadgeKind::Ahead => palette.success,
-                                                        BranchBadgeKind::Removed => palette.error,
-                                                        BranchBadgeKind::Behind
-                                                        | BranchBadgeKind::BehindDefault => {
-                                                            palette.hint
-                                                        }
-                                                    };
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(color)
-                                                        .child(badge.text)
-                                                })),
-                                        ),
-                                )
-                                .content(move |_, _, cx| {
-                                    let query = filter_state.read(cx).value().to_ascii_lowercase();
-                                    v_flex()
-                                        .w(px(340.))
-                                        .gap_2()
-                                        .child(Input::new(&filter_state).small())
-                                        .when(branch_loading, |col| {
-                                            col.child(
-                                                h_flex()
-                                                    .gap_2()
-                                                    .items_center()
-                                                    .child(Spinner::new().small())
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(cx.theme().muted_foreground)
-                                                            .child("Loading branches…"),
-                                                    ),
+                                            Icon::new(if chip.detached {
+                                                LucideIcon::GitCommitHorizontal
+                                            } else {
+                                                LucideIcon::GitBranch
+                                            })
+                                            .with_size(px(12.))
+                                            .text_color(tone.unwrap_or(palette.text_muted)),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .max_w(px(180.))
+                                                .truncate()
+                                                .font_family(mono.clone())
+                                                .text_color(tone.unwrap_or(palette.text))
+                                                .when(is_gone, |d| d.line_through())
+                                                .child(chip.label.clone()),
+                                        )
+                                        .children(chip.badges.into_iter().map(|badge| {
+                                            let color = match badge.kind {
+                                                BranchBadgeKind::Operation
+                                                | BranchBadgeKind::Gone => palette.warning,
+                                                BranchBadgeKind::Added => palette.success,
+                                                BranchBadgeKind::Removed => palette.error,
+                                                BranchBadgeKind::Ahead
+                                                | BranchBadgeKind::Behind
+                                                | BranchBadgeKind::BehindDefault => {
+                                                    palette.text_muted
+                                                }
+                                            };
+                                            div().flex_none().text_color(color).child(badge.text)
+                                        })),
+                                ),
+                        )
+                        .content(move |_, _, cx| {
+                            let query = filter_state.read(cx).value().trim().to_ascii_lowercase();
+                            let shown: Vec<&BranchChoice> = choices
+                                .iter()
+                                .filter(|c| {
+                                    query.is_empty() || c.name.to_ascii_lowercase().contains(&query)
+                                })
+                                .collect();
+                            let nothing_shown = shown.is_empty();
+                            let rows = shown.into_iter().enumerate().map(|(ix, choice)| {
+                                let st = choice_state(choice, current_branch.as_ref());
+                                let blocked = is_running || st.blocked.is_some();
+                                let selected = current_branch.as_ref().is_some_and(|b| {
+                                    b.name.as_deref() == Some(choice.name.as_str())
+                                });
+                                let tone = branch_tone_color(st.tone, &palette);
+                                let name_color = match tone {
+                                    Some(t) => t,
+                                    None if selected => palette.text_bright,
+                                    None => palette.text,
+                                };
+                                let branch_name = choice.name.clone();
+                                let view_sw = view_for_switch.clone();
+                                h_flex()
+                                    .id(("branch-choice", ix))
+                                    .w_full()
+                                    .min_w_0()
+                                    .min_h(px(28.))
+                                    .px(px(6.))
+                                    .gap(px(8.))
+                                    .items_center()
+                                    .rounded(px(6.))
+                                    .when(selected, |el| el.bg(palette.elevated))
+                                    .when(!blocked, |el| {
+                                        el.cursor_pointer()
+                                            .hover(|s| s.bg(palette.elevated))
+                                            .on_click(move |_, _, cx| {
+                                                view_sw.update(cx, |this, cx| {
+                                                    this.switch_branch(branch_name.clone(), cx);
+                                                });
+                                            })
+                                    })
+                                    .when(blocked, |el| el.opacity(0.55))
+                                    .child(div().flex_none().w(px(14.)).when(selected, |d| {
+                                        d.child(
+                                            Icon::new(IconName::Check)
+                                                .with_size(px(14.))
+                                                .text_color(palette.text_accent),
+                                        )
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_family(mono_menu.clone())
+                                            .text_size(px(12.))
+                                            .text_color(name_color)
+                                            .when(selected, |d| d.font_semibold())
+                                            .when(st.tone == BranchTone::Gone, |d| d.line_through())
+                                            .child(choice.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .pl(px(8.))
+                                            .text_size(px(11.))
+                                            .text_color(tone.unwrap_or(palette.text_disabled))
+                                            .opacity(0.85)
+                                            .child(st.text),
+                                    )
+                            });
+                            v_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap(px(8.))
+                                .when_some(branch_error.as_ref(), |col, err| {
+                                    col.child(
+                                        h_flex()
+                                            .items_start()
+                                            .gap(px(8.))
+                                            .px(px(10.))
+                                            .py(px(8.))
+                                            .rounded(px(6.))
+                                            .border_1()
+                                            .border_color(mix_hsla(
+                                                palette.border,
+                                                palette.error,
+                                                0.45,
+                                            ))
+                                            .bg(palette.error.opacity(0.10))
+                                            .text_size(px(12.))
+                                            .text_color(mix_hsla(
+                                                palette.text_bright,
+                                                palette.error,
+                                                0.7,
+                                            ))
+                                            .child(
+                                                Icon::new(IconName::TriangleAlert)
+                                                    .with_size(px(14.))
+                                                    .text_color(palette.error),
                                             )
-                                        })
-                                        .when_some(branch_error.as_ref(), |col, err| {
+                                            .child(div().flex_1().min_w_0().child(err.clone())),
+                                    )
+                                })
+                                .when(branch_loading, |col| {
+                                    col.when(branch_error.is_none(), |col| {
+                                        col.child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(4.))
+                                                .text_size(px(12.))
+                                                .text_color(palette.text_muted)
+                                                .child("Loading branches…"),
+                                        )
+                                    })
+                                })
+                                .when(!branch_loading, |col| {
+                                    col.when(choices.len() > BRANCH_FILTER_FROM, |col| {
+                                        col.child(Input::new(&filter_state).small())
+                                    })
+                                    .child(
+                                        v_flex()
+                                            .max_h(px(260.))
+                                            .overflow_y_scrollbar()
+                                            .gap(px(1.))
+                                            .children(rows),
+                                    )
+                                    .when(
+                                        nothing_shown,
+                                        |col| {
                                             col.child(
                                                 div()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().danger)
-                                                    .child(err.clone()),
+                                                    .px(px(6.))
+                                                    .py(px(4.))
+                                                    .text_size(px(12.))
+                                                    .text_color(palette.text_muted)
+                                                    .child("No branch matches."),
                                             )
-                                        })
-                                        .child(
-                                            v_flex()
-                                                .max_h(px(240.))
-                                                .overflow_y_scrollbar()
-                                                .gap_0p5()
-                                                .children(
-                                                    choices
-                                                        .iter()
-                                                        .filter(|c| {
-                                                            query.is_empty()
-                                                                || c.name
-                                                                    .to_ascii_lowercase()
-                                                                    .contains(&query)
-                                                        })
-                                                        .enumerate()
-                                                        .map(|(ix, choice)| {
-                                                            let st = choice_state(
-                                                                choice,
-                                                                current_branch.as_ref(),
-                                                            );
-                                                            let blocked =
-                                                                is_running || st.blocked.is_some();
-                                                            let branch_name = choice.name.clone();
-                                                            let view_sw = view_for_switch.clone();
-                                                            h_flex()
-                                                                .id(("branch-choice", ix))
-                                                                .w_full()
-                                                                .px_2()
-                                                                .py_1()
-                                                                .gap_2()
-                                                                .rounded(cx.theme().radius)
-                                                                .justify_between()
-                                                                .when(!blocked, |el| {
-                                                                    el.cursor_pointer()
-                                                                        .hover(|s| {
-                                                                            s.bg(cx
-                                                                                .theme()
-                                                                                .list_hover)
-                                                                        })
-                                                                        .on_click(move |_, _, cx| {
-                                                                            view_sw.update(
-                                                                                cx,
-                                                                                |this, cx| {
-                                                                                    this.switch_branch(
-                                                                                        branch_name
-                                                                                            .clone(),
-                                                                                        cx,
-                                                                                    );
-                                                                                },
-                                                                            );
-                                                                        })
-                                                                })
-                                                                .when(blocked, |el| el.opacity(0.55))
-                                                                .child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .truncate()
-                                                                        .child(choice.name.clone()),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .text_color(
-                                                                            cx.theme()
-                                                                                .muted_foreground,
-                                                                        )
-                                                                        .child(st.text),
-                                                                )
-                                                        }),
-                                                ),
-                                        )
-                                }),
-                        )
-                    }),
-            )
+                                        },
+                                    )
+                                })
+                        }),
+                )
+            })
     }
+}
+
+/// The colour of a branch state, the same in the chip and the branch list; `None` for a branch
+/// with nothing to report, which keeps the plain text colour.
+fn branch_tone_color(tone: BranchTone, palette: &OxidePalette) -> Option<Hsla> {
+    match tone {
+        BranchTone::Operation => Some(palette.error),
+        BranchTone::Dirty => Some(palette.warning),
+        BranchTone::Behind => Some(palette.hint),
+        BranchTone::Ahead => Some(palette.success),
+        BranchTone::Gone | BranchTone::Remote | BranchTone::Local | BranchTone::Elsewhere => {
+            Some(palette.text_muted)
+        }
+        BranchTone::Clean => None,
+    }
+}
+
+/// One row of the command line's history or completion menu.
+fn menu_option(id: (&'static str, usize), selected: bool, palette: &OxidePalette) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .flex_none()
+        .w_full()
+        .h(px(24.))
+        .px(px(6.))
+        .gap(px(12.))
+        .items_center()
+        .rounded(px(3.))
+        .cursor_pointer()
+        .text_color(if selected {
+            palette.text_bright
+        } else {
+            palette.text
+        })
+        .when(selected, |el| el.bg(palette.text_bright.opacity(0.10)))
+        .when(!selected, |el| {
+            el.hover(|s| s.bg(palette.text_bright.opacity(0.05)))
+        })
 }
 
 fn translate_pty_key(event: &KeyDownEvent) -> Option<Vec<u8>> {
@@ -1295,18 +1600,27 @@ fn format_block_duration(ms: i64) -> String {
 }
 
 impl Render for TerminalSessionView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let alt_screen = self.fullscreen_parser.screen().alternate_screen();
         let view_entity = cx.entity();
         let palette = OxideTheme::read(cx).palette;
         let terminal_bg = palette.terminal_bg;
-        let terminal_fg = palette.terminal_fg;
         let terminal_failed_bg = palette.terminal_failed_bg;
         let suggestion = self.inline_suggestion(cx);
         let mono_font = cx.theme().mono_font_family.clone();
         let is_running_or_alt = self.running || alt_screen;
         let view_focus_click = view_entity.clone();
         let view_ctx_bg = view_entity.clone();
+        if std::mem::take(&mut self.refocus_composer)
+            && !alt_screen
+            && self.focus_handle.is_focused(window)
+        {
+            self.focus_composer(window, cx);
+        }
+        let composer_focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
+        let line_strong = palette.element_border;
+        let failed_text = mix_hsla(palette.text_bright, palette.error, 0.85);
+        let blocks_closed = self.closed;
 
         v_flex()
             .id(("terminal-session", self.tab_id))
@@ -1314,6 +1628,56 @@ impl Render for TerminalSessionView {
             .key_context(TERMINAL_CONTEXT)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            // The command line's own Tab binding (indent) and the window's (focus traversal)
+            // would take Tab before the Terminal sees it.
+            // A capture listener does not stop the action by itself: without stop_propagation the
+            // Terminal's own Tab binding would run as well, and complete the line twice.
+            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                this.on_tab(false, window, cx);
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &OutdentInline, window, cx| {
+                this.on_tab(true, window, cx);
+                cx.stop_propagation();
+            }))
+            // With the menu open, Enter keeps the chosen candidate and Escape goes back to the
+            // word as typed; neither runs the command.
+            // The editor moves its caret with the arrows before the Terminal sees them; with the
+            // menu open they move through the candidates instead.
+            .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                if let Some(menu) = this.completion.as_mut() {
+                    menu.step(true);
+                    this.show_completion(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                if let Some(menu) = this.completion.as_mut() {
+                    menu.step(false);
+                    this.show_completion(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &InputEnter, _, cx| {
+                if this.completion.take().is_some() {
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &InputEscape, window, cx| {
+                if let Some(menu) = this.completion.as_mut() {
+                    menu.unselect();
+                    this.show_completion(window, cx);
+                    this.completion = None;
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TerminalTab, window, cx| {
+                this.on_tab(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &TerminalTabPrev, window, cx| {
+                this.on_tab(true, window, cx);
+            }))
             .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, window, cx| {
                 view_focus_click.update(cx, |this, cx| {
                     if is_running_or_alt {
@@ -1338,8 +1702,12 @@ impl Render for TerminalSessionView {
                 )
             })
             .child(if alt_screen {
-                let screen = self.fullscreen_parser.screen().clone();
+                let screen = self
+                    .fullscreen_screen
+                    .get_or_insert_with(|| Rc::new(self.fullscreen_parser.screen().clone()))
+                    .clone();
                 let view_resize = view_entity.clone();
+                let view_scroll = view_entity.clone();
                 let view_sel = view_entity;
                 let sel = self.fullscreen_selection;
                 let anchor = self.drag_anchor.clone();
@@ -1356,6 +1724,11 @@ impl Render for TerminalSessionView {
                             .on_resize(move |rows, cols, cx| {
                                 view_resize.update(cx, |this, cx| this.resize_pty(rows, cols, cx));
                             })
+                            .on_scroll(move |lines, row, col, cx| {
+                                view_scroll.update(cx, |this, cx| {
+                                    this.scroll_fullscreen(lines, row, col, cx);
+                                });
+                            })
                             .on_selection(move |next_sel, cx| {
                                 view_sel.update(cx, |this, cx| {
                                     this.fullscreen_selection = next_sel;
@@ -1365,243 +1738,345 @@ impl Render for TerminalSessionView {
                     )
                     .into_any_element()
             } else {
-                let last_block_ix = self.blocks.len().saturating_sub(1);
-                let first_live_ix = self.blocks.iter().position(|b| !b.restored);
-                let has_restored = self.blocks.iter().any(|b| b.restored);
-
-                v_flex()
-                    .id(("terminal-block-scroll", self.tab_id))
-                    .flex_1()
-                    .min_h_0()
-                    .track_scroll(&self.scroll_handle)
-                    .overflow_y_scrollbar()
-                    .context_menu(move |menu, _, _| {
-                        let v_copy = view_ctx_bg.clone();
-                        let v_paste = view_ctx_bg.clone();
-                        let v_clear = view_ctx_bg.clone();
-                        menu.item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
-                            v_copy.update(cx, |this, cx| {
-                                let _ = this.copy_selection(cx);
-                            });
-                        }))
-                        .item(PopupMenuItem::new("Paste").on_click(move |_, window, cx| {
-                            if let Some(item) = cx.read_from_clipboard()
-                                && let Some(text) = item.text()
-                            {
-                                v_paste.update(cx, |this, cx| {
-                                    if this.running {
-                                        this.write_bytes(text.into_bytes(), cx);
-                                    } else {
-                                        this.composer.update(cx, |input, cx| {
-                                            input.insert(&text, window, cx);
-                                        });
-                                    }
-                                });
-                            }
-                        }))
-                        .separator()
-                        .item(
-                            PopupMenuItem::new("Clear terminal").on_click(move |_, _, cx| {
-                                v_clear.update(cx, |this, cx| {
-                                    this.blocks.clear();
-                                    this.persist_terminal_state(cx);
-                                    cx.notify();
-                                });
-                            }),
-                        )
-                    })
-                    .child(div().flex_1())
-                    .children(self.blocks.iter().enumerate().map(|(ix, block)| {
-                        let failed = block.exit_code.is_some_and(|c| c != 0);
-                        let is_running = block.started && !block.ended;
+                for block in &mut self.blocks {
+                    if block.screen_cache.is_none() {
                         let screen = {
                             let guard = oxide_core::LockExt::lock_recover(&*block.parser);
-                            guard.screen().clone()
+                            Rc::new(guard.screen().clone())
                         };
-                        let rail_color = if failed {
-                            palette.error
-                        } else if is_running {
-                            palette.text_accent
-                        } else {
-                            cx.theme().transparent
-                        };
-                        let status_text = if is_running {
-                            String::new()
-                        } else if let Some(code) = block.exit_code {
-                            let dur =
-                                format_block_duration((block.completed_at_ms - block.at_ms).max(0));
-                            if code == 0 {
-                                dur
-                            } else {
-                                format!("exit {code} · {dur}")
-                            }
-                        } else {
-                            String::new()
-                        };
-                        let show_restored_divider = has_restored && first_live_ix == Some(ix);
-                        let view_sel = view_entity.clone();
-                        let view_resize = view_entity.clone();
-                        let view_ctx = view_entity.clone();
-                        let block_cmd = block.command.clone();
-                        let anchor = self.drag_anchor.clone();
-                        let is_last = ix == last_block_ix;
+                        block.content_rows = content_row_count(&screen);
+                        block.screen_cache = Some(screen);
+                    }
+                }
+                // The PTY is as big as the block list's text area (inside the output's margins), so
+                // what a program prints wraps where the block shows it.
+                let view_measure = view_entity.clone();
+                let measure = div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(34.))
+                    .right(px(20.))
+                    .child(
+                        TerminalGridElement::new(
+                            ("terminal-measure", self.tab_id),
+                            self.pty_screen.clone(),
+                        )
+                        .fill_height(true)
+                        .measure_only(true)
+                        .on_resize(move |rows, cols, cx| {
+                            view_measure.update(cx, |this, cx| this.resize_pty(rows, cols, cx));
+                        }),
+                    );
 
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(measure)
+                    .child(
                         v_flex()
-                            .w_full()
-                            .when(show_restored_divider, |col| {
-                                col.child(
-                                    div()
-                                        .px_5()
-                                        .py_2()
-                                        .child(Separator::horizontal().label("Restored session")),
+                            .id(("terminal-block-scroll", self.tab_id))
+                            .size_full()
+                            // GPUI's own scrolling on this element, so `scroll_handle` moves it:
+                            // gpui-component's scrollbar wrapper scrolls an inner area with a handle
+                            // of its own. It also stops at its ends, like the Tauri view, without the
+                            // macOS bounce.
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll_handle)
+                            .vertical_scrollbar(&self.scroll_handle)
+                            .pt(px(4.))
+                            .context_menu(move |menu, _, _| {
+                                let v_copy = view_ctx_bg.clone();
+                                let v_paste = view_ctx_bg.clone();
+                                let v_clear = view_ctx_bg.clone();
+                                menu.item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
+                                    v_copy.update(cx, |this, cx| {
+                                        let _ = this.copy_selection(cx);
+                                    });
+                                }))
+                                .item(PopupMenuItem::new("Paste").on_click(move |_, window, cx| {
+                                    if let Some(item) = cx.read_from_clipboard()
+                                        && let Some(text) = item.text()
+                                    {
+                                        v_paste.update(cx, |this, cx| {
+                                            if this.running {
+                                                this.write_bytes(text.into_bytes(), cx);
+                                            } else {
+                                                this.composer.update(cx, |input, cx| {
+                                                    input.insert(&text, window, cx);
+                                                });
+                                            }
+                                        });
+                                    }
+                                }))
+                                .separator()
+                                .item(
+                                    PopupMenuItem::new("Clear terminal").on_click(
+                                        move |_, _, cx| {
+                                            v_clear.update(cx, |this, cx| {
+                                                this.blocks.clear();
+                                                this.persist_terminal_state(cx);
+                                                cx.notify();
+                                            });
+                                        },
+                                    ),
                                 )
                             })
-                            .child(
+                            .child(div().flex_1())
+                            .children(self.blocks.iter().enumerate().map(|(ix, block)| {
+                                let is_running = block.started && !block.ended && !blocks_closed;
+                                let finished = block.ended || (blocks_closed && block.started);
+                                // Ended without a zero exit status, or the shell went away before it reported one.
+                                // Leaving an agent CLI (Claude Code, Codex, …) or anything else with Ctrl+C is
+                                // how one ends it, not a failure.
+                                let quiet_exit =
+                                    block.exit_code == Some(130) || block.agent.is_some();
+                                // A finished agent session shows one line, not its whole interface.
+                                let ended_agent = block.agent.filter(|_| finished);
+                                let failed = finished && block.exit_code != Some(0) && !quiet_exit;
+                                let screen = block.screen_cache.clone().unwrap_or_else(|| {
+                                    let guard = oxide_core::LockExt::lock_recover(&*block.parser);
+                                    Rc::new(guard.screen().clone())
+                                });
+                                let rail_color = if failed {
+                                    palette.error
+                                } else if is_running {
+                                    palette.text_accent
+                                } else {
+                                    cx.theme().transparent
+                                };
+                                let status_text = if !finished {
+                                    String::new()
+                                } else {
+                                    let end = if block.completed_at_ms > 0 {
+                                        block.completed_at_ms
+                                    } else {
+                                        block.at_ms
+                                    };
+                                    let dur = format_block_duration((end - block.at_ms).max(0));
+                                    match block.exit_code {
+                                        Some(0) => dur,
+                                        Some(_) if quiet_exit => dur,
+                                        Some(code) => format!("exit {code} · {dur}"),
+                                        None => format!("shell exited · {dur}"),
+                                    }
+                                };
+                                let prompt_color = if failed {
+                                    failed_text
+                                } else if is_running {
+                                    palette.text_accent
+                                } else {
+                                    mix_hsla(palette.text_disabled, palette.text_accent, 0.55)
+                                };
+                                let status_color = if failed {
+                                    failed_text
+                                } else {
+                                    palette.text_disabled
+                                };
+                                // Where the last session's blocks end and the new shell begins.
+                                let show_restored_divider = block.restored
+                                    && !self.blocks.get(ix + 1).is_some_and(|next| next.restored);
+                                let after_divider =
+                                    ix > 0 && self.blocks[ix - 1].restored && !block.restored;
+                                let top_border = ix > 0 && !after_divider;
+                                let view_sel = view_entity.clone();
+                                let view_ctx = view_entity.clone();
+                                let block_cmd = block.command.clone();
+                                let anchor = block.drag_anchor.clone();
+
                                 v_flex()
-                                    .id(("terminal-block", ix))
                                     .w_full()
-                                    .border_l_2()
-                                    .border_color(rail_color)
-                                    .when(ix > 0, |el| {
-                                        el.border_t_1().border_color(cx.theme().border)
-                                    })
-                                    .pl_4()
-                                    .pr_5()
-                                    .py_2()
-                                    .gap_1()
-                                    .when(failed, |el| el.bg(terminal_failed_bg))
-                                    .context_menu(move |menu, _, _| {
-                                        let v_copy = view_ctx.clone();
-                                        let v_clear = view_ctx.clone();
-                                        let cmd_copy = block_cmd.clone();
-                                        menu.item(PopupMenuItem::new("Copy").on_click(
-                                            move |_, _, cx| {
-                                                v_copy.update(cx, |this, cx| {
-                                                    let _ = this.copy_selection(cx);
-                                                });
-                                            },
-                                        ))
-                                        .item(PopupMenuItem::new("Copy command").on_click(
-                                            move |_, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    cmd_copy.clone(),
-                                                ));
-                                            },
-                                        ))
-                                        .separator()
-                                        .item(
-                                            PopupMenuItem::new("Clear terminal").on_click(
-                                                move |_, _, cx| {
-                                                    v_clear.update(cx, |this, cx| {
-                                                        this.blocks.clear();
-                                                        this.persist_terminal_state(cx);
-                                                        cx.notify();
-                                                    });
-                                                },
-                                            ),
-                                        )
-                                    })
                                     .child(
-                                        h_flex()
-                                            .justify_between()
-                                            .items_baseline()
-                                            .gap_2()
+                                        v_flex()
+                                            .id(("terminal-block", ix))
+                                            .group("terminal-block")
+                                            .relative()
+                                            .w_full()
+                                            .when(top_border, |el| {
+                                                el.border_t_1().border_color(palette.border)
+                                            })
+                                            .when(failed, |el| el.bg(terminal_failed_bg))
                                             .child(
+                                                div()
+                                                    .absolute()
+                                                    .top_0()
+                                                    .bottom_0()
+                                                    .left_0()
+                                                    .w(px(2.))
+                                                    .bg(rail_color)
+                                                    .when(!failed && !is_running, |d| {
+                                                        d.group_hover("terminal-block", |s| {
+                                                            s.bg(line_strong)
+                                                        })
+                                                    }),
+                                            )
+                                            .context_menu(move |menu, _, _| {
+                                                let v_copy = view_ctx.clone();
+                                                let v_clear = view_ctx.clone();
+                                                let cmd_copy = block_cmd.clone();
+                                                menu.item(PopupMenuItem::new("Copy").on_click(
+                                                    move |_, _, cx| {
+                                                        v_copy.update(cx, |this, cx| {
+                                                            let _ = this.copy_selection(cx);
+                                                        });
+                                                    },
+                                                ))
+                                                .item(PopupMenuItem::new("Copy command").on_click(
+                                                    move |_, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                cmd_copy.clone(),
+                                                            ),
+                                                        );
+                                                    },
+                                                ))
+                                                .separator()
+                                                .item(
+                                                    PopupMenuItem::new("Clear terminal").on_click(
+                                                        move |_, _, cx| {
+                                                            v_clear.update(cx, |this, cx| {
+                                                                this.blocks.clear();
+                                                                this.persist_terminal_state(cx);
+                                                                cx.notify();
+                                                            });
+                                                        },
+                                                    ),
+                                                )
+                                            })
+                                            .child(
+                                                // The $ hangs in the gutter, so the command keeps its output's text edge.
                                                 h_flex()
-                                                    .gap_2()
                                                     .items_baseline()
-                                                    .flex_1()
-                                                    .min_w_0()
+                                                    .gap(px(8.))
+                                                    .pl(px(14.))
+                                                    .pr(px(20.))
+                                                    .py(px(8.))
+                                                    .font_family(mono_font.clone())
+                                                    .text_size(px(13.))
                                                     .child(
                                                         div()
-                                                            .text_sm()
-                                                            .font_family(mono_font.clone())
-                                                            .text_color(if failed {
-                                                                palette.error
-                                                            } else if is_running {
-                                                                palette.text_accent
-                                                            } else {
-                                                                palette.text_disabled
-                                                            })
+                                                            .flex_none()
+                                                            .w(px(8.))
+                                                            .mr(px(4.))
+                                                            .text_color(prompt_color)
                                                             .child("$"),
                                                     )
                                                     .child(
                                                         div()
                                                             .flex_1()
                                                             .min_w_0()
-                                                            .text_sm()
-                                                            .font_family(mono_font.clone())
                                                             .font_semibold()
-                                                            .text_color(terminal_fg)
+                                                            .text_color(palette.text_bright)
                                                             .child(block.command.clone()),
-                                                    ),
+                                                    )
+                                                    .when(!status_text.is_empty(), |row| {
+                                                        row.child(
+                                                            div()
+                                                                .flex_none()
+                                                                .text_size(px(11.))
+                                                                .text_color(status_color)
+                                                                .child(status_text),
+                                                        )
+                                                    }),
                                             )
-                                            .when(!status_text.is_empty(), |row| {
-                                                row.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_family(mono_font.clone())
-                                                        .text_color(if failed {
-                                                            palette.error
-                                                        } else {
-                                                            palette.text_disabled
-                                                        })
-                                                        .child(status_text),
+                                            .when_some(ended_agent, |el, agent| {
+                                                el.child(
+                                                    h_flex()
+                                                        .ml(px(34.))
+                                                        .mr(px(20.))
+                                                        .pb(px(8.))
+                                                        .gap(px(6.))
+                                                        .items_center()
+                                                        .text_size(px(12.))
+                                                        .text_color(palette.text_muted)
+                                                        .child(
+                                                            img(agent.asset_path)
+                                                                .size(px(12.))
+                                                                .flex_none(),
+                                                        )
+                                                        .child(format!(
+                                                            "{} session ended",
+                                                            agent.name
+                                                        )),
                                                 )
-                                            }),
+                                            })
+                                            .when(block.truncated && ended_agent.is_none(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .mt(px(6.))
+                                                        .ml(px(34.))
+                                                        .mr(px(20.))
+                                                        .text_size(px(11.))
+                                                        .text_color(palette.text_muted)
+                                                        .child(
+                                                            "Showing the last 256 KiB of output.",
+                                                        ),
+                                                )
+                                            })
+                                            .when(
+                                                !block.output.is_empty() && ended_agent.is_none(),
+                                                |el| {
+                                                    let grid = TerminalGridElement::new(
+                                                        ("block-grid", ix),
+                                                        screen,
+                                                    )
+                                                    .content_rows(block.content_rows)
+                                                    .soften_default_fg(true)
+                                                    .failed(failed)
+                                                    .selection(block.selection)
+                                                    .drag_anchor(anchor)
+                                                    .on_selection(move |next_sel, cx| {
+                                                        view_sel.update(cx, |this, cx| {
+                                                            if let Some(b) = this.blocks.get_mut(ix)
+                                                            {
+                                                                b.selection = next_sel;
+                                                                cx.notify();
+                                                            }
+                                                        });
+                                                    });
+                                                    el.child(
+                                                        div()
+                                                            .pl(px(34.))
+                                                            .pr(px(20.))
+                                                            .pb(px(8.))
+                                                            .child(grid),
+                                                    )
+                                                },
+                                            ),
                                     )
-                                    .when(block.truncated, |el| {
-                                        el.child(
-                                            div()
-                                                .pl_4()
-                                                .text_xs()
-                                                .text_color(cx.theme().warning)
-                                                .child("Showing the last 256 KiB of output."),
+                                    .when(show_restored_divider, |col| {
+                                        col.child(
+                                            h_flex()
+                                                .px(px(20.))
+                                                .py(px(10.))
+                                                .gap(px(10.))
+                                                .items_center()
+                                                .text_size(px(11.))
+                                                .text_color(palette.text_disabled)
+                                                .child(div().flex_1().h(px(1.)).bg(palette.border))
+                                                .child("Restored session")
+                                                .child(div().flex_1().h(px(1.)).bg(palette.border)),
                                         )
                                     })
-                                    .when(!block.output.is_empty(), |el| {
-                                        let mut grid =
-                                            TerminalGridElement::new(("block-grid", ix), screen)
-                                                .soften_default_fg(true)
-                                                .failed(failed)
-                                                .selection(block.selection)
-                                                .drag_anchor(anchor)
-                                                .on_selection(move |next_sel, cx| {
-                                                    view_sel.update(cx, |this, cx| {
-                                                        if let Some(b) = this.blocks.get_mut(ix) {
-                                                            b.selection = next_sel;
-                                                            cx.notify();
-                                                        }
-                                                    });
-                                                });
-                                        if is_last {
-                                            grid = grid.on_resize(move |rows, cols, cx| {
-                                                view_resize.update(cx, |this, cx| {
-                                                    this.resize_pty(rows, cols, cx);
-                                                });
-                                            });
-                                        }
-                                        el.child(div().pl_4().child(grid))
-                                    }),
-                            )
-                    }))
+                            })),
+                    )
                     .into_any_element()
             })
             .when(self.closed, |col| {
                 col.child(
                     h_flex()
-                        .px_4()
-                        .py_2p5()
-                        .justify_between()
+                        .flex_none()
+                        .px(px(20.))
+                        .py(px(10.))
+                        .gap(px(12.))
                         .items_center()
                         .border_t_1()
-                        .border_color(cx.theme().border)
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("Shell exited."),
-                        )
+                        .border_color(palette.border)
+                        .text_size(px(12.))
+                        .text_color(palette.text_muted)
+                        .child("Shell exited.")
                         .child(
                             Button::new(("restart-shell", self.tab_id))
                                 .small()
@@ -1613,20 +2088,29 @@ impl Render for TerminalSessionView {
                         ),
                 )
             })
+            // While a command runs, the command line's place says what runs and how to stop it.
             .when(!self.closed && !alt_screen && self.show_running, |col| {
                 col.child(
                     h_flex()
                         .w_full()
-                        .h_9()
-                        .px_4()
-                        .gap_2()
+                        .flex_none()
+                        .h(px(36.))
+                        .pl(px(14.))
+                        .pr(px(20.))
+                        .gap(px(8.))
                         .items_center()
                         .border_t_1()
-                        .border_color(cx.theme().border)
-                        .child(Spinner::new().small().color(palette.text_accent))
+                        .border_color(palette.border)
+                        .text_size(px(12.))
+                        .text_color(palette.text_muted)
+                        .child(
+                            div().flex_none().mr(px(2.)).child(
+                                Spinner::new().with_size(px(10.)).color(palette.text_accent),
+                            ),
+                        )
                         .child(
                             div()
-                                .text_xs()
+                                .flex_none()
                                 .font_medium()
                                 .text_color(palette.text_accent)
                                 .child("Running"),
@@ -1636,15 +2120,17 @@ impl Render for TerminalSessionView {
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .text_xs()
                                 .font_family(mono_font.clone())
-                                .text_color(cx.theme().foreground)
+                                .text_size(px(13.))
+                                .text_color(palette.text)
                                 .child(self.running_command.clone()),
                         )
                         .child(
                             Button::new(("terminal-interrupt", self.tab_id))
                                 .outline()
-                                .xsmall()
+                                .small()
+                                .h(px(24.))
+                                .px(px(8.))
                                 .icon(IconName::Square)
                                 .label("Interrupt")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1653,152 +2139,178 @@ impl Render for TerminalSessionView {
                         ),
                 )
             })
+            // The command line is the next prompt of the Terminal itself: no card or fill, and its $
+            // lines up with the $ of the Command blocks above.
             .when(!self.closed && !alt_screen && !self.show_running, |col| {
+                let current = self.composer.read(cx).value().to_string();
+                let ghost = suggestion
+                    .as_deref()
+                    .and_then(|s| s.strip_prefix(current.as_str()))
+                    .filter(|rest| !rest.is_empty())
+                    .map(str::to_string);
+                let menu_rows: Vec<AnyElement> = if let Some(menu) = &self.completion {
+                    menu.items
+                        .iter()
+                        .enumerate()
+                        .map(|(ix, item)| {
+                            menu_option(
+                                ("completion-item", ix),
+                                menu.selected == Some(ix),
+                                &palette,
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(menu) = this.completion.as_mut() {
+                                    menu.select(ix);
+                                }
+                                this.show_completion(window, cx);
+                                this.completion = None;
+                                this.focus_composer(window, cx);
+                            }))
+                            .child(div().flex_1().min_w_0().truncate().child(item.clone()))
+                            .into_any_element()
+                        })
+                        .collect()
+                } else if self.history_open {
+                    self.history
+                        .iter()
+                        .rev()
+                        .enumerate()
+                        .map(|(ix, item)| {
+                            let cmd = item.command.clone();
+                            let exit_note = item
+                                .exit_code
+                                .filter(|c| *c != 0)
+                                .map(|c| format!("exit {c}"));
+                            menu_option(("history-item", ix), self.history_ix == ix + 1, &palette)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.history_open = false;
+                                    this.composer.update(cx, |input, cx| {
+                                        set_command_line(input, cmd.clone(), window, cx);
+                                    });
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(item.command.clone()),
+                                )
+                                .when_some(exit_note, |r, note| {
+                                    r.child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(10.5))
+                                            .text_color(palette.text_disabled)
+                                            .child(note),
+                                    )
+                                })
+                                .into_any_element()
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 col.child(
                     v_flex()
+                        .relative()
                         .w_full()
-                        .px_4()
-                        .py_1p5()
-                        .gap_1()
+                        .flex_none()
+                        .pl(px(14.))
+                        .pr(px(20.))
+                        .py(px(6.))
                         .border_t_1()
-                        .border_color(cx.theme().border)
-                        .bg(terminal_bg)
-                        .when(!self.completion_matches.is_empty(), |box_col| {
-                            box_col.child(
-                                v_flex()
-                                    .max_h(px(180.))
-                                    .overflow_y_scrollbar()
-                                    .p_1()
-                                    .rounded(cx.theme().radius)
-                                    .bg(cx.theme().popover)
-                                    .border_1()
-                                    .border_color(cx.theme().border)
-                                    .gap_0p5()
-                                    .children(self.completion_matches.iter().enumerate().map(
-                                        |(ix, item)| {
-                                            let text = item.clone();
-                                            h_flex()
-                                                .id(("completion-item", ix))
-                                                .px_2()
-                                                .py_1()
-                                                .rounded(cx.theme().radius)
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(cx.theme().list_hover))
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.completion_matches.clear();
-                                                        this.composer.update(cx, |input, cx| {
-                                                            input.set_value(
-                                                                text.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                        cx.notify();
-                                                    },
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_family(mono_font.clone())
-                                                        .truncate()
-                                                        .child(item.clone()),
-                                                )
-                                        },
-                                    )),
-                            )
-                        })
-                        .when(self.history_open, |box_col| {
-                            box_col.child(
-                                v_flex()
-                                    .max_h(px(180.))
-                                    .overflow_y_scrollbar()
-                                    .p_1()
-                                    .rounded(cx.theme().radius)
-                                    .bg(cx.theme().popover)
-                                    .border_1()
-                                    .border_color(cx.theme().border)
-                                    .gap_0p5()
-                                    .children(self.history.iter().rev().take(12).enumerate().map(
-                                        |(ix, item)| {
-                                            let cmd = item.command.clone();
-                                            let exit_note = item
-                                                .exit_code
-                                                .filter(|c| *c != 0)
-                                                .map(|c| format!("exit {c}"));
-                                            h_flex()
-                                                .id(("history-item", ix))
-                                                .px_2()
-                                                .py_1()
-                                                .gap_2()
-                                                .justify_between()
-                                                .rounded(cx.theme().radius)
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(cx.theme().list_hover))
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.history_open = false;
-                                                        this.composer.update(cx, |input, cx| {
-                                                            input.set_value(
-                                                                cmd.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        });
-                                                        cx.notify();
-                                                    },
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_family(mono_font.clone())
-                                                        .truncate()
-                                                        .child(item.command.clone()),
-                                                )
-                                                .when_some(exit_note, |r, note| {
-                                                    r.child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(palette.error)
-                                                            .child(note),
-                                                    )
-                                                })
-                                        },
-                                    )),
-                            )
-                        })
-                        .when_some(suggestion, |box_col, hint| {
-                            box_col.child(
-                                div()
-                                    .pl_4()
-                                    .text_xs()
-                                    .font_family(mono_font.clone())
-                                    .text_color(palette.text_disabled)
-                                    .child(format!("→ {hint}")),
-                            )
-                        })
+                        .border_color(palette.border)
                         .child(
                             h_flex()
                                 .w_full()
-                                .gap_2()
+                                .gap(px(8.))
                                 .items_start()
+                                .font_family(mono_font.clone())
+                                .text_size(px(13.))
+                                .line_height(px(20.))
                                 .child(
                                     div()
-                                        .pt_1p5()
-                                        .text_sm()
-                                        .font_family(mono_font.clone())
-                                        .text_color(palette.text_disabled)
+                                        .flex_none()
+                                        .w(px(8.))
+                                        .mr(px(4.))
+                                        .py(px(4.))
+                                        .text_color(if composer_focused {
+                                            palette.text_accent
+                                        } else {
+                                            palette.text_disabled
+                                        })
                                         .child("$"),
                                 )
                                 .child(
-                                    div().flex_1().min_w_0().child(
-                                        Textarea::new(&self.composer)
-                                            .appearance(false)
-                                            .bordered(false)
-                                            .small(),
-                                    ),
+                                    div()
+                                        .relative()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .py(px(2.))
+                                        // The rest of the suggested command, after what is typed.
+                                        .when_some(ghost, |editor, rest| {
+                                            editor.child(
+                                                h_flex()
+                                                    .absolute()
+                                                    .top(px(4.))
+                                                    .left_0()
+                                                    .right_0()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .child(
+                                                        div()
+                                                            .flex_none()
+                                                            .text_color(cx.theme().transparent)
+                                                            .child(current.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_none()
+                                                            .text_color(palette.text_disabled)
+                                                            .child(rest),
+                                                    ),
+                                            )
+                                        })
+                                        .child(
+                                            // The editor's own padding moves into the gutter, so its
+                                            // text starts on the output's text edge.
+                                            div().ml(px(-8.)).child(
+                                                Textarea::new(&self.composer)
+                                                    .appearance(false)
+                                                    .bordered(false)
+                                                    .small()
+                                                    .font_family(mono_font.clone())
+                                                    .text_size(px(13.))
+                                                    .line_height(px(20.)),
+                                            ),
+                                        ),
                                 ),
-                        ),
+                        )
+                        .when(!menu_rows.is_empty(), |composer| {
+                            composer.child(
+                                v_flex()
+                                    .absolute()
+                                    .bottom_full()
+                                    .left(px(24.))
+                                    .min_w(px(220.))
+                                    .max_w(px(360.))
+                                    .p(px(3.))
+                                    .bg(palette.surface)
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .rounded(px(6.))
+                                    .shadow_lg()
+                                    .font_family(mono_font.clone())
+                                    .text_size(px(13.))
+                                    .child(
+                                        v_flex()
+                                            .max_h(px(264.))
+                                            .overflow_y_scrollbar()
+                                            .children(menu_rows),
+                                    ),
+                            )
+                        }),
                 )
             })
     }

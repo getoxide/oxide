@@ -37,6 +37,8 @@ actions!(
         SelectAll,
         Quit,
         CloseWindow,
+        TerminalTab,
+        TerminalTabPrev,
     ]
 );
 
@@ -527,6 +529,20 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         .filter(|binding| !binding.action().name().starts_with("oxide::"))
         .cloned()
         .collect();
+
+    // Tab belongs to the Terminal (completion, or the running program), not to focus traversal.
+    let terminal = KeyBindingContextPredicate::parse(TERMINAL_CONTEXT)
+        .ok()
+        .map(Rc::new);
+    for (keystroke, action) in [
+        ("tab", Box::new(TerminalTab) as Box<dyn Action>),
+        ("shift-tab", Box::new(TerminalTabPrev)),
+    ] {
+        if let Ok(binding) = KeyBinding::load(keystroke, action, terminal.clone(), false, None, cx)
+        {
+            bindings.push(binding);
+        }
+    }
 
     for spec in SHORTCUT_SPECS {
         let raw = shortcuts.binding(spec.id);

@@ -6,8 +6,8 @@ use std::rc::Rc;
 use gpui_kit::{
     App, Bounds, CursorStyle, Element, ElementId, Font, FontStyle, FontWeight, GlobalElementId,
     Hitbox, HitboxBehavior, InspectorElementId, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Rgba, SharedString, Size, Style, TextAlign, TextRun,
-    UnderlineStyle, Window, fill, point, px, rgb, size,
+    MouseMoveEvent, MouseUpEvent, Pixels, Rgba, ScrollEvent, SharedString, Size, Style, TextAlign,
+    TextRun, UnderlineStyle, Window, fill, point, px, rgb, size,
 };
 use oxide_core::diag;
 
@@ -15,6 +15,8 @@ use crate::theme::OxideTheme;
 
 pub type TerminalResizeCallback = Rc<dyn Fn(u16, u16, &mut App)>;
 pub type TerminalSelectionCallback = Rc<dyn Fn(Option<((u16, u16), (u16, u16))>, &mut App)>;
+/// A wheel turn over the grid: lines (positive scrolls up, fractional on trackpads) and the cell under the pointer.
+pub type TerminalScrollCallback = Rc<dyn Fn(f32, u16, u16, &mut App)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GridCellPoint {
@@ -27,19 +29,23 @@ type DragAnchorState = Rc<Cell<Option<(u16, u16)>>>;
 
 pub struct TerminalGridElement {
     id: ElementId,
-    screen: vt100::Screen,
+    screen: Rc<vt100::Screen>,
     soften_default_fg: bool,
     failed: bool,
     show_cursor: bool,
     fill_height: bool,
+    measure_only: bool,
+    content_rows: Option<u16>,
     selection: Option<((u16, u16), (u16, u16))>,
     drag_anchor: Option<DragAnchorState>,
     on_resize: Option<TerminalResizeCallback>,
     on_selection: Option<TerminalSelectionCallback>,
+    on_scroll: Option<TerminalScrollCallback>,
 }
 
 impl TerminalGridElement {
-    pub fn new(id: impl Into<ElementId>, screen: vt100::Screen) -> Self {
+    /// `screen` is a shared snapshot, so a render does not copy every screen and its scrollback.
+    pub fn new(id: impl Into<ElementId>, screen: Rc<vt100::Screen>) -> Self {
         Self {
             id: id.into(),
             screen,
@@ -47,11 +53,19 @@ impl TerminalGridElement {
             failed: false,
             show_cursor: false,
             fill_height: false,
+            measure_only: false,
+            content_rows: None,
             selection: None,
             drag_anchor: None,
             on_resize: None,
             on_selection: None,
+            on_scroll: None,
         }
+    }
+
+    pub fn on_scroll(mut self, cb: impl Fn(f32, u16, u16, &mut App) + 'static) -> Self {
+        self.on_scroll = Some(Rc::new(cb));
+        self
     }
 
     pub fn drag_anchor(mut self, anchor: Rc<Cell<Option<(u16, u16)>>>) -> Self {
@@ -71,6 +85,18 @@ impl TerminalGridElement {
 
     pub fn show_cursor(mut self, show: bool) -> Self {
         self.show_cursor = show;
+        self
+    }
+
+    /// Lays out and reports its size in cells through `on_resize`, drawing nothing.
+    pub fn measure_only(mut self, measure: bool) -> Self {
+        self.measure_only = measure;
+        self
+    }
+
+    /// The screen's content rows when the caller already counted them, saving a scan per frame.
+    pub fn content_rows(mut self, rows: u16) -> Self {
+        self.content_rows = Some(rows);
         self
     }
 
@@ -104,6 +130,8 @@ pub struct GridLayoutState {
     font_family: SharedString,
     font_size: Pixels,
     font_weight: FontWeight,
+    /// Rows with content, counted once per frame.
+    content_rows: u16,
 }
 
 pub struct GridPrepaintState {
@@ -162,7 +190,8 @@ fn cell_in_selection(row: u16, col: u16, selection: Option<((u16, u16), (u16, u1
     (row, col) >= start && (row, col) <= end
 }
 
-fn content_row_count(screen: &vt100::Screen) -> u16 {
+/// Rows up to the last one with content; at least one.
+pub fn content_row_count(screen: &vt100::Screen) -> u16 {
     let (rows, cols) = screen.size();
     let rows = rows.get();
     let cols = cols.get();
@@ -239,6 +268,12 @@ impl Element for TerminalGridElement {
             px(f32::from(style_spec.size) * 0.6)
         };
 
+        let content_rows = if self.fill_height {
+            0
+        } else {
+            self.content_rows
+                .unwrap_or_else(|| content_row_count(&self.screen))
+        };
         let layout_style = if self.fill_height {
             Style {
                 size: Size {
@@ -248,7 +283,7 @@ impl Element for TerminalGridElement {
                 ..Default::default()
             }
         } else {
-            let rows = content_row_count(&self.screen);
+            let rows = content_rows;
             Style {
                 size: Size {
                     width: gpui_kit::relative(1.0).into(),
@@ -267,6 +302,7 @@ impl Element for TerminalGridElement {
                 font_family,
                 font_size,
                 font_weight,
+                content_rows,
             },
         )
     }
@@ -310,6 +346,9 @@ impl Element for TerminalGridElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if self.measure_only {
+            return;
+        }
         let palette = OxideTheme::read(cx).palette;
         let bg_default = if self.failed {
             palette.terminal_failed_bg
@@ -328,15 +367,20 @@ impl Element for TerminalGridElement {
         let max_rows = if self.fill_height {
             screen_rows.get()
         } else {
-            content_row_count(&self.screen).min(screen_rows.get())
+            layout.content_rows.min(screen_rows.get())
         };
         let cols = screen_cols.get();
         let (cursor_row, cursor_col) = self.screen.cursor_position();
 
+        // Only the rows the scroll area shows: a long output off screen costs nothing per frame.
+        let visible = window.content_mask().bounds;
         for row in 0..max_rows {
             let y = bounds.origin.y + layout.line_height * f32::from(row);
-            if y >= bounds.bottom() {
+            if y >= bounds.bottom() || y >= visible.bottom() {
                 break;
+            }
+            if y + layout.line_height <= visible.top() {
+                continue;
             }
             let mut line_text = String::new();
             let mut runs: Vec<TextRun> = Vec::new();
@@ -461,6 +505,23 @@ impl Element for TerminalGridElement {
         }
 
         window.set_cursor_style(CursorStyle::IBeam, &paint_state.hitbox);
+
+        if let Some(on_scroll) = &self.on_scroll {
+            let hitbox = paint_state.hitbox.clone();
+            let cell_w = layout.cell_width;
+            let line_h = layout.line_height;
+            let origin = bounds.origin;
+            let on_scroll = Rc::clone(on_scroll);
+            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                if phase.bubble() && hitbox.is_hovered(window) {
+                    let lines = event.delta.pixel_delta(line_h).y / line_h;
+                    let col = ((event.position.x - origin.x) / cell_w).floor().max(0.0) as u16;
+                    let row = ((event.position.y - origin.y) / line_h).floor().max(0.0) as u16;
+                    on_scroll(lines, row, col, cx);
+                    cx.stop_propagation();
+                }
+            });
+        }
 
         if let Some(on_selection) = &self.on_selection {
             let hitbox = paint_state.hitbox.clone();
