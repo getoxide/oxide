@@ -27,6 +27,7 @@ pub struct SplitButtonProps {
     pub label: SharedString,
     pub icon: Option<LucideIcon>,
     pub disabled: bool,
+    pub loading: bool,
     pub menu_disabled: bool,
     pub risky: bool,
     pub tooltip: Option<SharedString>,
@@ -73,6 +74,7 @@ pub fn render_split_button(props: SplitButtonProps, cx: &App) -> AnyElement {
         .rounded(ButtonRounded::None)
         .w_full()
         .h(px(32.0))
+        .loading(props.loading)
         .disabled(props.disabled)
         .label(props.label)
         .when_some(props.icon, |b, ic| b.icon(ic))
@@ -147,10 +149,16 @@ pub fn render_split_menu_item(
             let hover_bg = if risky {
                 palette.tint(palette.danger, 0.12)
             } else {
-                palette.elevated
+                palette.element_hover
+            };
+            let active_bg = if risky {
+                palette.tint(palette.danger, 0.22)
+            } else {
+                palette.element_active
             };
             el.cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
+                .active(move |s| s.bg(active_bg))
                 .on_click(move |_, window, cx| on_select(window, cx))
         })
         .child(

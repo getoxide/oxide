@@ -1,7 +1,8 @@
 //! GitHub-flavored Markdown cleaning, image extraction with Lightbox preview,
 //! label pills, and compact ISO relative time formatting.
 
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -16,7 +17,7 @@ use gpui_kit::{
     IntoElement as _, ObjectFit, ParentElement as _, SharedString, StatefulInteractiveElement as _,
     Styled as _, StyledImage as _, div, img, px, rems, rgb,
 };
-use oxide_core::{PullRequestLabel, SignedImage};
+use oxide_core::{LockExt as _, PullRequestLabel, SignedImage};
 
 use super::images::{
     GithubImageCache, ImageEntry, is_github_image_url, open_image_lightbox, request_cached_image,
@@ -118,59 +119,54 @@ fn strip_dependabot_trailer(src: &str) -> String {
 }
 
 fn replace_relative_times(src: &str) -> String {
+    let lower = src.to_ascii_lowercase();
     let mut out = String::with_capacity(src.len());
-    let mut rest = src;
-    loop {
-        let lower = rest.to_ascii_lowercase();
-        let Some(start) = lower.find("<relative-time") else {
-            out.push_str(rest);
-            break;
-        };
-        out.push_str(&rest[..start]);
-        let after_open = &rest[start..];
-        let lower_open = &lower[start..];
+    let mut pos = 0;
+    while let Some(rel_start) = lower[pos..].find("<relative-time") {
+        let start = pos + rel_start;
+        out.push_str(&src[pos..start]);
+        let after_open = &src[start..];
         let Some(tag_end) = after_open.find('>') else {
             out.push_str(after_open);
-            break;
+            return out;
         };
         let attrs = &after_open[14..tag_end];
         let iso = extract_attr(attrs, "datetime");
-        if let Some(close) = lower_open[tag_end + 1..].find("</relative-time>") {
+        let lower_after = &lower[start + tag_end + 1..];
+        if let Some(close) = lower_after.find("</relative-time>") {
             let inner = &after_open[tag_end + 1..tag_end + 1 + close];
             if !iso.is_empty() {
                 out.push_str(&format_relative_iso(&iso));
             } else {
                 out.push_str(inner);
             }
-            rest = &after_open[tag_end + 1 + close + "</relative-time>".len()..];
+            pos = start + tag_end + 1 + close + "</relative-time>".len();
         } else {
             out.push_str(&after_open[..tag_end + 1]);
-            rest = &after_open[tag_end + 1..];
+            pos = start + tag_end + 1;
         }
     }
+    out.push_str(&src[pos..]);
     out
 }
 
 fn replace_img_tags_with_markdown(src: &str) -> String {
+    let lower = src.to_ascii_lowercase();
     let mut out = String::with_capacity(src.len());
-    let mut rest = src;
-    loop {
-        let lower = rest.to_ascii_lowercase();
-        let Some(start) = lower.find("<img") else {
-            out.push_str(rest);
-            break;
-        };
-        let next_char = rest.as_bytes().get(start + 4).copied();
+    let mut pos = 0;
+    while let Some(rel_start) = lower[pos..].find("<img") {
+        let start = pos + rel_start;
+        let next_char = src.as_bytes().get(start + 4).copied();
         if !matches!(next_char, Some(b' ' | b'\t' | b'\n' | b'\r' | b'>')) {
-            out.push_str(&rest[..start + 4]);
-            rest = &rest[start + 4..];
+            out.push_str(&src[pos..start + 4]);
+            pos = start + 4;
             continue;
         }
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 4..];
+        out.push_str(&src[pos..start]);
+        let after = &src[start + 4..];
         let Some(end) = after.find('>') else {
-            out.push_str(&rest[start..]);
-            break;
+            out.push_str(&src[start..]);
+            return out;
         };
         let attrs = &after[..end];
         let url = extract_attr(attrs, "src");
@@ -179,8 +175,9 @@ fn replace_img_tags_with_markdown(src: &str) -> String {
             let safe_url = url.replace('(', "%28").replace(')', "%29");
             out.push_str(&format!("![{alt}]({safe_url})"));
         }
-        rest = &after[end + 1..];
+        pos = start + 4 + end + 1;
     }
+    out.push_str(&src[pos..]);
     out
 }
 
@@ -368,6 +365,56 @@ pub fn split_markdown_segments(src: &str) -> Vec<MarkdownSegment> {
     segments
 }
 
+const MAX_MARKDOWN_CACHE_ENTRIES: usize = 256;
+
+struct MarkdownSegmentCache {
+    entries: HashMap<String, Arc<[MarkdownSegment]>>,
+    order: VecDeque<String>,
+}
+
+impl MarkdownSegmentCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<Arc<[MarkdownSegment]>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: String, segments: Arc<[MarkdownSegment]>) {
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        if self.entries.len() >= MAX_MARKDOWN_CACHE_ENTRIES
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, segments);
+    }
+}
+
+fn cached_markdown_segments(trimmed: &str) -> Arc<[MarkdownSegment]> {
+    // `<relative-time>` renders relative to wall-clock `now`, so bypass the static segment cache.
+    if trimmed.to_ascii_lowercase().contains("<relative-time") {
+        return Arc::from(split_markdown_segments(trimmed));
+    }
+    static CACHE: OnceLock<Mutex<MarkdownSegmentCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(MarkdownSegmentCache::new()));
+    if let Some(hit) = cache.lock_recover().get(trimmed) {
+        return hit;
+    }
+    let segments: Arc<[MarkdownSegment]> = Arc::from(split_markdown_segments(trimmed));
+    cache
+        .lock_recover()
+        .insert(trimmed.to_string(), Arc::clone(&segments));
+    segments
+}
+
 /// Renders GitHub-flavored Markdown with clickable links, `@mentions`, and clickable GitHub images
 /// that open in a large Lightbox dialog.
 pub fn render_markdown(
@@ -387,7 +434,7 @@ pub fn render_markdown(
     }
 
     let base_id: ElementId = id.into();
-    let segments = split_markdown_segments(trimmed);
+    let segments = cached_markdown_segments(trimmed);
     if segments.is_empty() {
         return div()
             .text_xs()
@@ -411,12 +458,12 @@ pub fn render_markdown(
     md_style.heading_base_font_size = base_font;
 
     let mut children: Vec<AnyElement> = Vec::with_capacity(segments.len());
-    for (seg_idx, segment) in segments.into_iter().enumerate() {
+    for (seg_idx, segment) in segments.iter().enumerate() {
         match segment {
             MarkdownSegment::Text(chunk) => {
                 let wm = md.workspace_model.clone();
                 let seg_id = SharedString::from(format!("{base_id}-txt-{seg_idx}"));
-                let tv = TextView::markdown(seg_id, chunk)
+                let tv = TextView::markdown(seg_id, chunk.clone())
                     .style(md_style.clone())
                     .selectable(true)
                     .on_link_click(move |url: &SharedString, _, window, cx| {
@@ -434,6 +481,8 @@ pub fn render_markdown(
                 );
             }
             MarkdownSegment::Image { alt, url } => {
+                let alt = alt.clone();
+                let url = url.clone();
                 let loadable = md.project_id.is_some() && is_github_image_url(&url);
                 let fetch_url = resolve_signed_url(&url, md.signed_images).to_string();
                 let cache_entry = if loadable {
@@ -451,7 +500,11 @@ pub fn render_markdown(
                 }
 
                 let el = match cache_entry {
-                    Some(ImageEntry::Loaded { image, .. }) => {
+                    Some(ImageEntry::Loaded {
+                        image,
+                        natural_size,
+                        ..
+                    }) => {
                         let img_for_click = Arc::clone(&image);
                         let alt_for_click = alt;
                         let url_for_click = url;
@@ -468,12 +521,14 @@ pub fn render_markdown(
                             .overflow_hidden()
                             .cursor_pointer()
                             .hover(|s| s.border_color(palette.border_focused))
+                            .active(|s| s.opacity(0.88).border_color(palette.accent))
                             .tooltip(|window, cx| {
                                 Tooltip::new("Click to view full size").build(window, cx)
                             })
                             .on_click(move |_, window, cx| {
                                 open_image_lightbox(
                                     Arc::clone(&img_for_click),
+                                    natural_size,
                                     alt_for_click.clone(),
                                     url_for_click.clone(),
                                     wm_for_click.clone(),

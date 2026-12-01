@@ -6,7 +6,8 @@ use std::sync::Arc;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -55,6 +56,7 @@ pub struct TimelineRenderProps<'a> {
     pub signed_images: &'a [SignedImage],
     pub workspace_model: &'a Entity<WorkspaceModel>,
     pub editing_comment: Option<(&'a str, &'a Entity<TextareaState>, bool)>,
+    pub submitting: bool,
     pub callbacks: &'a TimelineCallbacks,
 }
 
@@ -245,6 +247,8 @@ pub fn render_timeline(props: &TimelineRenderProps<'_>, cx: &mut App) -> AnyElem
                                     )))
                                     .primary()
                                     .xsmall()
+                                    .loading(props.submitting)
+                                    .disabled(props.submitting)
                                     .label("Save")
                                     .on_click(move |_, _, cx| {
                                         let body = input_for_save.read(cx).value().to_string();
@@ -393,6 +397,7 @@ pub fn render_timeline(props: &TimelineRenderProps<'_>, cx: &mut App) -> AnyElem
                         .text_size(px(11.0))
                         .text_color(palette.text_accent)
                         .hover(|s| s.underline())
+                        .active(|s| s.opacity(0.7))
                         .on_click(move |_, window, cx| {
                             wm.update(cx, |m, cx| m.open_external_link(&url, window, cx));
                         })
@@ -483,6 +488,7 @@ pub fn render_timeline(props: &TimelineRenderProps<'_>, cx: &mut App) -> AnyElem
                                     .cursor_pointer()
                                     .text_color(palette.text_accent)
                                     .hover(|s| s.underline())
+                        .active(|s| s.opacity(0.7))
                                     .on_click(move |_, window, cx| {
                                         wm.update(cx, |m, cx| {
                                             m.open_external_link(&cmp, window, cx)
@@ -789,6 +795,7 @@ pub fn render_timeline(props: &TimelineRenderProps<'_>, cx: &mut App) -> AnyElem
                                         .font_medium()
                                         .text_color(palette.text)
                                         .hover(|s| s.text_color(palette.text_accent))
+                                        .active(|s| s.opacity(0.7))
                                         .on_click(move |_, window, cx| {
                                             if cross && !url.is_empty() {
                                                 wm.update(cx, |m, cx| {

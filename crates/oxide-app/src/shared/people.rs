@@ -161,11 +161,19 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
                     .child(
                         div()
                             .id(SharedString::from(format!("{id_prefix}-convert-draft")))
-                            .cursor_pointer()
                             .text_color(palette.text_accent)
-                            .hover(|s| s.underline())
-                            .when(!busy, |el| el.on_click(move |_, _, cx| on_draft(cx)))
-                            .child("Convert to draft"),
+                            .when(busy, |el| el.opacity(0.55))
+                            .when(!busy, |el| {
+                                el.cursor_pointer()
+                                    .hover(|s| s.underline())
+                                    .active(|s| s.opacity(0.7))
+                                    .on_click(move |_, _, cx| on_draft(cx))
+                            })
+                            .child(if busy {
+                                "Converting…"
+                            } else {
+                                "Convert to draft"
+                            }),
                     ),
             );
         }
@@ -218,13 +226,19 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
                 row.child("–").child(
                     div()
                         .id(SharedString::from(format!("{id_prefix}-assign-self")))
-                        .cursor_pointer()
                         .text_color(palette.text_accent)
-                        .hover(|s| s.underline())
+                        .when(busy, |el| el.opacity(0.55))
                         .when(!busy, |el| {
-                            el.on_click(move |_, _, cx| on_assign_self(v.clone(), true, cx))
+                            el.cursor_pointer()
+                                .hover(|s| s.underline())
+                                .active(|s| s.opacity(0.7))
+                                .on_click(move |_, _, cx| on_assign_self(v.clone(), true, cx))
                         })
-                        .child("assign yourself"),
+                        .child(if busy {
+                            "Assigning…"
+                        } else {
+                            "assign yourself"
+                        }),
                 )
             })
             .into_any_element()
@@ -408,7 +422,8 @@ fn render_user_picker_popover(
                                 .items_center()
                                 .rounded(px(5.0))
                                 .cursor_pointer()
-                                .hover(|s| s.bg(palette.elevated))
+                                .hover(|s| s.bg(palette.element_hover))
+                                .active(|s| s.bg(palette.element_active))
                                 .on_click(move |_, _, cx| cb(uname.clone(), !is_on, cx))
                                 .child(div().w(px(14.0)).flex_shrink_0().when(is_on, |el| {
                                     el.child(
@@ -500,7 +515,8 @@ fn render_label_picker_popover(
                                 .items_center()
                                 .rounded(px(5.0))
                                 .cursor_pointer()
-                                .hover(|s| s.bg(palette.elevated))
+                                .hover(|s| s.bg(palette.element_hover))
+                                .active(|s| s.bg(palette.element_active))
                                 .on_click(move |_, _, cx| cb(lname.clone(), !is_on, cx))
                                 .child(div().w(px(14.0)).flex_shrink_0().when(is_on, |el| {
                                     el.child(

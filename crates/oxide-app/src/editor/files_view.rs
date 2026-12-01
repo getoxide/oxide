@@ -3,24 +3,26 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex,
-    scroll::ScrollableElement as _, v_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, scroll::Scrollbar,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
-    px,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
+    UniformListScrollHandle, Window, div, px, uniform_list,
 };
 use oxide_core::FileEntry;
 
 use crate::bridge::run_core;
+use crate::theme::OxideTheme;
 
 #[derive(Clone)]
 struct FlattenedRow {
@@ -79,8 +81,12 @@ pub struct FilesView {
     root_path: Option<String>,
     expanded: BTreeSet<String>,
     entries: BTreeMap<String, Vec<FileEntry>>,
+    cached_rows: Vec<FlattenedRow>,
     loading_dirs: BTreeSet<String>,
     selected_path: Option<String>,
+    copied_path: Option<String>,
+    _copy_reset_task: Option<Task<()>>,
+    scroll_handle: UniformListScrollHandle,
     new_file_parent: Option<String>,
     new_file_input: Option<Entity<InputState>>,
     _new_file_sub: Option<Subscription>,
@@ -105,8 +111,12 @@ impl FilesView {
             root_path,
             expanded: BTreeSet::new(),
             entries: BTreeMap::new(),
+            cached_rows: Vec::new(),
             loading_dirs: BTreeSet::new(),
             selected_path: None,
+            copied_path: None,
+            _copy_reset_task: None,
+            scroll_handle: UniformListScrollHandle::new(),
             new_file_parent: None,
             new_file_input: None,
             _new_file_sub: None,
@@ -136,8 +146,11 @@ impl FilesView {
         self.root_path = root_path;
         self.expanded.clear();
         self.entries.clear();
+        self.cached_rows.clear();
         self.loading_dirs.clear();
         self.selected_path = None;
+        self.copied_path = None;
+        self._copy_reset_task = None;
         self.cancel_new_file(cx);
         self.error = None;
         if project_id.is_some() {
@@ -184,6 +197,7 @@ impl FilesView {
                                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
                         });
                         this.entries.insert(dir, items);
+                        this.rebuild_flattened_rows();
                     }
                     Err(err) => {
                         this.error = Some(err.to_string());
@@ -205,6 +219,7 @@ impl FilesView {
                 self.load_dir(dir, cx);
             }
         }
+        self.rebuild_flattened_rows();
         cx.notify();
     }
 
@@ -228,6 +243,7 @@ impl FilesView {
         let parent = self.active_parent_dir();
         if !parent.is_empty() {
             self.expanded.insert(parent.clone());
+            self.rebuild_flattened_rows();
         }
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("path/to/file.rs"));
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
@@ -285,6 +301,7 @@ impl FilesView {
                     this.selected_path = Some(rel.clone());
                     if !parent.is_empty() {
                         this.expanded.insert(parent.clone());
+                        this.rebuild_flattened_rows();
                     }
                     this.load_dir(parent, cx);
                     this.error = None;
@@ -327,12 +344,27 @@ impl FilesView {
             None => rel_path.to_string(),
         };
         cx.write_to_clipboard(ClipboardItem::new_string(full));
+        self.copied_path = Some(rel_path.to_string());
+        cx.notify();
+        let target = rel_path.to_string();
+        self._copy_reset_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            let _updated = weak.update(cx, |this, cx| {
+                if this.copied_path.as_deref() == Some(target.as_str()) {
+                    this.copied_path = None;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
-    fn flattened_rows(&self) -> Vec<FlattenedRow> {
+    fn rebuild_flattened_rows(&mut self) {
+        self.cached_rows.clear();
         let mut out = Vec::new();
         self.collect_rows("", 0, &mut out);
-        out
+        self.cached_rows = out;
     }
 
     fn collect_rows(&self, dir: &str, depth: usize, out: &mut Vec<FlattenedRow>) {
@@ -353,7 +385,7 @@ impl FilesView {
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let rows = self.flattened_rows();
+        let rows = &self.cached_rows;
         if rows.is_empty() {
             return;
         }
@@ -375,8 +407,12 @@ impl FilesView {
         let Some(selected) = self.selected_path.clone() else {
             return;
         };
-        let rows = self.flattened_rows();
-        let Some(row) = rows.into_iter().find(|r| r.entry.path == selected) else {
+        let Some(row) = self
+            .cached_rows
+            .iter()
+            .find(|r| r.entry.path == selected)
+            .cloned()
+        else {
             return;
         };
         if row.entry.is_dir {
@@ -389,7 +425,7 @@ impl FilesView {
 
 impl Render for FilesView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows = self.flattened_rows();
+        let row_count = self.cached_rows.len();
         let theme = cx.theme();
         let on_back = Rc::clone(&self.on_back_to_terminals);
 
@@ -422,7 +458,7 @@ impl Render for FilesView {
                     "right" => {
                         if let Some(sel) = this.selected_path.clone()
                             && this
-                                .flattened_rows()
+                                .cached_rows
                                 .iter()
                                 .any(|r| r.entry.path == sel && r.entry.is_dir)
                             && !this.expanded.contains(&sel)
@@ -493,6 +529,7 @@ impl Render for FilesView {
                                     Button::new("files-refresh")
                                         .ghost()
                                         .xsmall()
+                                        .loading(!self.loading_dirs.is_empty())
                                         .icon(IconName::RefreshCw)
                                         .tooltip("Refresh")
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -571,167 +608,218 @@ impl Render for FilesView {
                     .into_any_element()
             } else {
                 let entity = cx.entity();
-                v_flex()
-                    .id("files-tree-scroll")
+                div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scrollbar()
-                    .p_1p5()
-                    .gap_0p5()
-                    .children(rows.into_iter().map(|row| {
-                        let path = row.entry.path.clone();
-                        let name = row.entry.name.clone();
-                        let is_dir = row.entry.is_dir;
-                        let is_expanded = is_dir && self.expanded.contains(&path);
-                        let is_selected = self.selected_path.as_deref() == Some(path.as_str());
-                        let indent = px(8.0 + (row.depth as f32) * 14.0);
-                        let full_path = self
-                            .root_path
-                            .as_ref()
-                            .map(|r| PathBuf::from(r).join(&path))
-                            .unwrap_or_else(|| PathBuf::from(&path));
-                        let drag_payload = DraggedFilePath {
-                            full_path,
-                            label: SharedString::from(name.clone()),
-                            is_dir,
-                        };
-                        let row_id = SharedString::from(format!("file-row-{path}"));
-                        let copy_btn_id = SharedString::from(format!("file-copy-{path}"));
-                        let path_for_click = path.clone();
-                        let path_for_copy = path.clone();
-                        let path_for_ctx = path;
-                        let on_open = Rc::clone(&self.on_open_file);
-                        let on_open_ctx = Rc::clone(&self.on_open_file);
-                        let entity_ctx = entity.clone();
+                    .w_full()
+                    .child(
+                        uniform_list(
+                            "files-tree-scroll",
+                            row_count,
+                            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                                let theme = cx.theme();
+                                let palette = OxideTheme::read(cx).palette;
+                                range
+                                    .filter_map(|ix| this.cached_rows.get(ix).cloned())
+                                    .map(|row| {
+                                        let path = row.entry.path.clone();
+                                        let name = row.entry.name.clone();
+                                        let is_dir = row.entry.is_dir;
+                                        let is_expanded = is_dir && this.expanded.contains(&path);
+                                        let is_selected =
+                                            this.selected_path.as_deref() == Some(path.as_str());
+                                        let is_copied =
+                                            this.copied_path.as_deref() == Some(path.as_str());
+                                        let indent = px(8.0 + (row.depth as f32) * 14.0);
+                                        let full_path = this
+                                            .root_path
+                                            .as_ref()
+                                            .map(|r| PathBuf::from(r).join(&path))
+                                            .unwrap_or_else(|| PathBuf::from(&path));
+                                        let drag_payload = DraggedFilePath {
+                                            full_path,
+                                            label: SharedString::from(name.clone()),
+                                            is_dir,
+                                        };
+                                        let row_id = SharedString::from(format!("file-row-{path}"));
+                                        let copy_btn_id =
+                                            SharedString::from(format!("file-copy-{path}"));
+                                        let path_for_click = path.clone();
+                                        let path_for_copy = path.clone();
+                                        let path_for_ctx = path;
+                                        let on_open = Rc::clone(&this.on_open_file);
+                                        let on_open_ctx = Rc::clone(&this.on_open_file);
+                                        let entity_ctx = entity.clone();
 
-                        h_flex()
-                            .id(row_id)
-                            .w_full()
-                            .h_8()
-                            .pl(indent)
-                            .pr_1p5()
-                            .gap_1p5()
-                            .items_center()
-                            .justify_between()
-                            .rounded(theme.radius)
-                            .cursor_pointer()
-                            .when(is_selected, |el| el.bg(theme.list_active))
-                            .hover(|el| el.bg(theme.list_hover))
-                            .on_drag(drag_payload, |drag, _, _, cx| {
-                                cx.new(|_| DraggedFileGhost {
-                                    label: drag.label.clone(),
-                                    is_dir: drag.is_dir,
-                                })
-                            })
-                            .on_click(cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {
-                                this.focus_handle.focus(window, cx);
-                                this.selected_path = Some(path_for_click.clone());
-                                if is_dir {
-                                    this.toggle_dir(path_for_click.clone(), cx);
-                                } else {
-                                    let pin = ev.click_count() >= 2;
-                                    on_open(path_for_click.clone(), pin, window, cx);
-                                }
-                                cx.notify();
-                            }))
-                            .context_menu(move |menu, _, _| {
-                                let p_open = path_for_ctx.clone();
-                                let p_copy = path_for_ctx.clone();
-                                let ent_toggle = entity_ctx.clone();
-                                let ent_copy = entity_ctx.clone();
-                                let ent_reveal = entity_ctx.clone();
-                                let open_cb = Rc::clone(&on_open_ctx);
-                                menu.item(
-                                    PopupMenuItem::new(if is_dir {
-                                        if is_expanded { "Collapse" } else { "Expand" }
-                                    } else {
-                                        "Open in Code"
+                                        h_flex()
+                                            .id(row_id)
+                                            .w_full()
+                                            .h_8()
+                                            .pl(indent)
+                                            .pr_1p5()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .justify_between()
+                                            .rounded(theme.radius)
+                                            .cursor_pointer()
+                                            .when(is_selected, |el| el.bg(theme.list_active))
+                                            .when(!is_selected, |el| {
+                                                el.hover(|el| el.bg(theme.list_hover))
+                                            })
+                                            .active(|el| el.bg(palette.element_active))
+                                            .on_drag(drag_payload, |drag, _, _, cx| {
+                                                cx.new(|_| DraggedFileGhost {
+                                                    label: drag.label.clone(),
+                                                    is_dir: drag.is_dir,
+                                                })
+                                            })
+                                            .on_click(cx.listener(
+                                                move |this, ev: &gpui_kit::ClickEvent, window, cx| {
+                                                    this.focus_handle.focus(window, cx);
+                                                    this.selected_path =
+                                                        Some(path_for_click.clone());
+                                                    if is_dir {
+                                                        this.toggle_dir(path_for_click.clone(), cx);
+                                                    } else {
+                                                        let pin = ev.click_count() >= 2;
+                                                        on_open(
+                                                            path_for_click.clone(),
+                                                            pin,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                    cx.notify();
+                                                },
+                                            ))
+                                            .context_menu(move |menu, _, _| {
+                                                let p_open = path_for_ctx.clone();
+                                                let p_copy = path_for_ctx.clone();
+                                                let ent_toggle = entity_ctx.clone();
+                                                let ent_copy = entity_ctx.clone();
+                                                let ent_reveal = entity_ctx.clone();
+                                                let open_cb = Rc::clone(&on_open_ctx);
+                                                menu.item(
+                                                    PopupMenuItem::new(if is_dir {
+                                                        if is_expanded {
+                                                            "Collapse"
+                                                        } else {
+                                                            "Expand"
+                                                        }
+                                                    } else {
+                                                        "Open in Code"
+                                                    })
+                                                    .on_click(move |_, window, cx| {
+                                                        if is_dir {
+                                                            ent_toggle.update(cx, |this, cx| {
+                                                                this.toggle_dir(
+                                                                    p_open.clone(),
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        } else {
+                                                            open_cb(
+                                                                p_open.clone(),
+                                                                true,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    }),
+                                                )
+                                                .item(
+                                                    PopupMenuItem::new("Copy path")
+                                                        .icon(IconName::Copy)
+                                                        .on_click(move |_, _, cx| {
+                                                            ent_copy.update(cx, |this, cx| {
+                                                                this.copy_entry_path(&p_copy, cx);
+                                                            });
+                                                        }),
+                                                )
+                                                .separator()
+                                                .item(
+                                                    PopupMenuItem::new("Reveal folder")
+                                                        .icon(IconName::ExternalLink)
+                                                        .on_click(move |_, _, cx| {
+                                                            ent_reveal.update(cx, |this, cx| {
+                                                                this.reveal_project(cx);
+                                                            });
+                                                        }),
+                                                )
+                                            })
+                                            .child(
+                                                h_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap_1p5()
+                                                    .items_center()
+                                                    .child(if is_dir {
+                                                        Icon::new(if is_expanded {
+                                                            IconName::ChevronDown
+                                                        } else {
+                                                            IconName::ChevronRight
+                                                        })
+                                                        .xsmall()
+                                                        .text_color(theme.muted_foreground)
+                                                        .into_any_element()
+                                                    } else {
+                                                        div().w_3().into_any_element()
+                                                    })
+                                                    .child(
+                                                        Icon::new(if is_dir {
+                                                            if is_expanded {
+                                                                IconName::FolderOpen
+                                                            } else {
+                                                                IconName::Folder
+                                                            }
+                                                        } else {
+                                                            IconName::File
+                                                        })
+                                                        .small()
+                                                        .text_color(theme.muted_foreground),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_xs()
+                                                            .text_color(theme.foreground)
+                                                            .child(SharedString::from(name)),
+                                                    ),
+                                            )
+                                            .when(is_selected, |el| {
+                                                el.child(
+                                                    Button::new(copy_btn_id)
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .icon(if is_copied {
+                                                            IconName::Check
+                                                        } else {
+                                                            IconName::Copy
+                                                        })
+                                                        .tooltip(if is_copied {
+                                                            "Copied!"
+                                                        } else {
+                                                            "Copy path"
+                                                        })
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.copy_entry_path(&path_for_copy, cx);
+                                                        })),
+                                                )
+                                            })
                                     })
-                                    .on_click(move |_, window, cx| {
-                                        if is_dir {
-                                            ent_toggle.update(cx, |this, cx| {
-                                                this.toggle_dir(p_open.clone(), cx);
-                                            });
-                                        } else {
-                                            open_cb(p_open.clone(), true, window, cx);
-                                        }
-                                    }),
-                                )
-                                .item(
-                                    PopupMenuItem::new("Copy path")
-                                        .icon(IconName::Copy)
-                                        .on_click(move |_, _, cx| {
-                                            ent_copy.update(cx, |this, cx| {
-                                                this.copy_entry_path(&p_copy, cx);
-                                            });
-                                        }),
-                                )
-                                .separator()
-                                .item(
-                                    PopupMenuItem::new("Reveal folder")
-                                        .icon(IconName::ExternalLink)
-                                        .on_click(move |_, _, cx| {
-                                            ent_reveal.update(cx, |this, cx| {
-                                                this.reveal_project(cx);
-                                            });
-                                        }),
-                                )
-                            })
-                            .child(
-                                h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .child(if is_dir {
-                                        Icon::new(if is_expanded {
-                                            IconName::ChevronDown
-                                        } else {
-                                            IconName::ChevronRight
-                                        })
-                                        .xsmall()
-                                        .text_color(theme.muted_foreground)
-                                        .into_any_element()
-                                    } else {
-                                        div().w_3().into_any_element()
-                                    })
-                                    .child(
-                                        Icon::new(if is_dir {
-                                            if is_expanded {
-                                                IconName::FolderOpen
-                                            } else {
-                                                IconName::Folder
-                                            }
-                                        } else {
-                                            IconName::File
-                                        })
-                                        .small()
-                                        .text_color(theme.muted_foreground),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(theme.foreground)
-                                            .child(SharedString::from(name)),
-                                    ),
-                            )
-                            .when(is_selected, |el| {
-                                el.child(
-                                    Button::new(copy_btn_id)
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Copy)
-                                        .tooltip("Copy path")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.copy_entry_path(&path_for_copy, cx);
-                                        })),
-                                )
-                            })
-                    }))
+                                    .collect()
+                            }),
+                        )
+                        .flex_1()
+                        .h_full()
+                        .p_1p5()
+                        .track_scroll(&self.scroll_handle),
+                    )
+                    .child(Scrollbar::vertical(&self.scroll_handle))
                     .into_any_element()
             })
     }

@@ -6,8 +6,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Selectable as _, Sizable as _, StyledExt as _, TitleBar, h_flex,
-    v_flex,
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
+    TitleBar, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -24,6 +24,7 @@ pub struct TitlebarProps<'a> {
     pub dock_visible: bool,
     pub error_text: Option<&'a str>,
     pub update_available_version: Option<&'a str>,
+    pub update_installing: bool,
     pub menu_bar: Option<Entity<AppMenuBar>>,
     pub on_toggle_sidebar: TitlebarAction,
     pub on_toggle_dock: TitlebarAction,
@@ -61,6 +62,7 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
     bar.child(
         h_flex()
             .w_full()
+            .h_full()
             .justify_between()
             .items_center()
             .gap_2()
@@ -163,7 +165,13 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                                                 Button::new("titlebar-update-install")
                                                     .primary()
                                                     .small()
-                                                    .label("Install update")
+                                                    .loading(props.update_installing)
+                                                    .disabled(props.update_installing)
+                                                    .label(if props.update_installing {
+                                                        "Installing…"
+                                                    } else {
+                                                        "Install update"
+                                                    })
                                                     .on_click(move |_, window, cx| {
                                                         on_install(window, cx);
                                                     }),

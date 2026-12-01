@@ -34,6 +34,7 @@ use super::logic::{
 use crate::assets::LucideIcon;
 use crate::bridge::run_core;
 use crate::shared::avatar::render_avatar;
+use crate::shared::github_cache::GithubProjectCache;
 use crate::shared::images::GithubImageCache;
 use crate::shared::markdown::{
     MarkdownContext, format_opened_ago, format_relative_iso, render_markdown,
@@ -242,7 +243,22 @@ impl PullRequestsSurface {
 
         let mut subs = vec![sub, sub_head, sub_base];
         if let Some(cache) = GithubImageCache::try_entity(cx) {
-            subs.push(cx.observe(&cache, |_, _, cx| cx.notify()));
+            subs.push(cx.observe(&cache, |this, _, cx| {
+                if this.active {
+                    cx.notify();
+                }
+            }));
+        }
+        if let Some(gh_cache) = GithubProjectCache::try_entity(cx) {
+            subs.push(cx.observe(&gh_cache, |this, cache, cx| {
+                let Some(pid) = this.project_id else {
+                    return;
+                };
+                if cache.read(cx).last_updated_project() == Some(pid) {
+                    this.hydrate_from_cache(pid, cx);
+                    cx.notify();
+                }
+            }));
         }
 
         let poll_task = cx.spawn(async move |weak, cx| {
@@ -341,13 +357,76 @@ impl PullRequestsSurface {
         self.on_open_issue = Some(cb);
     }
 
+    fn list_cache_key(&self, cx: &gpui_kit::App) -> (bool, String) {
+        (
+            self.mine_filter,
+            self.search_input.read(cx).value().trim().to_string(),
+        )
+    }
+
+    /// Hydrates state, PR list, and candidates from [`GithubProjectCache`].
+    /// Returns `(has_data, is_fresh, is_prefetching)`.
+    fn hydrate_from_cache(&mut self, pid: u32, cx: &gpui_kit::App) -> (bool, bool, bool) {
+        let Some(cache_entity) = GithubProjectCache::try_entity(cx) else {
+            return (false, false, false);
+        };
+        let key = self.list_cache_key(cx);
+        let cache = cache_entity.read(cx);
+        let prefetching = cache.is_prefetching(pid);
+
+        let mut has_data = false;
+        let mut fresh = false;
+        if let Some((st, st_at)) = cache.get_state(pid) {
+            self.state = Some(st.clone());
+            if st.availability != GithubAvailability::Ready {
+                has_data = true;
+                fresh = GithubProjectCache::is_fresh(*st_at);
+            } else if let Some((list, list_at)) = cache.get_prs_list(pid, &key) {
+                self.prs = list.clone();
+                has_data = true;
+                fresh =
+                    GithubProjectCache::is_fresh(*st_at) && GithubProjectCache::is_fresh(*list_at);
+            }
+        }
+        if let Some((cands, _)) = cache.get_candidates(pid) {
+            self.candidates = Some(cands.clone());
+        }
+        if has_data && !prefetching {
+            self.loading = false;
+        }
+        (has_data, fresh, prefetching)
+    }
+
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         if self.active == active {
             return;
         }
         self.active = active;
-        if active && self.project_id.is_some() {
-            self.silent_poll(cx);
+        if active && let Some(pid) = self.project_id {
+            let needs_poll = match self.mode {
+                PrMode::List => {
+                    let key = self.list_cache_key(cx);
+                    GithubProjectCache::try_entity(cx).is_none_or(|c| {
+                        let cache = c.read(cx);
+                        if cache.is_prefetching(pid) {
+                            return false;
+                        }
+                        match cache.get_prs_list(pid, &key) {
+                            Some((_, at)) => !GithubProjectCache::is_fresh(*at),
+                            None => true,
+                        }
+                    })
+                }
+                PrMode::Detail(num) => GithubProjectCache::try_entity(cx).is_none_or(|c| {
+                    c.read(cx)
+                        .get_pr_detail(pid, num)
+                        .is_none_or(|(_, at)| !GithubProjectCache::is_fresh(*at))
+                }),
+                PrMode::Create => false,
+            };
+            if needs_poll {
+                self.silent_poll(cx);
+            }
         }
     }
 
@@ -373,9 +452,22 @@ impl PullRequestsSurface {
         self.draft = None;
         self.outcome = None;
         self.error = None;
-        if project_id.is_some() {
-            self.refresh(cx);
+        if let Some(pid) = project_id {
+            let (has_data, is_fresh, prefetching) = self.hydrate_from_cache(pid, cx);
+            if has_data {
+                self.loading = false;
+                cx.notify();
+                if !is_fresh && !prefetching {
+                    self.silent_poll(cx);
+                }
+            } else if prefetching {
+                self.loading = true;
+                cx.notify();
+            } else {
+                self.refresh(cx);
+            }
         } else {
+            self.loading = false;
             cx.notify();
         }
     }
@@ -388,16 +480,21 @@ impl PullRequestsSurface {
             PrMode::List => {
                 let mine = self.mine_filter;
                 let search = self.search_input.read(cx).value().trim().to_string();
+                let key = (mine, search.clone());
                 run_core(
                     cx,
                     move |core| core.list_pull_requests(pid, mine, &search),
                     move |this, result, cx| {
-                        if this.project_id == Some(pid)
-                            && this.mode == PrMode::List
-                            && let Ok(list) = result
-                        {
-                            this.prs = list;
-                            cx.notify();
+                        if let Ok(list) = result {
+                            if let Some(cache) = GithubProjectCache::try_entity(cx) {
+                                cache.update(cx, |c, _| {
+                                    c.put_prs_list(pid, key, list.clone());
+                                });
+                            }
+                            if this.project_id == Some(pid) && this.mode == PrMode::List {
+                                this.prs = list;
+                                cx.notify();
+                            }
                         }
                     },
                 )
@@ -408,12 +505,16 @@ impl PullRequestsSurface {
                     cx,
                     move |core| core.poll_pull_request_detail(pid, number),
                     move |this, result, cx| {
-                        if this.project_id == Some(pid)
-                            && this.mode == PrMode::Detail(number)
-                            && let Ok(detail) = result
-                        {
-                            this.detail = Some(detail);
-                            cx.notify();
+                        if let Ok(detail) = result {
+                            if let Some(cache) = GithubProjectCache::try_entity(cx) {
+                                cache.update(cx, |c, _| {
+                                    c.put_pr_detail(pid, number, detail.clone());
+                                });
+                            }
+                            if this.project_id == Some(pid) && this.mode == PrMode::Detail(number) {
+                                this.detail = Some(detail);
+                                cx.notify();
+                            }
                         }
                     },
                 )
@@ -441,6 +542,9 @@ impl PullRequestsSurface {
                 match result {
                     Ok(st) => {
                         let ready = st.availability == GithubAvailability::Ready;
+                        if let Some(cache) = GithubProjectCache::try_entity(cx) {
+                            cache.update(cx, |c, _| c.put_state(pid, st.clone()));
+                        }
                         this.state = Some(st);
                         if ready {
                             this.load_list(cx);
@@ -465,9 +569,22 @@ impl PullRequestsSurface {
         };
         let mine = self.mine_filter;
         let search = self.search_input.read(cx).value().trim().to_string();
-        self.loading = true;
-        self.error = None;
-        cx.notify();
+        let key = (mine, search.clone());
+        if let Some(cache) = GithubProjectCache::try_entity(cx)
+            && let Some((cached, at)) = cache.read(cx).get_prs_list(pid, &key).cloned()
+        {
+            self.prs = cached;
+            self.loading = false;
+            self.error = None;
+            cx.notify();
+            if GithubProjectCache::is_fresh(at) {
+                return;
+            }
+        } else {
+            self.loading = true;
+            self.error = None;
+            cx.notify();
+        }
 
         run_core(
             cx,
@@ -478,7 +595,12 @@ impl PullRequestsSurface {
                 }
                 this.loading = false;
                 match result {
-                    Ok(list) => this.prs = list,
+                    Ok(list) => {
+                        if let Some(cache) = GithubProjectCache::try_entity(cx) {
+                            cache.update(cx, |c, _| c.put_prs_list(pid, key, list.clone()));
+                        }
+                        this.prs = list;
+                    }
                     Err(err) => this.error = Some(err.to_string()),
                 }
                 cx.notify();
@@ -500,10 +622,25 @@ impl PullRequestsSurface {
             return;
         };
         self.mode = PrMode::Detail(number);
-        self.detail_loading = true;
         self.editing_comment = None;
         self.error = None;
-        cx.notify();
+
+        let cached_detail = GithubProjectCache::try_entity(cx)
+            .and_then(|c| c.read(cx).get_pr_detail(pid, number).cloned());
+        if let Some((detail, _)) = cached_detail {
+            self.selected_merge_method = default_merge_method(
+                &detail.merge_methods,
+                self.selected_merge_method,
+                detail.default_merge_method,
+            );
+            self.delete_branch_on_merge = detail.delete_branch_on_merge;
+            self.detail = Some(detail);
+            self.detail_loading = false;
+            cx.notify();
+        } else {
+            self.detail_loading = true;
+            cx.notify();
+        }
 
         run_core(
             cx,
@@ -519,6 +656,14 @@ impl PullRequestsSurface {
                 this.detail_loading = false;
                 match result {
                     Ok((detail, candidates)) => {
+                        if let Some(cache) = GithubProjectCache::try_entity(cx) {
+                            cache.update(cx, |c, _| {
+                                c.put_pr_detail(pid, number, detail.clone());
+                                if let Some(ref cands) = candidates {
+                                    c.put_candidates(pid, cands.clone());
+                                }
+                            });
+                        }
                         this.selected_merge_method = default_merge_method(
                             &detail.merge_methods,
                             this.selected_merge_method,
@@ -530,7 +675,11 @@ impl PullRequestsSurface {
                             this.candidates = candidates;
                         }
                     }
-                    Err(err) => this.error = Some(err.to_string()),
+                    Err(err) => {
+                        if this.detail.is_none() {
+                            this.error = Some(err.to_string());
+                        }
+                    }
                 }
                 cx.notify();
             },
@@ -716,6 +865,9 @@ impl PullRequestsSurface {
                 this.submitting = false;
                 match result {
                     Ok(pr) => {
+                        if let Some(cache) = GithubProjectCache::try_entity(cx) {
+                            cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
+                        }
                         this.open_detail(pr.number, cx);
                         this.load_list(cx);
                     }
@@ -781,6 +933,9 @@ impl PullRequestsSurface {
                     this.auto_merge = true;
                     this.fetch_detail(number, cx);
                 } else {
+                    if let Some(cache) = GithubProjectCache::try_entity(cx) {
+                        cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
+                    }
                     this.show_outcome("merged", number, cx);
                     this.mode = PrMode::List;
                     this.load_list(cx);
@@ -807,6 +962,9 @@ impl PullRequestsSurface {
                     this.error = Some(err.to_string());
                     cx.notify();
                 } else {
+                    if let Some(cache) = GithubProjectCache::try_entity(cx) {
+                        cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
+                    }
                     this.show_outcome("closed", number, cx);
                     this.mode = PrMode::List;
                     this.load_list(cx);
@@ -833,6 +991,9 @@ impl PullRequestsSurface {
                     this.error = Some(err.to_string());
                     cx.notify();
                 } else {
+                    if let Some(cache) = GithubProjectCache::try_entity(cx) {
+                        cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
+                    }
                     this.fetch_detail(number, cx);
                     this.load_list(cx);
                 }
@@ -1094,6 +1255,8 @@ impl Render for PullRequestsSurface {
                     Button::new("prs-retry-auth")
                         .outline()
                         .xsmall()
+                        .loading(self.loading)
+                        .disabled(self.loading)
                         .label("Refresh")
                         .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                 )
@@ -1277,6 +1440,7 @@ impl Render for PullRequestsSurface {
                                         el.bg(palette.elevated)
                                             .border_color(palette.element_border)
                                     })
+                                    .active(|el| el.bg(palette.element_active))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_detail(number, cx);
                                     }))
@@ -1539,6 +1703,7 @@ impl PullRequestsSurface {
                             .primary()
                             .small()
                             .w_full()
+                            .loading(self.submitting)
                             .disabled(!can_create)
                             .icon(LucideIcon::GitPullRequest)
                             .label(if self.submitting {
@@ -1746,6 +1911,7 @@ impl PullRequestsSurface {
                     signed_images: &d.signed_images,
                     workspace_model: &self.workspace_model,
                     editing_comment: editing_comment_ref,
+                    submitting: self.submitting,
                     callbacks: &callbacks,
                 },
                 cx,
@@ -1873,6 +2039,8 @@ impl PullRequestsSurface {
                                         .items_center()
                                         .cursor_pointer()
                                         .hover(|s| s.bg(palette.elevated))
+                                        .active(|s| s.bg(palette.element_active))
+                                        .active(|s| s.bg(palette.element_active))
                                         .when(self.description_open, |el| {
                                             el.border_b_1().border_color(palette.border)
                                         })
@@ -1981,8 +2149,13 @@ impl PullRequestsSurface {
                                             Button::new("pr-update-branch")
                                                 .outline()
                                                 .xsmall()
+                                                .loading(self.submitting)
                                                 .disabled(self.submitting)
-                                                .label("Update branch")
+                                                .label(if self.submitting {
+                                                    "Updating…"
+                                                } else {
+                                                    "Update branch"
+                                                })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.update_branch(number, cx);
                                                 })),
@@ -2099,6 +2272,9 @@ impl PullRequestsSurface {
                                                 .border_color(palette.border)
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(palette.elevated))
+                                                .active(|s| s.bg(palette.element_active))
+                                                .active(|s| s.bg(palette.element_active))
+                                                .active(|s| s.bg(palette.element_active))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.checks_completed_open =
                                                         !this.checks_completed_open;
@@ -2299,6 +2475,7 @@ impl PullRequestsSurface {
                                             Button::new("pr-comment-submit")
                                                 .outline()
                                                 .small()
+                                                .loading(self.submitting)
                                                 .disabled(self.submitting || !has_comment_draft)
                                                 .label(if self.submitting {
                                                     "Commenting…"
@@ -2389,6 +2566,7 @@ impl PullRequestsSurface {
             .when_some(url, |r, u| {
                 r.cursor_pointer()
                     .hover(|s| s.bg(palette.elevated))
+                    .active(|s| s.bg(palette.element_active))
                     .on_click(move |_, window, cx| {
                         wm.update(cx, |m, cx| m.open_external_link(&u, window, cx));
                     })
@@ -2473,9 +2651,14 @@ impl PullRequestsSurface {
             .outline()
             .small()
             .h(px(32.0))
+            .loading(self.submitting)
             .disabled(self.submitting)
             .icon(LucideIcon::GitPullRequestClosed)
-            .label("Close")
+            .label(if self.submitting {
+                "Closing…"
+            } else {
+                "Close"
+            })
             .tooltip("Close without merging")
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.close_pr(number, cx);
@@ -2516,6 +2699,7 @@ impl PullRequestsSurface {
                                 .small()
                                 .flex_1()
                                 .h(px(32.0))
+                                .loading(self.submitting)
                                 .disabled(self.submitting)
                                 .label(if self.submitting {
                                     "Marking ready…"
@@ -2621,6 +2805,7 @@ impl PullRequestsSurface {
                                     label: main_label,
                                     icon: Some(LucideIcon::GitMerge),
                                     disabled: auto_merge_on || (auto && submitting) || (!auto && !can_merge),
+                                    loading: submitting,
                                     menu_disabled: submitting,
                                     risky,
                                     tooltip: auto

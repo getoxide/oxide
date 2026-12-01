@@ -33,6 +33,7 @@ use super::templates::{
 use crate::assets::LucideIcon;
 use crate::bridge::run_core;
 use crate::shared::avatar::render_avatar;
+use crate::shared::github_cache::GithubProjectCache;
 use crate::shared::images::GithubImageCache;
 use crate::shared::markdown::{
     MarkdownContext, format_opened_ago, format_relative_iso, render_label_badge, render_markdown,
@@ -208,7 +209,22 @@ impl IssuesSurface {
 
         let mut subs = vec![sub];
         if let Some(cache) = GithubImageCache::try_entity(cx) {
-            subs.push(cx.observe(&cache, |_, _, cx| cx.notify()));
+            subs.push(cx.observe(&cache, |this, _, cx| {
+                if this.active {
+                    cx.notify();
+                }
+            }));
+        }
+        if let Some(gh_cache) = GithubProjectCache::try_entity(cx) {
+            subs.push(cx.observe(&gh_cache, |this, cache, cx| {
+                let Some(pid) = this.project_id else {
+                    return;
+                };
+                if cache.read(cx).last_updated_project() == Some(pid) {
+                    this.hydrate_from_cache(pid, cx);
+                    cx.notify();
+                }
+            }));
         }
 
         let poll_task = cx.spawn(async move |weak, cx| {
@@ -281,13 +297,80 @@ impl IssuesSurface {
         self.on_open_pr = Some(cb);
     }
 
+    fn list_cache_key(&self, cx: &gpui_kit::App) -> (bool, bool, String) {
+        (
+            self.closed_filter,
+            self.mine_filter,
+            self.search_input.read(cx).value().trim().to_string(),
+        )
+    }
+
+    /// Hydrates state, list, candidates, and templates from [`GithubProjectCache`].
+    /// Returns `(has_data, is_fresh, is_prefetching)`.
+    fn hydrate_from_cache(&mut self, pid: u32, cx: &gpui_kit::App) -> (bool, bool, bool) {
+        let Some(cache_entity) = GithubProjectCache::try_entity(cx) else {
+            return (false, false, false);
+        };
+        let key = self.list_cache_key(cx);
+        let cache = cache_entity.read(cx);
+        let prefetching = cache.is_prefetching(pid);
+
+        let mut has_data = false;
+        let mut fresh = false;
+        if let Some((st, st_at)) = cache.get_state(pid) {
+            self.state = Some(st.clone());
+            if st.availability != GithubAvailability::Ready {
+                has_data = true;
+                fresh = GithubProjectCache::is_fresh(*st_at);
+            } else if let Some((list, list_at)) = cache.get_issues_list(pid, &key) {
+                self.issues = list.clone();
+                has_data = true;
+                fresh =
+                    GithubProjectCache::is_fresh(*st_at) && GithubProjectCache::is_fresh(*list_at);
+            }
+        }
+        if let Some((cands, _)) = cache.get_candidates(pid) {
+            self.candidates = Some(cands.clone());
+        }
+        if let Some((tpls, _)) = cache.get_issue_templates(pid) {
+            self.templates = Some(tpls.clone());
+        }
+        if has_data && !prefetching {
+            self.loading = false;
+        }
+        (has_data, fresh, prefetching)
+    }
+
     pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
         if self.active == active {
             return;
         }
         self.active = active;
-        if active && self.project_id.is_some() {
-            self.silent_poll(cx);
+        if active && let Some(pid) = self.project_id {
+            let needs_poll = match self.mode {
+                IssuesMode::List => {
+                    let key = self.list_cache_key(cx);
+                    GithubProjectCache::try_entity(cx).is_none_or(|c| {
+                        let cache = c.read(cx);
+                        if cache.is_prefetching(pid) {
+                            return false;
+                        }
+                        match cache.get_issues_list(pid, &key) {
+                            Some((_, at)) => !GithubProjectCache::is_fresh(*at),
+                            None => true,
+                        }
+                    })
+                }
+                IssuesMode::Detail(num) => GithubProjectCache::try_entity(cx).is_none_or(|c| {
+                    c.read(cx)
+                        .get_issue_detail(pid, num)
+                        .is_none_or(|(_, at)| !GithubProjectCache::is_fresh(*at))
+                }),
+                IssuesMode::Create => false,
+            };
+            if needs_poll {
+                self.silent_poll(cx);
+            }
         }
     }
 
@@ -317,9 +400,22 @@ impl IssuesSurface {
         self.templates = None;
         self.chosen_template = None;
         self.error = None;
-        if project_id.is_some() {
-            self.refresh(cx);
+        if let Some(pid) = project_id {
+            let (has_data, is_fresh, prefetching) = self.hydrate_from_cache(pid, cx);
+            if has_data {
+                self.loading = false;
+                cx.notify();
+                if !is_fresh && !prefetching {
+                    self.silent_poll(cx);
+                }
+            } else if prefetching {
+                self.loading = true;
+                cx.notify();
+            } else {
+                self.refresh(cx);
+            }
         } else {
+            self.loading = false;
             cx.notify();
         }
     }
@@ -333,16 +429,21 @@ impl IssuesSurface {
                 let closed = self.closed_filter;
                 let mine = self.mine_filter;
                 let search = self.search_input.read(cx).value().trim().to_string();
+                let key = (closed, mine, search.clone());
                 run_core(
                     cx,
                     move |core| core.list_issues(pid, closed, mine, &search),
                     move |this, result, cx| {
-                        if this.project_id == Some(pid)
-                            && this.mode == IssuesMode::List
-                            && let Ok(list) = result
-                        {
-                            this.issues = list;
-                            cx.notify();
+                        if let Ok(list) = result {
+                            if let Some(cache) = GithubProjectCache::try_entity(cx) {
+                                cache.update(cx, |c, _| {
+                                    c.put_issues_list(pid, key, list.clone());
+                                });
+                            }
+                            if this.project_id == Some(pid) && this.mode == IssuesMode::List {
+                                this.issues = list;
+                                cx.notify();
+                            }
                         }
                     },
                 )
@@ -353,12 +454,18 @@ impl IssuesSurface {
                     cx,
                     move |core| core.poll_issue_detail(pid, number),
                     move |this, result, cx| {
-                        if this.project_id == Some(pid)
-                            && this.mode == IssuesMode::Detail(number)
-                            && let Ok(detail) = result
-                        {
-                            this.detail = Some(detail);
-                            cx.notify();
+                        if let Ok(detail) = result {
+                            if let Some(cache) = GithubProjectCache::try_entity(cx) {
+                                cache.update(cx, |c, _| {
+                                    c.put_issue_detail(pid, number, detail.clone());
+                                });
+                            }
+                            if this.project_id == Some(pid)
+                                && this.mode == IssuesMode::Detail(number)
+                            {
+                                this.detail = Some(detail);
+                                cx.notify();
+                            }
                         }
                     },
                 )
@@ -386,6 +493,9 @@ impl IssuesSurface {
                 match result {
                     Ok(st) => {
                         let ready = st.availability == GithubAvailability::Ready;
+                        if let Some(cache) = GithubProjectCache::try_entity(cx) {
+                            cache.update(cx, |c, _| c.put_state(pid, st.clone()));
+                        }
                         this.state = Some(st);
                         if ready {
                             this.load_list(cx);
@@ -411,9 +521,22 @@ impl IssuesSurface {
         let closed = self.closed_filter;
         let mine = self.mine_filter;
         let search = self.search_input.read(cx).value().trim().to_string();
-        self.loading = true;
-        self.error = None;
-        cx.notify();
+        let key = (closed, mine, search.clone());
+        if let Some(cache) = GithubProjectCache::try_entity(cx)
+            && let Some((cached, at)) = cache.read(cx).get_issues_list(pid, &key).cloned()
+        {
+            self.issues = cached;
+            self.loading = false;
+            self.error = None;
+            cx.notify();
+            if GithubProjectCache::is_fresh(at) {
+                return;
+            }
+        } else {
+            self.loading = true;
+            self.error = None;
+            cx.notify();
+        }
 
         run_core(
             cx,
@@ -424,7 +547,12 @@ impl IssuesSurface {
                 }
                 this.loading = false;
                 match result {
-                    Ok(list) => this.issues = list,
+                    Ok(list) => {
+                        if let Some(cache) = GithubProjectCache::try_entity(cx) {
+                            cache.update(cx, |c, _| c.put_issues_list(pid, key, list.clone()));
+                        }
+                        this.issues = list;
+                    }
                     Err(err) => this.error = Some(err.to_string()),
                 }
                 cx.notify();
@@ -459,13 +587,22 @@ impl IssuesSurface {
             return;
         };
         self.mode = IssuesMode::Detail(number);
-        self.detail_loading = true;
         self.editing_title = false;
         self.editing_body = false;
         self.editing_comment = None;
         self.body_open = true;
         self.error = None;
-        cx.notify();
+
+        let cached_detail = GithubProjectCache::try_entity(cx)
+            .and_then(|c| c.read(cx).get_issue_detail(pid, number).cloned());
+        if let Some((detail, _)) = cached_detail {
+            self.detail = Some(detail);
+            self.detail_loading = false;
+            cx.notify();
+        } else {
+            self.detail_loading = true;
+            cx.notify();
+        }
 
         run_core(
             cx,
@@ -481,12 +618,24 @@ impl IssuesSurface {
                 this.detail_loading = false;
                 match result {
                     Ok((detail, candidates)) => {
+                        if let Some(cache) = GithubProjectCache::try_entity(cx) {
+                            cache.update(cx, |c, _| {
+                                c.put_issue_detail(pid, number, detail.clone());
+                                if let Some(ref cands) = candidates {
+                                    c.put_candidates(pid, cands.clone());
+                                }
+                            });
+                        }
                         this.detail = Some(detail);
                         if candidates.is_some() {
                             this.candidates = candidates;
                         }
                     }
-                    Err(err) => this.error = Some(err.to_string()),
+                    Err(err) => {
+                        if this.detail.is_none() {
+                            this.error = Some(err.to_string());
+                        }
+                    }
                 }
                 cx.notify();
             },
@@ -561,6 +710,14 @@ impl IssuesSurface {
                             !set.templates.is_empty() || !set.contact_links.is_empty();
                         if !has_choices {
                             this.chosen_template = Some(None);
+                        }
+                        if let Some(cache) = GithubProjectCache::try_entity(cx) {
+                            cache.update(cx, |c, _| {
+                                c.put_issue_templates(pid, set.clone());
+                                if let Some(ref cands) = candidates {
+                                    c.put_candidates(pid, cands.clone());
+                                }
+                            });
                         }
                         this.templates = Some(set);
                         if candidates.is_some() {
@@ -721,6 +878,9 @@ impl IssuesSurface {
                 this.submitting = false;
                 match result {
                     Ok(summary) => {
+                        if let Some(cache) = GithubProjectCache::try_entity(cx) {
+                            cache.update(cx, |c, _| c.invalidate_issues_lists(pid));
+                        }
                         this.issue_stack.clear();
                         this.open_detail(summary.number, cx);
                         this.load_list(cx);
@@ -801,6 +961,9 @@ impl IssuesSurface {
                     this.error = Some(err.to_string());
                     cx.notify();
                 } else {
+                    if let Some(cache) = GithubProjectCache::try_entity(cx) {
+                        cache.update(cx, |c, _| c.invalidate_issues_lists(pid));
+                    }
                     this.fetch_detail(number, cx);
                     this.load_list(cx);
                 }
@@ -838,6 +1001,9 @@ impl IssuesSurface {
                     this.error = Some(err.to_string());
                     cx.notify();
                 } else {
+                    if let Some(cache) = GithubProjectCache::try_entity(cx) {
+                        cache.update(cx, |c, _| c.invalidate_issues_lists(pid));
+                    }
                     this.fetch_detail(number, cx);
                     this.load_list(cx);
                 }
@@ -1110,6 +1276,7 @@ impl IssuesSurface {
                     .when(!items.is_empty(), |el| {
                         el.cursor_pointer()
                             .hover(|s| s.bg(palette.elevated))
+                            .active(|s| s.bg(palette.element_active))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 on_toggle_open(this, cx);
                             }))
@@ -1191,6 +1358,7 @@ impl IssuesSurface {
                             .cursor_pointer()
                             .when(idx > 0, |r| r.border_t_1().border_color(palette.border))
                             .hover(|s| s.bg(palette.elevated))
+                            .active(|s| s.bg(palette.element_active))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_linked_issue(&linked, window, cx);
                             }))
@@ -1315,6 +1483,8 @@ impl Render for IssuesSurface {
                     Button::new("issues-retry-auth")
                         .outline()
                         .xsmall()
+                        .loading(self.loading)
+                        .disabled(self.loading)
                         .label("Refresh")
                         .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                 )
@@ -1549,6 +1719,7 @@ impl Render for IssuesSurface {
                                         el.bg(palette.elevated)
                                             .border_color(palette.element_border)
                                     })
+                                    .active(|el| el.bg(palette.element_active))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.issue_stack.clear();
                                         this.open_detail(number, cx);
@@ -1815,6 +1986,8 @@ impl IssuesSurface {
                                 .border_color(palette.border)
                                 .cursor_pointer()
                                 .hover(|s| s.bg(palette.elevated))
+                                .active(|s| s.bg(palette.element_active))
+                                .active(|s| s.bg(palette.element_active))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.select_template(Some(tpl_pick.clone()), window, cx);
                                 }))
@@ -1859,6 +2032,8 @@ impl IssuesSurface {
                                 .border_color(palette.border)
                                 .cursor_pointer()
                                 .hover(|s| s.bg(palette.elevated))
+                                .active(|s| s.bg(palette.element_active))
+                                .active(|s| s.bg(palette.element_active))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.select_template(None, window, cx);
                                 }))
@@ -1922,6 +2097,10 @@ impl IssuesSurface {
                                         .rounded(theme.radius)
                                         .cursor_pointer()
                                         .hover(|s| s.bg(palette.elevated))
+                                        .active(|s| s.bg(palette.element_active))
+                                        .active(|s| s.bg(palette.element_active))
+                                        .active(|s| s.bg(palette.element_active))
+                                        .active(|s| s.bg(palette.element_active))
                                         .on_click(move |_, window, cx| {
                                             wm.update(cx, |m, cx| {
                                                 m.open_external_link(&url, window, cx)
@@ -2162,6 +2341,7 @@ impl IssuesSurface {
                                 Button::new("issue-create-submit")
                                     .primary()
                                     .small()
+                                    .loading(self.submitting)
                                     .disabled(self.submitting)
                                     .label(if self.submitting {
                                         "Creating…"
@@ -2455,8 +2635,9 @@ impl IssuesSurface {
                         Button::new("issue-title-save")
                             .primary()
                             .xsmall()
-                            .label("Save")
+                            .loading(self.submitting)
                             .disabled(self.submitting)
+                            .label(if self.submitting { "Saving…" } else { "Save" })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.save_title_edit(number, cx);
                             })),
@@ -2624,6 +2805,7 @@ impl IssuesSurface {
                     signed_images: &d.signed_images,
                     workspace_model: &self.workspace_model,
                     editing_comment: editing_comment_ref,
+                    submitting: self.submitting,
                     callbacks: &callbacks,
                 },
                 cx,
@@ -2657,6 +2839,9 @@ impl IssuesSurface {
                                     .bg(palette.surface)
                                     .cursor_pointer()
                                     .hover(|s| s.bg(palette.elevated))
+                                    .active(|s| s.bg(palette.element_active))
+                                    .active(|s| s.bg(palette.element_active))
+                                    .active(|s| s.bg(palette.element_active))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.open_linked_issue(&p_clone, window, cx);
                                     }))
@@ -2892,6 +3077,7 @@ impl IssuesSurface {
                                                         Button::new("issue-body-save")
                                                             .primary()
                                                             .xsmall()
+                                                            .loading(self.submitting)
                                                             .disabled(self.submitting)
                                                             .label(if self.submitting {
                                                                 "Saving…"
@@ -3101,6 +3287,7 @@ impl IssuesSurface {
                                             Button::new("issue-comment-submit")
                                                 .outline()
                                                 .small()
+                                                .loading(self.submitting)
                                                 .disabled(self.submitting || !has_comment_draft)
                                                 .label(if self.submitting {
                                                     "Commenting…"
@@ -3140,9 +3327,14 @@ impl IssuesSurface {
                     .child(render_split_button(
                         SplitButtonProps {
                             id_prefix: "issue-close-split".into(),
-                            label: main_label,
+                            label: if self.submitting {
+                                "Closing…".into()
+                            } else {
+                                main_label
+                            },
                             icon: None,
                             disabled: self.submitting,
+                            loading: self.submitting,
                             menu_disabled: self.submitting,
                             risky: false,
                             tooltip: None,
@@ -3241,6 +3433,7 @@ impl IssuesSurface {
                             .outline()
                             .small()
                             .w_full()
+                            .loading(self.submitting)
                             .disabled(self.submitting)
                             .label(if self.submitting {
                                 "Reopening…"

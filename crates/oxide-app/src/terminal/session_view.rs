@@ -1,7 +1,7 @@
 //! Retained per-tab [`TerminalSessionView`] entity owning PTY streaming, Command blocks,
 //! alternate-screen TUI mode, history/completion, branch chip, and drag-and-drop.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -34,7 +34,9 @@ use super::branch_chip::{
     BranchBadgeKind, BranchTone, branch_chip_view, checks_remote, choice_state,
 };
 use super::completion_menu::CompletionMenu;
-use super::grid_element::{TerminalGridElement, content_row_count, selected_text};
+use super::grid_element::{
+    LineShapeCache, TerminalGridElement, TerminalLineCache, content_row_count, selected_text,
+};
 use super::sidebar_entries::readable_path;
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, bridge_channel, run_core};
@@ -79,6 +81,8 @@ pub struct CommandBlock {
     pub content_rows: u16,
     /// Where a drag that selects in this block started.
     pub drag_anchor: Rc<Cell<Option<(u16, u16)>>>,
+    /// Per-row shaped line cache for 120Hz scrolling of static blocks.
+    pub line_cache: LineShapeCache,
 }
 
 fn nz(v: u16) -> std::num::NonZeroU16 {
@@ -108,6 +112,7 @@ impl CommandBlock {
             screen_cache: None,
             content_rows: 1,
             drag_anchor: Rc::new(Cell::new(None)),
+            line_cache: Rc::new(RefCell::new(TerminalLineCache::default())),
         }
     }
 
@@ -132,6 +137,7 @@ impl CommandBlock {
             screen_cache: None,
             content_rows: 1,
             drag_anchor: Rc::new(Cell::new(None)),
+            line_cache: Rc::new(RefCell::new(TerminalLineCache::default())),
         }
     }
 }
@@ -600,6 +606,7 @@ impl TerminalSessionView {
                             parser.process(text.as_bytes());
                         }
                         block.screen_cache = None;
+                        block.line_cache.borrow_mut().clear();
                         if block.agent.is_none() {
                             block.agent = detect_cli_agent_in_output(&text);
                         }
@@ -796,6 +803,7 @@ impl TerminalSessionView {
             };
             if rewrapped {
                 block.screen_cache = None;
+                block.line_cache.borrow_mut().clear();
                 block.selection = None;
             }
         }
@@ -1231,7 +1239,11 @@ impl TerminalSessionView {
         let palette = OxideTheme::read(cx).palette;
         let mono = cx.theme().mono_font_family.clone();
         let view_entity = cx.entity();
-        let choices = self.branch_choices.clone();
+        let choices = if self.branch_popover_open {
+            self.branch_choices.clone()
+        } else {
+            Vec::new()
+        };
         let branch_loading = self.branch_loading;
         let branch_error = self.branch_error.clone();
         let current_branch = self.branch.clone();
@@ -1383,10 +1395,11 @@ impl TerminalSessionView {
                                     .gap(px(8.))
                                     .items_center()
                                     .rounded(px(6.))
-                                    .when(selected, |el| el.bg(palette.elevated))
+                                    .when(selected, |el| el.bg(palette.element))
                                     .when(!blocked, |el| {
                                         el.cursor_pointer()
-                                            .hover(|s| s.bg(palette.elevated))
+                                            .hover(|s| s.bg(palette.element_hover))
+                                            .active(|s| s.bg(palette.element_active))
                                             .on_click(move |_, _, cx| {
                                                 view_sw.update(cx, |this, cx| {
                                                     this.switch_branch(branch_name.clone(), cx);
@@ -1531,6 +1544,7 @@ fn menu_option(id: (&'static str, usize), selected: bool, palette: &OxidePalette
         } else {
             palette.text
         })
+        .active(|s| s.bg(palette.element_active))
         .when(selected, |el| el.bg(palette.text_bright.opacity(0.10)))
         .when(!selected, |el| {
             el.hover(|s| s.bg(palette.text_bright.opacity(0.05)))
@@ -2045,6 +2059,7 @@ impl Render for TerminalSessionView {
                                                     .failed(failed)
                                                     .selection(block.selection)
                                                     .drag_anchor(anchor)
+                                                    .line_cache(Rc::clone(&block.line_cache))
                                                     .on_selection(move |next_sel, cx| {
                                                         view_sel.update(cx, |this, cx| {
                                                             if let Some(b) = this.blocks.get_mut(ix)

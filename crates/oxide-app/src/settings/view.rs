@@ -8,6 +8,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
@@ -18,8 +19,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, FontWeight,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
-    px, rgb,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    div, px, rgb,
 };
 use oxide_core::{
     AvailableShell, GithubAccountStatus, InstallChannel, InstallLocation, LanguageTool,
@@ -204,6 +205,8 @@ pub struct SettingsView {
 
     github_status: Option<GithubAccountStatus>,
     github_loading: bool,
+    copied_update_cmd: bool,
+    _copy_reset_task: Option<Task<()>>,
 
     focus_handle: FocusHandle,
     record_focus: FocusHandle,
@@ -585,6 +588,8 @@ impl SettingsView {
             shortcut_error: None,
             github_status: None,
             github_loading: false,
+            copied_update_cmd: false,
+            _copy_reset_task: None,
             focus_handle: cx.focus_handle(),
             record_focus: cx.focus_handle(),
             on_close,
@@ -943,6 +948,7 @@ impl SettingsView {
             .bg(theme.background)
             .cursor_pointer()
             .hover(|el| el.border_color(theme.primary.opacity(0.7)))
+            .active(|el| el.bg(theme.list_active))
             .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
             .child(
                 v_flex()
@@ -1111,18 +1117,31 @@ impl SettingsView {
                                     ),
                             )
                             .child(
-                                Switch::new("show-all-system-fonts")
-                                    .small()
-                                    .checked(self.show_all_fonts)
-                                    .on_change(cx.listener(|this, checked: &bool, window, cx| {
-                                        this.show_all_fonts = *checked;
-                                        if *checked {
-                                            this.load_system_fonts(window, cx);
-                                        } else {
-                                            this.sync_font_selects(window, cx);
-                                            cx.notify();
-                                        }
-                                    })),
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .when(self.system_fonts_loading, |row| {
+                                        row.child(Spinner::new().xsmall()).child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Loading fonts…"),
+                                        )
+                                    })
+                                    .child(
+                                        Switch::new("show-all-system-fonts")
+                                            .small()
+                                            .checked(self.show_all_fonts)
+                                            .on_change(cx.listener(|this, checked: &bool, window, cx| {
+                                                this.show_all_fonts = *checked;
+                                                if *checked {
+                                                    this.load_system_fonts(window, cx);
+                                                } else {
+                                                    this.sync_font_selects(window, cx);
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    ),
                             ),
                     )
                     // 4 Font role rows
@@ -1572,6 +1591,7 @@ impl SettingsView {
                                         Button::new(("install-lang-tool", idx))
                                             .outline()
                                             .xsmall()
+                                            .loading(busy)
                                             .disabled(busy)
                                             .label(if busy { "Installing…" } else { "Install" })
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1953,13 +1973,33 @@ impl SettingsView {
                             Button::new("updates-copy-cmd")
                                 .ghost()
                                 .xsmall()
-                                .icon(IconName::Copy)
-                                .label("Copy")
-                                .on_click(move |_, _, cx| {
+                                .icon(if self.copied_update_cmd {
+                                    IconName::Check
+                                } else {
+                                    IconName::Copy
+                                })
+                                .label(if self.copied_update_cmd {
+                                    "Copied"
+                                } else {
+                                    "Copy"
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         cmd.to_string(),
                                     ));
-                                }),
+                                    this.copied_update_cmd = true;
+                                    cx.notify();
+                                    this._copy_reset_task =
+                                        Some(cx.spawn(async move |weak, cx| {
+                                            cx.background_executor()
+                                                .timer(std::time::Duration::from_millis(1500))
+                                                .await;
+                                            let _updated = weak.update(cx, |this, cx| {
+                                                this.copied_update_cmd = false;
+                                                cx.notify();
+                                            });
+                                        }));
+                                })),
                         ),
                 )
             })
@@ -1970,6 +2010,7 @@ impl SettingsView {
                         Button::new("updates-check-now")
                             .outline()
                             .small()
+                            .loading(state.checking)
                             .disabled(!can_check)
                             .label("Check for updates")
                             .on_click(|_, _, cx| updates::check_now(cx)),
@@ -1979,11 +2020,21 @@ impl SettingsView {
                             && state.channel == InstallChannel::InApp
                             && !matches!(state.operation, UpdateOperation::Installed { .. }),
                         |row| {
+                            let installing = matches!(
+                                state.operation,
+                                UpdateOperation::Downloading { .. } | UpdateOperation::Installing
+                            );
                             row.child(
                                 Button::new("updates-install-now")
                                     .primary()
                                     .small()
-                                    .label("Install update")
+                                    .loading(installing)
+                                    .disabled(installing)
+                                    .label(if installing {
+                                        "Installing…"
+                                    } else {
+                                        "Install update"
+                                    })
                                     .on_click(|_, _, cx| updates::install_now(cx)),
                             )
                         },

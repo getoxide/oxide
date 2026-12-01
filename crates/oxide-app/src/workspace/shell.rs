@@ -73,6 +73,18 @@ impl Render for DragCentreSplit {
     }
 }
 
+#[derive(Default, PartialEq, Eq)]
+struct LastSyncedChildren {
+    tab_ids: Vec<u32>,
+    selected_tab_id: Option<u32>,
+    selected_project_id: Option<u32>,
+    selected_project_name: String,
+    selected_project_path: String,
+    tools_visible: bool,
+    active_tool: Option<RightTool>,
+    is_max_code: bool,
+}
+
 /// Main window shell coordinating the titlebar, sidebar, centre workbench, and right tools dock.
 pub struct WorkspaceShell {
     model: Entity<WorkspaceModel>,
@@ -84,6 +96,7 @@ pub struct WorkspaceShell {
     settings_view: Entity<SettingsView>,
     menu_bar: Entity<AppMenuBar>,
     renaming_tab: Option<(u32, Entity<InputState>, Subscription)>,
+    last_synced: Option<LastSyncedChildren>,
     auto_start_terminals: bool,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -187,6 +200,23 @@ impl WorkspaceShell {
             }),
         ];
 
+        let shell_weak_close = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            let _updated = shell_weak_close.update(cx, |shell, cx| {
+                shell.model.read(cx).flush_pending_layout(cx);
+            });
+            let dirty_count = crate::bridge::CoreGlobal::read(cx)
+                .core
+                .dirty_editor_count();
+            if dirty_count == 0 {
+                return true;
+            }
+            let _updated = shell_weak_close.update(cx, |shell, cx| {
+                shell.model.update(cx, |m, cx| m.request_quit(window, cx));
+            });
+            false
+        });
+
         let mut shell = Self {
             model,
             terminal_views: HashMap::new(),
@@ -197,6 +227,7 @@ impl WorkspaceShell {
             settings_view,
             menu_bar,
             renaming_tab: None,
+            last_synced: None,
             auto_start_terminals,
             focus_handle,
             _subscriptions,
@@ -312,19 +343,54 @@ impl WorkspaceShell {
     }
 
     fn sync_children(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (tab_ids, selected_tab, selected_project, show_tools, show_settings, active_tool) = {
+        let (
+            tab_ids,
+            selected_tab,
+            selected_project,
+            show_tools,
+            show_settings,
+            active_tool,
+            is_max_code,
+        ) = {
             let m = self.model.read(cx);
             let ids: Vec<u32> = m.tabs.iter().map(|t| t.id).collect();
+            let proj = m.selected_project().cloned();
+            let max_code = proj
+                .as_ref()
+                .and_then(|p| m.layouts.get(&p.id))
+                .is_some_and(|l| l.maximized == Some(Half::Code));
             (
                 ids,
                 m.selected_tab().cloned(),
-                m.selected_project().cloned(),
+                proj,
                 m.show_tools,
                 m.show_settings,
                 m.active_tool,
+                max_code,
             )
         };
         let tools_visible = show_tools && !show_settings;
+        let snapshot = LastSyncedChildren {
+            tab_ids: tab_ids.clone(),
+            selected_tab_id: selected_tab.as_ref().map(|t| t.id),
+            selected_project_id: selected_project.as_ref().map(|p| p.id),
+            selected_project_name: selected_project
+                .as_ref()
+                .map(|p| p.name.clone())
+                .unwrap_or_default(),
+            selected_project_path: selected_project
+                .as_ref()
+                .map(|p| p.path.clone())
+                .unwrap_or_default(),
+            tools_visible,
+            active_tool: Some(active_tool),
+            is_max_code,
+        };
+        if self.last_synced.as_ref() == Some(&snapshot) {
+            return;
+        }
+        self.last_synced = Some(snapshot);
+
         self.issues_view.update(cx, |iv, cx| {
             iv.set_active(tools_visible && active_tool == RightTool::Issues, cx);
         });
@@ -339,12 +405,6 @@ impl WorkspaceShell {
         if let Some(project) = selected_project {
             let pid = project.id;
             let cv = self.ensure_code_view(pid, project.path.clone(), cx);
-            let is_max_code = self
-                .model
-                .read(cx)
-                .layouts
-                .get(&pid)
-                .is_some_and(|l| l.maximized == Some(Half::Code));
             cv.update(cx, |v, cx| v.set_maximized_code(is_max_code, cx));
             self.files_view.update(cx, |fv, cx| {
                 fv.set_project(Some(pid), project.name, Some(project.path), cx);
@@ -592,6 +652,7 @@ impl WorkspaceShell {
                 row.bg(palette.element).text_color(palette.text_bright)
             })
             .when(!is_selected, |row| row.hover(|s| s.bg(palette.elevated)))
+            .active(|s| s.bg(palette.element_active))
             .on_click(
                 cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {
                     if ev.click_count() >= 2 {
@@ -893,6 +954,7 @@ impl WorkspaceShell {
                                     .when(!is_active_project, |el| {
                                         el.hover(|s| s.bg(palette.elevated))
                                     })
+                                    .active(|s| s.bg(palette.element_active))
                                     .on_click(move |_, _, cx| {
                                         model_fold.update(cx, |m, cx| {
                                             m.toggle_project_fold(pid, cx);
@@ -1174,7 +1236,8 @@ impl WorkspaceShell {
                         palette.text_disabled
                     })
                     .when(show_settings, |row| row.bg(palette.elevated))
-                    .hover(|s| s.text_color(palette.text))
+                    .hover(|s| s.bg(palette.element_hover).text_color(palette.text))
+                    .active(|s| s.bg(palette.element_active))
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(settings_tip.clone())
                             .build(window, cx)
@@ -1385,7 +1448,11 @@ impl WorkspaceShell {
                             } else {
                                 cx.theme().muted_foreground
                             })
-                            .hover(|s| s.text_color(cx.theme().foreground))
+                            .hover(|s| {
+                                s.bg(palette.element_hover)
+                                    .text_color(cx.theme().foreground)
+                            })
+                            .active(|s| s.bg(palette.element_active))
                             .on_click(move |_, _, cx| {
                                 if active_tool == RightTool::Issues {
                                     issues_view_reset.update(cx, |v, cx| v.reset_to_list(cx));
@@ -1418,7 +1485,11 @@ impl WorkspaceShell {
                             } else {
                                 cx.theme().muted_foreground
                             })
-                            .hover(|s| s.text_color(cx.theme().foreground))
+                            .hover(|s| {
+                                s.bg(palette.element_hover)
+                                    .text_color(cx.theme().foreground)
+                            })
+                            .active(|s| s.bg(palette.element_active))
                             .on_click(move |_, _, cx| {
                                 if active_tool == RightTool::PullRequests {
                                     prs_view_reset.update(cx, |v, cx| v.reset_to_list(cx));
@@ -1482,13 +1553,13 @@ impl Render for WorkspaceShell {
             selected_project_id.and_then(|pid| m.layouts.get(&pid).and_then(|l| l.divider));
         let split_bounds = centre_split(centre_width, split_divider);
         let error_text = m.open_error.clone();
-        let update_version = UpdatesGlobal::read(cx)
-            .model
-            .read(cx)
-            .state()
-            .available
-            .as_ref()
-            .map(|u| u.version.clone());
+        let update_state = UpdatesGlobal::read(cx).model.read(cx).state();
+        let update_version = update_state.available.as_ref().map(|u| u.version.clone());
+        let update_installing = matches!(
+            update_state.operation,
+            oxide_core::UpdateOperation::Downloading { .. }
+                | oxide_core::UpdateOperation::Installing
+        );
 
         let model_sidebar = self.model.clone();
         let model_dock = self.model.clone();
@@ -1527,6 +1598,7 @@ impl Render for WorkspaceShell {
                     dock_visible,
                     error_text: error_text.as_deref(),
                     update_available_version: update_version.as_deref(),
+                    update_installing,
                     menu_bar: if cfg!(target_os = "macos") {
                         None
                     } else {

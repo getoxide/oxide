@@ -1,11 +1,15 @@
 //! Canonical GPUI <-> `oxide-core` bridge: global ownership, background task offloading, and channel streaming.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, TryRecvError};
+use crossbeam_channel::{Receiver, RecvTimeoutError, TryRecvError};
 use gpui_kit::{App, AsyncApp, Context, Global, Task};
-use oxide_core::Core;
+use oxide_core::{Core, LockExt as _, diag};
 
 use crate::storage::UiStorage;
 
@@ -44,40 +48,135 @@ where
     })
 }
 
-/// Drains a synchronous `crossbeam_channel::Receiver<T>` in batches without blocking the GPUI
-/// foreground thread, stopping cleanly when the channel disconnects or the owning entity drops.
+struct BatchQueueState<T> {
+    items: VecDeque<T>,
+    closed: bool,
+    cancelled: bool,
+    waker: Option<Waker>,
+}
+
+struct CancelOnDrop<T> {
+    state: Arc<Mutex<BatchQueueState<T>>>,
+}
+
+impl<T> Drop for CancelOnDrop<T> {
+    fn drop(&mut self) {
+        let mut guard = self.state.lock_recover();
+        guard.cancelled = true;
+        guard.waker.take();
+    }
+}
+
+struct NextBatchFuture<T> {
+    state: Arc<Mutex<BatchQueueState<T>>>,
+}
+
+impl<T> Future for NextBatchFuture<T> {
+    type Output = (Vec<T>, bool);
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let mut guard = self.state.lock_recover();
+        if !guard.items.is_empty() {
+            let batch: Vec<T> = guard.items.drain(..).collect();
+            let closed = guard.closed;
+            return Poll::Ready((batch, closed));
+        }
+        if guard.closed || guard.cancelled {
+            return Poll::Ready((Vec::new(), true));
+        }
+        guard.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+fn spawn_bridge_reader<T: Send + 'static>(
+    rx: Receiver<T>,
+    state: Arc<Mutex<BatchQueueState<T>>>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("oxide-bridge".to_string())
+        .spawn(move || {
+            loop {
+                match rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(first) => {
+                        let mut local = Vec::with_capacity(32);
+                        local.push(first);
+                        let mut disconnected = false;
+                        while local.len() < 256 {
+                            match rx.try_recv() {
+                                Ok(item) => local.push(item),
+                                Err(TryRecvError::Empty) => break,
+                                Err(TryRecvError::Disconnected) => {
+                                    disconnected = true;
+                                    break;
+                                }
+                            }
+                        }
+                        let waker = {
+                            let mut guard = state.lock_recover();
+                            if guard.cancelled {
+                                break;
+                            }
+                            guard.items.extend(local);
+                            if disconnected {
+                                guard.closed = true;
+                            }
+                            guard.waker.take()
+                        };
+                        if let Some(waker) = waker {
+                            waker.wake();
+                        }
+                        if disconnected {
+                            break;
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        if state.lock_recover().cancelled {
+                            break;
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        let waker = {
+                            let mut guard = state.lock_recover();
+                            guard.closed = true;
+                            guard.waker.take()
+                        };
+                        if let Some(waker) = waker {
+                            waker.wake();
+                        }
+                        break;
+                    }
+                }
+            }
+        })
+}
+
+/// Drains a synchronous `crossbeam_channel::Receiver<T>` in event-driven batches with zero
+/// idle wakeups and no background-executor starvation, stopping when disconnected or dropped.
 pub fn bridge_channel<V, T, F>(rx: Receiver<T>, cx: &mut Context<V>, mut on_batch: F) -> Task<()>
 where
     V: 'static,
     T: Send + 'static,
     F: FnMut(&mut V, Vec<T>, &mut Context<V>) + 'static,
 {
+    let state = Arc::new(Mutex::new(BatchQueueState {
+        items: VecDeque::new(),
+        closed: false,
+        cancelled: false,
+        waker: None,
+    }));
+    let reader_state = Arc::clone(&state);
+    diag::best_effort("spawn bridge reader", spawn_bridge_reader(rx, reader_state));
+
     cx.spawn(async move |this, cx: &mut AsyncApp| {
+        let _cancel = CancelOnDrop {
+            state: Arc::clone(&state),
+        };
         loop {
-            let (batch, disconnected) = cx
-                .background_executor()
-                .spawn({
-                    let rx = rx.clone();
-                    async move {
-                        let mut batch = Vec::new();
-                        match rx.recv_timeout(Duration::from_millis(16)) {
-                            Ok(first) => {
-                                batch.push(first);
-                                while batch.len() < 256 {
-                                    match rx.try_recv() {
-                                        Ok(item) => batch.push(item),
-                                        Err(TryRecvError::Empty) => break,
-                                        Err(TryRecvError::Disconnected) => return (batch, true),
-                                    }
-                                }
-                                (batch, false)
-                            }
-                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => (batch, false),
-                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => (batch, true),
-                        }
-                    }
-                })
-                .await;
+            let (batch, disconnected) = NextBatchFuture {
+                state: Arc::clone(&state),
+            }
+            .await;
 
             if !batch.is_empty()
                 && this
@@ -93,4 +192,47 @@ where
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_reader_delivers_batches_and_stops_on_disconnect_or_cancel() {
+        let (tx, rx) = crossbeam_channel::unbounded::<u32>();
+        let state = Arc::new(Mutex::new(BatchQueueState {
+            items: VecDeque::new(),
+            closed: false,
+            cancelled: false,
+            waker: None,
+        }));
+        let handle = spawn_bridge_reader(rx, Arc::clone(&state)).expect("spawn bridge reader");
+
+        tx.send(1).expect("send 1");
+        tx.send(2).expect("send 2");
+        drop(tx);
+
+        handle
+            .join()
+            .expect("bridge reader should exit on disconnect");
+        let guard = state.lock_recover();
+        assert!(guard.closed);
+        let collected: Vec<u32> = guard.items.iter().copied().collect();
+        assert_eq!(collected, vec![1, 2]);
+    }
+
+    #[test]
+    fn bridge_reader_exits_when_cancelled() {
+        let (_tx, rx) = crossbeam_channel::unbounded::<u32>();
+        let state = Arc::new(Mutex::new(BatchQueueState {
+            items: VecDeque::new(),
+            closed: false,
+            cancelled: false,
+            waker: None,
+        }));
+        let handle = spawn_bridge_reader(rx, Arc::clone(&state)).expect("spawn bridge reader");
+        state.lock_recover().cancelled = true;
+        handle.join().expect("bridge reader should exit on cancel");
+    }
 }

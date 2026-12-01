@@ -126,9 +126,15 @@ pub fn render_reaction_bar(
                     palette.text_muted
                 });
             if editable {
+                let hover_bg = if reacted {
+                    palette.tint(palette.accent, 0.22)
+                } else {
+                    palette.element_hover
+                };
                 pill = pill
                     .cursor_pointer()
-                    .hover(|s| s.bg(palette.elevated))
+                    .hover(move |s| s.bg(hover_bg))
+                    .active(|s| s.bg(palette.element_active))
                     .on_click(move |_, _, cx| {
                         cb(sid.clone(), content, next_add, cx);
                     });
