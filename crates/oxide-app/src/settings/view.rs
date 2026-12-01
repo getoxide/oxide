@@ -1602,6 +1602,8 @@ impl SettingsView {
                     .gap_4()
                     .child(
                         v_flex()
+                            .flex_1()
+                            .min_w_0()
                             .gap_1()
                             .child(
                                 div()
@@ -1618,7 +1620,7 @@ impl SettingsView {
                             ),
                     )
                     .child(
-                        div().id("settings-restore-session").test_support().child(
+                        div().id("settings-restore-session").test_support().flex_shrink_0().child(
                             Switch::new("settings-restore-session-switch")
                                 .small()
                                 .checked(self.restore_session)
@@ -2014,13 +2016,14 @@ impl Render for SettingsView {
         let on_close = Rc::clone(&self.on_close);
         let section = self.active_section;
 
+        // The id lives on a wrapper: `overflow_y_scrollbar()` replaces the id of
+        // the element it wraps, so "settings-view" would vanish from the tree.
         v_flex()
             .id("settings-view")
             .test_support()
             .track_focus(&self.focus_handle)
             .size_full()
             .bg(theme.background)
-            .overflow_y_scrollbar()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if this.recording_shortcut.is_some() {
                     this.capture_shortcut_key(ev, cx);
@@ -2028,106 +2031,110 @@ impl Render for SettingsView {
                 }
             }))
             .child(
-                v_flex()
-                    .w_full()
-                    .max_w(px(920.0))
-                    .mx_auto()
-                    .px_8()
-                    .py_8()
-                    .gap_6()
-                    // Header row
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_semibold()
-                                    .text_color(theme.foreground)
-                                    .child("Settings"),
-                            )
-                            .child(
-                                div().id("settings-close").test_support().child(
-                                    Button::new("settings-close-btn")
-                                        .ghost()
-                                        .small()
-                                        .icon(IconName::Close)
-                                        .on_click(move |_, window, cx| on_close(window, cx)),
-                                ),
-                            ),
-                    )
-                    // Two-column body: left nav + right content
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_start()
-                            .gap_8()
-                            .child(v_flex().w(px(180.0)).flex_shrink_0().gap_0p5().children(
-                                SettingsSectionId::ALL.into_iter().map(|sec| {
-                                    let active = sec == section;
-                                    div().id(sec.test_id()).test_support().child(
-                                        Button::new(format!("{}-btn", sec.test_id()))
+                v_flex().size_full().overflow_y_scrollbar().child(
+                    v_flex()
+                        .w_full()
+                        .max_w(px(920.0))
+                        .mx_auto()
+                        .px_8()
+                        .py_8()
+                        .gap_6()
+                        // Header row
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xl()
+                                        .font_semibold()
+                                        .text_color(theme.foreground)
+                                        .child("Settings"),
+                                )
+                                .child(
+                                    div().id("settings-close").test_support().child(
+                                        Button::new("settings-close-btn")
                                             .ghost()
                                             .small()
-                                            .w_full()
-                                            .justify_start()
-                                            .selected(active)
-                                            .label(sec.label())
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.select_section(sec, window, cx);
-                                            })),
-                                    )
-                                }),
-                            ))
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_4()
-                                    .child(
-                                        v_flex()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_semibold()
-                                                    .text_color(theme.foreground)
-                                                    .child(section.label()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(section.subtitle()),
-                                            ),
-                                    )
-                                    .child(match section {
-                                        SettingsSectionId::Appearance => {
-                                            self.render_appearance(cx).into_any_element()
-                                        }
-                                        SettingsSectionId::Terminal => {
-                                            self.render_terminal(cx).into_any_element()
-                                        }
-                                        SettingsSectionId::Code => {
-                                            self.render_code(cx).into_any_element()
-                                        }
-                                        SettingsSectionId::Session => {
-                                            self.render_session(cx).into_any_element()
-                                        }
-                                        SettingsSectionId::Shortcuts => {
-                                            self.render_shortcuts(cx).into_any_element()
-                                        }
-                                        SettingsSectionId::Github => {
-                                            self.render_github(cx).into_any_element()
-                                        }
-                                        SettingsSectionId::Updates => {
-                                            self.render_updates(cx).into_any_element()
-                                        }
+                                            .icon(IconName::Close)
+                                            .on_click(move |_, window, cx| on_close(window, cx)),
+                                    ),
+                                ),
+                        )
+                        // Two-column body: left nav + right content
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_start()
+                                .gap_8()
+                                .child(v_flex().w(px(180.0)).flex_shrink_0().gap_0p5().children(
+                                    SettingsSectionId::ALL.into_iter().map(|sec| {
+                                        let active = sec == section;
+                                        div().id(sec.test_id()).test_support().child(
+                                            Button::new(format!("{}-btn", sec.test_id()))
+                                                .ghost()
+                                                .small()
+                                                .w_full()
+                                                .justify_start()
+                                                .selected(active)
+                                                .label(sec.label())
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.select_section(sec, window, cx);
+                                                    },
+                                                )),
+                                        )
                                     }),
-                            ),
-                    ),
+                                ))
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_4()
+                                        .child(
+                                            v_flex()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_semibold()
+                                                        .text_color(theme.foreground)
+                                                        .child(section.label()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(section.subtitle()),
+                                                ),
+                                        )
+                                        .child(match section {
+                                            SettingsSectionId::Appearance => {
+                                                self.render_appearance(cx).into_any_element()
+                                            }
+                                            SettingsSectionId::Terminal => {
+                                                self.render_terminal(cx).into_any_element()
+                                            }
+                                            SettingsSectionId::Code => {
+                                                self.render_code(cx).into_any_element()
+                                            }
+                                            SettingsSectionId::Session => {
+                                                self.render_session(cx).into_any_element()
+                                            }
+                                            SettingsSectionId::Shortcuts => {
+                                                self.render_shortcuts(cx).into_any_element()
+                                            }
+                                            SettingsSectionId::Github => {
+                                                self.render_github(cx).into_any_element()
+                                            }
+                                            SettingsSectionId::Updates => {
+                                                self.render_updates(cx).into_any_element()
+                                            }
+                                        }),
+                                ),
+                        ),
+                ),
             )
     }
 }
