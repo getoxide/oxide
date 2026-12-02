@@ -1,4 +1,4 @@
-//! Retained [`SettingsView`]: the Settings page and its seven sections, a port of the Tauri page.
+//! Retained [`SettingsView`]: the Settings page and its seven sections.
 
 use std::collections::BTreeMap;
 use std::rc::Rc;

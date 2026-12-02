@@ -22,7 +22,7 @@ pub enum Error {
     #[error("{0}")]
     Editor(String),
     /// A link from repository content to a host outside the allowlist: the UI shows the host
-    /// and asks before opening it. The prefix is matched by the webview.
+    /// and asks before opening it.
     #[error("Unlisted link host: {host}")]
     UnlistedLinkHost { host: String },
 }

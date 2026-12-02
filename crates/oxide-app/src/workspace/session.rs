@@ -1,4 +1,4 @@
-//! Session restore persistence matching `web/src/shared/session.ts`.
+//! Session restore persistence (`oxide:session:v2` schema).
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -1,4 +1,4 @@
-//! Persisted Code editor settings matching `web/src/editor/codeEditorSettings.ts`.
+//! Persisted Code editor settings (`oxide:code-editor:v1` schema).
 
 use serde::{Deserialize, Serialize};
 

@@ -22,7 +22,7 @@
 //   node tools/ci/cli.mjs check-apt <tag> <dir>         <dir> has Release, Packages and the published .deb files
 //   node tools/ci/cli.mjs check-dnf <tag> <dir>         <dir> has repomd.xml, the primary file and the published .rpm files
 //   node tools/ci/cli.mjs dependabot                    env DEPENDENCIES_JSON
-//   node tools/ci/cli.mjs bump <version>                writes the three manifests and Cargo.lock
+//   node tools/ci/cli.mjs bump <version>                writes Cargo.toml and Cargo.lock
 //
 // Untrusted values (titles, file lists) arrive through files and environment
 // variables, never through workflow expressions in a shell script.

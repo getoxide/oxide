@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Oxide is pre-1.0. Only the **latest release** gets security fixes. Fixes land on `main` and ship in the next release. Older versions are not patched.
+Only the **latest release** gets security fixes. Fixes land on `main` and ship in the next release. Older versions are not patched.
 
 ## Reporting a vulnerability
 
@@ -11,7 +11,7 @@ Please report vulnerabilities **privately** through GitHub's private vulnerabili
 Include what you can:
 
 - the Oxide version or commit
-- your macOS or Windows version
+- your operating system (macOS, Windows or Linux) and version
 - steps to reproduce, the impact, and a proof of concept if you have one
 
 ## What to expect
@@ -29,7 +29,7 @@ Oxide is a desktop app that opens terminals in your Projects **with your own use
 **In scope**, for example:
 
 - Oxide running a command you did not type, or writing to a file you did not ask it to write
-- the webview gaining filesystem, shell or process access beyond the Tauri commands Oxide exposes
+- bypassing Core's path canonicalisation, hardened Git/GitHub process builders, shell allowlist, GitHub image host allowlist, or update signature verification
 - untrusted content (a repository, an issue, a pull request or terminal output) causing code execution or data exposure through Oxide itself
 - Oxide leaking credentials or tokens, such as GitHub CLI tokens
 

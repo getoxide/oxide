@@ -236,7 +236,7 @@ export function releaseNotes(commits, { repository, previousTag, tag }) {
  * Every installer a release ships, under the name users download, and what it is for in plain words.
  * The names carry no version, so `releases/latest/download/<name>` always serves the newest stable
  * release (the website links there); the version is in the release, the app and the packages' metadata.
- * `build.yml` stages Tauri's bundles under exactly these names.
+ * `build.yml` stages the platform bundles under exactly these names.
  */
 export const INSTALLERS = [
   { name: "Oxide.dmg", platform: "macOS (Apple Silicon)", kind: "Disk image" },
@@ -261,7 +261,7 @@ export function downloadsSection(artifactNames) {
 /**
  * The in-app update packages (ADR-0021). Windows and Linux update from the installer
  * they already ship (the NSIS installer, the AppImage); macOS needs the `.app` archive.
- * `key` is the platform name of Tauri's updater feed; `asset` names the package in every release.
+ * `key` is the platform name of the updater feed; `asset` names the package in every release.
  */
 export const UPDATER_PLATFORMS = [
   { key: "darwin-aarch64", asset: "Oxide.app.tar.gz" },
@@ -293,9 +293,9 @@ export function buildUpdateFeed({ tag, repository, signatures, pubDate }) {
 }
 
 /**
- * Whether `signature` (a package's `.sig` file, as `tauri signer sign` writes it) is a valid minisign
- * signature of `data` by `pubkey` (`plugins.updater.pubkey` in tauri.conf.json), checked the way the
- * updater plugin checks it: the package signature and the signature over its trusted comment. A release
+ * Whether `signature` (a package's `.sig` minisign file) is a valid minisign
+ * signature of `data` by `pubkey` (`UPDATE_PUBKEY_LINE` in `crates/oxide-app/src/updates.rs`), checked the way the
+ * in-app updater checks it: the package signature and the signature over its trusted comment. A release
  * signed with any other key would be refused by every install, so the feed is never written for it.
  */
 export function checkUpdaterSignature({ pubkey, signature, data, name }) {

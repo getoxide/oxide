@@ -13,7 +13,7 @@
   <a href="https://github.com/getoxide/oxide/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/getoxide/oxide/actions/workflows/ci.yml/badge.svg?branch=main" /></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg" /></a>
   <img alt="Platforms: macOS (Apple Silicon), Windows and Linux (x64 and arm64)" src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg" />
-  <img alt="Built with Rust and Tauri 2" src="https://img.shields.io/badge/built%20with-Rust%20%2B%20Tauri%202-orange.svg" />
+  <img alt="Built with Rust and GPUI" src="https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI-orange.svg" />
   <img alt="Status: pre-release" src="https://img.shields.io/badge/status-pre--release-yellow.svg" />
 </p>
 
@@ -56,7 +56,7 @@ Oxide does not know about agents. A terminal is a plain shell that Oxide does no
 
 - **Issues.** List, read and create GitHub Issues for the Project, through the [GitHub CLI](https://cli.github.com).
 - **Pull requests.** List, read, create, review and merge pull requests, or turn on auto-merge while checks run.
-- **Files.** Browse the Project's folder with **Open Files** on the menu of its group or row in the sidebar and open a file in the Code workspace, the built-in editor that opens in a half beside the terminals: Monaco with language servers for Rust, TypeScript/JavaScript, Python and C/C++, installed on first use, only when you press Install.
+- **Files.** Browse the Project's folder with **Open Files** on the menu of its group or row in the sidebar and open a file in the Code workspace, the built-in editor that opens in a half beside the terminals: a native GPUI editor with tree-sitter syntax highlighting and language servers for Rust, TypeScript/JavaScript, Python and C/C++, installed on first use, only when you press Install.
 
 <!-- /site:features -->
 
@@ -143,7 +143,7 @@ Alternatively, remove the quarantine flag from the terminal: `xattr -dr com.appl
 
 **Windows.** The installer is **not Authenticode-signed**, so SmartScreen may warn on first run. Choose **More info → Run anyway** after verifying the download as above.
 
-**Linux.** The `.rpm` is signed with the Oxide repository key and the `.deb` is covered by the signed APT `InRelease`; the AppImage is not signed, so verify every download with the checksums and attestations above. Make an AppImage executable (`chmod +x Oxide-x64.AppImage`) and run it, or install the package with `sudo apt install ./Oxide-x64.deb` or `sudo dnf install ./Oxide-x64.rpm`. Oxide needs WebKitGTK 4.1 (`libwebkit2gtk-4.1`), which any distribution from the last few years ships; the packages are built on Ubuntu 22.04.
+**Linux.** The `.rpm` is signed with the Oxide repository key and the `.deb` is covered by the signed APT `InRelease`; the AppImage is not signed, so verify every download with the checksums and attestations above. Make an AppImage executable (`chmod +x Oxide-x64.AppImage`) and run it, or install the package with `sudo apt install ./Oxide-x64.deb` or `sudo dnf install ./Oxide-x64.rpm`. Oxide uses native Linux graphics and windowing libraries (Wayland or X11, Vulkan, `libxkbcommon`, and `fontconfig`), which modern desktop distributions ship; the packages are built on Ubuntu 22.04.
 
 ## Quick start
 
@@ -160,20 +160,18 @@ Alternatively, remove the quarantine flag from the terminal: `xattr -dr com.appl
 
 ```mermaid
 flowchart LR
-  UI["React webview<br/>(web/)"] -- "typed Tauri commands" --> App["oxide-app<br/>thin Tauri shell"]
-  App --> Core["oxide-core<br/>Projects, terminals,<br/>Git, GitHub, LSP"]
+  App["oxide-app<br/>native GPUI + gpui-kit app"] --> Core["oxide-core<br/>Projects, terminals,<br/>Git, GitHub, LSP"]
   App --> Platform["oxide-platform<br/>OS-specific code, process,<br/>lock and diagnostics primitives"]
   Core --> Platform
   Core --> Tools["git · gh · language servers"]
 ```
 
 - `crates/oxide-platform`: the only crate with OS-specific code, plus the process, lock and diagnostics primitives: contract modules at its root, one private implementation per OS under `src/imp/` ([ADR-0019](docs/adr/0019-platform-layer.md), [ADR-0022](docs/adr/0022-platform-contract-and-implementations.md)).
-- `crates/oxide-core`: Projects, SQLite storage, terminals and their shells, files, Git, GitHub and language servers. It knows nothing about Tauri.
-- `crates/oxide-app`: the thin Tauri shell that exposes Core to the webview.
-- `web/`: the React frontend, grouped by area under `web/src` (`projects`, `terminal`, `editor`, `issues`, `pull-requests`, `settings`, `updates`, `shared`, `styles`).
-- `assets/`: the app icon masters and the palette ([assets/README.md](assets/README.md)).
+- `crates/oxide-core`: Projects, SQLite storage, terminals and their shells, files, Git, GitHub and language servers. It has no UI dependency.
+- `crates/oxide-app`: the native GPUI + `gpui-kit` desktop app, grouped into `theme/`, `shortcuts/`, `workspace/`, `projects/`, `terminal/`, `editor/`, `issues/`, `pull_requests/`, `settings/`, `shared/`, `updates/`, and `platform_ui/`. It renders a custom GPU-accelerated `vt100` terminal grid, the native `gpui-kit` Code editor with tree-sitter syntax highlighting, and the GitHub Surfaces directly in Rust, keeping blocking work off the UI thread.
+- `assets/` and `crates/oxide-app/assets/`: the app icon masters, Titanium palette tokens, bundled Inter and JetBrains Mono fonts, and embedded SVG/agent icons ([assets/README.md](assets/README.md)).
 
-- **Core owns files and processes.** The webview gets no filesystem or shell permission. Every action goes through a typed Tauri command generated with [tauri-specta](https://github.com/specta-rs/tauri-specta), and every shell is a process Core owns ([ADR-0016](docs/adr/0016-security-boundaries.md)).
+- **Core owns files, repositories and shells.** Filesystem reads/writes, Git/GitHub commands, language servers, and PTY processes live in `oxide-core`, behind path canonicalisation, hardened process builders, and input validation ([ADR-0016](docs/adr/0016-security-boundaries.md)).
 - **A terminal is a plain shell.** Oxide does not interpret what runs in it ([ADR-0018](docs/adr/0018-projects-and-plain-terminals.md)).
 
 The domain language (Project, Terminal, Surface…) is defined in [GLOSSARY.md](GLOSSARY.md), and every architecture decision is recorded in [docs/adr/](docs/adr/).
@@ -184,75 +182,69 @@ The domain language (Project, Terminal, Surface…) is defined in [GLOSSARY.md](
 
 - Xcode Command Line Tools (`xcode-select --install`)
 - [rustup](https://rustup.rs). The toolchain is pinned in [`rust-toolchain.toml`](rust-toolchain.toml) and installed automatically.
-- Node.js 22 and pnpm via [Corepack](https://nodejs.org/api/corepack.html) (`corepack enable`). The pnpm version is pinned in `web/package.json`.
+- CMake (for native dependencies) and optionally Node.js 22 (only required to run the local CI runner and build scripts under `tools/`).
 
 ```sh
 git clone https://github.com/getoxide/oxide.git
 cd oxide
-pnpm --dir web install
 
-# Run the app in development mode (hot-reloading frontend), from the repository root.
-# The dev config names it "Oxide Dev" and gives it the icon with the amber band,
-# so it is never mistaken for an installed release.
-web/node_modules/.bin/tauri dev --config crates/oxide-app/tauri.dev.conf.json
+# Run the app in development mode.
+# Debug builds show the "Oxide Dev" Dock icon with the amber band,
+# so they are never mistaken for an installed release.
+cargo run -p oxide-app
 
-# Build the app bundle and .dmg into target/release/bundle/
-pnpm --dir web build:app
+# Build the release binary into target/release/oxide-app
+cargo build --release --locked -p oxide-app
 ```
-
-The Tauri CLI must run from the repository root: that is where it finds `crates/oxide-app/tauri.conf.json`.
 
 ### Windows (x64 and arm64)
 
-- Windows 10 (version 1803 or later) or Windows 11. These include the [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/); on older or customized installations, install the Evergreen Runtime manually.
-- [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the **Desktop development with C++** workload.
-- [rustup](https://rustup.rs), Node.js 22 and pnpm through Corepack (`corepack enable`), as on macOS.
+- Windows 10 or Windows 11.
+- [Microsoft C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the **Desktop development with C++** workload (add **ARM64 build tools** on Windows on Arm).
+- LLVM (providing `libclang.dll`, e.g. `C:\Program Files\LLVM\bin` via `LIBCLANG_PATH`) and CMake.
+- [rustup](https://rustup.rs) (and optionally Node.js 22 for `tools/check.mjs` and `tools/build.mjs`).
 
 In PowerShell:
 
 ```powershell
 git clone https://github.com/getoxide/oxide.git
 Set-Location oxide
-pnpm --dir web install
 
-# Run the app in development mode (hot-reloading frontend).
-.\web\node_modules\.bin\tauri.cmd dev
+# Run the app in development mode.
+cargo run -p oxide-app
 
-# Build a Windows installer (NSIS .exe) into target\release\bundle\nsis\.
-.\web\node_modules\.bin\tauri.cmd build --bundles nsis
+# Build the release binary into target\release\oxide-app.exe.
+cargo build --release --locked -p oxide-app
 ```
-
-To build an MSI instead, use `--bundles msi`; if that fails with a `light.exe` error, enable the **VBScript** optional Windows feature and try again. On Windows on Arm the same commands build a native arm64 installer; add the **ARM64 build tools** component to the Visual Studio workload.
 
 ### Linux (x64 and arm64)
 
-- A recent distribution with WebKitGTK 4.1. On Debian or Ubuntu:
+- Native GPUI, graphics, and packaging libraries. On Debian or Ubuntu:
 
   ```sh
-  sudo apt install build-essential curl file patchelf pkg-config xdg-utils \
-    libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev
+  sudo apt install build-essential cmake curl file patchelf pkg-config xdg-utils libssl-dev \
+    libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev \
+    libvulkan-dev libfontconfig1-dev libasound2-dev libdbus-1-dev libx11-dev
   ```
 
-  Other distributions need the equivalent packages (see Tauri's [prerequisites](https://v2.tauri.app/start/prerequisites/#linux)).
-- [rustup](https://rustup.rs), Node.js 22 and pnpm through Corepack (`corepack enable`), as on macOS.
+- [rustup](https://rustup.rs) (and optionally Node.js 22 for `tools/check.mjs` and `tools/build.mjs`).
 
 ```sh
 git clone https://github.com/getoxide/oxide.git
 cd oxide
-pnpm --dir web install
 
-# Run the app in development mode (hot-reloading frontend).
-web/node_modules/.bin/tauri dev
+# Run the app in development mode.
+cargo run -p oxide-app
 
-# Build an AppImage, .deb and .rpm into target/release/bundle/.
-web/node_modules/.bin/tauri build --bundles appimage,deb,rpm
+# Build the release binary into target/release/oxide-app.
+cargo build --release --locked -p oxide-app
 ```
 
 ### Tests and checks
 
 ```sh
 node tools/check.mjs        # everything the CI pull request lanes run on this OS
-node tools/check.mjs fast   # rustfmt, ESLint and TypeScript, in seconds
+node tools/check.mjs fast   # rustfmt, process-builders and platform-layer, in seconds
 ```
 
 The Rust tests run with [cargo-nextest](https://nexte.st) (`cargo install --locked cargo-nextest`).

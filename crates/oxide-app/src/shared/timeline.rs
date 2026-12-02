@@ -1,5 +1,5 @@
-//! Shared Activity Timeline renderer for Issues and Pull Requests,
-//! matching upstream Oxide Tauri's continuous vertical rail, entry cards, and activity rows.
+//! Shared Activity Timeline renderer for Issues and Pull Requests with a continuous
+//! vertical rail, entry cards, and activity rows.
 
 use std::sync::Arc;
 

@@ -81,7 +81,7 @@ test("directory links do not include unrelated artifacts or create traversal loo
   assert.equal(buildBytes(join(root, "target")), 3);
 });
 
-test("the budget applies to compilers, not formatting or frontend-only checks", () => {
+test("the budget applies to compilers, not formatting or tooling checks", () => {
   for (const command of [["cargo", "test", "--workspace"], ["cargo", "nextest", "run"], ["cargo", "clippy"], ["cargo", "build", "--release"]]) assert.equal(compilesRust(command), true);
-  for (const command of [["cargo", "fmt"], ["cargo", "deny"], ["pnpm", "--dir", "web", "test"]]) assert.equal(compilesRust(command), false);
+  for (const command of [["cargo", "fmt"], ["cargo", "deny"], ["node", "--test"]]) assert.equal(compilesRust(command), false);
 });

@@ -1,5 +1,4 @@
-//! Retained [`PullRequestsSurface`] entity for browsing, creating, reviewing, and merging PRs,
-//! matching upstream Oxide Tauri's layout, checks bar, merge box, and split button.
+//! Retained [`PullRequestsSurface`] entity for browsing, creating, reviewing, and merging PRs.
 
 use std::rc::Rc;
 use std::sync::Arc;

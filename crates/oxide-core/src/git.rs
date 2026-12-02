@@ -137,10 +137,10 @@ fn has_unpushed_commits(cwd: &Path) -> bool {
         .is_none_or(|n| n > 0)
 }
 
-/// The longest base branch name accepted from the webview.
+/// The longest base branch name accepted from the UI.
 const MAX_BRANCH_NAME: usize = 255;
 
-/// A branch name from the webview, checked against the rules of
+/// A branch name from the UI, checked against the rules of
 /// `git check-ref-format --branch` that matter here: nothing that Git could read
 /// as an option, a range, a reflog entry or a revision expression.
 pub(crate) fn valid_branch_name(name: &str) -> Result<&str> {
@@ -217,7 +217,7 @@ pub(crate) fn local_branches(cwd: &Path) -> Result<Vec<String>> {
     .collect())
 }
 
-/// A valid branch name from the webview that names an existing local branch.
+/// A valid branch name from the UI that names an existing local branch.
 pub(crate) fn existing_local_branch(cwd: &Path, name: &str) -> Result<String> {
     let name = valid_branch_name(name)?;
     if ref_exists(cwd, &format!("refs/heads/{name}")) {

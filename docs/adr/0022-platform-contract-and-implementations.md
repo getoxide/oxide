@@ -1,5 +1,7 @@
 # Platform layer: one contract, private implementations
 
+> Amended by [ADR-0024](0024-native-gpui-frontend.md): Tauri's `RunEvent::Reopen` entry was removed from the baseline; only `crates/oxide-app/src/main.rs`'s `windows_subsystem` attribute remains in `platform-layer-baseline.json`.
+
 The platform layer of ADR-0019 is split into three levels: a contract that declares and documents every OS-dependent function once, code that is the same on every OS, and one private implementation per OS. The criterion for what goes in the layer is OS-specific *behaviour*, not only an OS-only API. This amends ADR-0019; its checks, baseline and Windows cross-check stay.
 
 ## Background and problem

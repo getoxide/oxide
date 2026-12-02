@@ -1,5 +1,7 @@
 # Code Hygiene and Automated Guardrails
 
+> Amended by [ADR-0024](0024-native-gpui-frontend.md): the TypeScript/ESLint, Tauri `#[tauri::command]`, and `bindingsParity.test.ts` rules no longer apply after the migration to a pure-Rust GPUI + `gpui-kit` workspace; workspace Rust/Clippy lints, dependency scoping, `cargo-deny`, and `tools/` checks remain enforced.
+
 Oxide enforces Rust/Clippy lints, dependency scoping, TypeScript/ESLint checks across application and CI tooling code, and Tauri IPC command parity automatically in CI rather than relying on manual cleanup.
 
 ## Background and problem
