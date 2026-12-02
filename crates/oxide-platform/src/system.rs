@@ -59,3 +59,20 @@ pub fn system_fonts() -> Vec<String> {
 pub fn llvm_dirs() -> Vec<std::path::PathBuf> {
     imp::llvm_dirs()
 }
+
+/// Applies platform-native window chrome and drag-and-drop integrations to open Oxide windows.
+///
+/// - macOS: attaches an empty unified-compact `NSToolbar` (`titlebarAppearsTransparent`,
+///   hidden title) so AppKit keeps native Liquid Glass traffic lights, and registers image /
+///   file-promise / file-URL drop handling for screenshots and dragged images.
+/// - Linux & Windows: no-op.
+pub fn configure_hybrid_window() {
+    imp::configure_hybrid_window();
+}
+
+/// Subscribes to file paths produced by OS-native drops that bypass GPUI's built-in file-path
+/// drop type (such as macOS floating screenshot thumbnails, Preview/browser images, and file
+/// promises).
+pub fn subscribe_dropped_files() -> crossbeam_channel::Receiver<Vec<std::path::PathBuf>> {
+    imp::subscribe_dropped_files()
+}

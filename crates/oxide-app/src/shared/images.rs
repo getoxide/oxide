@@ -55,10 +55,16 @@ pub enum ImageEntry {
 }
 
 #[derive(Clone)]
+enum FetchSource {
+    ImageUrl(String),
+    Avatar { login: String, size_px: u32 },
+}
+
+#[derive(Clone)]
 struct PendingFetch {
     project_id: u32,
     cache_key: String,
-    fetch_url: String,
+    source: FetchSource,
 }
 
 /// Global retained cache of GitHub images and avatars decoded from `Core::fetch_github_image`.
@@ -119,6 +125,32 @@ impl GithubImageCache {
         fetch_url: String,
         cx: &mut Context<Self>,
     ) {
+        self.enqueue(project_id, cache_key, FetchSource::ImageUrl(fetch_url), cx);
+    }
+
+    pub fn request_avatar(
+        &mut self,
+        project_id: u32,
+        cache_key: String,
+        login: String,
+        size_px: u32,
+        cx: &mut Context<Self>,
+    ) {
+        self.enqueue(
+            project_id,
+            cache_key,
+            FetchSource::Avatar { login, size_px },
+            cx,
+        );
+    }
+
+    fn enqueue(
+        &mut self,
+        project_id: u32,
+        cache_key: String,
+        source: FetchSource,
+        cx: &mut Context<Self>,
+    ) {
         if self.entries.contains_key(&cache_key) {
             return;
         }
@@ -126,7 +158,7 @@ impl GithubImageCache {
         self.queue.push_back(PendingFetch {
             project_id,
             cache_key,
-            fetch_url,
+            source,
         });
         self.pump(cx);
     }
@@ -139,12 +171,19 @@ impl GithubImageCache {
             self.in_flight += 1;
             let core = Arc::clone(&CoreGlobal::read(cx).core);
             cx.spawn(async move |weak, cx| {
-                let fetch_url = req.fetch_url.clone();
+                let source = req.source.clone();
                 let pid = req.project_id;
                 let decoded = cx
                     .background_executor()
                     .spawn(async move {
-                        let data_url = core.fetch_github_image(pid, &fetch_url).ok()?;
+                        let data_url = match &source {
+                            FetchSource::ImageUrl(fetch_url) => {
+                                core.fetch_github_image(pid, fetch_url).ok()?
+                            }
+                            FetchSource::Avatar { login, size_px } => {
+                                core.fetch_github_avatar(pid, login, *size_px).ok()?
+                            }
+                        };
                         decode_data_url_image_with_meta(&data_url)
                     })
                     .await;
@@ -213,8 +252,17 @@ pub fn retry_cached_image(project_id: u32, cache_key: String, fetch_url: String,
 }
 
 /// Builds the GitHub avatar URL (`https://avatars.githubusercontent.com/<login>?size=<px>`).
-pub fn avatar_url_for_login(login: &str, size_px: u32) -> Option<String> {
-    let clean = login.trim().trim_start_matches("app/");
+/// Computes `(cache_key, initial)` for a GitHub user or GitHub App bot (`app/<slug>` or
+/// `<slug>[bot]`) avatar, keeping bot keys distinct from regular user keys of the same slug.
+pub fn avatar_cache_key(login: &str, size_px: u32) -> Option<(String, String)> {
+    let trimmed = login.trim();
+    let (kind, clean) = if let Some(slug) = trimmed.strip_prefix("app/") {
+        ("bot", slug)
+    } else if let Some(slug) = trimmed.strip_suffix("[bot]") {
+        ("bot", slug)
+    } else {
+        ("user", trimmed)
+    };
     if clean.is_empty()
         || !clean
             .bytes()
@@ -222,10 +270,28 @@ pub fn avatar_url_for_login(login: &str, size_px: u32) -> Option<String> {
     {
         return None;
     }
-    Some(format!(
-        "https://avatars.githubusercontent.com/{clean}?size={}",
-        size_px.saturating_mul(2).max(32)
-    ))
+    let initial = clean
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| "?".to_string());
+    let key = format!("avatar:{kind}:{clean}:{}", size_px.max(16));
+    Some((key, initial))
+}
+
+/// Requests a GitHub user or bot avatar into [`GithubImageCache`] via `Core::fetch_github_avatar`.
+pub fn request_cached_avatar(
+    project_id: u32,
+    cache_key: String,
+    login: String,
+    size_px: u32,
+    cx: &mut App,
+) {
+    if let Some(cache) = GithubImageCache::try_entity(cx) {
+        cache.update(cx, |this, cx| {
+            this.request_avatar(project_id, cache_key, login, size_px, cx);
+        });
+    }
 }
 
 /// Whether `Core::fetch_github_image` allows loading `url`.
@@ -990,12 +1056,20 @@ mod tests {
     }
 
     #[test]
-    fn builds_avatar_urls_and_decodes_png_data_url() {
+    fn builds_avatar_cache_keys_and_decodes_png_data_url() {
         assert_eq!(
-            avatar_url_for_login("app/dependabot", 20).as_deref(),
-            Some("https://avatars.githubusercontent.com/dependabot?size=40")
+            avatar_cache_key("app/dependabot", 20),
+            Some(("avatar:bot:dependabot:20".into(), "D".into()))
         );
-        assert!(avatar_url_for_login("bad/login", 20).is_none());
+        assert_eq!(
+            avatar_cache_key("dependabot[bot]", 20),
+            Some(("avatar:bot:dependabot:20".into(), "D".into()))
+        );
+        assert_eq!(
+            avatar_cache_key("dependabot", 20),
+            Some(("avatar:user:dependabot:20".into(), "D".into()))
+        );
+        assert!(avatar_cache_key("bad/login", 20).is_none());
         let decoded = decode_data_url_image("data:image/gif;base64,R0lGODlh");
         assert!(decoded.is_some());
     }

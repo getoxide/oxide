@@ -18,6 +18,7 @@ pub mod keys {
     pub const RESTORE_SESSION: &str = "oxide:restore-session:v1";
     pub const SESSION: &str = "oxide:session:v2";
     pub const SHORTCUTS: &str = "oxide:shortcuts:v1";
+    pub const TERMINAL_HISTORY: &str = "oxide:terminal-history:global:v1";
 
     pub fn panel_size(panel: &str) -> String {
         format!("oxide.layout.{panel}")
@@ -75,6 +76,22 @@ impl UiStorage {
         let value = guard.get(key)?.clone();
         drop(guard);
         serde_json::from_value(value).ok()
+    }
+
+    /// Reads all stored values whose key begins with `prefix`.
+    pub fn read_all_with_prefix<T: DeserializeOwned>(&self, prefix: &str) -> Vec<(String, T)> {
+        let matches: Vec<(String, Value)> = {
+            let guard = self.state.lock_recover();
+            guard
+                .iter()
+                .filter(|(k, _)| k.starts_with(prefix))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
+        matches
+            .into_iter()
+            .filter_map(|(k, v)| serde_json::from_value(v).ok().map(|parsed| (k, parsed)))
+            .collect()
     }
 
     /// Reads a raw JSON value if present.

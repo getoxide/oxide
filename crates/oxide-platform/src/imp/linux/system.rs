@@ -101,3 +101,12 @@ pub fn system_fonts() -> Vec<String> {
 pub fn llvm_dirs() -> Vec<std::path::PathBuf> {
     Vec::new()
 }
+
+/// Linux uses GPUI's client/server decorations directly.
+pub fn configure_hybrid_window() {}
+
+/// Linux delivers external file drops directly through GPUI.
+pub fn subscribe_dropped_files() -> crossbeam_channel::Receiver<Vec<std::path::PathBuf>> {
+    let (_tx, rx) = crossbeam_channel::bounded(0);
+    rx
+}

@@ -1095,6 +1095,17 @@ impl Core {
         github::fetch_github_image(&self.gh, &self.main_checkout(project_id)?, url)
     }
 
+    /// Resolves and fetches the avatar for a GitHub user or GitHub App bot (`app/<slug>` or
+    /// `<slug>[bot]`) as a `data:` URL.
+    pub fn fetch_github_avatar(
+        &self,
+        project_id: u32,
+        login: &str,
+        size_px: u32,
+    ) -> Result<String> {
+        github::fetch_github_avatar(&self.gh, &self.main_checkout(project_id)?, login, size_px)
+    }
+
     /// Opens a link on a host outside the allowlist, after the user confirmed the host.
     pub fn open_confirmed_link(&self, url: &str) -> Result<()> {
         self.system().open_url(github::confirmed_url(url)?);

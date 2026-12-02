@@ -6,7 +6,7 @@ use gpui_kit::{
     StyledImage as _, div, img, px,
 };
 
-use super::images::{GithubImageCache, ImageEntry, avatar_url_for_login, request_cached_image};
+use super::images::{GithubImageCache, ImageEntry, avatar_cache_key, request_cached_avatar};
 use crate::theme::OxideTheme;
 
 /// Renders a circular GitHub user avatar (`size_px` diameter), fetching via [`GithubImageCache`]
@@ -18,31 +18,37 @@ pub fn render_avatar(
     cx: &mut App,
 ) -> AnyElement {
     let palette = OxideTheme::read(cx).palette;
-    let clean = login.trim().trim_start_matches("app/");
-    let initial = clean
-        .chars()
-        .next()
-        .map(|c| c.to_uppercase().collect::<String>())
-        .unwrap_or_else(|| "?".to_string());
+    let parsed = avatar_cache_key(login, size_px as u32);
+    let initial = parsed
+        .as_ref()
+        .map(|(_, ch)| ch.clone())
+        .unwrap_or_else(|| {
+            login
+                .trim()
+                .trim_start_matches("app/")
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().collect::<String>())
+                .unwrap_or_else(|| "?".to_string())
+        });
 
-    if let (Some(pid), Some(url)) = (project_id, avatar_url_for_login(login, size_px as u32)) {
-        let cache_key = format!("avatar:{clean}:{}", (size_px as u32).max(16));
-        if let Some(cache) = GithubImageCache::try_entity(cx) {
-            let entry = cache.read(cx).get(&cache_key).cloned();
-            match entry {
-                Some(ImageEntry::Loaded { image, .. }) => {
-                    return img(ImageSource::Image(image))
-                        .size(px(size_px))
-                        .rounded_full()
-                        .flex_shrink_0()
-                        .object_fit(ObjectFit::Cover)
-                        .bg(palette.element)
-                        .into_any_element();
-                }
-                Some(ImageEntry::Loading | ImageEntry::Failed) => {}
-                None => {
-                    request_cached_image(pid, cache_key, url, cx);
-                }
+    if let (Some(pid), Some((cache_key, _))) = (project_id, parsed)
+        && let Some(cache) = GithubImageCache::try_entity(cx)
+    {
+        let entry = cache.read(cx).get(&cache_key).cloned();
+        match entry {
+            Some(ImageEntry::Loaded { image, .. }) => {
+                return img(ImageSource::Image(image))
+                    .size(px(size_px))
+                    .rounded_full()
+                    .flex_shrink_0()
+                    .object_fit(ObjectFit::Cover)
+                    .bg(palette.element)
+                    .into_any_element();
+            }
+            Some(ImageEntry::Loading | ImageEntry::Failed) => {}
+            None => {
+                request_cached_avatar(pid, cache_key, login.trim().to_string(), size_px as u32, cx);
             }
         }
     }

@@ -473,8 +473,8 @@ pub fn render_markdown(
                     div()
                         .w_full()
                         .min_w_0()
-                        .text_size(px(13.0))
-                        .line_height(px(19.5))
+                        .text_size(px(13.5))
+                        .line_height(px(20.0))
                         .text_color(fg)
                         .child(tv)
                         .into_any_element(),

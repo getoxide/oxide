@@ -346,7 +346,6 @@ impl WorkspaceModel {
         }
         let storage = &CoreGlobal::read(cx).storage;
         storage.remove(&keys::terminal_session(&tab_id.to_string()));
-        storage.remove(&keys::terminal_history(&tab_id.to_string()));
         self.persist_session(storage);
         cx.notify();
     }

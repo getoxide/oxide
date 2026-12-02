@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::storage::UiStorage;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{
     Enter as InputEnter, Escape as InputEscape, IndentInline, Input, InputEvent, InputState,
@@ -20,11 +21,11 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp,
-    ClipboardItem, Context, Div, Entity, ExternalPaths, FocusHandle, Focusable as _, Hsla,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement as _, Render, Rgba, ScrollHandle, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, TestSupportExt as _, Window, bounce, div, ease_in_out, img,
-    prelude::FluentBuilder as _, px,
+    ClipboardEntry, ClipboardItem, Context, Div, Entity, ExternalPaths, FocusHandle,
+    Focusable as _, Hsla, Image, ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, ParentElement as _, Render, Rgba, ScrollHandle, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    bounce, div, ease_in_out, img, prelude::FluentBuilder as _, px,
 };
 use oxide_core::{BranchChoice, TerminalBranch, TerminalPlace, diag};
 
@@ -367,6 +368,108 @@ pub struct TerminalSessionView {
     _subscriptions: Vec<Subscription>,
 }
 
+const MAX_COMMAND_HISTORY: usize = 300;
+const LEGACY_TERMINAL_HISTORY_PREFIX: &str = "oxide:terminal-history:";
+static NEXT_CLIPBOARD_DROP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn merge_command_history(base: &[CommandHistory], extra: &[CommandHistory]) -> Vec<CommandHistory> {
+    let mut merged = Vec::with_capacity(base.len() + extra.len());
+    let mut seen = std::collections::HashSet::with_capacity(base.len() + extra.len());
+    for entry in base.iter().chain(extra.iter()) {
+        if seen.insert((entry.at, entry.command.clone())) {
+            merged.push(entry.clone());
+        }
+    }
+    merged.sort_by_key(|entry| entry.at);
+    if merged.len() > MAX_COMMAND_HISTORY {
+        let excess = merged.len() - MAX_COMMAND_HISTORY;
+        merged.drain(..excess);
+    }
+    merged
+}
+
+fn load_shared_history(storage: &UiStorage) -> Vec<CommandHistory> {
+    if let Some(mut global) = storage.read::<Vec<CommandHistory>>(keys::TERMINAL_HISTORY) {
+        if global.len() > MAX_COMMAND_HISTORY {
+            let excess = global.len() - MAX_COMMAND_HISTORY;
+            global.drain(..excess);
+        }
+        return global;
+    }
+    let legacy =
+        storage.read_all_with_prefix::<Vec<CommandHistory>>(LEGACY_TERMINAL_HISTORY_PREFIX);
+    let mut merged = Vec::new();
+    for (key, entries) in legacy {
+        if key == keys::TERMINAL_HISTORY {
+            continue;
+        }
+        merged = merge_command_history(&merged, &entries);
+    }
+    merged
+}
+
+fn record_shared_history_entry(storage: &UiStorage, entry: CommandHistory) {
+    let mut shared = load_shared_history(storage);
+    shared.push(entry);
+    if shared.len() > MAX_COMMAND_HISTORY {
+        let excess = shared.len() - MAX_COMMAND_HISTORY;
+        shared.drain(..excess);
+    }
+    storage.write(keys::TERMINAL_HISTORY, &shared);
+}
+
+fn update_shared_history_exit_code(storage: &UiStorage, at: i64, command: &str, exit_code: i32) {
+    let mut shared = load_shared_history(storage);
+    if let Some(entry) = shared
+        .iter_mut()
+        .rev()
+        .find(|e| e.at == at && e.command == command && e.exit_code.is_none())
+    {
+        entry.exit_code = Some(exit_code);
+        storage.write(keys::TERMINAL_HISTORY, &shared);
+    }
+}
+
+fn image_extension(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Png => "png",
+        ImageFormat::Jpeg => "jpg",
+        ImageFormat::Webp => "webp",
+        ImageFormat::Gif => "gif",
+        ImageFormat::Bmp => "bmp",
+        ImageFormat::Tiff => "tiff",
+        ImageFormat::Svg => "svg",
+        ImageFormat::Ico => "ico",
+        ImageFormat::Pnm => "pnm",
+    }
+}
+
+fn materialize_clipboard_image(img: &Image) -> Option<PathBuf> {
+    let dir = std::env::temp_dir().join("oxide-drops");
+    if let Err(err) = oxide_platform::fs::create_private_dir_all(&dir) {
+        diag::best_effort("terminal.paste: create image dir", Err::<(), _>(err));
+        return None;
+    }
+    let seq = NEXT_CLIPBOARD_DROP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = dir.join(format!(
+        "pasted-{}-{seq}.{}",
+        now_ms(),
+        image_extension(img.format)
+    ));
+    let mut file = match oxide_platform::fs::create_private_file(&path) {
+        Ok(file) => file,
+        Err(err) => {
+            diag::best_effort("terminal.paste: create image file", Err::<(), _>(err));
+            return None;
+        }
+    };
+    if let Err(err) = std::io::Write::write_all(&mut file, &img.bytes) {
+        diag::best_effort("terminal.paste: write image file", Err::<(), _>(err));
+        return None;
+    }
+    Some(path)
+}
+
 impl TerminalSessionView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -388,16 +491,7 @@ impl TerminalSessionView {
         } else {
             None
         };
-        let history = storage
-            .read::<Vec<CommandHistory>>(&keys::terminal_history(&tab_key))
-            .unwrap_or_default()
-            .into_iter()
-            .rev()
-            .take(300)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
+        let history = load_shared_history(&storage);
 
         let pty_rows = 24;
         let pty_cols = 80;
@@ -852,6 +946,13 @@ impl TerminalSessionView {
                         }
                         if let Some(last) = self.history.last_mut() {
                             last.exit_code = Some(exit_code);
+                            let storage = &CoreGlobal::read(cx).storage;
+                            update_shared_history_exit_code(
+                                storage,
+                                last.at,
+                                &last.command,
+                                exit_code,
+                            );
                         }
                         self.active_token = None;
                         self.alt_screen_filter.reset();
@@ -962,15 +1063,18 @@ impl TerminalSessionView {
             let excess = self.blocks.len() - 24;
             self.blocks.drain(..excess);
         }
-        self.history.push(CommandHistory {
+        let entry = CommandHistory {
             command: command.clone(),
             at: now_ms(),
             exit_code: None,
-        });
-        if self.history.len() > 300 {
-            let excess = self.history.len() - 300;
+        };
+        self.history.push(entry.clone());
+        if self.history.len() > MAX_COMMAND_HISTORY {
+            let excess = self.history.len() - MAX_COMMAND_HISTORY;
             self.history.drain(..excess);
         }
+        let storage = &CoreGlobal::read(cx).storage;
+        record_shared_history_entry(storage, entry);
 
         self.active_token = Some(token.clone());
         self.history_cursor = None;
@@ -1238,10 +1342,60 @@ impl TerminalSessionView {
                 },
             );
         }
-        storage.write(&keys::terminal_history(&key), &self.history);
     }
 
-    fn insert_dropped_paths(
+    fn sync_shared_history(&mut self, cx: &App) {
+        let shared = load_shared_history(&CoreGlobal::read(cx).storage);
+        if !shared.is_empty() {
+            self.history = merge_command_history(&shared, &self.history);
+        }
+    }
+
+    fn paste_from_clipboard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        allow_composer_text: bool,
+    ) -> bool {
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        let pty_active = self.running || self.fullscreen_parser.screen().alternate_screen();
+        if let Some(text) = item.text() {
+            if pty_active {
+                self.paste_to_pty(&text, cx);
+                return true;
+            }
+            if allow_composer_text {
+                self.composer.update(cx, |input, cx| {
+                    input.insert(&text, window, cx);
+                });
+                return true;
+            }
+            return false;
+        }
+        let mut paths = Vec::new();
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::ExternalPaths(external) => {
+                    paths.extend(external.paths().iter().cloned());
+                }
+                ClipboardEntry::Image(img) => {
+                    if let Some(path) = materialize_clipboard_image(img) {
+                        paths.push(path);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if paths.is_empty() {
+            return false;
+        }
+        self.insert_dropped_paths(&paths, window, cx);
+        true
+    }
+
+    pub(crate) fn insert_dropped_paths(
         &mut self,
         paths: &[PathBuf],
         window: &mut Window,
@@ -1251,7 +1405,7 @@ impl TerminalSessionView {
             return;
         };
         if self.running || self.fullscreen_parser.screen().alternate_screen() {
-            self.write_bytes(text.into_bytes(), cx);
+            self.paste_to_pty(&text, cx);
             self.focus_handle.focus(window, cx);
         } else {
             let current = self.composer.read(cx).value().to_string();
@@ -1308,6 +1462,7 @@ impl TerminalSessionView {
     }
 
     fn step_history_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_shared_history(cx);
         let entries = deduplicate_history(&self.history);
         if entries.is_empty() {
             return;
@@ -1357,6 +1512,7 @@ impl TerminalSessionView {
         if self.history_modal.is_some() {
             return;
         }
+        self.sync_shared_history(cx);
         self.completion = None;
         let view_pick = cx.entity();
         let view_dismiss = cx.entity();
@@ -1412,18 +1568,12 @@ impl TerminalSessionView {
             return;
         }
 
-        if (m.platform || (m.control && m.shift))
-            && !m.alt
-            && key.eq_ignore_ascii_case("v")
-            && (self.running || alt_screen)
-        {
-            if let Some(item) = cx.read_from_clipboard()
-                && let Some(text) = item.text()
-            {
-                self.paste_to_pty(&text, cx);
+        if (m.platform || (m.control && m.shift)) && !m.alt && key.eq_ignore_ascii_case("v") {
+            let pty_active = self.running || alt_screen;
+            if self.paste_from_clipboard(window, cx, false) || pty_active {
+                cx.stop_propagation();
+                return;
             }
-            cx.stop_propagation();
-            return;
         }
 
         // Terminal priority: Ctrl+C sends 0x03 to the PTY so programs (like Antigravity) can
@@ -1454,14 +1604,12 @@ impl TerminalSessionView {
             return;
         }
 
-        if m.control
-            && !m.platform
-            && !m.alt
-            && !m.shift
-            && key.eq_ignore_ascii_case("r")
-            && !self.running
-            && !alt_screen
-        {
+        let history_shortcut = if cfg!(target_os = "macos") {
+            m.platform && !m.control && !m.alt && !m.shift
+        } else {
+            m.control && !m.platform && !m.alt && !m.shift
+        };
+        if history_shortcut && key.eq_ignore_ascii_case("r") && !self.running && !alt_screen {
             self.open_history_modal(window, cx);
             cx.stop_propagation();
             return;
@@ -2263,7 +2411,6 @@ impl Render for TerminalSessionView {
                             // macOS bounce.
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll_handle)
-                            .vertical_scrollbar(&self.scroll_handle)
                             .pt(px(4.))
                             .context_menu(move |menu, _, _| {
                                 let v_copy = view_ctx_bg.clone();
@@ -2286,19 +2433,9 @@ impl Render for TerminalSessionView {
                                     None,
                                     false,
                                     move |_, window, cx| {
-                                        if let Some(item) = cx.read_from_clipboard()
-                                            && let Some(text) = item.text()
-                                        {
-                                            v_paste.update(cx, |this, cx| {
-                                                if this.running {
-                                                    this.paste_to_pty(&text, cx);
-                                                } else {
-                                                    this.composer.update(cx, |input, cx| {
-                                                        input.insert(&text, window, cx);
-                                                    });
-                                                }
-                                            });
-                                        }
+                                        v_paste.update(cx, |this, cx| {
+                                            let _ = this.paste_from_clipboard(window, cx, true);
+                                        });
                                     },
                                 ))
                                 .separator()
@@ -2602,6 +2739,9 @@ impl Render for TerminalSessionView {
                                     })
                             })),
                     )
+                    .child(gpui_kit::component::scroll::Scrollbar::vertical(
+                        &self.scroll_handle,
+                    ))
                     .into_any_element()
             })
             .when(self.closed, |col| {
@@ -2988,7 +3128,7 @@ mod tests {
     ) {
         let temp = tempfile::tempdir().expect("tempdir");
         let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
-        let storage = crate::storage::UiStorage::in_memory();
+        let storage = UiStorage::in_memory();
         cx.update(|cx| {
             crate::init_app(&core, storage, cx);
         });
@@ -3080,7 +3220,7 @@ mod tests {
     ) {
         let temp = tempfile::tempdir().expect("tempdir");
         let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
-        let storage = crate::storage::UiStorage::in_memory();
+        let storage = UiStorage::in_memory();
         cx.update(|cx| {
             crate::init_app(&core, storage, cx);
         });
@@ -3118,7 +3258,19 @@ mod tests {
         });
 
         window.run_until_parked();
-        window.simulate_keystrokes("ctrl-r");
+        let history_key = if cfg!(target_os = "macos") {
+            "cmd-r"
+        } else {
+            "ctrl-r"
+        };
+        if cfg!(target_os = "macos") {
+            window.simulate_keystrokes("ctrl-r");
+            window.run_until_parked();
+            view.read_with(window, |v, _| {
+                assert!(v.history_modal.is_none());
+            });
+        }
+        window.simulate_keystrokes(history_key);
         window.run_until_parked();
         view.read_with(window, |v, _| {
             assert!(v.history_modal.is_some());
@@ -3132,8 +3284,8 @@ mod tests {
             assert_eq!(v.composer.read(cx).value(), "keep");
         });
 
-        // Reopen with Ctrl+R, move down to the second entry ("echo alpha"), and press Enter.
-        window.simulate_keystrokes("ctrl-r");
+        // Reopen with history shortcut, move down to the second entry ("echo alpha"), and press Enter.
+        window.simulate_keystrokes(history_key);
         window.run_until_parked();
         window.simulate_keystrokes("down enter");
         window.run_until_parked();
@@ -3144,12 +3296,71 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn history_persists_across_sessions_and_tabs_even_with_restore_disabled(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let storage = UiStorage::open(temp.path());
+        crate::workspace::session::set_restore_session(&storage, false);
+        cx.update(|cx| {
+            crate::init_app(&core, storage.clone(), cx);
+        });
+
+        let (tab1, window1) = cx.add_window_view(|window, cx| {
+            TerminalSessionView::new(
+                201,
+                None,
+                None,
+                None,
+                false,
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                window,
+                cx,
+            )
+        });
+        window1.run_until_parked();
+
+        record_shared_history_entry(
+            &storage,
+            CommandHistory {
+                command: "cargo test --workspace".into(),
+                at: 500,
+                exit_code: Some(0),
+            },
+        );
+        // Re-toggling restore_session off must preserve command history.
+        crate::workspace::session::set_restore_session(&storage, false);
+
+        // An already-open second tab syncs shared history when opening the modal.
+        tab1.update(window1, |v, cx| {
+            v.sync_shared_history(cx);
+            assert!(
+                v.history
+                    .iter()
+                    .any(|entry| entry.command == "cargo test --workspace")
+            );
+        });
+
+        // A fresh UiStorage reopened from disk (simulating app restart) also restores it.
+        let reopened = UiStorage::open(temp.path());
+        let loaded = load_shared_history(&reopened);
+        assert!(
+            loaded
+                .iter()
+                .any(|entry| entry.command == "cargo test --workspace")
+        );
+    }
+
+    #[gpui_kit::test]
     async fn block_start_resets_fullscreen_parser_cursor_for_dsr(
         cx: &mut gpui_kit::TestAppContext,
     ) {
         let temp = tempfile::tempdir().expect("tempdir");
         let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
-        let storage = crate::storage::UiStorage::in_memory();
+        let storage = UiStorage::in_memory();
         cx.update(|cx| {
             crate::init_app(&core, storage, cx);
         });

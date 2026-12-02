@@ -43,7 +43,7 @@ use crate::shared::people::{PeopleCardProps, render_people_card};
 use crate::shared::reactions::{render_reaction_bar, toggle_reaction_groups};
 use crate::shared::split_button::{SplitButtonProps, render_split_button, render_split_menu_item};
 use crate::shared::timeline::{TimelineCallbacks, TimelineRenderProps, render_timeline};
-use crate::theme::OxideTheme;
+use crate::theme::{FontRole, OxideTheme};
 use crate::workspace::model::WorkspaceModel;
 
 const SEARCH_DELAY_MS: u64 = 350;
@@ -1192,7 +1192,13 @@ impl Render for PullRequestsSurface {
         let radius = cx.theme().radius;
         let transparent = cx.theme().transparent;
         let mono_font = cx.theme().mono_font_family.clone();
-        let palette = OxideTheme::read(cx).palette;
+        let theme_state = OxideTheme::read(cx);
+        let palette = theme_state.palette;
+        let surfaces_font: SharedString = theme_state
+            .appearance
+            .font_family(FontRole::Surfaces)
+            .to_string()
+            .into();
         let pid = self.project_id;
 
         if pid.is_none() {
@@ -1200,6 +1206,7 @@ impl Render for PullRequestsSurface {
                 .id("prs-surface")
                 .test_support()
                 .size_full()
+                .font_family(surfaces_font)
                 .p_4()
                 .gap_2()
                 .items_center()
@@ -1218,7 +1225,7 @@ impl Render for PullRequestsSurface {
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_sm()
                         .text_color(palette.text_muted)
                         .child("Select a Project terminal to view and manage pull requests."),
                 )
@@ -1235,6 +1242,7 @@ impl Render for PullRequestsSurface {
                 .id("prs-surface")
                 .test_support()
                 .size_full()
+                .font_family(surfaces_font)
                 .p_4()
                 .gap_3()
                 .child(
@@ -1246,14 +1254,14 @@ impl Render for PullRequestsSurface {
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_sm()
                         .text_color(palette.text_muted)
                         .child(guidance),
                 )
                 .child(
                     Button::new("prs-retry-auth")
                         .outline()
-                        .xsmall()
+                        .small()
                         .loading(self.loading)
                         .disabled(self.loading)
                         .label("Refresh")
@@ -1270,12 +1278,14 @@ impl Render for PullRequestsSurface {
                     .id("prs-surface")
                     .test_support()
                     .size_full()
+                    .font_family(surfaces_font)
                     .bg(palette.background)
                     .child(
                         h_flex()
                             .w_full()
-                            .h_9()
+                            .min_h(px(42.0))
                             .px_3()
+                            .py_1p5()
                             .gap_2()
                             .items_center()
                             .bg(palette.surface)
@@ -1303,7 +1313,7 @@ impl Render for PullRequestsSurface {
                                             .cleanable(true)
                                             .prefix(
                                                 Icon::new(IconName::Search)
-                                                    .xsmall()
+                                                    .small()
                                                     .text_color(palette.text_disabled),
                                             ),
                                     ),
@@ -1311,7 +1321,7 @@ impl Render for PullRequestsSurface {
                             .child(
                                 Button::new("prs-filter-mine")
                                     .outline()
-                                    .xsmall()
+                                    .small()
                                     .selected(self.mine_filter)
                                     .label("Mine")
                                     .tooltip("Only pull requests you opened")
@@ -1324,7 +1334,7 @@ impl Render for PullRequestsSurface {
                                 div().id("prs-new-btn").test_support().child(
                                     Button::new("prs-new-btn-inner")
                                         .primary()
-                                        .xsmall()
+                                        .small()
                                         .icon(LucideIcon::GitPullRequest)
                                         .label("New pull request")
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1397,7 +1407,7 @@ impl Render for PullRequestsSurface {
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_sm()
                                                 .text_color(palette.text_muted)
                                                 .child(if filtered {
                                                     "Nothing in this Project’s repository matches these filters."
@@ -1408,7 +1418,7 @@ impl Render for PullRequestsSurface {
                                         .child(
                                             Button::new("prs-empty-new")
                                                 .primary()
-                                                .xsmall()
+                                                .small()
                                                 .icon(LucideIcon::GitPullRequest)
                                                 .label("New pull request")
                                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1446,7 +1456,7 @@ impl Render for PullRequestsSurface {
                                     .child(
                                         div().pt(px(2.0)).child(
                                             Icon::new(pr_icon)
-                                                .size(px(15.0))
+                                                .size(px(16.0))
                                                 .text_color(pr_color)
                                                 .flex_shrink_0(),
                                         ),
@@ -1458,7 +1468,7 @@ impl Render for PullRequestsSurface {
                                             .gap_1()
                                             .child(
                                                 div()
-                                                    .text_size(px(13.0))
+                                                    .text_size(px(14.0))
                                                     .font_semibold()
                                                     .text_color(palette.text_bright)
                                                     .child(pr.title.clone()),
@@ -1468,16 +1478,16 @@ impl Render for PullRequestsSurface {
                                                     .flex_wrap()
                                                     .gap_1p5()
                                                     .items_center()
-                                                    .text_xs()
+                                                    .text_size(px(12.5))
                                                     .text_color(palette.text_muted)
                                                     .child(
                                                         div()
                                                             .font_family(mono_font.clone())
-                                                            .text_size(px(11.5))
+                                                            .text_size(px(12.0))
                                                             .child(format!("#{number}")),
                                                     )
                                                     .child("·")
-                                                    .child(render_avatar(&pr.author, 14.0, pid, cx))
+                                                    .child(render_avatar(&pr.author, 16.0, pid, cx))
                                                     .child(pr.author.clone())
                                                     .when(!pr.created_at.is_empty(), |row| {
                                                         row.child("·").child(format_relative_iso(
@@ -1728,7 +1738,7 @@ impl PullRequestsSurface {
 
         let nav = h_flex()
             .w_full()
-            .min_h_9()
+            .min_h(px(40.0))
             .px_3()
             .py_1p5()
             .gap_2()
@@ -1738,7 +1748,7 @@ impl PullRequestsSurface {
             .child(
                 Button::new("pr-detail-back")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::ArrowLeft)
                     .label("Pull requests")
                     .on_click(cx.listener(|this, _, _, cx| {

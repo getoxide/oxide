@@ -417,6 +417,13 @@ impl OxideTheme {
 
 /// Applies `appearance` to both [`OxideTheme`] and `gpui-kit`'s global [`Theme`].
 pub fn apply_theme(appearance: Appearance, cx: &mut App) {
+    let native_override = match appearance.theme_name.as_str() {
+        THEME_OXIDE_LIGHT => Some(WindowAppearance::Light),
+        THEME_OXIDE_DARK => Some(WindowAppearance::Dark),
+        _ => None,
+    };
+    cx.set_window_appearance(native_override);
+
     let system_dark = matches!(
         cx.window_appearance(),
         WindowAppearance::Dark | WindowAppearance::VibrantDark

@@ -200,17 +200,22 @@ impl TerminalHistoryModal {
     fn on_key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let m = &ev.keystroke.modifiers;
         let key = ev.keystroke.key.as_str();
-        if m.control && !m.alt && !m.platform {
-            if key.eq_ignore_ascii_case("r") || key.eq_ignore_ascii_case("n") {
-                self.move_selection(1, true, cx);
-                cx.stop_propagation();
-                return;
-            }
-            if key.eq_ignore_ascii_case("p") {
-                self.move_selection(-1, true, cx);
-                cx.stop_propagation();
-                return;
-            }
+        let repeat_history_shortcut = if cfg!(target_os = "macos") {
+            m.platform && !m.control && !m.alt
+        } else {
+            m.control && !m.platform && !m.alt
+        };
+        if (repeat_history_shortcut && key.eq_ignore_ascii_case("r"))
+            || (m.control && !m.alt && !m.platform && key.eq_ignore_ascii_case("n"))
+        {
+            self.move_selection(1, true, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if m.control && !m.alt && !m.platform && key.eq_ignore_ascii_case("p") {
+            self.move_selection(-1, true, cx);
+            cx.stop_propagation();
+            return;
         }
         match key {
             "pageup" => {
