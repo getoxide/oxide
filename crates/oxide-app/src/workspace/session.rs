@@ -65,7 +65,6 @@ pub fn set_restore_session(storage: &UiStorage, enabled: bool) {
     if !enabled {
         storage.remove(keys::SESSION);
         storage.remove_with_prefix("oxide:terminal-session:");
-        storage.remove_with_prefix("oxide:terminal-history:");
     }
 }
 
@@ -83,7 +82,6 @@ pub fn read_session(storage: &UiStorage) -> Option<SessionSnapshot> {
     });
     if snapshot.terminals.tabs.is_empty() {
         storage.remove_with_prefix("oxide:terminal-session:");
-        storage.remove_with_prefix("oxide:terminal-history:");
         return None;
     }
     if !snapshot

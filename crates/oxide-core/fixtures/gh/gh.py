@@ -118,6 +118,16 @@ if args[:2] == ["api", "user"]:
     print(state.get("viewer", "me"))
     sys.exit(0)
 
+if len(args) > 1 and args[0] == "api" and args[1].startswith("users/"):
+    import urllib.parse
+    handle = urllib.parse.unquote(args[1][len("users/"):])
+    avatars = state.get("user_avatars", {})
+    if handle in avatars:
+        print(avatars[handle])
+        sys.exit(0)
+    sys.stderr.write(f"Not Found ({handle})\n")
+    sys.exit(1)
+
 REVIEWS = "repos/{owner}/{repo}/pulls/"
 if len(args) > 1 and args[0] == "api" and args[1].startswith(REVIEWS) and args[1].endswith("/reviews"):
     # A submitted review, read as JSON from stdin through `--input -`.

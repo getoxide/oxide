@@ -333,6 +333,7 @@ pub struct Gh {
     merge_settings: Cached<PathBuf, (Vec<MergeMethod>, bool)>,
     default_merge_methods: Cached<PathBuf, Option<MergeMethod>>,
     viewer_logins: Cached<PathBuf, Option<String>>,
+    bot_avatars: Cached<(PathBuf, String), String>,
     timeline_pages: timeline::LaterPages,
     /// Whether the last timeline query failed, so a failure is logged once, not every poll.
     timeline_refused: std::sync::atomic::AtomicBool,
@@ -471,6 +472,7 @@ impl Gh {
         self.merge_settings.clear();
         self.default_merge_methods.clear();
         self.viewer_logins.clear();
+        self.bot_avatars.clear();
         self.timeline_pages.clear();
     }
 
@@ -1281,6 +1283,71 @@ fn viewer_login(gh: &Gh, cwd: &Path) -> Option<String> {
         .ok()?
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AvatarIdentity {
+    User(String),
+    Bot(String),
+}
+
+fn is_valid_login_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+fn parse_avatar_identity(login: &str) -> Option<AvatarIdentity> {
+    let trimmed = login.trim();
+    if let Some(slug) = trimmed.strip_prefix("app/") {
+        return is_valid_login_segment(slug).then(|| AvatarIdentity::Bot(slug.to_string()));
+    }
+    if let Some(slug) = trimmed.strip_suffix("[bot]") {
+        return is_valid_login_segment(slug).then(|| AvatarIdentity::Bot(slug.to_string()));
+    }
+    is_valid_login_segment(trimmed).then(|| AvatarIdentity::User(trimmed.to_string()))
+}
+
+fn append_avatar_size(base_url: &str, size_px: u32) -> String {
+    let sep = if base_url.contains('?') { '&' } else { '?' };
+    format!("{base_url}{sep}size={}", size_px.saturating_mul(2).max(32))
+}
+
+fn resolve_avatar_url(gh: &Gh, cwd: &Path, login: &str, size_px: u32) -> Result<String> {
+    let identity = parse_avatar_identity(login)
+        .ok_or_else(|| Error::Github(format!("invalid GitHub login: {login}")))?;
+    match identity {
+        AvatarIdentity::User(clean) => Ok(append_avatar_size(
+            &format!("https://avatars.githubusercontent.com/{clean}"),
+            size_px,
+        )),
+        AvatarIdentity::Bot(slug) => {
+            gh.require_ready(cwd)?;
+            let base = gh
+                .bot_avatars
+                .get_or(&(cwd.to_path_buf(), slug.clone()), || {
+                    let endpoint = format!("users/{slug}%5Bbot%5D");
+                    let out = gh.run(cwd, &["api", &endpoint, "--jq", ".avatar_url"])?;
+                    let resolved = out.trim().to_string();
+                    if resolved.is_empty() {
+                        return Err(GhError::Failed(format!(
+                            "empty avatar_url for bot {slug}[bot]"
+                        )));
+                    }
+                    Ok::<_, GhError>(resolved)
+                })?;
+            Ok(append_avatar_size(&base, size_px))
+        }
+    }
+}
+
+/// Fetches a GitHub user or GitHub App bot (`app/<slug>` or `<slug>[bot]`) avatar as a `data:`
+/// URL. Bot logins are resolved via `gh api users/<slug>%5Bbot%5D` so GitHub Apps resolve to
+/// their app icon instead of colliding with an unrelated user account sharing the slug.
+pub fn fetch_github_avatar(gh: &Gh, cwd: &Path, login: &str, size_px: u32) -> Result<String> {
+    let url = resolve_avatar_url(gh, cwd, login, size_px)?;
+    fetch_github_image(gh, cwd, &url)
+}
+
 /// Moves a pull request out of draft, or back into it.
 pub fn set_pull_request_draft(gh: &Gh, cwd: &Path, number: u32, draft: bool) -> Result<()> {
     gh.require_ready(cwd)?;
@@ -1569,6 +1636,35 @@ mod tests {
         .unwrap();
 
         assert_eq!(viewer_login(&gh, cwd.path()).as_deref(), Some("someone"));
+    }
+
+    #[test]
+    fn resolves_bot_and_user_avatar_urls_distinctly() {
+        let bin = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let gh = fake_gh(
+            bin.path(),
+            &serde_json::json!({
+                "auth": "ok",
+                "user_avatars": {
+                    "dependabot[bot]": "https://avatars.githubusercontent.com/in/29110?v=4"
+                }
+            }),
+        );
+
+        assert_eq!(
+            resolve_avatar_url(&gh, cwd.path(), "app/dependabot", 20).unwrap(),
+            "https://avatars.githubusercontent.com/in/29110?v=4&size=40"
+        );
+        assert_eq!(
+            resolve_avatar_url(&gh, cwd.path(), "dependabot[bot]", 20).unwrap(),
+            "https://avatars.githubusercontent.com/in/29110?v=4&size=40"
+        );
+        assert_eq!(
+            resolve_avatar_url(&gh, cwd.path(), "dependabot", 20).unwrap(),
+            "https://avatars.githubusercontent.com/dependabot?size=40"
+        );
+        assert!(resolve_avatar_url(&gh, cwd.path(), "../evil", 20).is_err());
     }
 }
 

@@ -100,6 +100,7 @@ pub struct WorkspaceShell {
     last_synced: Option<LastSyncedChildren>,
     auto_start_terminals: bool,
     focus_handle: FocusHandle,
+    _drop_task: Option<gpui_kit::Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -218,6 +219,27 @@ impl WorkspaceShell {
             false
         });
 
+        let drop_task = auto_start_terminals.then(|| {
+            let rx = oxide_platform::system::subscribe_dropped_files();
+            let window_handle = window.window_handle();
+            crate::bridge::bridge_channel(rx, cx, move |this, batches, cx| {
+                let paths: Vec<std::path::PathBuf> = batches.into_iter().flatten().collect();
+                if paths.is_empty() {
+                    return;
+                }
+                let Some(tab_id) = this.model.read(cx).selected_tab_id else {
+                    return;
+                };
+                if let Some(tv) = this.terminal_views.get(&tab_id).cloned() {
+                    let _updated = window_handle.update(cx, |_, window, cx| {
+                        tv.update(cx, |view, cx| {
+                            view.insert_dropped_paths(&paths, window, cx);
+                        });
+                    });
+                }
+            })
+        });
+
         let mut shell = Self {
             model,
             terminal_views: HashMap::new(),
@@ -231,6 +253,7 @@ impl WorkspaceShell {
             last_synced: None,
             auto_start_terminals,
             focus_handle,
+            _drop_task: drop_task,
             _subscriptions,
         };
         shell.sync_children(window, cx);
@@ -778,7 +801,7 @@ impl WorkspaceShell {
             })
             .child(if let Some(agent) = agent {
                 img(agent.asset_path)
-                    .size_3p5()
+                    .size(px(16.0))
                     .flex_shrink_0()
                     .into_any_element()
             } else {
@@ -1261,7 +1284,7 @@ impl WorkspaceShell {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .text_size(px(12.0))
+                    .text_sm()
                     .text_color(if show_settings {
                         palette.text_bright
                     } else {
@@ -1452,7 +1475,7 @@ impl WorkspaceShell {
             .child(
                 h_flex()
                     .w_full()
-                    .h_9()
+                    .h(px(36.0))
                     .px_2()
                     .gap_1()
                     .items_stretch()
@@ -1493,7 +1516,7 @@ impl WorkspaceShell {
                                         .update(cx, |m, cx| m.select_tool(RightTool::Issues, cx));
                                 }
                             })
-                            .child(Icon::new(LucideIcon::CircleDot).small())
+                            .child(Icon::new(LucideIcon::CircleDot).size(px(16.0)))
                             .child(RightTool::Issues.label()),
                     )
                     .child(
@@ -1531,7 +1554,7 @@ impl WorkspaceShell {
                                     });
                                 }
                             })
-                            .child(Icon::new(LucideIcon::GitPullRequest).small())
+                            .child(Icon::new(LucideIcon::GitPullRequest).size(px(16.0)))
                             .child(RightTool::PullRequests.label()),
                     ),
             )

@@ -816,7 +816,7 @@ impl Render for CodeWorkbenchView {
             .child(
                 h_flex()
                     .w_full()
-                    .h_9()
+                    .h(px(36.0))
                     .items_stretch()
                     .justify_between()
                     .border_b_1()

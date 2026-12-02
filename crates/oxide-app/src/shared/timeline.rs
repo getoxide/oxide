@@ -321,7 +321,11 @@ pub fn render_timeline(props: &TimelineRenderProps<'_>, cx: &mut App) -> AnyElem
                         h_flex()
                             .gap_1()
                             .items_center()
-                            .child(render_review_state_icon(review.state, cx))
+                            .child(render_review_state_icon(
+                                SharedString::from(format!("{id_prefix}-rev-icon-{idx}")),
+                                review.state,
+                                cx,
+                            ))
                             .child(
                                 div()
                                     .text_xs()

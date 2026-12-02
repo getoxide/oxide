@@ -42,7 +42,7 @@ use crate::shared::people::{PeopleCardProps, render_people_card};
 use crate::shared::reactions::{render_reaction_bar, toggle_reaction_groups};
 use crate::shared::split_button::{SplitButtonProps, render_split_button, render_split_menu_item};
 use crate::shared::timeline::{TimelineCallbacks, TimelineRenderProps, render_timeline};
-use crate::theme::OxideTheme;
+use crate::theme::{FontRole, OxideTheme};
 use crate::workspace::model::WorkspaceModel;
 
 const SEARCH_DELAY_MS: u64 = 350;
@@ -1420,7 +1420,13 @@ impl Render for IssuesSurface {
         let radius = cx.theme().radius;
         let transparent = cx.theme().transparent;
         let mono_font = cx.theme().mono_font_family.clone();
-        let palette = OxideTheme::read(cx).palette;
+        let theme_state = OxideTheme::read(cx);
+        let palette = theme_state.palette;
+        let surfaces_font: SharedString = theme_state
+            .appearance
+            .font_family(FontRole::Surfaces)
+            .to_string()
+            .into();
         let pid = self.project_id;
 
         if pid.is_none() {
@@ -1428,6 +1434,7 @@ impl Render for IssuesSurface {
                 .id("issues-surface")
                 .test_support()
                 .size_full()
+                .font_family(surfaces_font)
                 .p_4()
                 .gap_2()
                 .items_center()
@@ -1446,7 +1453,7 @@ impl Render for IssuesSurface {
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_sm()
                         .text_color(palette.text_muted)
                         .child("Select a Project terminal to view and manage GitHub issues."),
                 )
@@ -1463,6 +1470,7 @@ impl Render for IssuesSurface {
                 .id("issues-surface")
                 .test_support()
                 .size_full()
+                .font_family(surfaces_font)
                 .p_4()
                 .gap_3()
                 .child(
@@ -1474,14 +1482,14 @@ impl Render for IssuesSurface {
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_sm()
                         .text_color(palette.text_muted)
                         .child(guidance),
                 )
                 .child(
                     Button::new("issues-retry-auth")
                         .outline()
-                        .xsmall()
+                        .small()
                         .loading(self.loading)
                         .disabled(self.loading)
                         .label("Refresh")
@@ -1503,12 +1511,14 @@ impl Render for IssuesSurface {
                     .id("issues-surface")
                     .test_support()
                     .size_full()
+                    .font_family(surfaces_font)
                     .bg(palette.background)
                     .child(
                         h_flex()
                             .w_full()
-                            .h_9()
+                            .min_h(px(42.0))
                             .px_3()
+                            .py_1p5()
                             .gap_2()
                             .items_center()
                             .bg(palette.surface)
@@ -1536,7 +1546,7 @@ impl Render for IssuesSurface {
                                             .cleanable(true)
                                             .prefix(
                                                 Icon::new(IconName::Search)
-                                                    .xsmall()
+                                                    .small()
                                                     .text_color(palette.text_disabled),
                                             ),
                                     ),
@@ -1546,7 +1556,7 @@ impl Render for IssuesSurface {
                                     .trigger(
                                         Button::new("issues-filter-trigger")
                                             .outline()
-                                            .xsmall()
+                                            .small()
                                             .selected(closed_filter || mine_filter)
                                             .icon(IconName::ChevronDown)
                                             .label(if closed_filter {
@@ -1612,7 +1622,7 @@ impl Render for IssuesSurface {
                                 div().id("issues-new-btn").test_support().child(
                                     Button::new("issues-new-btn-inner")
                                         .primary()
-                                        .xsmall()
+                                        .small()
                                         .icon(IconName::Plus)
                                         .label("New issue")
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1675,7 +1685,7 @@ impl Render for IssuesSurface {
                                         )
                                         .child(
                                             div()
-                                                .text_xs()
+                                                .text_sm()
                                                 .text_color(palette.text_muted)
                                                 .child(if filtered {
                                                     "Nothing in this Project’s repository matches these filters."
@@ -1686,7 +1696,7 @@ impl Render for IssuesSurface {
                                         .child(
                                             Button::new("issues-empty-new")
                                                 .primary()
-                                                .xsmall()
+                                                .small()
                                                 .icon(IconName::Plus)
                                                 .label("New issue")
                                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1726,7 +1736,7 @@ impl Render for IssuesSurface {
                                     .child(
                                         div()
                                             .pt(px(2.0))
-                                            .child(render_issue_state_icon(phase, 15.0, cx)),
+                                            .child(render_issue_state_icon(phase, 16.0, cx)),
                                     )
                                     .child(
                                         v_flex()
@@ -1735,7 +1745,7 @@ impl Render for IssuesSurface {
                                             .gap_1()
                                             .child(
                                                 div()
-                                                    .text_size(px(13.0))
+                                                    .text_size(px(14.0))
                                                     .font_semibold()
                                                     .text_color(palette.text_bright)
                                                     .child(issue.title.clone()),
@@ -1750,11 +1760,10 @@ impl Render for IssuesSurface {
                                                     .child(
                                                         div()
                                                             .font_family(mono_font.clone())
-                                                            .text_size(px(11.5))
                                                             .child(format!("#{number}")),
                                                     )
                                                     .child("·")
-                                                    .child(render_avatar(&issue.author, 14.0, pid, cx))
+                                                    .child(render_avatar(&issue.author, 16.0, pid, cx))
                                                     .child(issue.author.clone())
                                                     .when(!issue.created_at.is_empty(), |row| {
                                                         row.child("·").child(format_relative_iso(
@@ -2597,7 +2606,7 @@ impl IssuesSurface {
 
         let nav = h_flex()
             .w_full()
-            .min_h_9()
+            .min_h(px(40.0))
             .px_3()
             .py_1p5()
             .gap_2()
@@ -2607,7 +2616,7 @@ impl IssuesSurface {
             .child(
                 Button::new("issue-detail-back")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(IconName::ArrowLeft)
                     .label(back_label)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2658,7 +2667,7 @@ impl IssuesSurface {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(13.5))
+                            .text_sm()
                             .font_semibold()
                             .text_color(palette.text_bright)
                             .child(d.title.clone()),

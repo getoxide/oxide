@@ -165,3 +165,446 @@ pub fn llvm_dirs() -> Vec<std::path::PathBuf> {
         "/usr/local/opt/llvm/bin".into(),
     ]
 }
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, Once, OnceLock};
+
+use crate::diag::SenderExt as _;
+use crate::sync::LockExt as _;
+
+static DROP_SENDERS: OnceLock<Mutex<Vec<crossbeam_channel::Sender<Vec<std::path::PathBuf>>>>> =
+    OnceLock::new();
+static CUSTOM_DRAG_ACTIVE: AtomicBool = AtomicBool::new(false);
+static DROP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn drop_senders() -> &'static Mutex<Vec<crossbeam_channel::Sender<Vec<std::path::PathBuf>>>> {
+    DROP_SENDERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn emit_dropped_paths(paths: &[std::path::PathBuf]) {
+    if paths.is_empty() {
+        return;
+    }
+    let mut guard = drop_senders().lock_recover();
+    guard.retain(|tx| !tx.is_full());
+    for tx in guard.iter() {
+        tx.tell(paths.to_owned());
+    }
+}
+
+pub fn subscribe_dropped_files() -> crossbeam_channel::Receiver<Vec<std::path::PathBuf>> {
+    let (tx, rx) = crossbeam_channel::unbounded();
+    drop_senders().lock_recover().push(tx);
+    rx
+}
+
+pub fn configure_hybrid_window() {
+    use objc2::MainThreadMarker;
+    use objc2::MainThreadOnly as _;
+    use objc2::rc::Retained;
+    use objc2_app_kit::{
+        NSApplication, NSFilePromiseReceiver, NSPasteboardTypeFileURL, NSPasteboardTypePNG,
+        NSPasteboardTypeTIFF, NSToolbar, NSWindowTitleVisibility, NSWindowToolbarStyle,
+    };
+    use objc2_foundation::{NSArray, NSCopying as _, NSString};
+
+    let Some(main) = MainThreadMarker::new() else {
+        return;
+    };
+
+    let app = NSApplication::sharedApplication(main);
+    let windows = app.windows();
+    for i in 0..windows.count() {
+        let window = windows.objectAtIndex(i);
+        // Only touch GPUI's main windows (`GPUIWindow`), never NSPanel/popups/alerts.
+        let cls_name = window.class().name().to_str().unwrap_or_default();
+        if cls_name != "GPUIWindow" {
+            continue;
+        }
+
+        if window.toolbar().is_none() {
+            let toolbar_id = NSString::from_str("oxide-main-toolbar");
+            let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(main), &toolbar_id);
+            window.setToolbar(Some(&toolbar));
+            window.setToolbarStyle(NSWindowToolbarStyle::UnifiedCompact);
+            window.setTitlebarAppearsTransparent(true);
+            window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+        }
+
+        install_drag_hooks(&window);
+
+        let mut types: Vec<Retained<NSString>> = Vec::new();
+        types.push(NSString::from_str("NSFilenamesPboardType"));
+        // SAFETY: NSPasteboardType* globals are valid static NSStrings provided by AppKit.
+        unsafe {
+            types.push(NSPasteboardTypeFileURL.copy());
+            types.push(NSPasteboardTypePNG.copy());
+            types.push(NSPasteboardTypeTIFF.copy());
+        }
+        types.push(NSString::from_str("public.jpeg"));
+        types.push(NSString::from_str("public.webp"));
+        let promise_types = NSFilePromiseReceiver::readableDraggedTypes();
+        for j in 0..promise_types.count() {
+            types.push(promise_types.objectAtIndex(j));
+        }
+        let type_refs: Vec<&NSString> = types.iter().map(|s| &**s).collect();
+        let drag_types = NSArray::from_slice(&type_refs);
+        window.registerForDraggedTypes(&drag_types);
+    }
+}
+
+type DragEnteredFn = unsafe extern "C" fn(
+    &objc2::runtime::AnyObject,
+    objc2::runtime::Sel,
+    *mut objc2::runtime::AnyObject,
+) -> objc2_app_kit::NSDragOperation;
+type DragUpdatedFn = unsafe extern "C" fn(
+    &objc2::runtime::AnyObject,
+    objc2::runtime::Sel,
+    *mut objc2::runtime::AnyObject,
+) -> objc2_app_kit::NSDragOperation;
+type DragExitedFn = unsafe extern "C" fn(
+    &objc2::runtime::AnyObject,
+    objc2::runtime::Sel,
+    *mut objc2::runtime::AnyObject,
+);
+type PerformDragFn = unsafe extern "C" fn(
+    &objc2::runtime::AnyObject,
+    objc2::runtime::Sel,
+    *mut objc2::runtime::AnyObject,
+) -> objc2::runtime::Bool;
+
+static HOOK_ONCE: Once = Once::new();
+static ORIG_DRAGGING_ENTERED: OnceLock<DragEnteredFn> = OnceLock::new();
+static ORIG_DRAGGING_UPDATED: OnceLock<DragUpdatedFn> = OnceLock::new();
+static ORIG_DRAGGING_EXITED: OnceLock<DragExitedFn> = OnceLock::new();
+static ORIG_PERFORM_DRAG: OnceLock<PerformDragFn> = OnceLock::new();
+
+fn install_drag_hooks(window: &objc2_app_kit::NSWindow) {
+    use objc2::runtime::{AnyObject, Bool, Imp, Sel};
+    use objc2::sel;
+    use objc2_app_kit::NSDragOperation;
+
+    let cls = window.class();
+    HOOK_ONCE.call_once(|| {
+        // SAFETY: We replace instance methods on `GPUIWindow` (which we verified above) with
+        // wrappers having identical Objective-C ABI signatures and call through to the saved
+        // original IMPs.
+        unsafe {
+            if let Some(m) = cls.instance_method(sel!(draggingEntered:)) {
+                let hook: DragEnteredFn = hooked_dragging_entered;
+                let hook_imp: Imp = std::mem::transmute(hook);
+                let orig = m.set_implementation(hook_imp);
+                let orig_fn: DragEnteredFn = std::mem::transmute(orig);
+                diag::best_effort(
+                    "store original draggingEntered IMP",
+                    ORIG_DRAGGING_ENTERED
+                        .set(orig_fn)
+                        .map_err(|_| "already set"),
+                );
+            }
+            if let Some(m) = cls.instance_method(sel!(draggingUpdated:)) {
+                let hook: DragUpdatedFn = hooked_dragging_updated;
+                let hook_imp: Imp = std::mem::transmute(hook);
+                let orig = m.set_implementation(hook_imp);
+                let orig_fn: DragUpdatedFn = std::mem::transmute(orig);
+                diag::best_effort(
+                    "store original draggingUpdated IMP",
+                    ORIG_DRAGGING_UPDATED
+                        .set(orig_fn)
+                        .map_err(|_| "already set"),
+                );
+            }
+            if let Some(m) = cls.instance_method(sel!(draggingExited:)) {
+                let hook: DragExitedFn = hooked_dragging_exited;
+                let hook_imp: Imp = std::mem::transmute(hook);
+                let orig = m.set_implementation(hook_imp);
+                let orig_fn: DragExitedFn = std::mem::transmute(orig);
+                diag::best_effort(
+                    "store original draggingExited IMP",
+                    ORIG_DRAGGING_EXITED.set(orig_fn).map_err(|_| "already set"),
+                );
+            }
+            if let Some(m) = cls.instance_method(sel!(performDragOperation:)) {
+                let hook: PerformDragFn = hooked_perform_drag;
+                let hook_imp: Imp = std::mem::transmute(hook);
+                let orig = m.set_implementation(hook_imp);
+                let orig_fn: PerformDragFn = std::mem::transmute(orig);
+                diag::best_effort(
+                    "store original performDragOperation IMP",
+                    ORIG_PERFORM_DRAG.set(orig_fn).map_err(|_| "already set"),
+                );
+            }
+        }
+    });
+
+    extern "C" fn hooked_dragging_entered(
+        this: &AnyObject,
+        sel: Sel,
+        dragging_info: *mut AnyObject,
+    ) -> NSDragOperation {
+        if let Some(orig) = ORIG_DRAGGING_ENTERED.get() {
+            // SAFETY: `orig` is the original GPUIWindow `draggingEntered:` IMP with matching ABI.
+            let op = unsafe { orig(this, sel, dragging_info) };
+            if op != NSDragOperation::None {
+                CUSTOM_DRAG_ACTIVE.store(false, Ordering::Release);
+                return op;
+            }
+        }
+        if pasteboard_supports_image_or_file(dragging_info) {
+            CUSTOM_DRAG_ACTIVE.store(true, Ordering::Release);
+            return NSDragOperation::Copy;
+        }
+        CUSTOM_DRAG_ACTIVE.store(false, Ordering::Release);
+        NSDragOperation::None
+    }
+
+    extern "C" fn hooked_dragging_updated(
+        this: &AnyObject,
+        sel: Sel,
+        dragging_info: *mut AnyObject,
+    ) -> NSDragOperation {
+        if CUSTOM_DRAG_ACTIVE.load(Ordering::Acquire) {
+            return NSDragOperation::Copy;
+        }
+        if let Some(orig) = ORIG_DRAGGING_UPDATED.get() {
+            // SAFETY: `orig` is the original GPUIWindow `draggingUpdated:` IMP with matching ABI.
+            return unsafe { orig(this, sel, dragging_info) };
+        }
+        NSDragOperation::None
+    }
+
+    extern "C" fn hooked_dragging_exited(
+        this: &AnyObject,
+        sel: Sel,
+        dragging_info: *mut AnyObject,
+    ) {
+        CUSTOM_DRAG_ACTIVE.store(false, Ordering::Release);
+        if let Some(orig) = ORIG_DRAGGING_EXITED.get() {
+            // SAFETY: `orig` is the original GPUIWindow `draggingExited:` IMP with matching ABI.
+            unsafe { orig(this, sel, dragging_info) };
+        }
+    }
+
+    extern "C" fn hooked_perform_drag(
+        this: &AnyObject,
+        sel: Sel,
+        dragging_info: *mut AnyObject,
+    ) -> Bool {
+        if !CUSTOM_DRAG_ACTIVE.swap(false, Ordering::AcqRel) {
+            if let Some(orig) = ORIG_PERFORM_DRAG.get() {
+                // SAFETY: `orig` is the original GPUIWindow `performDragOperation:` IMP.
+                return unsafe { orig(this, sel, dragging_info) };
+            }
+            return Bool::NO;
+        }
+        if handle_custom_drop(dragging_info) {
+            Bool::YES
+        } else {
+            Bool::NO
+        }
+    }
+}
+
+fn pasteboard_from_dragging_info(
+    dragging_info: *mut objc2::runtime::AnyObject,
+) -> Option<objc2::rc::Retained<objc2_app_kit::NSPasteboard>> {
+    use objc2::msg_send;
+    if dragging_info.is_null() {
+        return None;
+    }
+    // SAFETY: AppKit passes a valid `id<NSDraggingInfo>` to `draggingEntered:`/`performDragOperation:`.
+    unsafe { msg_send![dragging_info, draggingPasteboard] }
+}
+
+fn pasteboard_supports_image_or_file(dragging_info: *mut objc2::runtime::AnyObject) -> bool {
+    use objc2_app_kit::{
+        NSFilePromiseReceiver, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeTIFF,
+    };
+    use objc2_foundation::{NSArray, NSString};
+
+    let Some(pb) = pasteboard_from_dragging_info(dragging_info) else {
+        return false;
+    };
+
+    let jpeg_type = NSString::from_str("public.jpeg");
+    let webp_type = NSString::from_str("public.webp");
+    // SAFETY: Static NSPasteboardType* constants are valid for the lifetime of the process.
+    let candidates: [&NSString; 5] = unsafe {
+        [
+            NSPasteboardTypeFileURL,
+            NSPasteboardTypePNG,
+            NSPasteboardTypeTIFF,
+            &jpeg_type,
+            &webp_type,
+        ]
+    };
+    let candidate_array = NSArray::from_slice(&candidates);
+    if pb.availableTypeFromArray(&candidate_array).is_some() {
+        return true;
+    }
+    let promise_types = NSFilePromiseReceiver::readableDraggedTypes();
+    pb.availableTypeFromArray(&promise_types).is_some()
+}
+
+fn drops_dir() -> std::io::Result<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join("oxide-drops");
+    crate::fs::create_private_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn write_dropped_image_bytes(bytes: &[u8], ext: &str) -> Option<std::path::PathBuf> {
+    let dir = drops_dir().ok()?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = DROP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = dir.join(format!("dropped-image-{ts}-{seq}.{ext}"));
+    let mut file = crate::fs::create_private_file(&path).ok()?;
+    file.write_all(bytes).ok()?;
+    file.sync_all().ok()?;
+    Some(path)
+}
+
+fn handle_custom_drop(dragging_info: *mut objc2::runtime::AnyObject) -> bool {
+    use objc2::ClassType as _;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::{
+        NSBitmapImageFileType, NSBitmapImageRep, NSFilePromiseReceiver, NSPasteboardTypePNG,
+        NSPasteboardTypeTIFF, NSPasteboardURLReadingFileURLsOnlyKey,
+    };
+    use objc2_foundation::{
+        NSArray, NSDictionary, NSError, NSNumber, NSOperationQueue, NSString, NSURL,
+    };
+
+    let Some(pb) = pasteboard_from_dragging_info(dragging_info) else {
+        return false;
+    };
+
+    // 1. File URLs (`public.file-url`) without legacy `NSFilenamesPboardType`.
+    // SAFETY: `NSURL` implements `NSPasteboardReading` and `options` uses the documented AppKit key.
+    let urls: Option<Retained<NSArray<AnyObject>>> = unsafe {
+        let classes = NSArray::from_slice(&[NSURL::class()]);
+        let yes = NSNumber::new_bool(true);
+        let opts = NSDictionary::from_slices(
+            &[NSPasteboardURLReadingFileURLsOnlyKey],
+            &[&*yes as &AnyObject],
+        );
+        pb.readObjectsForClasses_options(&classes, Some(&opts))
+    };
+    if let Some(urls) = urls {
+        let mut paths = Vec::new();
+        for i in 0..urls.count() {
+            let obj = urls.objectAtIndex(i);
+            if let Ok(url) = obj.downcast::<NSURL>()
+                && let Some(path_str) = url.path()
+            {
+                paths.push(std::path::PathBuf::from(path_str.to_string()));
+            }
+        }
+        if !paths.is_empty() {
+            emit_dropped_paths(&paths);
+            return true;
+        }
+    }
+
+    // 2. Direct raster image bytes on the pasteboard (screenshots, browser/Preview drags).
+    // SAFETY: `NSPasteboardTypePNG` is a valid static NSString.
+    let png_type = unsafe { NSPasteboardTypePNG };
+    if let Some(data) = pb.dataForType(png_type)
+        && let Some(path) = write_dropped_image_bytes(&data.to_vec(), "png")
+    {
+        emit_dropped_paths(&[path]);
+        return true;
+    }
+
+    let jpeg_type = NSString::from_str("public.jpeg");
+    if let Some(data) = pb.dataForType(&jpeg_type)
+        && let Some(path) = write_dropped_image_bytes(&data.to_vec(), "jpg")
+    {
+        emit_dropped_paths(&[path]);
+        return true;
+    }
+
+    let webp_type = NSString::from_str("public.webp");
+    if let Some(data) = pb.dataForType(&webp_type)
+        && let Some(path) = write_dropped_image_bytes(&data.to_vec(), "webp")
+    {
+        emit_dropped_paths(&[path]);
+        return true;
+    }
+
+    // SAFETY: `NSPasteboardTypeTIFF` is a valid static NSString.
+    let tiff_type = unsafe { NSPasteboardTypeTIFF };
+    if let Some(data) = pb.dataForType(tiff_type)
+        && let Some(rep) = NSBitmapImageRep::imageRepWithData(&data)
+    {
+        let empty_props: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::new();
+        // SAFETY: `NSBitmapImageFileType::PNG` requires no properties; `empty_props` is a valid empty dictionary.
+        let png_data = unsafe {
+            rep.representationUsingType_properties(
+                NSBitmapImageFileType::PNG,
+                empty_props.cast_unchecked(),
+            )
+        };
+        if let Some(png_data) = png_data
+            && let Some(path) = write_dropped_image_bytes(&png_data.to_vec(), "png")
+        {
+            emit_dropped_paths(&[path]);
+            return true;
+        }
+    }
+
+    // 3. File promises (e.g., macOS floating screenshot preview thumbnail before save completes).
+    // SAFETY: `NSFilePromiseReceiver` implements `NSPasteboardReading`.
+    let promises: Option<Retained<NSArray<AnyObject>>> = unsafe {
+        let classes = NSArray::from_slice(&[NSFilePromiseReceiver::class()]);
+        pb.readObjectsForClasses_options(&classes, None)
+    };
+    if let Some(promises) = promises
+        && !promises.is_empty()
+        && let Ok(dir) = drops_dir()
+    {
+        let dest_url =
+            NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&dir.to_string_lossy()), true);
+        let queue = NSOperationQueue::mainQueue();
+        let empty_opts: Retained<NSDictionary<AnyObject, AnyObject>> = NSDictionary::new();
+        let mut started = false;
+        for i in 0..promises.count() {
+            let obj = promises.objectAtIndex(i);
+            let Ok(receiver) = obj.downcast::<NSFilePromiseReceiver>() else {
+                continue;
+            };
+            started = true;
+            let block = block2::RcBlock::new(
+                move |file_url: std::ptr::NonNull<NSURL>, error: *mut NSError| {
+                    if !error.is_null() {
+                        return;
+                    }
+                    // SAFETY: AppKit invokes the reader block with a valid non-null `NSURL` on success.
+                    let url = unsafe { file_url.as_ref() };
+                    if let Some(path) = url.path() {
+                        emit_dropped_paths(&[std::path::PathBuf::from(path.to_string())]);
+                    }
+                },
+            );
+            // SAFETY: `dest_url` is a valid file directory URL, `empty_opts` is an empty NSDictionary,
+            // `queue` is the main operation queue, and `block` matches AppKit's reader signature.
+            unsafe {
+                receiver.receivePromisedFilesAtDestination_options_operationQueue_reader(
+                    &dest_url,
+                    empty_opts.cast_unchecked(),
+                    &queue,
+                    &block,
+                );
+            }
+        }
+        if started {
+            return true;
+        }
+    }
+
+    false
+}

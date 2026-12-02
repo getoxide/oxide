@@ -6,8 +6,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
-    TitleBar, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _, TitleBar, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -48,6 +48,7 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
     let on_close_window = Rc::new(props.on_close_window);
 
     let mut bar = TitleBar::new()
+        .when(cfg!(target_os = "macos"), |b| b.h(px(40.0)))
         .bg(cx.theme().title_bar)
         .border_b_1()
         .border_color(cx.theme().title_bar_border);
@@ -78,8 +79,9 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                         row.child(
                             Button::new("titlebar-show-sidebar")
                                 .ghost()
-                                .xsmall()
-                                .icon(IconName::PanelLeftOpen)
+                                .small()
+                                .size(px(26.0))
+                                .icon(Icon::new(IconName::PanelLeftOpen).size(px(16.0)))
                                 .tooltip(show_sidebar_tip)
                                 .on_click(move |_, window, cx| {
                                     on_toggle(window, cx);
@@ -185,13 +187,17 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                         let on_dock = on_toggle_dock.clone();
                         Button::new("titlebar-toggle-dock")
                             .ghost()
-                            .xsmall()
+                            .small()
+                            .size(px(26.0))
                             .selected(props.dock_visible)
-                            .icon(if props.dock_visible {
-                                IconName::PanelRightClose
-                            } else {
-                                IconName::PanelRightOpen
-                            })
+                            .icon(
+                                Icon::new(if props.dock_visible {
+                                    IconName::PanelRightClose
+                                } else {
+                                    IconName::PanelRightOpen
+                                })
+                                .size(px(16.0)),
+                            )
                             .tooltip(toggle_dock_tip)
                             .on_click(move |_, window, cx| {
                                 on_dock(window, cx);

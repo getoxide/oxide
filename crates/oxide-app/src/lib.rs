@@ -23,7 +23,7 @@ use std::sync::Arc;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
     App, AppContext as _, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowOptions, point, px, size,
+    WindowDecorations, WindowOptions, px, size,
 };
 use oxide_core::{Core, diag};
 
@@ -79,22 +79,14 @@ pub fn init_app(core: &Arc<Core>, storage: UiStorage, cx: &mut App) {
 /// `CAMetalLayer` keeps direct-to-display scanout for 120Hz ProMotion and avoids contrast loss.
 pub fn main_window_options() -> WindowOptions {
     let base = TitleBar::window_options();
-    let (titlebar, window_decorations) = if cfg!(target_os = "macos") {
+    let (titlebar, window_decorations) = if cfg!(target_os = "macos") || cfg!(target_os = "windows")
+    {
         (
             Some(TitlebarOptions {
                 title: None,
                 appears_transparent: true,
-                // Vertically centered inside `TitleBar::TITLE_BAR_HEIGHT` (34px) and inset 12px
-                // within the 80px left padding reserved by `TitleBar`.
-                traffic_light_position: Some(point(px(12.0), px(9.0))),
-            }),
-            None,
-        )
-    } else if cfg!(target_os = "windows") {
-        (
-            Some(TitlebarOptions {
-                title: None,
-                appears_transparent: true,
+                // AppKit owns native traffic light placement inside the unified-compact toolbar
+                // so macOS 26/27 renders standard Liquid Glass window controls and transitions.
                 traffic_light_position: None,
             }),
             None,
@@ -168,6 +160,7 @@ pub fn run() {
                     cx.new(|cx| WorkspaceShell::new(window, cx))
                 }),
             );
+            oxide_platform::system::configure_hybrid_window();
         });
 }
 
@@ -189,10 +182,7 @@ mod tests {
         let tb = opts.titlebar.expect("titlebar options should be set");
         assert!(tb.appears_transparent);
 
-        if cfg!(target_os = "macos") {
-            assert_eq!(tb.traffic_light_position, Some(point(px(12.0), px(9.0))));
-            assert_eq!(opts.window_decorations, None);
-        } else if cfg!(target_os = "windows") {
+        if cfg!(target_os = "macos") || cfg!(target_os = "windows") {
             assert_eq!(tb.traffic_light_position, None);
             assert_eq!(opts.window_decorations, None);
         } else {
