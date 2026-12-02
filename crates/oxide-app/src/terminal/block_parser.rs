@@ -1,4 +1,6 @@
-//! OSC 633 Command block parser and command history matching.
+//! OSC 633 Command block parser, alternate-screen output filter, and command history matching.
+
+use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
@@ -96,6 +98,142 @@ impl BlockParser {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AltScreenSplit {
+    pub main: String,
+    pub alt: String,
+    pub used_alt: bool,
+}
+
+const ALT_ENTER_SEQS: [&str; 3] = ["\x1b[?1049h", "\x1b[?1047h", "\x1b[?47h"];
+const ALT_EXIT_SEQS: [&str; 3] = ["\x1b[?1049l", "\x1b[?1047l", "\x1b[?47l"];
+const ALL_ALT_SEQS: [&str; 6] = [
+    "\x1b[?1049h",
+    "\x1b[?1047h",
+    "\x1b[?47h",
+    "\x1b[?1049l",
+    "\x1b[?1047l",
+    "\x1b[?47l",
+];
+
+/// Splits command block output into normal-screen (`main`) and alternate-screen (`alt`) segments
+/// across arbitrary chunk boundaries so TUI frames like `btop` do not pollute block scrollback.
+#[derive(Default)]
+pub struct AltScreenFilter {
+    in_alt: bool,
+    used_alt: bool,
+    pending: String,
+}
+
+impl AltScreenFilter {
+    pub fn reset(&mut self) {
+        self.in_alt = false;
+        self.used_alt = false;
+        self.pending.clear();
+    }
+
+    pub fn push(&mut self, text: &str) -> AltScreenSplit {
+        self.pending.push_str(text);
+        let mut out = AltScreenSplit {
+            used_alt: self.used_alt,
+            ..Default::default()
+        };
+
+        while !self.pending.is_empty() {
+            let mut next_match: Option<(usize, usize, bool)> = None;
+            for seq in ALT_ENTER_SEQS {
+                if let Some(pos) = self.pending.find(seq)
+                    && next_match.is_none_or(|(best, _, _)| pos < best)
+                {
+                    next_match = Some((pos, seq.len(), true));
+                }
+            }
+            for seq in ALT_EXIT_SEQS {
+                if let Some(pos) = self.pending.find(seq)
+                    && next_match.is_none_or(|(best, _, _)| pos < best)
+                {
+                    next_match = Some((pos, seq.len(), false));
+                }
+            }
+
+            let Some((pos, seq_len, entering)) = next_match else {
+                let mut keep = 0;
+                for seq in ALL_ALT_SEQS {
+                    for n in 1..seq.len() {
+                        if self.pending.ends_with(&seq[..n]) {
+                            keep = keep.max(n);
+                        }
+                    }
+                }
+                let cut = self.pending.len() - keep;
+                if cut > 0 {
+                    let chunk = &self.pending[..cut];
+                    if self.in_alt {
+                        out.alt.push_str(chunk);
+                    } else {
+                        out.main.push_str(chunk);
+                    }
+                }
+                if keep > 0 {
+                    self.pending = self.pending[cut..].to_string();
+                } else {
+                    self.pending.clear();
+                }
+                break;
+            };
+
+            if pos > 0 {
+                let before = &self.pending[..pos];
+                if self.in_alt {
+                    out.alt.push_str(before);
+                } else {
+                    out.main.push_str(before);
+                }
+            }
+
+            let seq_str = &self.pending[pos..pos + seq_len];
+            out.alt.push_str(seq_str);
+            self.in_alt = entering;
+            if entering {
+                self.used_alt = true;
+                out.used_alt = true;
+            }
+            self.pending = self.pending[pos + seq_len..].to_string();
+        }
+
+        out
+    }
+}
+
+/// Normalizes `\x1b[?1047h` / `\x1b[?1047l` into `\x1b[?47h` / `\x1b[?47l` so `vt100` enters
+/// and exits alternate-screen mode for programs that use mode 1047 instead of 1049.
+pub fn normalize_vt_sequences(bytes: &[u8]) -> Cow<'_, [u8]> {
+    const ENTER_1047: &[u8] = b"\x1b[?1047h";
+    const EXIT_1047: &[u8] = b"\x1b[?1047l";
+
+    let has_enter = bytes.windows(ENTER_1047.len()).any(|w| w == ENTER_1047);
+    let has_exit = bytes.windows(EXIT_1047.len()).any(|w| w == EXIT_1047);
+    if !has_enter && !has_exit {
+        return Cow::Borrowed(bytes);
+    }
+
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(ENTER_1047) {
+            out.extend_from_slice(b"\x1b[?47h");
+            i += ENTER_1047.len();
+        } else if bytes[i..].starts_with(EXIT_1047) {
+            out.extend_from_slice(b"\x1b[?47l");
+            i += EXIT_1047.len();
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Cow::Owned(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommandHistory {
@@ -145,5 +283,37 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn alt_screen_filter_drops_btop_frames_and_handles_split_chunks() {
+        let mut filter = AltScreenFilter::default();
+        let s1 = filter.push("starting\r\n\x1b[?10");
+        assert_eq!(s1.main, "starting\r\n");
+        assert!(!s1.used_alt);
+
+        let s2 = filter.push("49hbtop frame 1\x1b[?104");
+        assert!(s2.main.is_empty());
+        assert!(s2.used_alt);
+        assert!(s2.alt.contains("btop frame 1"));
+
+        let s3 = filter.push("9ldone\r\n");
+        assert_eq!(s3.main, "done\r\n");
+        assert!(s3.used_alt);
+
+        filter.reset();
+        let s4 = filter.push("\x1b[?1049hONLY_ALT\x1b[?1049l");
+        assert!(s4.main.is_empty());
+        assert!(s4.used_alt);
+    }
+
+    #[test]
+    fn normalizes_1047_alt_screen_sequences() {
+        let input = b"a\x1b[?1047hb\x1b[?1047lc";
+        assert_eq!(
+            normalize_vt_sequences(input).as_ref(),
+            b"a\x1b[?47hb\x1b[?47lc"
+        );
+        assert!(matches!(normalize_vt_sequences(b"plain"), Cow::Borrowed(_)));
     }
 }

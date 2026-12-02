@@ -10,33 +10,38 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{
     Enter as InputEnter, Escape as InputEscape, IndentInline, Input, InputEvent, InputState,
-    MoveDown, MoveUp, OutdentInline, Position, Textarea, TextareaState,
+    MoveDown, MoveRight, MoveUp, OutdentInline, Position, Textarea, TextareaState,
 };
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex,
-    scroll::ScrollableElement as _, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    WindowExt as _, h_flex, scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp, ClipboardItem, Context, Div,
-    Entity, ExternalPaths, FocusHandle, Focusable as _, Hsla, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, ParentElement as _, Render, ScrollHandle, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
-    div, img, prelude::FluentBuilder as _, px,
+    Animation, AnimationExt as _, AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp,
+    ClipboardItem, Context, Div, Entity, ExternalPaths, FocusHandle, Focusable as _, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement as _, Render, Rgba, ScrollHandle, Stateful, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, TestSupportExt as _, Window, bounce, div, ease_in_out, img,
+    prelude::FluentBuilder as _, px,
 };
 use oxide_core::{BranchChoice, TerminalBranch, TerminalPlace, diag};
 
 use super::agent_icons::{CliAgent, detect_cli_agent, detect_cli_agent_in_output};
-use super::block_parser::{BlockEvent, BlockParser, CommandHistory, history_matches};
+use super::block_parser::{
+    AltScreenFilter, BlockEvent, BlockParser, CommandHistory, history_matches,
+    normalize_vt_sequences,
+};
 use super::branch_chip::{
     BranchBadgeKind, BranchTone, branch_chip_view, checks_remote, choice_state,
 };
 use super::completion_menu::CompletionMenu;
 use super::grid_element::{
-    LineShapeCache, TerminalGridElement, TerminalLineCache, content_row_count, selected_text,
+    LineShapeCache, MouseTrackState, TerminalGridElement, TerminalLineCache, TerminalMouseKind,
+    TerminalMouseTrack, encode_mouse_event, has_visible_content, selected_text, total_content_rows,
 };
+use super::history_modal::{TerminalHistoryModal, deduplicate_history};
 use super::sidebar_entries::readable_path;
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, bridge_channel, run_core};
@@ -73,15 +78,17 @@ pub struct CommandBlock {
     pub ended: bool,
     pub truncated: bool,
     pub restored: bool,
+    pub used_alt_screen: bool,
+    pub has_visible_output: bool,
     pub at_ms: i64,
     pub completed_at_ms: i64,
-    pub selection: Option<((u16, u16), (u16, u16))>,
+    pub selection: Option<((u32, u16), (u32, u16))>,
     /// The parser's screen as last drawn; cleared when output changes it.
-    pub screen_cache: Option<Rc<vt100::Screen>>,
+    pub screen_cache: Option<Rc<RefCell<vt100::Screen>>>,
     /// Content rows of `screen_cache`, counted when it was taken.
-    pub content_rows: u16,
+    pub content_rows: u32,
     /// Where a drag that selects in this block started.
-    pub drag_anchor: Rc<Cell<Option<(u16, u16)>>>,
+    pub drag_anchor: Rc<Cell<Option<(u32, u16)>>>,
     /// Per-row shaped line cache for 120Hz scrolling of static blocks.
     pub line_cache: LineShapeCache,
 }
@@ -91,22 +98,24 @@ fn nz(v: u16) -> std::num::NonZeroU16 {
 }
 
 impl CommandBlock {
-    fn new(token: String, command: String, _rows: u16, cols: u16) -> Self {
+    fn new(token: String, command: String, rows: u16, cols: u16) -> Self {
         Self {
             agent: detect_cli_agent(Some(&command)),
             token,
             command,
             output: String::new(),
             parser: Arc::new(std::sync::Mutex::new(vt100::Parser::new(
-                nz(200),
+                nz(rows.max(4)),
                 nz(cols),
-                1000,
+                4000,
             ))),
             exit_code: None,
             started: false,
             ended: false,
             truncated: false,
             restored: false,
+            used_alt_screen: false,
+            has_visible_output: false,
             at_ms: now_ms(),
             completed_at_ms: 0,
             selection: None,
@@ -117,21 +126,29 @@ impl CommandBlock {
         }
     }
 
-    fn from_restored(block: TerminalSessionBlock, _rows: u16, cols: u16) -> Self {
-        let mut parser = vt100::Parser::new(nz(200), nz(cols), 1000);
-        parser.process(block.output.as_bytes());
+    fn from_restored(block: TerminalSessionBlock, rows: u16, cols: u16) -> Self {
+        let mut filter = AltScreenFilter::default();
+        let split = filter.push(&block.output);
+        let mut parser = vt100::Parser::new(nz(rows.max(24)), nz(cols), 4000);
+        if !split.main.is_empty() {
+            let normalized = normalize_vt_sequences(split.main.as_bytes());
+            parser.process(&normalized);
+        }
+        let has_visible_output = has_visible_content(parser.screen());
         Self {
             agent: detect_cli_agent(Some(&block.command))
                 .or_else(|| detect_cli_agent_in_output(&block.output)),
             token: format!("restored-{}", block.at),
             command: block.command,
-            output: block.output,
+            output: split.main,
             parser: Arc::new(std::sync::Mutex::new(parser)),
             exit_code: block.exit_code,
             started: true,
             ended: true,
             truncated: false,
             restored: true,
+            used_alt_screen: split.used_alt,
+            has_visible_output,
             at_ms: block.at,
             completed_at_ms: block.completed_at,
             selection: None,
@@ -192,6 +209,100 @@ fn quote_shell_path(path: &std::path::Path, windows: bool) -> String {
     }
 }
 
+fn hsla_to_rgb8(color: Hsla) -> (u8, u8, u8) {
+    let rgb: Rgba = color.to_rgb();
+    let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    (to_u8(rgb.r), to_u8(rgb.g), to_u8(rgb.b))
+}
+
+#[derive(Default)]
+struct TerminalQueryHandler {
+    replies: Vec<u8>,
+    sync_output: bool,
+    fg_rgb: (u8, u8, u8),
+    bg_rgb: (u8, u8, u8),
+}
+
+impl vt100::Callbacks for TerminalQueryHandler {
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        i1: Option<u8>,
+        i2: Option<u8>,
+        params: &[&[u16]],
+        c: char,
+    ) {
+        if i2.is_some() {
+            return;
+        }
+        match (i1, c) {
+            (None, 'n') => match params.first().and_then(|p| p.first().copied()) {
+                Some(5) => self.replies.extend_from_slice(b"\x1b[0n"),
+                Some(6) => {
+                    let (row, col) = screen.cursor_position();
+                    self.replies.extend_from_slice(
+                        format!("\x1b[{};{}R", row.saturating_add(1), col.saturating_add(1))
+                            .as_bytes(),
+                    );
+                }
+                _ => {}
+            },
+            (None, 'c') => {
+                if matches!(
+                    params.first().and_then(|p| p.first().copied()),
+                    None | Some(0)
+                ) {
+                    self.replies.extend_from_slice(b"\x1b[?62;22c");
+                }
+            }
+            (Some(b'>'), 'c') => {
+                if matches!(
+                    params.first().and_then(|p| p.first().copied()),
+                    None | Some(0)
+                ) {
+                    self.replies.extend_from_slice(b"\x1b[>0;10;1c");
+                }
+            }
+            (Some(b'?'), 'h') | (Some(b'?'), 'l')
+                if params.iter().any(|p| p.first().copied() == Some(2026)) =>
+            {
+                self.sync_output = c == 'h';
+            }
+            _ => {}
+        }
+    }
+
+    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+        match params {
+            [b"10", b"?"] => {
+                let (r, g, b) = self.fg_rgb;
+                self.replies.extend_from_slice(
+                    format!(
+                        "\x1b]10;rgb:{:04x}/{:04x}/{:04x}\x1b\\",
+                        u16::from(r) * 0x0101,
+                        u16::from(g) * 0x0101,
+                        u16::from(b) * 0x0101
+                    )
+                    .as_bytes(),
+                );
+            }
+            [b"11", b"?"] => {
+                let (r, g, b) = self.bg_rgb;
+                self.replies.extend_from_slice(
+                    format!(
+                        "\x1b]11;rgb:{:04x}/{:04x}/{:04x}\x1b\\",
+                        u16::from(r) * 0x0101,
+                        u16::from(g) * 0x0101,
+                        u16::from(b) * 0x0101
+                    )
+                    .as_bytes(),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Retained terminal view for one sidebar Terminal tab.
 pub struct TerminalSessionView {
     tab_id: u32,
@@ -203,8 +314,9 @@ pub struct TerminalSessionView {
     restore_cwd: Option<String>,
     blocks: Vec<CommandBlock>,
     history: Vec<CommandHistory>,
-    history_open: bool,
-    history_ix: usize,
+    history_cursor: Option<usize>,
+    history_draft: Option<String>,
+    navigating_history: bool,
     active_token: Option<String>,
     running: bool,
     show_running: bool,
@@ -219,22 +331,24 @@ pub struct TerminalSessionView {
     branch_error: Option<String>,
     branch_popover_open: bool,
     branch_filter: Entity<InputState>,
-    fullscreen_parser: vt100::Parser,
+    fullscreen_parser: vt100::Parser<TerminalQueryHandler>,
     /// The full-screen parser's screen as last drawn; cleared when it changes.
-    fullscreen_screen: Option<Rc<vt100::Screen>>,
+    fullscreen_screen: Option<Rc<RefCell<vt100::Screen>>>,
     /// An empty screen the size of the PTY, which the measuring grid compares its cells against.
-    pty_screen: Rc<vt100::Screen>,
+    pty_screen: Rc<RefCell<vt100::Screen>>,
     /// Wheel lines not yet sent to a full-screen program (trackpads scroll in fractions).
     wheel_lines: f32,
-    fullscreen_selection: Option<((u16, u16), (u16, u16))>,
-    drag_anchor: Rc<Cell<Option<(u16, u16)>>>,
+    fullscreen_selection: Option<((u32, u16), (u32, u16))>,
+    drag_anchor: Rc<Cell<Option<(u32, u16)>>>,
+    mouse_track: MouseTrackState,
     scroll_handle: ScrollHandle,
     /// The candidates Tab offered for the command line's word, while they are open.
     completion: Option<CompletionMenu>,
     pty_rows: u16,
     pty_cols: u16,
     block_parser: BlockParser,
-    probe_buffer: String,
+    alt_screen_filter: AltScreenFilter,
+    sync_output: bool,
     composer: Entity<TextareaState>,
     focus_handle: FocusHandle,
     on_place_change: PlaceChangeCallback,
@@ -243,6 +357,7 @@ pub struct TerminalSessionView {
     _bridge_tasks: Vec<Task<()>>,
     _remote_task: Option<Task<()>>,
     _indicator_task: Option<Task<()>>,
+    _sync_flush_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -313,6 +428,10 @@ impl TerminalSessionView {
                         }
                     }
                     InputEvent::Change => {
+                        if !this.navigating_history {
+                            this.history_cursor = None;
+                            this.history_draft = None;
+                        }
                         // Typing (anything but the menu putting its choice in) closes the menu.
                         let value = state.read(cx).value();
                         if this
@@ -361,8 +480,9 @@ impl TerminalSessionView {
             restore_cwd: restored_cwd,
             blocks,
             history,
-            history_open: false,
-            history_ix: 0,
+            history_cursor: None,
+            history_draft: None,
+            navigating_history: false,
             active_token: None,
             running: false,
             show_running: false,
@@ -376,22 +496,29 @@ impl TerminalSessionView {
             branch_error: None,
             branch_popover_open: false,
             branch_filter,
-            fullscreen_parser: vt100::Parser::new(nz(pty_rows), nz(pty_cols), 1000),
+            fullscreen_parser: vt100::Parser::new_with_callbacks(
+                nz(pty_rows),
+                nz(pty_cols),
+                1000,
+                TerminalQueryHandler::default(),
+            ),
             fullscreen_screen: None,
-            pty_screen: Rc::new(
+            pty_screen: Rc::new(RefCell::new(
                 vt100::Parser::new(nz(pty_rows), nz(pty_cols), 0)
                     .screen()
                     .clone(),
-            ),
+            )),
             wheel_lines: 0.0,
             fullscreen_selection: None,
             drag_anchor: Rc::new(Cell::new(None)),
+            mouse_track: Rc::new(RefCell::new(TerminalMouseTrack::default())),
             scroll_handle: ScrollHandle::new(),
             completion: None,
             pty_rows,
             pty_cols,
             block_parser: BlockParser::default(),
-            probe_buffer: String::new(),
+            alt_screen_filter: AltScreenFilter::default(),
+            sync_output: false,
             composer,
             focus_handle: cx.focus_handle(),
             on_place_change,
@@ -400,6 +527,7 @@ impl TerminalSessionView {
             _bridge_tasks: Vec::new(),
             _remote_task: remote_task,
             _indicator_task: None,
+            _sync_flush_task: None,
             _subscriptions,
         };
 
@@ -432,6 +560,9 @@ impl TerminalSessionView {
         self.running = false;
         self.show_running = false;
         self.active_token = None;
+        self.alt_screen_filter.reset();
+        self.sync_output = false;
+        self._sync_flush_task = None;
 
         let project_id = self.project_id;
         run_core(
@@ -575,52 +706,96 @@ impl TerminalSessionView {
         }
     }
 
+    fn handle_mouse_event(
+        &mut self,
+        kind: TerminalMouseKind,
+        row: u16,
+        col: u16,
+        modifiers: gpui_kit::Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(kind, TerminalMouseKind::Down(_)) {
+            self.focus_handle.focus(window, cx);
+        }
+        let screen = self.fullscreen_parser.screen();
+        if let Some(bytes) = encode_mouse_event(
+            screen.mouse_protocol_mode(),
+            screen.mouse_protocol_encoding(),
+            kind,
+            row,
+            col,
+            modifiers,
+        ) {
+            self.write_bytes(bytes, cx);
+        }
+    }
+
     fn process_pty_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         let follow = self.follows_output();
-        self.fullscreen_parser.process(bytes);
+        let palette = OxideTheme::read(cx).palette;
+        let normalized = normalize_vt_sequences(bytes);
+        {
+            let cb = self.fullscreen_parser.callbacks_mut();
+            cb.replies.clear();
+            cb.sync_output = self.sync_output;
+            cb.fg_rgb = hsla_to_rgb8(palette.terminal_fg);
+            cb.bg_rgb = hsla_to_rgb8(palette.terminal_bg);
+        }
+        self.fullscreen_parser.process(&normalized);
         self.fullscreen_screen = None;
+        let (replies, sync_output) = {
+            let cb = self.fullscreen_parser.callbacks_mut();
+            (std::mem::take(&mut cb.replies), cb.sync_output)
+        };
+        if !replies.is_empty() {
+            self.write_bytes(replies, cx);
+        }
+        self.sync_output = sync_output;
+
         let decoded = String::from_utf8_lossy(bytes);
         let events = self.block_parser.push(&decoded);
 
         for event in events {
             match event {
                 BlockEvent::Output(text) => {
-                    if cfg!(windows) && !self.running {
-                        self.probe_buffer.push_str(&text);
-                        while let Some(pos) = self.probe_buffer.find("\x1b[6n") {
-                            self.write_bytes(b"\x1b[1;1R".to_vec(), cx);
-                            self.probe_buffer = self.probe_buffer[pos + 4..].to_string();
-                        }
-                        if self.probe_buffer.len() > 16 {
-                            let start = self.probe_buffer.len() - 16;
-                            self.probe_buffer = self.probe_buffer[start..].to_string();
-                        }
-                    }
-
+                    let split = self.alt_screen_filter.push(&text);
                     if let Some(token) = &self.active_token
                         && let Some(block) = self.blocks.iter_mut().find(|b| &b.token == token)
                         && block.started
                         && !block.ended
                     {
-                        {
-                            let mut parser = oxide_core::LockExt::lock_recover(&*block.parser);
-                            parser.process(text.as_bytes());
+                        if split.used_alt {
+                            block.used_alt_screen = true;
+                            if block.agent.is_none() {
+                                block.agent = detect_cli_agent_in_output(&split.alt);
+                            }
                         }
-                        block.screen_cache = None;
-                        block.line_cache.borrow_mut().clear();
-                        if block.agent.is_none() {
-                            block.agent = detect_cli_agent_in_output(&text);
-                        }
-                        block.output.push_str(&text);
-                        if block.output.len() > OUTPUT_LIMIT {
-                            let cut = block.output.len() - OUTPUT_LIMIT;
-                            let safe = block.output.ceil_char_boundary(cut);
-                            block.output.drain(..safe);
-                            block.truncated = true;
+                        if !split.main.is_empty() {
+                            let main_bytes = normalize_vt_sequences(split.main.as_bytes());
+                            let has_visible = {
+                                let mut parser = oxide_core::LockExt::lock_recover(&*block.parser);
+                                parser.process(&main_bytes);
+                                has_visible_content(parser.screen())
+                            };
+                            block.has_visible_output = has_visible;
+                            block.screen_cache = None;
+                            block.line_cache.borrow_mut().clear();
+                            if block.agent.is_none() {
+                                block.agent = detect_cli_agent_in_output(&split.main);
+                            }
+                            block.output.push_str(&split.main);
+                            if block.output.len() > OUTPUT_LIMIT {
+                                let cut = block.output.len() - OUTPUT_LIMIT;
+                                let safe = block.output.ceil_char_boundary(cut);
+                                block.output.drain(..safe);
+                                block.truncated = true;
+                            }
                         }
                     }
                 }
                 BlockEvent::Start { token } => {
+                    self.alt_screen_filter.reset();
                     if self.active_token.as_deref() == Some(token.as_str())
                         && let Some(block) = self.blocks.iter_mut().find(|b| b.token == token)
                     {
@@ -650,6 +825,9 @@ impl TerminalSessionView {
                             last.exit_code = Some(exit_code);
                         }
                         self.active_token = None;
+                        self.alt_screen_filter.reset();
+                        self.sync_output = false;
+                        self._sync_flush_task = None;
                         self.leave_fullscreen();
                         self.set_running(false, String::new(), cx);
                         self.persist_terminal_state(cx);
@@ -658,6 +836,9 @@ impl TerminalSessionView {
                 BlockEvent::Closed => {
                     self.closed = true;
                     self.active_token = None;
+                    self.alt_screen_filter.reset();
+                    self.sync_output = false;
+                    self._sync_flush_task = None;
                     self.leave_fullscreen();
                     self.set_running(false, String::new(), cx);
                     for b in &mut self.blocks {
@@ -672,7 +853,23 @@ impl TerminalSessionView {
         if follow {
             self.scroll_handle.scroll_to_bottom();
         }
-        cx.notify();
+        if self.sync_output {
+            if self._sync_flush_task.is_none() {
+                self._sync_flush_task = Some(cx.spawn(async move |this, cx: &mut AsyncApp| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                    let _updated = this.update(cx, |this, cx| {
+                        this.sync_output = false;
+                        this._sync_flush_task = None;
+                        cx.notify();
+                    });
+                }));
+            }
+        } else {
+            self._sync_flush_task = None;
+            cx.notify();
+        }
     }
 
     fn set_running(&mut self, running: bool, command: String, cx: &mut Context<Self>) {
@@ -745,7 +942,8 @@ impl TerminalSessionView {
         }
 
         self.active_token = Some(token.clone());
-        self.history_open = false;
+        self.history_cursor = None;
+        self.history_draft = None;
         self.completion = None;
         self.set_running(true, command.clone(), cx);
         self.composer.update(cx, |input, cx| {
@@ -788,16 +986,28 @@ impl TerminalSessionView {
             .screen_mut()
             .set_size(nz(rows), nz(cols));
         self.fullscreen_screen = None;
-        self.pty_screen = Rc::new(vt100::Parser::new(nz(rows), nz(cols), 0).screen().clone());
-        // Each block's output wraps at the Terminal's width again, as a resized terminal does.
+        self.pty_screen = Rc::new(RefCell::new(
+            vt100::Parser::new(nz(rows), nz(cols), 0).screen().clone(),
+        ));
+        // Running blocks resize in-place so live TUIs don't lose state; finished blocks rewrap
+        // when width changes.
         for block in &mut self.blocks {
             let rewrapped = {
                 let mut parser = oxide_core::LockExt::lock_recover(&*block.parser);
-                if parser.screen().size().1.get() == cols {
+                if !block.ended {
+                    let cur = parser.screen().size();
+                    if cur.0.get() != rows || cur.1.get() != cols {
+                        parser.screen_mut().set_size(nz(rows), nz(cols));
+                        true
+                    } else {
+                        false
+                    }
+                } else if parser.screen().size().1.get() == cols {
                     false
                 } else {
-                    let mut next = vt100::Parser::new(nz(200), nz(cols), 1000);
-                    next.process(block.output.as_bytes());
+                    let mut next = vt100::Parser::new(nz(rows.max(24)), nz(cols), 4000);
+                    let normalized = normalize_vt_sequences(block.output.as_bytes());
+                    next.process(&normalized);
                     *parser = next;
                     true
                 }
@@ -1039,9 +1249,128 @@ impl TerminalSessionView {
         self.insert_dropped_paths(std::slice::from_ref(&dragged.full_path), window, cx);
     }
 
+    fn paste_to_pty(&self, text: &str, cx: &App) {
+        let bytes = if self.fullscreen_parser.screen().bracketed_paste() {
+            let mut buf = Vec::with_capacity(text.len() + 12);
+            buf.extend_from_slice(b"\x1b[200~");
+            buf.extend_from_slice(text.as_bytes());
+            buf.extend_from_slice(b"\x1b[201~");
+            buf
+        } else {
+            text.as_bytes().to_vec()
+        };
+        self.write_bytes(bytes, cx);
+    }
+
+    fn set_composer_from_history(
+        &mut self,
+        cmd: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigating_history = true;
+        self.composer.update(cx, |input, cx| {
+            set_command_line(input, cmd, window, cx);
+        });
+        self.navigating_history = false;
+    }
+
+    fn step_history_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entries = deduplicate_history(&self.history);
+        if entries.is_empty() {
+            return;
+        }
+        let next = match self.history_cursor {
+            None => {
+                self.history_draft = Some(self.composer.read(cx).value().to_string());
+                0
+            }
+            Some(ix) => (ix + 1).min(entries.len() - 1),
+        };
+        self.history_cursor = Some(next);
+        let cmd = entries[next].command.clone();
+        self.set_composer_from_history(cmd, window, cx);
+        cx.notify();
+    }
+
+    fn step_history_down(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.history_cursor else {
+            return;
+        };
+        if ix > 0 {
+            let entries = deduplicate_history(&self.history);
+            let next = ix - 1;
+            self.history_cursor = Some(next);
+            if let Some(entry) = entries.get(next) {
+                self.set_composer_from_history(entry.command.clone(), window, cx);
+            }
+        } else {
+            self.history_cursor = None;
+            let draft = self.history_draft.take().unwrap_or_default();
+            self.set_composer_from_history(draft, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn open_history_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view_pick = cx.entity();
+        let view_dismiss = cx.entity();
+        let view_close = cx.entity();
+        let history = self.history.clone();
+        let tab_id = self.tab_id;
+        let modal = cx.new(|cx| {
+            TerminalHistoryModal::new(
+                tab_id,
+                &history,
+                Rc::new(move |cmd, run_immediately, window, cx| {
+                    window.close_dialog(cx);
+                    view_pick.update(cx, |this, cx| {
+                        this.history_cursor = None;
+                        this.history_draft = None;
+                        if run_immediately {
+                            this.submit_command(&cmd, window, cx);
+                        } else {
+                            this.composer.update(cx, |input, cx| {
+                                set_command_line(input, cmd, window, cx);
+                            });
+                            this.focus_composer(window, cx);
+                        }
+                        cx.notify();
+                    });
+                }),
+                Rc::new(move |window, cx| {
+                    window.close_dialog(cx);
+                    view_dismiss.update(cx, |this, cx| {
+                        this.focus_composer(window, cx);
+                    });
+                }),
+                window,
+                cx,
+            )
+        });
+        window.open_dialog(cx, move |dialog, _, _| {
+            let view_close = view_close.clone();
+            dialog
+                .w(px(620.))
+                .p_0()
+                .close_button(false)
+                .overlay_closable(true)
+                .keyboard(true)
+                .on_close(move |_, window, cx| {
+                    view_close.update(cx, |this, cx| {
+                        if !this.running {
+                            this.focus_composer(window, cx);
+                        }
+                    });
+                })
+                .child(modal.clone())
+        });
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = &event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
+        let alt_screen = self.fullscreen_parser.screen().alternate_screen();
 
         if (m.platform || (m.control && m.shift))
             && !m.alt
@@ -1055,26 +1384,27 @@ impl TerminalSessionView {
         if (m.platform || (m.control && m.shift))
             && !m.alt
             && key.eq_ignore_ascii_case("v")
-            && (self.running || self.fullscreen_parser.screen().alternate_screen())
+            && (self.running || alt_screen)
         {
             if let Some(item) = cx.read_from_clipboard()
                 && let Some(text) = item.text()
             {
-                self.write_bytes(text.into_bytes(), cx);
+                self.paste_to_pty(&text, cx);
             }
             cx.stop_propagation();
             return;
         }
 
-        // Terminal priority: Ctrl+C interrupts running program; bare Ctrl+<letter> & Escape go to PTY.
+        // Terminal priority: Ctrl+C sends 0x03 to the PTY so programs (like Antigravity) can
+        // handle single/double Ctrl+C themselves; the Interrupt button force-stops if needed.
         if m.control
             && !m.platform
             && !m.alt
             && !m.shift
             && key.eq_ignore_ascii_case("c")
-            && (self.running || self.fullscreen_parser.screen().alternate_screen())
+            && (self.running || alt_screen)
         {
-            self.interrupt(cx);
+            self.write_bytes(vec![0x03], cx);
             cx.stop_propagation();
             return;
         }
@@ -1084,7 +1414,7 @@ impl TerminalSessionView {
             && !m.alt
             && !m.shift
             && key.eq_ignore_ascii_case("l")
-            && !self.fullscreen_parser.screen().alternate_screen()
+            && !alt_screen
         {
             self.blocks.clear();
             self.persist_terminal_state(cx);
@@ -1093,16 +1423,22 @@ impl TerminalSessionView {
             return;
         }
 
-        if m.control && !m.platform && !m.alt && !m.shift && key.eq_ignore_ascii_case("r") {
-            self.history_open = !self.history_open;
-            self.history_ix = 0;
-            cx.notify();
+        if m.control
+            && !m.platform
+            && !m.alt
+            && !m.shift
+            && key.eq_ignore_ascii_case("r")
+            && !self.running
+            && !alt_screen
+        {
+            self.open_history_modal(window, cx);
             cx.stop_propagation();
             return;
         }
 
-        if (self.running || self.fullscreen_parser.screen().alternate_screen())
-            && let Some(bytes) = translate_pty_key(event)
+        if (self.running || alt_screen)
+            && let Some(bytes) =
+                translate_pty_key(event, self.fullscreen_parser.screen().application_cursor())
         {
             self.write_bytes(bytes, cx);
             self.scroll_handle.scroll_to_bottom();
@@ -1136,44 +1472,13 @@ impl TerminalSessionView {
         }
 
         if key == "up" && !m.control && !m.platform && !m.alt && !self.history.is_empty() {
-            self.history_open = true;
-            let len = self.history.len();
-            self.history_ix = (self.history_ix + 1).min(len);
-            if let Some(item) = self.history.iter().rev().nth(self.history_ix - 1) {
-                let cmd = item.command.clone();
-                self.composer.update(cx, |input, cx| {
-                    set_command_line(input, cmd, window, cx);
-                });
-            }
-            cx.notify();
+            self.step_history_up(window, cx);
             cx.stop_propagation();
             return;
         }
 
-        if key == "down" && !m.control && !m.platform && !m.alt && self.history_open {
-            if self.history_ix > 1 {
-                self.history_ix -= 1;
-                if let Some(item) = self.history.iter().rev().nth(self.history_ix - 1) {
-                    let cmd = item.command.clone();
-                    self.composer.update(cx, |input, cx| {
-                        set_command_line(input, cmd, window, cx);
-                    });
-                }
-            } else {
-                self.history_ix = 0;
-                self.history_open = false;
-                self.composer.update(cx, |input, cx| {
-                    input.set_value("", window, cx);
-                });
-            }
-            cx.notify();
-            cx.stop_propagation();
-            return;
-        }
-
-        if key == "escape" && self.history_open {
-            self.history_open = false;
-            cx.notify();
+        if key == "down" && !m.control && !m.platform && !m.alt && self.history_cursor.is_some() {
+            self.step_history_down(window, cx);
             cx.stop_propagation();
         }
     }
@@ -1204,7 +1509,8 @@ impl TerminalSessionView {
     fn copy_selection(&self, cx: &mut App) -> bool {
         if self.fullscreen_parser.screen().alternate_screen() {
             if let Some(sel) = self.fullscreen_selection {
-                let text = selected_text(self.fullscreen_parser.screen(), sel);
+                let mut screen = self.fullscreen_parser.screen().clone();
+                let text = selected_text(&mut screen, sel);
                 if !text.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     return true;
@@ -1214,8 +1520,10 @@ impl TerminalSessionView {
         }
         for block in &self.blocks {
             if let Some(sel) = block.selection {
-                let guard = oxide_core::LockExt::lock_recover(&*block.parser);
-                let text = selected_text(guard.screen(), sel);
+                let mut screen = oxide_core::LockExt::lock_recover(&*block.parser)
+                    .screen()
+                    .clone();
+                let text = selected_text(&mut screen, sel);
                 if !text.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     return true;
@@ -1552,28 +1860,61 @@ fn menu_option(id: (&'static str, usize), selected: bool, palette: &OxidePalette
         })
 }
 
-fn translate_pty_key(event: &KeyDownEvent) -> Option<Vec<u8>> {
+fn xterm_modifier_code(m: &gpui_kit::Modifiers) -> Option<u8> {
+    let code = 1 + u8::from(m.shift) + if m.alt { 2 } else { 0 } + if m.control { 4 } else { 0 };
+    (code > 1).then_some(code)
+}
+
+fn translate_pty_key(event: &KeyDownEvent, app_cursor: bool) -> Option<Vec<u8>> {
     let m = &event.keystroke.modifiers;
     let key = event.keystroke.key.as_str();
-    if m.control && !m.platform && !m.alt && key.len() == 1 {
-        let byte = key.as_bytes()[0].to_ascii_lowercase();
-        if byte.is_ascii_lowercase() {
-            return Some(vec![byte - b'a' + 1]);
-        }
-    }
-    if m.alt && !m.platform && !m.control && key.len() == 1 {
-        let mut out = vec![0x1b];
-        out.extend_from_slice(key.as_bytes());
-        return Some(out);
-    }
     if m.control && !m.platform && !m.alt {
+        if key.len() == 1 {
+            let byte = key.as_bytes()[0].to_ascii_lowercase();
+            if byte.is_ascii_lowercase() {
+                return Some(vec![byte - b'a' + 1]);
+            }
+        }
         match key {
-            "up" => return Some(b"\x1b[1;5A".to_vec()),
-            "down" => return Some(b"\x1b[1;5B".to_vec()),
-            "right" => return Some(b"\x1b[1;5C".to_vec()),
-            "left" => return Some(b"\x1b[1;5D".to_vec()),
+            "space" | " " => return Some(vec![0x00]),
+            "[" => return Some(vec![0x1b]),
+            "\\" => return Some(vec![0x1c]),
+            "]" => return Some(vec![0x1d]),
+            "6" | "^" => return Some(vec![0x1e]),
+            "-" | "_" => return Some(vec![0x1f]),
             _ => {}
         }
+    }
+    if m.alt && !m.platform && !m.control {
+        match key {
+            "enter" => return Some(b"\x1b\r".to_vec()),
+            "backspace" => return Some(b"\x1b\x7f".to_vec()),
+            _ if key.len() == 1 => {
+                let mut out = vec![0x1b];
+                out.extend_from_slice(key.as_bytes());
+                return Some(out);
+            }
+            _ => {}
+        }
+    }
+    if !m.platform
+        && let Some(mod_code) = xterm_modifier_code(m)
+    {
+        let suffix = match key {
+            "up" => Some('A'),
+            "down" => Some('B'),
+            "right" => Some('C'),
+            "left" => Some('D'),
+            "end" => Some('F'),
+            "home" => Some('H'),
+            _ => None,
+        };
+        if let Some(ch) = suffix {
+            return Some(format!("\x1b[1;{mod_code}{ch}").into_bytes());
+        }
+    }
+    if m.shift && !m.control && !m.alt && !m.platform && key == "enter" {
+        return Some(b"\x1b\r".to_vec());
     }
     if m.shift && key == "tab" {
         return Some(b"\x1b[Z".to_vec());
@@ -1583,12 +1924,12 @@ fn translate_pty_key(event: &KeyDownEvent) -> Option<Vec<u8>> {
         "backspace" => Some(vec![0x7f]),
         "tab" => Some(b"\t".to_vec()),
         "escape" => Some(vec![0x1b]),
-        "up" => Some(b"\x1b[A".to_vec()),
-        "down" => Some(b"\x1b[B".to_vec()),
-        "right" => Some(b"\x1b[C".to_vec()),
-        "left" => Some(b"\x1b[D".to_vec()),
-        "home" => Some(b"\x1b[H".to_vec()),
-        "end" => Some(b"\x1b[F".to_vec()),
+        "up" => Some(if app_cursor { b"\x1bOA" } else { b"\x1b[A" }.to_vec()),
+        "down" => Some(if app_cursor { b"\x1bOB" } else { b"\x1b[B" }.to_vec()),
+        "right" => Some(if app_cursor { b"\x1bOC" } else { b"\x1b[C" }.to_vec()),
+        "left" => Some(if app_cursor { b"\x1bOD" } else { b"\x1b[D" }.to_vec()),
+        "home" => Some(if app_cursor { b"\x1bOH" } else { b"\x1b[H" }.to_vec()),
+        "end" => Some(if app_cursor { b"\x1bOF" } else { b"\x1b[F" }.to_vec()),
         "pageup" => Some(b"\x1b[5~".to_vec()),
         "pagedown" => Some(b"\x1b[6~".to_vec()),
         "delete" => Some(b"\x1b[3~".to_vec()),
@@ -1675,6 +2016,14 @@ impl Render for TerminalSessionView {
                     menu.step(true);
                     this.show_completion(window, cx);
                     cx.stop_propagation();
+                } else if !this.running
+                    && !this.fullscreen_parser.screen().alternate_screen()
+                    && !this.history.is_empty()
+                    && (this.history_cursor.is_some()
+                        || this.composer.read(cx).cursor_position().line == 0)
+                {
+                    this.step_history_up(window, cx);
+                    cx.stop_propagation();
                 }
             }))
             .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
@@ -1682,6 +2031,34 @@ impl Render for TerminalSessionView {
                     menu.step(false);
                     this.show_completion(window, cx);
                     cx.stop_propagation();
+                } else if !this.running
+                    && !this.fullscreen_parser.screen().alternate_screen()
+                    && this.history_cursor.is_some()
+                {
+                    this.step_history_down(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &MoveRight, window, cx| {
+                if !this.running
+                    && !this.fullscreen_parser.screen().alternate_screen()
+                    && this.completion.is_none()
+                {
+                    let (value, pos) = {
+                        let input = this.composer.read(cx);
+                        (input.value().to_string(), input.cursor_position())
+                    };
+                    if !value.is_empty()
+                        && !value.contains('\n')
+                        && pos.line == 0
+                        && pos.character as usize >= value.chars().count()
+                        && let Some(suggestion) = this.inline_suggestion(cx)
+                    {
+                        this.composer.update(cx, |input, cx| {
+                            set_command_line(input, suggestion, window, cx);
+                        });
+                        cx.stop_propagation();
+                    }
                 }
             }))
             .capture_action(cx.listener(|this, _: &InputEnter, _, cx| {
@@ -1737,13 +2114,17 @@ impl Render for TerminalSessionView {
             .child(if alt_screen {
                 let screen = self
                     .fullscreen_screen
-                    .get_or_insert_with(|| Rc::new(self.fullscreen_parser.screen().clone()))
+                    .get_or_insert_with(|| {
+                        Rc::new(RefCell::new(self.fullscreen_parser.screen().clone()))
+                    })
                     .clone();
                 let view_resize = view_entity.clone();
                 let view_scroll = view_entity.clone();
+                let view_mouse = view_entity.clone();
                 let view_sel = view_entity;
                 let sel = self.fullscreen_selection;
                 let anchor = self.drag_anchor.clone();
+                let mouse_track = self.mouse_track.clone();
                 div()
                     .flex_1()
                     .min_h_0()
@@ -1754,12 +2135,18 @@ impl Render for TerminalSessionView {
                             .show_cursor(true)
                             .selection(sel)
                             .drag_anchor(anchor)
+                            .mouse_track(mouse_track)
                             .on_resize(move |rows, cols, cx| {
                                 view_resize.update(cx, |this, cx| this.resize_pty(rows, cols, cx));
                             })
                             .on_scroll(move |lines, row, col, cx| {
                                 view_scroll.update(cx, |this, cx| {
                                     this.scroll_fullscreen(lines, row, col, cx);
+                                });
+                            })
+                            .on_mouse(move |kind, row, col, mods, window, cx| {
+                                view_mouse.update(cx, |this, cx| {
+                                    this.handle_mouse_event(kind, row, col, mods, window, cx);
                                 });
                             })
                             .on_selection(move |next_sel, cx| {
@@ -1771,14 +2158,17 @@ impl Render for TerminalSessionView {
                     )
                     .into_any_element()
             } else {
+                let blocks_closed_flag = self.closed;
                 for block in &mut self.blocks {
                     if block.screen_cache.is_none() {
+                        let is_running = block.started && !block.ended && !blocks_closed_flag;
                         let screen = {
                             let guard = oxide_core::LockExt::lock_recover(&*block.parser);
-                            Rc::new(guard.screen().clone())
+                            guard.screen().clone()
                         };
-                        block.content_rows = content_row_count(&screen);
-                        block.screen_cache = Some(screen);
+                        block.has_visible_output = has_visible_content(&screen);
+                        block.content_rows = total_content_rows(&screen, is_running);
+                        block.screen_cache = Some(Rc::new(RefCell::new(screen)));
                     }
                 }
                 // The PTY is as big as the block list's text area (inside the output's margins), so
@@ -1846,7 +2236,7 @@ impl Render for TerminalSessionView {
                                         {
                                             v_paste.update(cx, |this, cx| {
                                                 if this.running {
-                                                    this.write_bytes(text.into_bytes(), cx);
+                                                    this.paste_to_pty(&text, cx);
                                                 } else {
                                                     this.composer.update(cx, |input, cx| {
                                                         input.insert(&text, window, cx);
@@ -1885,7 +2275,7 @@ impl Render for TerminalSessionView {
                                 let failed = finished && block.exit_code != Some(0) && !quiet_exit;
                                 let screen = block.screen_cache.clone().unwrap_or_else(|| {
                                     let guard = oxide_core::LockExt::lock_recover(&*block.parser);
-                                    Rc::new(guard.screen().clone())
+                                    Rc::new(RefCell::new(guard.screen().clone()))
                                 });
                                 let rail_color = if failed {
                                     palette.error
@@ -2059,28 +2449,37 @@ impl Render for TerminalSessionView {
                                                         )),
                                                 )
                                             })
-                                            .when(block.truncated && ended_agent.is_none(), |el| {
-                                                el.child(
-                                                    div()
-                                                        .mt(px(6.))
-                                                        .ml(px(34.))
-                                                        .mr(px(20.))
-                                                        .text_size(px(11.))
-                                                        .text_color(palette.text_muted)
-                                                        .child(
-                                                            "Showing the last 256 KiB of output.",
-                                                        ),
-                                                )
-                                            })
                                             .when(
-                                                !block.output.is_empty() && ended_agent.is_none(),
+                                                block.truncated
+                                                    && block.has_visible_output
+                                                    && ended_agent.is_none(),
                                                 |el| {
-                                                    let grid = TerminalGridElement::new(
+                                                    el.child(
+                                                        div()
+                                                            .mt(px(6.))
+                                                            .ml(px(34.))
+                                                            .mr(px(20.))
+                                                            .text_size(px(11.))
+                                                            .text_color(palette.text_muted)
+                                                            .child(
+                                                                "Showing the last 256 KiB of output.",
+                                                            ),
+                                                    )
+                                                },
+                                            )
+                                            .when(
+                                                block.has_visible_output && ended_agent.is_none(),
+                                                |el| {
+                                                    let mouse_active = is_running
+                                                        && self.fullscreen_parser.screen().mouse_protocol_mode()
+                                                            != vt100::MouseProtocolMode::None;
+                                                    let mut grid = TerminalGridElement::new(
                                                         ("block-grid", ix),
                                                         screen,
                                                     )
                                                     .content_rows(block.content_rows)
-                                                    .soften_default_fg(true)
+                                                    .soften_default_fg(!is_running)
+                                                    .show_cursor(is_running)
                                                     .failed(failed)
                                                     .selection(block.selection)
                                                     .drag_anchor(anchor)
@@ -2094,6 +2493,33 @@ impl Render for TerminalSessionView {
                                                             }
                                                         });
                                                     });
+                                                    if is_running {
+                                                        let view_mouse = view_entity.clone();
+                                                        grid = grid
+                                                            .mouse_track(self.mouse_track.clone())
+                                                            .on_mouse(
+                                                                move |kind, row, col, mods, window, cx| {
+                                                                    view_mouse.update(cx, |this, cx| {
+                                                                        this.handle_mouse_event(
+                                                                            kind, row, col, mods,
+                                                                            window, cx,
+                                                                        );
+                                                                    });
+                                                                },
+                                                            );
+                                                    }
+                                                    if mouse_active {
+                                                        let view_scroll = view_entity.clone();
+                                                        grid = grid.on_scroll(
+                                                            move |lines, row, col, cx| {
+                                                                view_scroll.update(cx, |this, cx| {
+                                                                    this.scroll_fullscreen(
+                                                                        lines, row, col, cx,
+                                                                    );
+                                                                });
+                                                            },
+                                                        );
+                                                    }
                                                     el.child(
                                                         div()
                                                             .pl(px(34.))
@@ -2162,9 +2588,25 @@ impl Render for TerminalSessionView {
                         .text_size(px(12.))
                         .text_color(palette.text_muted)
                         .child(
-                            div().flex_none().mr(px(2.)).child(
-                                Spinner::new().with_size(px(10.)).color(palette.text_accent),
-                            ),
+                            div()
+                                .flex_none()
+                                .w(px(12.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .size(px(7.))
+                                        .rounded_full()
+                                        .bg(palette.text_accent)
+                                        .with_animation(
+                                            ("terminal-running-pulse", self.tab_id),
+                                            Animation::new(Duration::from_millis(1800))
+                                                .repeat()
+                                                .with_easing(bounce(ease_in_out)),
+                                            |el, delta| el.opacity(0.35 + 0.65 * delta),
+                                        ),
+                                ),
                         )
                         .child(
                             div()
@@ -2191,6 +2633,7 @@ impl Render for TerminalSessionView {
                                 .px(px(8.))
                                 .icon(IconName::Square)
                                 .label("Interrupt")
+                                .tooltip("Force stop the running command")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.interrupt(cx);
                                 })),
@@ -2226,44 +2669,6 @@ impl Render for TerminalSessionView {
                             }))
                             .child(div().flex_1().min_w_0().truncate().child(item.clone()))
                             .into_any_element()
-                        })
-                        .collect()
-                } else if self.history_open {
-                    self.history
-                        .iter()
-                        .rev()
-                        .enumerate()
-                        .map(|(ix, item)| {
-                            let cmd = item.command.clone();
-                            let exit_note = item
-                                .exit_code
-                                .filter(|c| *c != 0)
-                                .map(|c| format!("exit {c}"));
-                            menu_option(("history-item", ix), self.history_ix == ix + 1, &palette)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.history_open = false;
-                                    this.composer.update(cx, |input, cx| {
-                                        set_command_line(input, cmd.clone(), window, cx);
-                                    });
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(item.command.clone()),
-                                )
-                                .when_some(exit_note, |r, note| {
-                                    r.child(
-                                        div()
-                                            .flex_none()
-                                            .text_size(px(10.5))
-                                            .text_color(palette.text_disabled)
-                                            .child(note),
-                                    )
-                                })
-                                .into_any_element()
                         })
                         .collect()
                 } else {
@@ -2424,5 +2829,118 @@ mod tests {
             merge_composer_dropped_text("cat ", "'/tmp/a b.rs' "),
             "cat '/tmp/a b.rs' "
         );
+    }
+
+    #[test]
+    fn translates_pty_keys_with_app_cursor_and_modifiers() {
+        let make_event = |key: &str, control: bool, alt: bool, shift: bool| KeyDownEvent {
+            keystroke: gpui_kit::Keystroke {
+                modifiers: gpui_kit::Modifiers {
+                    control,
+                    alt,
+                    shift,
+                    platform: false,
+                    function: false,
+                },
+                key: key.to_string(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        };
+
+        assert_eq!(
+            translate_pty_key(&make_event("c", true, false, false), false),
+            Some(vec![0x03])
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("r", true, false, false), false),
+            Some(vec![0x12])
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("up", false, false, false), false),
+            Some(b"\x1b[A".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("up", false, false, false), true),
+            Some(b"\x1bOA".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("up", true, false, false), false),
+            Some(b"\x1b[1;5A".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("enter", false, false, true), false),
+            Some(b"\x1b\r".to_vec())
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn up_and_down_arrows_cycle_command_history_and_restore_draft(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let storage = crate::storage::UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::init_app(&core, storage, cx);
+        });
+
+        let (view, window) = cx.add_window_view(|window, cx| {
+            let mut v = TerminalSessionView::new(
+                99,
+                None,
+                None,
+                None,
+                false,
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                window,
+                cx,
+            );
+            v.history = vec![
+                CommandHistory {
+                    command: "echo one".into(),
+                    at: 100,
+                    exit_code: Some(0),
+                },
+                CommandHistory {
+                    command: "echo two".into(),
+                    at: 200,
+                    exit_code: Some(0),
+                },
+            ];
+            v.composer.update(cx, |input, cx| {
+                set_command_line(input, "draft cmd", window, cx);
+            });
+            v.focus_composer(window, cx);
+            v
+        });
+
+        window.run_until_parked();
+        window.simulate_keystrokes("up");
+        window.run_until_parked();
+        view.read_with(window, |v, cx| {
+            assert_eq!(v.composer.read(cx).value(), "echo two");
+        });
+
+        window.simulate_keystrokes("up");
+        window.run_until_parked();
+        view.read_with(window, |v, cx| {
+            assert_eq!(v.composer.read(cx).value(), "echo one");
+        });
+
+        window.simulate_keystrokes("down");
+        window.run_until_parked();
+        view.read_with(window, |v, cx| {
+            assert_eq!(v.composer.read(cx).value(), "echo two");
+        });
+
+        window.simulate_keystrokes("down");
+        window.run_until_parked();
+        view.read_with(window, |v, cx| {
+            assert_eq!(v.composer.read(cx).value(), "draft cmd");
+        });
     }
 }
