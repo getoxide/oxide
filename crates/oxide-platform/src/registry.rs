@@ -54,6 +54,8 @@ pub struct ProcessRegistry {
 struct RegistryState {
     live: Vec<Entry>,
     stale: Vec<Entry>,
+    /// The stale entries this run has dealt with: no longer written to the file.
+    reaped: Vec<Entry>,
 }
 
 impl ProcessRegistry {
@@ -68,6 +70,7 @@ impl ProcessRegistry {
             state: Mutex::new(RegistryState {
                 live: Vec::new(),
                 stale,
+                reaped: Vec::new(),
             }),
         }
     }
@@ -102,28 +105,32 @@ impl ProcessRegistry {
         let mut state = self.state.lock_recover();
         let stale = std::mem::take(&mut state.stale);
         let mut killed = Vec::new();
-        for entry in stale {
+        for entry in &stale {
             if leader_runs(entry.pgid, &entry.executable, entry.identity.as_ref()) {
                 terminate_group(entry.pgid, SHUTDOWN_GRACE, || {});
                 killed.push(entry.pgid);
             }
         }
+        state.reaped.extend(stale);
         self.persist(&state);
         killed
     }
 
     fn persist(&self, state: &RegistryState) {
-        // Keep the groups of other Oxides still running on this folder: the file is shared, and
-        // each process only owns its own records.
+        // The file is shared by every Oxide on this folder, and each process only owns its own
+        // records: keep the others', those of a run that died meanwhile included, so the next
+        // launch can still reap them. Only what this run reaped is dropped.
+        let own = std::process::id();
         let mut entries: Vec<Entry> = read_entries(&self.path)
             .into_iter()
-            .filter(Entry::owned_by_other_live_process)
+            .filter(|e| e.owner != own && !state.reaped.contains(e))
             .collect();
         entries.extend(state.live.iter().cloned());
         let Ok(json) = serde_json::to_vec(&entries) else {
             return;
         };
-        let tmp = self.path.with_extension("json.tmp");
+        // One temporary file per process, so two Oxides writing at once never mix their bytes.
+        let tmp = self.path.with_extension(format!("json.{own}.tmp"));
         if write_private(&tmp, &json).is_ok() {
             diag::best_effort("rename", std::fs::rename(&tmp, &self.path));
         }
