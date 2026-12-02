@@ -42,12 +42,40 @@ const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
 const MIN_WINDOW_WIDTH: f32 = 1064.0;
 const MIN_WINDOW_HEIGHT: f32 = 560.0;
 
+/// The folder an installed Oxide keeps its data in.
+const INSTALLED_HOME: &str = ".oxide";
+/// The folder a development build keeps its data in, so it never touches the installed Oxide's.
+const DEVELOPMENT_HOME: &str = ".oxide-dev";
+/// Debug builds only: use this absolute folder as the data folder for one run.
+const HOME_OVERRIDE_VAR: &str = "OXIDE_HOME";
+
 fn oxide_home_dir() -> PathBuf {
     let base = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join(".oxide")
+    resolve_home(
+        &base,
+        cfg!(debug_assertions),
+        std::env::var_os(HOME_OVERRIDE_VAR),
+    )
+}
+
+/// Where Oxide keeps its data. A release build always uses `~/.oxide` and ignores the override
+/// (ADR-0016); a development build (`development`) uses `~/.oxide-dev`, or the absolute folder
+/// in `OXIDE_HOME`. A relative override is ignored: it would depend on where the build started.
+fn resolve_home(
+    user_home: &std::path::Path,
+    development: bool,
+    home_override: Option<std::ffi::OsString>,
+) -> PathBuf {
+    if !development {
+        return user_home.join(INSTALLED_HOME);
+    }
+    home_override
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| user_home.join(DEVELOPMENT_HOME))
 }
 
 /// Initializes `gpui-kit`, bundled fonts, Oxide globals, theme, shortcuts, and the updater.
@@ -173,6 +201,35 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    use super::resolve_home;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn a_release_build_uses_the_installed_home_and_ignores_the_override() {
+        let user = Path::new("/home/me");
+        let other = Some(std::env::temp_dir().into_os_string());
+        assert_eq!(resolve_home(user, false, None), user.join(".oxide"));
+        assert_eq!(resolve_home(user, false, other), user.join(".oxide"));
+    }
+
+    #[test]
+    fn a_development_build_has_its_own_home_or_the_absolute_override() {
+        let user = Path::new("/home/me");
+        assert_eq!(resolve_home(user, true, None), user.join(".oxide-dev"));
+        let chosen = std::env::temp_dir().join("first-launch");
+        assert_eq!(
+            resolve_home(user, true, Some(chosen.clone().into_os_string())),
+            chosen
+        );
+        for bad in ["", "relative/dir"] {
+            assert_eq!(
+                resolve_home(user, true, Some(PathBuf::from(bad).into_os_string())),
+                user.join(".oxide-dev"),
+                "{bad:?}"
+            );
+        }
+    }
+
     use super::*;
 
     #[test]

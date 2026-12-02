@@ -5,7 +5,8 @@
 use crate::ProcessIdentity;
 use crate::diag;
 use crate::process::{
-    attach_running_to_job, leader_runs, process_identity, release_job, terminate_group,
+    attach_running_to_job, leader_runs, process_alive, process_identity, release_job,
+    terminate_group,
 };
 use crate::sync::LockExt as _;
 use serde::{Deserialize, Serialize};
@@ -24,11 +25,24 @@ struct Entry {
     executable: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     identity: Option<ProcessIdentity>,
+    /// The Oxide process that started the group. A record whose owner still runs belongs to a
+    /// live Oxide (another copy on the same folder) and is never stale. `0` for files written
+    /// before owners were recorded, which therefore count as left by a dead run.
+    #[serde(default)]
+    owner: u32,
+}
+
+impl Entry {
+    /// Whether the Oxide that recorded this group is another process that still runs.
+    fn owned_by_other_live_process(&self) -> bool {
+        self.owner != std::process::id() && i32::try_from(self.owner).is_ok_and(process_alive)
+    }
 }
 
 /// The runtime file of live process-group ids.
 ///
-/// Opening it loads what a previous run left behind as *stale*; [`reap_stale`](Self::reap_stale)
+/// Opening it loads what a previous run left behind as *stale*, except the groups of another Oxide
+/// that is still running: those are neither reaped nor dropped from the file; [`reap_stale`](Self::reap_stale)
 /// kills the stale groups whose leader still runs the expected executable. Writes are
 /// best-effort: failing to record a group must never stop a shell from starting.
 pub struct ProcessRegistry {
@@ -45,10 +59,10 @@ struct RegistryState {
 impl ProcessRegistry {
     pub fn open(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        let stale = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let stale = read_entries(&path)
+            .into_iter()
+            .filter(|e| !e.owned_by_other_live_process())
+            .collect();
         Self {
             path,
             state: Mutex::new(RegistryState {
@@ -69,6 +83,7 @@ impl ProcessRegistry {
             pgid,
             executable: executable.to_string(),
             identity,
+            owner: std::process::id(),
         });
         self.persist(&state);
     }
@@ -98,7 +113,14 @@ impl ProcessRegistry {
     }
 
     fn persist(&self, state: &RegistryState) {
-        let Ok(json) = serde_json::to_vec(&state.live) else {
+        // Keep the groups of other Oxides still running on this folder: the file is shared, and
+        // each process only owns its own records.
+        let mut entries: Vec<Entry> = read_entries(&self.path)
+            .into_iter()
+            .filter(Entry::owned_by_other_live_process)
+            .collect();
+        entries.extend(state.live.iter().cloned());
+        let Ok(json) = serde_json::to_vec(&entries) else {
             return;
         };
         let tmp = self.path.with_extension("json.tmp");
@@ -106,6 +128,13 @@ impl ProcessRegistry {
             diag::best_effort("rename", std::fs::rename(&tmp, &self.path));
         }
     }
+}
+
+fn read_entries(path: &Path) -> Vec<Entry> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
 }
 
 /// Writes `bytes` to `path`; a new file is private to the user, like the rest of Oxide's home.

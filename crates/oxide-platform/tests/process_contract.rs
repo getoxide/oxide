@@ -96,6 +96,41 @@ fn reap_stale_kills_groups_whose_leader_matches() {
     assert!(wait_gone(pid, &mut orphan));
 }
 
+#[cfg(unix)]
+#[test]
+fn reap_stale_leaves_the_groups_of_a_live_oxide_alone() {
+    // Two Oxides on the same folder: the second must not end the first one's shells, nor forget
+    // them when it writes its own.
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("processes.json");
+    let mut shell = sleeper();
+    let mut other_oxide = sleeper();
+    let shell_pid = shell.id() as i32;
+    let record = serde_json::json!([{
+        "pgid": shell_pid, "executable": "sleep", "owner": other_oxide.id(),
+    }]);
+    std::fs::write(&path, serde_json::to_vec(&record).expect("json")).expect("write");
+
+    let second = ProcessRegistry::open(&path);
+    assert!(second.reap_stale().is_empty());
+    assert!(group_alive(shell_pid), "a live Oxide's shell must survive");
+    second.register(4_000_003, "sleep");
+    let file: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("registry file")).expect("json");
+    assert!(
+        file.as_array()
+            .expect("array")
+            .iter()
+            .any(|e| e["pgid"] == shell_pid),
+        "the other Oxide's record must stay in the file"
+    );
+
+    // Once that Oxide is gone, its shells are what a crashed run leaves behind.
+    end(&mut other_oxide);
+    assert_eq!(ProcessRegistry::open(&path).reap_stale(), vec![shell_pid]);
+    assert!(wait_gone(shell_pid, &mut shell));
+}
+
 #[test]
 fn reap_stale_leaves_a_reused_pid_alone() {
     // Unix recognises the leader by its command line, Windows by its start time and image: a
