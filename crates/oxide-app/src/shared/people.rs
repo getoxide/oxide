@@ -12,8 +12,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, AnyElement, App, Entity, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
+    Anchor, AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use oxide_core::{PullRequestCandidates, PullRequestLabel, PullRequestReviewer, ReviewState};
 
@@ -23,7 +23,11 @@ use crate::assets::LucideIcon;
 use crate::theme::OxideTheme;
 
 /// Renders the upstream review-state icon (`Approved`, `ChangesRequested`, `Commented`, `Dismissed`, `Requested`).
-pub fn render_review_state_icon(state: ReviewState, cx: &App) -> AnyElement {
+pub fn render_review_state_icon(
+    id: impl Into<ElementId>,
+    state: ReviewState,
+    cx: &App,
+) -> AnyElement {
     let palette = OxideTheme::read(cx).palette;
     let (icon, color, tip) = match state {
         ReviewState::Approved => (LucideIcon::CircleCheck, palette.success, "Approved"),
@@ -41,7 +45,7 @@ pub fn render_review_state_icon(state: ReviewState, cx: &App) -> AnyElement {
         ReviewState::Requested => (LucideIcon::Clock, palette.text_disabled, "Awaiting review"),
     };
     div()
-        .id(SharedString::from(format!("rev-icon-{tip}")))
+        .id(id)
         .flex_shrink_0()
         .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
         .child(Icon::new(icon).xsmall().text_color(color))
@@ -129,7 +133,7 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
                     .child("No reviews"),
             );
         } else {
-            body = body.children(reviewers.iter().map(|r| {
+            body = body.children(reviewers.iter().enumerate().map(|(idx, r)| {
                 h_flex()
                     .w_full()
                     .gap_2()
@@ -144,7 +148,19 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
                             .text_color(palette.text)
                             .child(r.login.clone()),
                     )
-                    .child(render_review_state_icon(r.state, cx))
+                    .child(
+                        div()
+                            .size_5()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .child(render_review_state_icon(
+                                SharedString::from(format!("{id_prefix}-rev-icon-{idx}")),
+                                r.state,
+                                cx,
+                            )),
+                    )
             }));
         }
         if props.show_convert_to_draft
@@ -425,13 +441,21 @@ fn render_user_picker_popover(
                                 .hover(|s| s.bg(palette.element_hover))
                                 .active(|s| s.bg(palette.element_active))
                                 .on_click(move |_, _, cx| cb(uname.clone(), !is_on, cx))
-                                .child(div().w(px(14.0)).flex_shrink_0().when(is_on, |el| {
-                                    el.child(
-                                        Icon::new(IconName::Check)
-                                            .xsmall()
-                                            .text_color(palette.text_accent),
-                                    )
-                                }))
+                                .child(
+                                    div()
+                                        .w(px(14.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_shrink_0()
+                                        .when(is_on, |el| {
+                                            el.child(
+                                                Icon::new(IconName::Check)
+                                                    .xsmall()
+                                                    .text_color(palette.text_accent),
+                                            )
+                                        }),
+                                )
                                 .child(render_avatar(&user, 18.0, project_id, cx))
                                 .child(
                                     div()
@@ -518,13 +542,21 @@ fn render_label_picker_popover(
                                 .hover(|s| s.bg(palette.element_hover))
                                 .active(|s| s.bg(palette.element_active))
                                 .on_click(move |_, _, cx| cb(lname.clone(), !is_on, cx))
-                                .child(div().w(px(14.0)).flex_shrink_0().when(is_on, |el| {
-                                    el.child(
-                                        Icon::new(IconName::Check)
-                                            .xsmall()
-                                            .text_color(palette.text_accent),
-                                    )
-                                }))
+                                .child(
+                                    div()
+                                        .w(px(14.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_shrink_0()
+                                        .when(is_on, |el| {
+                                            el.child(
+                                                Icon::new(IconName::Check)
+                                                    .xsmall()
+                                                    .text_color(palette.text_accent),
+                                            )
+                                        }),
+                                )
                                 .child(
                                     div()
                                         .size(px(12.0))

@@ -42,19 +42,13 @@ pub fn render_split_button(props: SplitButtonProps, cx: &App) -> AnyElement {
     let palette = OxideTheme::read(cx).palette;
     let prefix = props.id_prefix;
 
-    let variant = if props.risky {
+    let risky_variant = props.risky.then(|| {
         ButtonCustomVariant::new(cx)
             .color(palette.element)
             .foreground(palette.text_bright)
             .hover(palette.tint(palette.danger, 0.14))
             .active(palette.tint(palette.danger, 0.24))
-    } else {
-        ButtonCustomVariant::new(cx)
-            .color(palette.accent)
-            .foreground(palette.accent_foreground)
-            .hover(palette.accent_hover)
-            .active(palette.accent_pressed)
-    };
+    });
     let border_col = if props.risky {
         palette.danger
     } else {
@@ -69,11 +63,18 @@ pub fn render_split_button(props: SplitButtonProps, cx: &App) -> AnyElement {
     let on_click = Rc::clone(&props.on_click);
     let menu_content = Rc::clone(&props.menu_content);
 
-    let main_btn = Button::new(SharedString::from(format!("{prefix}-main")))
-        .custom(variant)
-        .rounded(ButtonRounded::None)
+    let styled_btn = |suffix: &str| {
+        let btn = Button::new(SharedString::from(format!("{prefix}-{suffix}")))
+            .rounded(ButtonRounded::None)
+            .h(px(32.0));
+        match risky_variant {
+            Some(variant) => btn.custom(variant),
+            None => btn.primary(),
+        }
+    };
+
+    let main_btn = styled_btn("main")
         .w_full()
-        .h(px(32.0))
         .loading(props.loading)
         .disabled(props.disabled)
         .label(props.label)
@@ -81,11 +82,8 @@ pub fn render_split_button(props: SplitButtonProps, cx: &App) -> AnyElement {
         .when_some(props.tooltip, |b, tip| b.tooltip(tip))
         .on_click(move |_, window, cx| on_click(window, cx));
 
-    let toggle_btn = Button::new(SharedString::from(format!("{prefix}-toggle")))
-        .custom(variant)
-        .rounded(ButtonRounded::None)
+    let toggle_btn = styled_btn("toggle")
         .w(px(30.0))
-        .h(px(32.0))
         .disabled(props.menu_disabled)
         .icon(IconName::ChevronDown);
 

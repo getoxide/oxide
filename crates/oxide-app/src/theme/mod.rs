@@ -17,6 +17,15 @@ const FAILED_TINT: f32 = 0.10;
 const OUTPUT_SOFTEN: f32 = 0.18;
 const SELECTION_OPACITY: f32 = 0.60;
 const INACTIVE_SELECTION_OPACITY: f32 = 0.35;
+/// `gpui-component` treats `Theme::font_size` as `window.rem_size()`, defaulting to `16px`.
+/// Scaling from `DEFAULT_UI_FONT_SIZE` keeps `text_xs` (12px) / `text_sm` (14px) / `Icon` sizes
+/// exact and consistent across OSes and resolutions at the default setting.
+const BASE_REM_SIZE: f32 = 16.0;
+const DEFAULT_UI_FONT_SIZE: f32 = 13.0;
+
+pub fn ui_rem_size(ui_font_size: u16) -> gpui_kit::Pixels {
+    px(BASE_REM_SIZE * (f32::from(ui_font_size) / DEFAULT_UI_FONT_SIZE))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -443,7 +452,7 @@ pub fn apply_theme(appearance: Appearance, cx: &mut App) {
             .font_family(FontRole::Ui)
             .to_string()
             .into();
-        theme.font_size = px(f32::from(state.appearance.font_style(FontRole::Ui).size));
+        theme.font_size = ui_rem_size(state.appearance.font_style(FontRole::Ui).size);
         theme.mono_font_family = state
             .appearance
             .font_family(FontRole::Code)
@@ -655,5 +664,12 @@ mod tests {
         assert!(!light.is_dark);
         assert_ne!(dark.background, light.background);
         assert_ne!(dark.terminal_failed_bg, dark.terminal_bg);
+    }
+
+    #[test]
+    fn default_ui_font_maps_to_standard_16px_rem_base() {
+        assert_eq!(ui_rem_size(13), px(16.0));
+        assert!(f32::from(ui_rem_size(16)) > 16.0);
+        assert!(f32::from(ui_rem_size(11)) < 16.0);
     }
 }

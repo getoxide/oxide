@@ -801,7 +801,7 @@ impl WorkspaceShell {
             })
             .child(if let Some(agent) = agent {
                 img(agent.asset_path)
-                    .size_3p5()
+                    .size(px(16.0))
                     .flex_shrink_0()
                     .into_any_element()
             } else {
@@ -1284,7 +1284,7 @@ impl WorkspaceShell {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .text_size(px(12.0))
+                    .text_sm()
                     .text_color(if show_settings {
                         palette.text_bright
                     } else {
@@ -1475,7 +1475,7 @@ impl WorkspaceShell {
             .child(
                 h_flex()
                     .w_full()
-                    .h(px(38.0))
+                    .h(px(36.0))
                     .px_2()
                     .gap_1()
                     .items_stretch()

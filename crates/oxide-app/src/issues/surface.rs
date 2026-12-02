@@ -1755,12 +1755,11 @@ impl Render for IssuesSurface {
                                                     .flex_wrap()
                                                     .gap_1p5()
                                                     .items_center()
-                                                    .text_size(px(12.5))
+                                                    .text_xs()
                                                     .text_color(palette.text_muted)
                                                     .child(
                                                         div()
                                                             .font_family(mono_font.clone())
-                                                            .text_size(px(12.0))
                                                             .child(format!("#{number}")),
                                                     )
                                                     .child("·")
@@ -2668,7 +2667,7 @@ impl IssuesSurface {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(13.5))
+                            .text_sm()
                             .font_semibold()
                             .text_color(palette.text_bright)
                             .child(d.title.clone()),

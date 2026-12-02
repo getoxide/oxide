@@ -447,7 +447,7 @@ pub fn render_markdown(
     let palette = OxideTheme::read(cx).palette;
     let fg = cx.theme().foreground;
     let radius = cx.theme().radius;
-    let base_font = px(13.0);
+    let base_font = px(14.0);
     let mut md_style = TextViewStyle::default()
         .paragraph_gap(rems(0.45))
         .heading_font_size(|level, base| match level {
@@ -473,8 +473,8 @@ pub fn render_markdown(
                     div()
                         .w_full()
                         .min_w_0()
-                        .text_size(px(13.5))
-                        .line_height(px(20.0))
+                        .text_sm()
+                        .line_height(px(21.0))
                         .text_color(fg)
                         .child(tv)
                         .into_any_element(),
