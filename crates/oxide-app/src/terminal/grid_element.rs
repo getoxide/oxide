@@ -6,40 +6,61 @@ use std::rc::Rc;
 
 use gpui_kit::{
     App, Bounds, CursorStyle, Element, ElementId, Font, FontStyle, FontWeight, GlobalElementId,
-    Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Rgba, ScrollEvent, ShapedLine, SharedString, Size, Style,
-    TextAlign, TextRun, UnderlineStyle, Window, fill, point, px, rgb, size,
+    Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Rgba, ScrollEvent, ShapedLine,
+    SharedString, Size, Style, TextAlign, TextRun, UnderlineStyle, Window, fill, point, px, rgb,
+    size,
 };
 use oxide_core::diag;
 
+use super::box_drawing::{custom_cell_quads, is_custom_cell_char};
 use crate::theme::OxideTheme;
 
 pub type TerminalResizeCallback = Rc<dyn Fn(u16, u16, &mut App)>;
-pub type TerminalSelectionCallback = Rc<dyn Fn(Option<((u16, u16), (u16, u16))>, &mut App)>;
+pub type TerminalSelectionCallback = Rc<dyn Fn(Option<((u32, u16), (u32, u16))>, &mut App)>;
 /// A wheel turn over the grid: lines (positive scrolls up, fractional on trackpads) and the cell under the pointer.
 pub type TerminalScrollCallback = Rc<dyn Fn(f32, u16, u16, &mut App)>;
+pub type TerminalMouseCallback =
+    Rc<dyn Fn(TerminalMouseKind, u16, u16, Modifiers, &mut Window, &mut App)>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GridCellPoint {
-    pub row: u16,
-    pub col: u16,
+pub enum TerminalMouseKind {
+    Down(MouseButton),
+    Up(MouseButton),
+    Move(Option<MouseButton>),
 }
+
+#[derive(Default)]
+pub struct TerminalMouseTrack {
+    pub pressed: Option<MouseButton>,
+    pub last_cell: Option<(u16, u16)>,
+}
+
+pub type MouseTrackState = Rc<RefCell<TerminalMouseTrack>>;
 
 /// Cached shaped terminal rows so 120Hz scrolling of static blocks skips cell scanning and text shaping.
 #[derive(Default)]
 pub struct TerminalLineCache {
     font_key: Option<(SharedString, Pixels, FontWeight)>,
-    selection: Option<((u16, u16), (u16, u16))>,
+    selection: Option<((u32, u16), (u32, u16))>,
     failed: bool,
     soften_default_fg: bool,
     is_dark: bool,
-    cursor: Option<(u16, u16)>,
-    rows: HashMap<u16, CachedTerminalRow>,
+    cursor: Option<(u32, u16)>,
+    cursor_style: vt100::CursorStyle,
+    rows: HashMap<u32, CachedTerminalRow>,
+}
+
+struct ShapedSpan {
+    start_col: u16,
+    shaped: Rc<ShapedLine>,
 }
 
 struct CachedTerminalRow {
-    bg_cells: Vec<(u16, Hsla)>,
-    shaped: Option<Rc<ShapedLine>>,
+    bg_runs: Vec<(u16, u16, Hsla)>,
+    custom_cells: Vec<(u16, char, Hsla)>,
+    text_spans: Vec<ShapedSpan>,
+    cursor_overlay: Option<(u16, vt100::CursorStyle)>,
 }
 
 impl TerminalLineCache {
@@ -50,29 +71,31 @@ impl TerminalLineCache {
 
 pub type LineShapeCache = Rc<RefCell<TerminalLineCache>>;
 
-/// Renders a `vt100::Screen` snapshot directly via GPUI quads and shaped text runs.
-type DragAnchorState = Rc<Cell<Option<(u16, u16)>>>;
+type DragAnchorState = Rc<Cell<Option<(u32, u16)>>>;
 
+/// Renders a `vt100::Screen` snapshot directly via GPUI quads and shaped text runs.
 pub struct TerminalGridElement {
     id: ElementId,
-    screen: Rc<vt100::Screen>,
+    screen: Rc<RefCell<vt100::Screen>>,
     soften_default_fg: bool,
     failed: bool,
     show_cursor: bool,
     fill_height: bool,
     measure_only: bool,
-    content_rows: Option<u16>,
-    selection: Option<((u16, u16), (u16, u16))>,
+    content_rows: Option<u32>,
+    selection: Option<((u32, u16), (u32, u16))>,
     drag_anchor: Option<DragAnchorState>,
+    mouse_track: Option<MouseTrackState>,
     line_cache: Option<LineShapeCache>,
     on_resize: Option<TerminalResizeCallback>,
     on_selection: Option<TerminalSelectionCallback>,
     on_scroll: Option<TerminalScrollCallback>,
+    on_mouse: Option<TerminalMouseCallback>,
 }
 
 impl TerminalGridElement {
     /// `screen` is a shared snapshot, so a render does not copy every screen and its scrollback.
-    pub fn new(id: impl Into<ElementId>, screen: Rc<vt100::Screen>) -> Self {
+    pub fn new(id: impl Into<ElementId>, screen: Rc<RefCell<vt100::Screen>>) -> Self {
         Self {
             id: id.into(),
             screen,
@@ -84,10 +107,12 @@ impl TerminalGridElement {
             content_rows: None,
             selection: None,
             drag_anchor: None,
+            mouse_track: None,
             line_cache: None,
             on_resize: None,
             on_selection: None,
             on_scroll: None,
+            on_mouse: None,
         }
     }
 
@@ -101,7 +126,20 @@ impl TerminalGridElement {
         self
     }
 
-    pub fn drag_anchor(mut self, anchor: Rc<Cell<Option<(u16, u16)>>>) -> Self {
+    pub fn on_mouse(
+        mut self,
+        cb: impl Fn(TerminalMouseKind, u16, u16, Modifiers, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_mouse = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn mouse_track(mut self, track: MouseTrackState) -> Self {
+        self.mouse_track = Some(track);
+        self
+    }
+
+    pub fn drag_anchor(mut self, anchor: Rc<Cell<Option<(u32, u16)>>>) -> Self {
         self.drag_anchor = Some(anchor);
         self
     }
@@ -128,7 +166,7 @@ impl TerminalGridElement {
     }
 
     /// The screen's content rows when the caller already counted them, saving a scan per frame.
-    pub fn content_rows(mut self, rows: u16) -> Self {
+    pub fn content_rows(mut self, rows: u32) -> Self {
         self.content_rows = Some(rows);
         self
     }
@@ -138,7 +176,7 @@ impl TerminalGridElement {
         self
     }
 
-    pub fn selection(mut self, selection: Option<((u16, u16), (u16, u16))>) -> Self {
+    pub fn selection(mut self, selection: Option<((u32, u16), (u32, u16))>) -> Self {
         self.selection = selection;
         self
     }
@@ -150,7 +188,7 @@ impl TerminalGridElement {
 
     pub fn on_selection(
         mut self,
-        cb: impl Fn(Option<((u16, u16), (u16, u16))>, &mut App) + 'static,
+        cb: impl Fn(Option<((u32, u16), (u32, u16))>, &mut App) + 'static,
     ) -> Self {
         self.on_selection = Some(Rc::new(cb));
         self
@@ -164,11 +202,19 @@ pub struct GridLayoutState {
     font_size: Pixels,
     font_weight: FontWeight,
     /// Rows with content, counted once per frame.
-    content_rows: u16,
+    content_rows: u32,
 }
 
 pub struct GridPrepaintState {
     hitbox: Hitbox,
+}
+
+fn col_x(origin_x: Pixels, cell_width: Pixels, col: u16) -> Pixels {
+    px((f32::from(origin_x) + f32::from(cell_width) * f32::from(col)).round())
+}
+
+fn row_y(origin_y: Pixels, line_height: Pixels, row: u32) -> Pixels {
+    px((f32::from(origin_y) + f32::from(line_height) * (row as f32)).round())
 }
 
 fn weight_from_u16(weight: u16) -> FontWeight {
@@ -211,7 +257,7 @@ fn resolve_vt_color(color: vt100::Color, default_color: Hsla, ansi: &[Hsla; 16])
     }
 }
 
-fn cell_in_selection(row: u16, col: u16, selection: Option<((u16, u16), (u16, u16))>) -> bool {
+fn cell_in_selection(row: u32, col: u16, selection: Option<((u32, u16), (u32, u16))>) -> bool {
     let Some((a, b)) = selection else {
         return false;
     };
@@ -219,7 +265,7 @@ fn cell_in_selection(row: u16, col: u16, selection: Option<((u16, u16), (u16, u1
     (row, col) >= start && (row, col) <= end
 }
 
-/// Rows up to the last one with content; at least one.
+/// Rows up to the last one with content in the visible viewport; at least one.
 pub fn content_row_count(screen: &vt100::Screen) -> u16 {
     let (rows, cols) = screen.size();
     let rows = rows.get();
@@ -240,6 +286,180 @@ pub fn content_row_count(screen: &vt100::Screen) -> u16 {
         }
     }
     last_non_empty.max(1)
+}
+
+/// Total logical rows (scrollback + visible viewport rows up to last non-empty row or cursor).
+pub fn total_content_rows(screen: &vt100::Screen, include_cursor: bool) -> u32 {
+    let scrollback = u32::try_from(screen.scrollback_len()).unwrap_or(u32::MAX);
+    let mut visible = content_row_count(screen);
+    if include_cursor && !screen.hide_cursor() {
+        visible = visible.max(screen.cursor_position().0.saturating_add(1));
+    }
+    scrollback.saturating_add(u32::from(visible))
+}
+
+/// Whether `screen` has any non-empty cell or background fill (including scrollback).
+pub fn has_visible_content(screen: &vt100::Screen) -> bool {
+    if screen.scrollback_len() > 0 {
+        return true;
+    }
+    let (rows, cols) = screen.size();
+    for r in 0..rows.get() {
+        for c in 0..cols.get() {
+            if let Some(cell) = screen.cell(r, c)
+                && (cell.has_contents() || cell.bgcolor() != vt100::Color::Default)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Encodes a pointer event into xterm mouse protocol bytes when reporting is enabled.
+pub fn encode_mouse_event(
+    mode: vt100::MouseProtocolMode,
+    encoding: vt100::MouseProtocolEncoding,
+    kind: TerminalMouseKind,
+    row: u16,
+    col: u16,
+    modifiers: Modifiers,
+) -> Option<Vec<u8>> {
+    if mode == vt100::MouseProtocolMode::None || modifiers.shift {
+        return None;
+    }
+    match kind {
+        TerminalMouseKind::Down(_) => {}
+        TerminalMouseKind::Up(_) => {
+            if mode == vt100::MouseProtocolMode::Press {
+                return None;
+            }
+        }
+        TerminalMouseKind::Move(pressed) => {
+            let allowed = match mode {
+                vt100::MouseProtocolMode::ButtonMotion => pressed.is_some(),
+                vt100::MouseProtocolMode::AnyMotion => true,
+                vt100::MouseProtocolMode::None
+                | vt100::MouseProtocolMode::Press
+                | vt100::MouseProtocolMode::PressRelease => false,
+            };
+            if !allowed {
+                return None;
+            }
+        }
+    }
+
+    let button_code = |btn: MouseButton| -> Option<u16> {
+        match btn {
+            MouseButton::Left => Some(0),
+            MouseButton::Middle => Some(1),
+            MouseButton::Right => Some(2),
+            _ => None,
+        }
+    };
+
+    let mut cb: u16 = match kind {
+        TerminalMouseKind::Down(btn) => button_code(btn)?,
+        TerminalMouseKind::Up(btn) => {
+            if encoding == vt100::MouseProtocolEncoding::Sgr {
+                button_code(btn)?
+            } else {
+                button_code(btn)?;
+                3
+            }
+        }
+        TerminalMouseKind::Move(Some(btn)) => button_code(btn)? + 32,
+        TerminalMouseKind::Move(None) => 3 + 32,
+    };
+    if modifiers.alt {
+        cb |= 8;
+    }
+    if modifiers.control {
+        cb |= 16;
+    }
+
+    let x = col.saturating_add(1);
+    let y = row.saturating_add(1);
+    let mut bytes = Vec::new();
+    match encoding {
+        vt100::MouseProtocolEncoding::Sgr => {
+            let suffix = if matches!(kind, TerminalMouseKind::Up(_)) {
+                'm'
+            } else {
+                'M'
+            };
+            bytes.extend_from_slice(format!("\x1b[<{cb};{x};{y}{suffix}").as_bytes());
+        }
+        vt100::MouseProtocolEncoding::Utf8 => {
+            bytes.extend_from_slice(b"\x1b[M");
+            for v in [cb + 32, x + 32, y + 32] {
+                let ch = char::from_u32(u32::from(v)).unwrap_or(' ');
+                let mut buf = [0u8; 4];
+                bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+        vt100::MouseProtocolEncoding::Default => {
+            bytes.extend_from_slice(b"\x1b[M");
+            for v in [cb + 32, (x.min(223)) + 32, (y.min(223)) + 32] {
+                bytes.push(u8::try_from(v).unwrap_or(u8::MAX));
+            }
+        }
+    }
+    Some(bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_cursor_overlay(
+    col: u16,
+    style: vt100::CursorStyle,
+    origin_x: Pixels,
+    y0: Pixels,
+    y1: Pixels,
+    cell_width: Pixels,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let x0 = col_x(origin_x, cell_width, col);
+    let x1 = col_x(origin_x, cell_width, col + 1);
+    let bounds = match style {
+        vt100::CursorStyle::BlinkVerticalBar | vt100::CursorStyle::SteadyVerticalBar => {
+            Bounds::new(point(x0, y0), size(px(2.), y1 - y0))
+        }
+        vt100::CursorStyle::BlinkUnderline | vt100::CursorStyle::SteadyUnderline => {
+            let h = px(2.);
+            Bounds::new(point(x0, y1 - h), size(x1 - x0, h))
+        }
+        _ => return,
+    };
+    window.paint_quad(fill(bounds, color));
+}
+
+fn push_text_span(
+    line_text: &mut String,
+    runs: &mut Vec<TextRun>,
+    span_start_col: u16,
+    font_size: Pixels,
+    force_width: Option<Pixels>,
+    window: &mut Window,
+    out: &mut Vec<ShapedSpan>,
+) {
+    if !line_text.trim().is_empty() && !runs.is_empty() {
+        let text = std::mem::take(line_text);
+        let span_runs = std::mem::take(runs);
+        let shaped = Rc::new(window.text_system().shape_line(
+            text.into(),
+            font_size,
+            &span_runs,
+            force_width,
+        ));
+        out.push(ShapedSpan {
+            start_col: span_start_col,
+            shaped,
+        });
+    } else {
+        line_text.clear();
+        runs.clear();
+    }
 }
 
 impl Element for TerminalGridElement {
@@ -272,7 +492,10 @@ impl Element for TerminalGridElement {
             .into();
         let font_size = px(f32::from(style_spec.size));
         let font_weight = weight_from_u16(style_spec.weight);
-        let line_height = px((f32::from(style_spec.size) * 1.4).round());
+        // Even integer line height (~1.25x) keeps half-blocks and box-drawing arms exact.
+        let raw_lh = (f32::from(style_spec.size) * 1.25).round().max(10.0) as u32;
+        let even_lh = if raw_lh % 2 == 1 { raw_lh + 1 } else { raw_lh };
+        let line_height = px(even_lh as f32);
 
         thread_local! {
             static CELL_WIDTH_CACHE: RefCell<HashMap<(SharedString, u32, FontWeight), Pixels>> =
@@ -325,7 +548,7 @@ impl Element for TerminalGridElement {
             0
         } else {
             self.content_rows
-                .unwrap_or_else(|| content_row_count(&self.screen))
+                .unwrap_or_else(|| total_content_rows(&self.screen.borrow(), self.show_cursor))
         };
         let layout_style = if self.fill_height {
             Style {
@@ -336,11 +559,10 @@ impl Element for TerminalGridElement {
                 ..Default::default()
             }
         } else {
-            let rows = content_rows;
             Style {
                 size: Size {
                     width: gpui_kit::relative(1.0).into(),
-                    height: (line_height * f32::from(rows)).into(),
+                    height: (line_height * (content_rows as f32)).into(),
                 },
                 ..Default::default()
             }
@@ -377,7 +599,7 @@ impl Element for TerminalGridElement {
         {
             let cols = (bounds.size.width / layout.cell_width).floor().max(20.0) as u16;
             let rows = (bounds.size.height / layout.line_height).floor().max(4.0) as u16;
-            let (cur_rows, cur_cols) = self.screen.size();
+            let (cur_rows, cur_cols) = self.screen.borrow().size();
             if rows != cur_rows.get() || cols != cur_cols.get() {
                 let on_resize = Rc::clone(on_resize);
                 window.defer(cx, move |_, cx| {
@@ -416,19 +638,30 @@ impl Element for TerminalGridElement {
 
         window.paint_quad(fill(bounds, bg_default));
 
-        let (screen_rows, screen_cols) = self.screen.size();
-        let max_rows = if self.fill_height {
-            screen_rows.get()
+        let mut screen = self.screen.borrow_mut();
+        let (screen_rows, screen_cols) = screen.size();
+        let scrollback_len = if self.fill_height {
+            0u32
         } else {
-            layout.content_rows.min(screen_rows.get())
+            u32::try_from(screen.scrollback_len()).unwrap_or(u32::MAX)
+        };
+        let max_rows = if self.fill_height {
+            u32::from(screen_rows.get())
+        } else {
+            layout
+                .content_rows
+                .min(scrollback_len.saturating_add(u32::from(screen_rows.get())))
         };
         let cols = screen_cols.get();
-        let (cursor_row, cursor_col) = self.screen.cursor_position();
+        let (cursor_row, cursor_col) = screen.cursor_position();
+        let cursor_style = screen.cursor_style();
+        let mouse_mode = screen.mouse_protocol_mode();
 
-        // Only the rows the scroll area shows: a long output off screen costs nothing per frame.
         let visible = window.content_mask().bounds;
-        let active_cursor =
-            (self.show_cursor && !self.screen.hide_cursor()).then_some((cursor_row, cursor_col));
+        let active_cursor = (self.show_cursor && !screen.hide_cursor()).then_some((
+            scrollback_len.saturating_add(u32::from(cursor_row)),
+            cursor_col,
+        ));
         let font_key = (
             layout.font_family.clone(),
             layout.font_size,
@@ -442,6 +675,7 @@ impl Element for TerminalGridElement {
                 || guard.soften_default_fg != self.soften_default_fg
                 || guard.is_dark != palette.is_dark
                 || guard.cursor != active_cursor
+                || guard.cursor_style != cursor_style
             {
                 guard.rows.clear();
                 guard.font_key = Some(font_key);
@@ -450,70 +684,114 @@ impl Element for TerminalGridElement {
                 guard.soften_default_fg = self.soften_default_fg;
                 guard.is_dark = palette.is_dark;
                 guard.cursor = active_cursor;
+                guard.cursor_style = cursor_style;
             }
         }
 
         for row in 0..max_rows {
-            let y = bounds.origin.y + layout.line_height * f32::from(row);
-            if y >= bounds.bottom() || y >= visible.bottom() {
+            let y0 = row_y(bounds.origin.y, layout.line_height, row);
+            let y1 = row_y(bounds.origin.y, layout.line_height, row + 1);
+            if y0 >= bounds.bottom() || y0 >= visible.bottom() {
                 break;
             }
-            if y + layout.line_height <= visible.top() {
+            if y1 <= visible.top() {
                 continue;
             }
+            let row_h = (y1 - y0).max(px(1.));
 
             if let Some(cache) = &self.line_cache
                 && let Some(cached) = cache.borrow().rows.get(&row)
             {
-                for &(col, bg) in &cached.bg_cells {
-                    let x = bounds.origin.x + layout.cell_width * f32::from(col);
-                    let cell_bounds =
-                        Bounds::new(point(x, y), size(layout.cell_width, layout.line_height));
-                    window.paint_quad(fill(cell_bounds, bg));
+                for &(start_col, end_col, bg) in &cached.bg_runs {
+                    let x0 = col_x(bounds.origin.x, layout.cell_width, start_col);
+                    let x1 = col_x(bounds.origin.x, layout.cell_width, end_col);
+                    window.paint_quad(fill(Bounds::new(point(x0, y0), size(x1 - x0, row_h)), bg));
                 }
-                if let Some(shaped) = &cached.shaped {
+                for &(col, ch, fg) in &cached.custom_cells {
+                    let x0 = col_x(bounds.origin.x, layout.cell_width, col);
+                    let x1 = col_x(bounds.origin.x, layout.cell_width, col + 1);
+                    let cell_bounds = Bounds::new(point(x0, y0), size(x1 - x0, row_h));
+                    if let Some(quads) = custom_cell_quads(ch, cell_bounds, fg) {
+                        for (q_bounds, q_color) in quads {
+                            window.paint_quad(fill(q_bounds, q_color));
+                        }
+                    }
+                }
+                for span in &cached.text_spans {
+                    let x = col_x(bounds.origin.x, layout.cell_width, span.start_col);
                     diag::best_effort(
                         "paint terminal line",
-                        shaped.paint(
-                            point(bounds.origin.x, y),
-                            layout.line_height,
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        ),
+                        span.shaped
+                            .paint(point(x, y0), row_h, TextAlign::Left, None, window, cx),
+                    );
+                }
+                if let Some((col, style)) = cached.cursor_overlay {
+                    paint_cursor_overlay(
+                        col,
+                        style,
+                        bounds.origin.x,
+                        y0,
+                        y1,
+                        layout.cell_width,
+                        palette.terminal_cursor,
+                        window,
                     );
                 }
                 continue;
             }
 
+            let mut bg_runs: Vec<(u16, u16, Hsla)> = Vec::new();
+            let mut custom_cells: Vec<(u16, char, Hsla)> = Vec::new();
+            let mut text_spans: Vec<ShapedSpan> = Vec::new();
+            let mut cursor_overlay: Option<(u16, vt100::CursorStyle)> = None;
+
             let mut line_text = String::new();
             let mut runs: Vec<TextRun> = Vec::new();
-            let mut bg_cells: Vec<(u16, Hsla)> = Vec::new();
+            let mut span_start_col: u16 = 0;
+
+            let grid_row = if row < scrollback_len {
+                let offset = usize::try_from(scrollback_len - row).unwrap_or(usize::MAX);
+                screen.set_scrollback(offset);
+                0
+            } else {
+                screen.set_scrollback(0);
+                u16::try_from(row - scrollback_len).unwrap_or(u16::MAX)
+            };
 
             for col in 0..cols {
-                let x = bounds.origin.x + layout.cell_width * f32::from(col);
                 let selected = cell_in_selection(row, col, self.selection);
                 let is_cursor = active_cursor == Some((row, col));
 
-                let cell = self.screen.cell(row, col);
-                let (ch_str, mut fg, mut bg, bold, dim, italic, underline, inverse, wide_cont) =
-                    match cell {
-                        Some(c) => (
-                            if c.has_contents() { c.contents() } else { " " },
-                            resolve_vt_color(c.fgcolor(), fg_default, &palette.terminal_ansi),
-                            resolve_vt_color(c.bgcolor(), bg_default, &palette.terminal_ansi),
-                            c.bold(),
-                            c.dim(),
-                            c.italic(),
-                            c.underline(),
-                            c.inverse(),
-                            c.is_wide_continuation(),
-                        ),
-                        None => (
-                            " ", fg_default, bg_default, false, false, false, false, false, false,
-                        ),
-                    };
+                let cell = screen.cell(grid_row, col);
+                let (
+                    ch_str,
+                    mut fg,
+                    mut bg,
+                    bold,
+                    dim,
+                    italic,
+                    underline,
+                    inverse,
+                    wide,
+                    wide_cont,
+                ) = match cell {
+                    Some(c) => (
+                        if c.has_contents() { c.contents() } else { " " },
+                        resolve_vt_color(c.fgcolor(), fg_default, &palette.terminal_ansi),
+                        resolve_vt_color(c.bgcolor(), bg_default, &palette.terminal_ansi),
+                        c.bold(),
+                        c.dim(),
+                        c.italic(),
+                        c.underline(),
+                        c.inverse(),
+                        c.is_wide(),
+                        c.is_wide_continuation(),
+                    ),
+                    None => (
+                        " ", fg_default, bg_default, false, false, false, false, false, false,
+                        false,
+                    ),
+                };
 
                 if inverse {
                     std::mem::swap(&mut fg, &mut bg);
@@ -527,26 +805,74 @@ impl Element for TerminalGridElement {
                 if selected {
                     bg = palette.terminal_selection_bg;
                 }
-                if bg != bg_default {
-                    let cell_bounds =
-                        Bounds::new(point(x, y), size(layout.cell_width, layout.line_height));
-                    window.paint_quad(fill(cell_bounds, bg));
-                    bg_cells.push((col, bg));
-                }
                 if is_cursor {
-                    let cursor_bounds =
-                        Bounds::new(point(x, y), size(layout.cell_width, layout.line_height));
-                    window.paint_quad(fill(cursor_bounds, palette.terminal_cursor));
-                    bg_cells.push((col, palette.terminal_cursor));
-                    fg = bg_default;
+                    match cursor_style {
+                        vt100::CursorStyle::BlinkVerticalBar
+                        | vt100::CursorStyle::SteadyVerticalBar
+                        | vt100::CursorStyle::BlinkUnderline
+                        | vt100::CursorStyle::SteadyUnderline => {
+                            cursor_overlay = Some((col, cursor_style));
+                        }
+                        _ => {
+                            bg = palette.terminal_cursor;
+                            fg = bg_default;
+                        }
+                    }
+                }
+                if bg != bg_default {
+                    if let Some((_, end_col, last_bg)) = bg_runs.last_mut()
+                        && *end_col == col
+                        && *last_bg == bg
+                    {
+                        *end_col = col + 1;
+                    } else {
+                        bg_runs.push((col, col + 1, bg));
+                    }
                 }
 
                 if wide_cont {
                     continue;
                 }
 
-                let byte_len = ch_str.len();
-                line_text.push_str(ch_str);
+                let mut single_char = None;
+                {
+                    let mut chars = ch_str.chars();
+                    if let Some(first) = chars.next()
+                        && chars.next().is_none()
+                    {
+                        single_char = Some(first);
+                    }
+                }
+
+                if let Some(ch) = single_char
+                    && !wide
+                    && is_custom_cell_char(ch)
+                {
+                    custom_cells.push((col, ch, fg));
+                    // Keep column alignment in the text span by emitting a space.
+                    let byte_len = 1;
+                    line_text.push(' ');
+                    if let Some(last) = runs.last_mut() {
+                        last.len += byte_len;
+                    } else {
+                        runs.push(TextRun {
+                            len: byte_len,
+                            font: Font {
+                                family: layout.font_family.clone(),
+                                features: Default::default(),
+                                fallbacks: None,
+                                weight: layout.font_weight,
+                                style: FontStyle::Normal,
+                            },
+                            color: fg,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        });
+                    }
+                    continue;
+                }
+
                 let weight = if bold {
                     FontWeight::BOLD
                 } else {
@@ -563,6 +889,46 @@ impl Element for TerminalGridElement {
                     wavy: false,
                 });
 
+                if wide {
+                    push_text_span(
+                        &mut line_text,
+                        &mut runs,
+                        span_start_col,
+                        layout.font_size,
+                        Some(layout.cell_width),
+                        window,
+                        &mut text_spans,
+                    );
+                    let mut wide_text = ch_str.to_string();
+                    let mut wide_runs = vec![TextRun {
+                        len: ch_str.len(),
+                        font: Font {
+                            family: layout.font_family.clone(),
+                            features: Default::default(),
+                            fallbacks: None,
+                            weight,
+                            style,
+                        },
+                        color: fg,
+                        background_color: None,
+                        underline: underline_style,
+                        strikethrough: None,
+                    }];
+                    push_text_span(
+                        &mut wide_text,
+                        &mut wide_runs,
+                        col,
+                        layout.font_size,
+                        None,
+                        window,
+                        &mut text_spans,
+                    );
+                    span_start_col = col.saturating_add(2);
+                    continue;
+                }
+
+                let byte_len = ch_str.len();
+                line_text.push_str(ch_str);
                 if let Some(last) = runs.last_mut()
                     && last.color == fg
                     && last.font.weight == weight
@@ -588,38 +954,82 @@ impl Element for TerminalGridElement {
                 }
             }
 
-            let shaped = if !line_text.trim_end().is_empty() && !runs.is_empty() {
-                let shaped = Rc::new(window.text_system().shape_line(
-                    line_text.into(),
-                    layout.font_size,
-                    &runs,
-                    None,
-                ));
+            push_text_span(
+                &mut line_text,
+                &mut runs,
+                span_start_col,
+                layout.font_size,
+                Some(layout.cell_width),
+                window,
+                &mut text_spans,
+            );
+
+            for &(start_col, end_col, bg) in &bg_runs {
+                let x0 = col_x(bounds.origin.x, layout.cell_width, start_col);
+                let x1 = col_x(bounds.origin.x, layout.cell_width, end_col);
+                window.paint_quad(fill(Bounds::new(point(x0, y0), size(x1 - x0, row_h)), bg));
+            }
+            for &(col, ch, fg) in &custom_cells {
+                let x0 = col_x(bounds.origin.x, layout.cell_width, col);
+                let x1 = col_x(bounds.origin.x, layout.cell_width, col + 1);
+                let cell_bounds = Bounds::new(point(x0, y0), size(x1 - x0, row_h));
+                if let Some(quads) = custom_cell_quads(ch, cell_bounds, fg) {
+                    for (q_bounds, q_color) in quads {
+                        window.paint_quad(fill(q_bounds, q_color));
+                    }
+                }
+            }
+            for span in &text_spans {
+                let x = col_x(bounds.origin.x, layout.cell_width, span.start_col);
                 diag::best_effort(
                     "paint terminal line",
-                    shaped.paint(
-                        point(bounds.origin.x, y),
-                        layout.line_height,
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    ),
+                    span.shaped
+                        .paint(point(x, y0), row_h, TextAlign::Left, None, window, cx),
                 );
-                Some(shaped)
-            } else {
-                None
-            };
+            }
+            if let Some((col, style)) = cursor_overlay {
+                paint_cursor_overlay(
+                    col,
+                    style,
+                    bounds.origin.x,
+                    y0,
+                    y1,
+                    layout.cell_width,
+                    palette.terminal_cursor,
+                    window,
+                );
+            }
 
             if let Some(cache) = &self.line_cache {
-                cache
-                    .borrow_mut()
-                    .rows
-                    .insert(row, CachedTerminalRow { bg_cells, shaped });
+                cache.borrow_mut().rows.insert(
+                    row,
+                    CachedTerminalRow {
+                        bg_runs,
+                        custom_cells,
+                        text_spans,
+                        cursor_overlay,
+                    },
+                );
             }
         }
+        screen.set_scrollback(0);
+        drop(screen);
 
-        window.set_cursor_style(CursorStyle::IBeam, &paint_state.hitbox);
+        let mouse_reporting =
+            mouse_mode != vt100::MouseProtocolMode::None && self.on_mouse.is_some();
+        window.set_cursor_style(
+            if mouse_reporting {
+                CursorStyle::Arrow
+            } else {
+                CursorStyle::IBeam
+            },
+            &paint_state.hitbox,
+        );
+
+        let viewport_row_offset = scrollback_len;
+        let max_col = cols.saturating_sub(1);
+        let max_logical_row = max_rows.saturating_sub(1);
+        let max_pty_row = screen_rows.get().saturating_sub(1);
 
         if let Some(on_scroll) = &self.on_scroll {
             let hitbox = paint_state.hitbox.clone();
@@ -630,9 +1040,137 @@ impl Element for TerminalGridElement {
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase.bubble() && hitbox.is_hovered(window) {
                     let lines = event.delta.pixel_delta(line_h).y / line_h;
-                    let col = ((event.position.x - origin.x) / cell_w).floor().max(0.0) as u16;
-                    let row = ((event.position.y - origin.y) / line_h).floor().max(0.0) as u16;
-                    on_scroll(lines, row, col, cx);
+                    let col = (((event.position.x - origin.x) / cell_w).floor().max(0.0) as u16)
+                        .min(max_col);
+                    let logical_row = (((event.position.y - origin.y) / line_h).floor().max(0.0)
+                        as u32)
+                        .min(max_logical_row);
+                    let pty_row = u16::try_from(logical_row.saturating_sub(viewport_row_offset))
+                        .unwrap_or(max_pty_row)
+                        .min(max_pty_row);
+                    on_scroll(lines, pty_row, col, cx);
+                    cx.stop_propagation();
+                }
+            });
+        }
+
+        if let Some(on_mouse) = &self.on_mouse
+            && mouse_reporting
+        {
+            let hitbox = paint_state.hitbox.clone();
+            let cell_w = layout.cell_width;
+            let line_h = layout.line_height;
+            let origin = bounds.origin;
+            let track = self
+                .mouse_track
+                .clone()
+                .unwrap_or_else(|| Rc::new(RefCell::new(TerminalMouseTrack::default())));
+            let cell_at = move |pos: gpui_kit::Point<Pixels>| -> (u16, u16) {
+                let col = (((pos.x - origin.x) / cell_w).floor().max(0.0) as u16).min(max_col);
+                let logical_row =
+                    (((pos.y - origin.y) / line_h).floor().max(0.0) as u32).min(max_logical_row);
+                let pty_row = u16::try_from(logical_row.saturating_sub(viewport_row_offset))
+                    .unwrap_or(max_pty_row)
+                    .min(max_pty_row);
+                (pty_row, col)
+            };
+
+            let on_down = Rc::clone(on_mouse);
+            let hitbox_down = hitbox.clone();
+            let track_down = Rc::clone(&track);
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if phase.bubble()
+                    && !event.modifiers.shift
+                    && matches!(
+                        event.button,
+                        MouseButton::Left | MouseButton::Middle | MouseButton::Right
+                    )
+                    && hitbox_down.is_hovered(window)
+                {
+                    let (row, col) = cell_at(event.position);
+                    {
+                        let mut guard = track_down.borrow_mut();
+                        guard.pressed = Some(event.button);
+                        guard.last_cell = Some((row, col));
+                    }
+                    on_down(
+                        TerminalMouseKind::Down(event.button),
+                        row,
+                        col,
+                        event.modifiers,
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }
+            });
+
+            let on_move = Rc::clone(on_mouse);
+            let hitbox_move = hitbox;
+            let track_move = Rc::clone(&track);
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if !phase.bubble() || event.modifiers.shift {
+                    return;
+                }
+                let pressed = track_move.borrow().pressed;
+                let should_send = match mouse_mode {
+                    vt100::MouseProtocolMode::ButtonMotion => pressed.is_some(),
+                    vt100::MouseProtocolMode::AnyMotion => {
+                        pressed.is_some() || hitbox_move.is_hovered(window)
+                    }
+                    _ => false,
+                };
+                if !should_send {
+                    return;
+                }
+                let (row, col) = cell_at(event.position);
+                let changed = {
+                    let mut guard = track_move.borrow_mut();
+                    if guard.last_cell == Some((row, col)) {
+                        false
+                    } else {
+                        guard.last_cell = Some((row, col));
+                        true
+                    }
+                };
+                if changed {
+                    on_move(
+                        TerminalMouseKind::Move(pressed),
+                        row,
+                        col,
+                        event.modifiers,
+                        window,
+                        cx,
+                    );
+                }
+            });
+
+            let on_up = Rc::clone(on_mouse);
+            let track_up = track;
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                if !phase.bubble() {
+                    return;
+                }
+                let was_pressed = {
+                    let mut guard = track_up.borrow_mut();
+                    if guard.pressed == Some(event.button) {
+                        guard.pressed = None;
+                        guard.last_cell = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if was_pressed {
+                    let (row, col) = cell_at(event.position);
+                    on_up(
+                        TerminalMouseKind::Up(event.button),
+                        row,
+                        col,
+                        event.modifiers,
+                        window,
+                        cx,
+                    );
                     cx.stop_propagation();
                 }
             });
@@ -643,8 +1181,6 @@ impl Element for TerminalGridElement {
             let cell_w = layout.cell_width;
             let line_h = layout.line_height;
             let origin = bounds.origin;
-            let max_col = cols.saturating_sub(1);
-            let max_row = max_rows.saturating_sub(1);
             let on_sel_down = Rc::clone(on_selection);
             let drag_anchor = self
                 .drag_anchor
@@ -652,12 +1188,15 @@ impl Element for TerminalGridElement {
                 .unwrap_or_else(|| Rc::new(Cell::new(None)));
             let anchor_down = Rc::clone(&drag_anchor);
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                if event.button == MouseButton::Left && hitbox.is_hovered(window) && phase.bubble()
+                if event.button == MouseButton::Left
+                    && (!mouse_reporting || event.modifiers.shift)
+                    && hitbox.is_hovered(window)
+                    && phase.bubble()
                 {
                     let col = (((event.position.x - origin.x) / cell_w).floor().max(0.0) as u16)
                         .min(max_col);
-                    let row = (((event.position.y - origin.y) / line_h).floor().max(0.0) as u16)
-                        .min(max_row);
+                    let row = (((event.position.y - origin.y) / line_h).floor().max(0.0) as u32)
+                        .min(max_logical_row);
                     anchor_down.set(Some((row, col)));
                     on_sel_down(None, cx);
                 }
@@ -671,8 +1210,8 @@ impl Element for TerminalGridElement {
                 {
                     let col = (((event.position.x - origin.x) / cell_w).floor().max(0.0) as u16)
                         .min(max_col);
-                    let row = (((event.position.y - origin.y) / line_h).floor().max(0.0) as u16)
-                        .min(max_row);
+                    let row = (((event.position.y - origin.y) / line_h).floor().max(0.0) as u32)
+                        .min(max_logical_row);
                     on_sel_move(Some((start, (row, col))), cx);
                 }
             });
@@ -687,19 +1226,28 @@ impl Element for TerminalGridElement {
     }
 }
 
-/// Extracts selected text from a `vt100::Screen` for clipboard copy.
-pub fn selected_text(screen: &vt100::Screen, selection: ((u16, u16), (u16, u16))) -> String {
+/// Extracts selected text from a `vt100::Screen` (including scrollback rows) for clipboard copy.
+pub fn selected_text(screen: &mut vt100::Screen, selection: ((u32, u16), (u32, u16))) -> String {
     let (a, b) = selection;
     let (start, end) = if a <= b { (a, b) } else { (b, a) };
     let (_, cols) = screen.size();
     let max_col = cols.get().saturating_sub(1);
+    let scrollback_len = u32::try_from(screen.scrollback_len()).unwrap_or(u32::MAX);
     let mut out = Vec::new();
     for r in start.0..=end.0 {
+        let grid_row = if r < scrollback_len {
+            let offset = usize::try_from(scrollback_len - r).unwrap_or(usize::MAX);
+            screen.set_scrollback(offset);
+            0
+        } else {
+            screen.set_scrollback(0);
+            u16::try_from(r - scrollback_len).unwrap_or(u16::MAX)
+        };
         let c_start = if r == start.0 { start.1 } else { 0 };
         let c_end = if r == end.0 { end.1 } else { max_col };
         let mut line = String::new();
         for c in c_start..=c_end {
-            if let Some(cell) = screen.cell(r, c) {
+            if let Some(cell) = screen.cell(grid_row, c) {
                 line.push_str(if cell.has_contents() {
                     cell.contents()
                 } else {
@@ -709,5 +1257,116 @@ pub fn selected_text(screen: &vt100::Screen, selection: ((u16, u16), (u16, u16))
         }
         out.push(line.trim_end().to_string());
     }
+    screen.set_scrollback(0);
     out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::num::NonZeroU16;
+
+    fn nz(v: u16) -> NonZeroU16 {
+        NonZeroU16::new(v.max(1)).unwrap()
+    }
+
+    #[test]
+    fn encodes_sgr_and_legacy_mouse_events() {
+        let no_mods = Modifiers::default();
+        assert_eq!(
+            encode_mouse_event(
+                vt100::MouseProtocolMode::None,
+                vt100::MouseProtocolEncoding::Sgr,
+                TerminalMouseKind::Down(MouseButton::Left),
+                4,
+                9,
+                no_mods,
+            ),
+            None
+        );
+
+        assert_eq!(
+            encode_mouse_event(
+                vt100::MouseProtocolMode::PressRelease,
+                vt100::MouseProtocolEncoding::Sgr,
+                TerminalMouseKind::Down(MouseButton::Left),
+                4,
+                9,
+                no_mods,
+            ),
+            Some(b"\x1b[<0;10;5M".to_vec())
+        );
+
+        assert_eq!(
+            encode_mouse_event(
+                vt100::MouseProtocolMode::PressRelease,
+                vt100::MouseProtocolEncoding::Sgr,
+                TerminalMouseKind::Up(MouseButton::Left),
+                4,
+                9,
+                no_mods,
+            ),
+            Some(b"\x1b[<0;10;5m".to_vec())
+        );
+
+        assert_eq!(
+            encode_mouse_event(
+                vt100::MouseProtocolMode::ButtonMotion,
+                vt100::MouseProtocolEncoding::Sgr,
+                TerminalMouseKind::Move(Some(MouseButton::Left)),
+                1,
+                2,
+                no_mods,
+            ),
+            Some(b"\x1b[<32;3;2M".to_vec())
+        );
+
+        assert_eq!(
+            encode_mouse_event(
+                vt100::MouseProtocolMode::Press,
+                vt100::MouseProtocolEncoding::Default,
+                TerminalMouseKind::Down(MouseButton::Right),
+                0,
+                0,
+                no_mods,
+            ),
+            Some(vec![0x1b, b'[', b'M', 2 + 32, 33, 33])
+        );
+
+        let shift_mods = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            encode_mouse_event(
+                vt100::MouseProtocolMode::AnyMotion,
+                vt100::MouseProtocolEncoding::Sgr,
+                TerminalMouseKind::Down(MouseButton::Left),
+                0,
+                0,
+                shift_mods,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn counts_scrollback_and_visible_content_accurately() {
+        let mut parser = vt100::Parser::new(nz(4), nz(20), 100);
+        assert!(!has_visible_content(parser.screen()));
+        assert_eq!(total_content_rows(parser.screen(), false), 1);
+
+        for i in 0..10 {
+            parser.process(format!("line {i}\r\n").as_bytes());
+        }
+        assert!(has_visible_content(parser.screen()));
+        assert!(parser.screen().scrollback_len() > 0);
+        let total = total_content_rows(parser.screen(), false);
+        assert!(total >= 10, "expected >= 10 total rows, got {total}");
+
+        let mut screen = parser.screen().clone();
+        let text = selected_text(&mut screen, ((0, 0), (0, 6)));
+        assert_eq!(text, "line 0");
+        assert_eq!(screen.scrollback(), 0);
+    }
 }
