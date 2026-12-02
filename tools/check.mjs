@@ -55,7 +55,7 @@ const runChecks = (session) => {
   for (const { id, command } of plan.run) {
     if (compilesRust(command)) assertBuildSpace(repoRoot);
     console.log(`\n> ${id}: ${commandLine(command)}`);
-    // All checks reuse the persistent Cargo target, including Tauri and bindings.
+    // All checks reuse the persistent Cargo target.
     const result = exec(command, windowsTier ? { ...(session?.env ?? process.env), ...windowsEnv } : session?.env);
     if (result.error) console.error(`Cannot start ${command[0]}: ${result.error.message}`);
     completed++;

@@ -1,4 +1,4 @@
-//! Test-only JSON-lines transport used by web/scripts/terminal-regression.cjs.
+//! Test-only JSON-lines transport for headless terminal PTY regression testing.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

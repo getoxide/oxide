@@ -183,7 +183,7 @@ fn plural(n: usize, word: &str) -> String {
     }
 }
 
-/// Merge box requirements, ordered worst-first just like GitHub and upstream Oxide Tauri.
+/// Merge box requirements, ordered worst-first to match GitHub.
 pub fn merge_requirements(
     phase: PullRequestPhase,
     checks: &[PullRequestCheck],

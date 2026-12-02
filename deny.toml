@@ -50,7 +50,7 @@ unused-allowed-license = "allow"
 ignore = true
 
 [bans]
-# Tauri's tree pulls many duplicate versions; flagging them is not actionable.
+# GPUI and its transitive dependency tree pull duplicate versions; flagging them is not actionable.
 multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true

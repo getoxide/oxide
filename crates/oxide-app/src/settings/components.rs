@@ -1,6 +1,4 @@
 //! Presentational pieces of the Settings page: cards, rows, switches, buttons and status pills.
-//!
-//! Every metric mirrors the Tauri stylesheet the page is ported from (`.settings-*` rules).
 
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -12,7 +10,7 @@ use gpui_kit::{
 
 use crate::theme::{OxidePalette, with_alpha};
 
-/// Height and width the Tauri switch used: a 32 x 18 pill with a 14 px knob.
+/// Switch pill dimensions: 32 x 18 px with a 14 px knob.
 const SWITCH_W: f32 = 32.0;
 const SWITCH_H: f32 = 18.0;
 const KNOB: f32 = 14.0;

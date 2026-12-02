@@ -1,5 +1,4 @@
-//! Retained [`IssuesSurface`] entity for browsing, creating, and updating GitHub issues,
-//! matching upstream Oxide Tauri's layout, interactions, and styling.
+//! Retained [`IssuesSurface`] entity for browsing, creating, and updating GitHub issues.
 
 use std::collections::HashMap;
 use std::rc::Rc;

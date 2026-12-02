@@ -856,8 +856,7 @@ impl Core {
         files::list_dir(Path::new(&self.checkout_path(project_id)?), path)
     }
 
-    /// A file of the Project's folder, read by Core so the webview never
-    /// touches the filesystem. Capped at 1 MiB.
+    /// A file of the Project's folder, read and bounded by Core. Capped at 1 MiB.
     pub fn read_file(&self, project_id: u32, path: &str) -> Result<FileContent> {
         files::read_file(Path::new(&self.checkout_path(project_id)?), path)
     }

@@ -991,7 +991,7 @@ fn default_head(cwd: &Path, heads: &[String]) -> Result<String> {
         .ok_or_else(|| Error::Github("HEAD is detached; switch to a branch first.".into()))
 }
 
-/// A head branch from the webview: a valid name (ADR-0016) of an existing local branch
+/// A head branch from the UI: a valid name (ADR-0016) of an existing local branch
 /// that is not a main branch.
 fn pull_request_head(cwd: &Path, head: &str) -> Result<String> {
     let head = git::existing_local_branch(cwd, head)?;

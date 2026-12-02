@@ -2,30 +2,26 @@
 
 ## Repository shape and architecture
 
-Oxide is a Rust/Tauri desktop application with a React/Vite webview. The Rust workspace contains:
+Oxide is a pure-Rust native desktop application built with GPUI and `gpui-kit`. The Rust workspace contains:
 
-- `crates/oxide-platform`: the platform layer (ADR-0019). The only crate with OS-specific code (`macos/`, `linux/`, `windows/`, shared POSIX code in `posix/`), plus the primitives every child process goes through: process groups and Job Objects, the live-process registry, command lookup, bounded line reading, lock recovery and diagnostics (ADR-0016). It depends on no other Oxide crate.
-- `crates/oxide-core`: headless application and domain logic. It owns Projects, persistence (SQLite), Terminals and their shells, files, Git/GitHub integration, language servers and background work. Keep this crate independent of Tauri so its behavior can be tested headlessly.
-- `crates/oxide-app`: the thin Tauri shell. Tauri commands adapt `oxide_core::Core` types to the webview, and `tauri-specta` generates the typed TypeScript command API.
-- `web`: the React frontend, grouped by area in `web/src` (`projects/`, `terminal/`, `editor/`, `issues/`, `pull-requests/`, `settings/`, `shared/`, `styles/`). It calls Rust only through `web/src/bindings.ts` and renders the Projects sidebar, the Terminals, the Code workspace and the Files, Issues and Pull request Surfaces.
+- `crates/oxide-platform`: the platform layer (ADR-0019, ADR-0022). The only crate with OS-specific code (`src/imp/{macos,linux,windows,posix}/`) behind root contract modules (`fs`, `process`, `system`, `terminal`, `env`), plus the primitives every child process goes through: process groups and Job Objects, the live-process registry, command lookup, bounded line reading, lock recovery and diagnostics (ADR-0016). It depends on no other Oxide crate.
+- `crates/oxide-core`: headless application and domain logic. It owns Projects, persistence (SQLite), Terminals and their shells, files, Git/GitHub integration, language servers and background work. Keep this crate independent of GPUI and UI crates so its behavior can be tested headlessly.
+- `crates/oxide-app`: the native GPUI + `gpui-kit` desktop app, grouped into `theme/`, `shortcuts/`, `workspace/`, `projects/`, `terminal/`, `editor/`, `issues/`, `pull_requests/`, `settings/`, `shared/`, `updates/`, and `platform_ui/`. It renders the Projects/Terminals and Files sidebar, the custom GPU-accelerated `vt100` Terminal grid and Command blocks, the Code workspace (`gpui-kit` `Editor` + tree-sitter + LSP), and the Issues and Pull request Surfaces.
 
-The normal flow is `web` UI -> generated Tauri bindings -> `oxide-app` command -> `oxide-core` -> Git/GitHub/filesystem/process services. Long-running or blocking work is moved off the Tauri/UI thread, and external processes are tracked by the process registry in `oxide-platform`. Core persists application state in SQLite under the Oxide home directory.
+The normal flow is `oxide-app` view -> `bridge::run_core` / `bridge::bridge_channel` -> `oxide_core::Core` -> Git/GitHub/filesystem/LSP/process services. Blocking filesystem, Git, network, and process work runs on GPUI's background executor or dedicated worker threads off the UI thread, and external processes are tracked by the process registry in `oxide-platform`. Core persists application state in SQLite (`~/.oxide/oxide.db`), while UI state and preferences persist in `~/.oxide/ui-state.json` via `UiStorage`.
 
 Use the vocabulary in `GLOSSARY.md` (especially Project, Terminal, Command block, and Surface) and check relevant decisions in `docs/adr/` before changing cross-cutting behavior.
 
 ## Commands
 
-Prerequisites are the pinned Rust toolchain from `rust-toolchain.toml`, Node.js 22, and pnpm from `web/package.json` (enable Corepack). Install frontend dependencies with:
-
-```sh
-pnpm --dir web install
-```
+Prerequisites are the pinned Rust toolchain from `rust-toolchain.toml` (with `cargo-nextest` for the full test runner), Node.js 22 (for `tools/check.mjs` and tooling tests; no npm install required), CMake, and platform GPUI build dependencies (see `README.md#build-from-source`).
 
 Preferred CI-equivalent checks:
 
 ```sh
 node tools/check.mjs       # all PR-lane checks available on this OS
-node tools/check.mjs fast  # rustfmt, ESLint, and TypeScript
+node tools/check.mjs fast  # rustfmt, process-builders, and platform-layer checks
+node tools/check.mjs windows # macOS/Linux: cross-compile clippy for Windows
 ```
 
 The full runner uses `cargo-nextest`; install it once if needed:
@@ -38,14 +34,12 @@ Individual checks:
 
 ```sh
 cargo fmt --all --check
-cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo nextest run --locked --workspace --profile ci
-pnpm --dir web typecheck
-pnpm --dir web lint
-pnpm --dir web test
-pnpm --dir web build
+node tools/checks/process-builders.mjs
+node tools/checks/platform-layer.mjs
 node --test "tools/**/*.test.mjs"
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo nextest run --locked --workspace
+cargo build --release --locked -p oxide-app
 ```
 
 Run a single Rust test by package/test target and name:
@@ -53,39 +47,22 @@ Run a single Rust test by package/test target and name:
 ```sh
 cargo test -p oxide-core test_name
 cargo nextest run -p oxide-core -E 'test(test_name)'
+cargo nextest run -p oxide-app --test ui_integration
 ```
 
-Run a single frontend test file or test name:
+Run the app in development mode:
 
 ```sh
-pnpm --dir web exec vitest run src/path/to/file.test.tsx
-pnpm --dir web exec vitest run -t "test name"
+cargo run -p oxide-app
 ```
-
-When a Tauri command or exposed type changes, regenerate the committed bindings and verify them:
-
-```sh
-cargo test -p oxide-app --test bindings_and_capabilities
-```
-
-Run the app from the repository root so Tauri finds `crates/oxide-app/tauri.conf.json`:
-
-```sh
-pnpm --dir web build:app
-web/node_modules/.bin/tauri dev
-```
-
-On Windows, use `.\web\node_modules\.bin\tauri.cmd` for the Tauri CLI.
 
 ## Codebase conventions
 
-- Treat `oxide-core` as the source of application behavior. Add Tauri-specific serialization or `specta::Type` derives in `oxide-app` rather than coupling Core to Tauri.
-- Tauri commands are collected in `crates/oxide-app/src/lib.rs`; update the command registration and regenerate `web/src/bindings.ts` in the same change. The bindings diff is checked in CI.
-- Use Core’s headless tests for deterministic behavior (real shells on PTYs, a fake `gh`, temporary repositories). Do not make ordinary tests depend on installed tools, logins, network access, or secrets.
-- Keep blocking filesystem, Git, process, and native-worker work off the Tauri/UI thread. Follow the existing process-registry patterns for work that needs cancellation.
-- Keep frontend state and surface behavior in `web/src`; call backend operations through the generated `commands` API and handle its typed `{ status: "ok" | "error" }` results consistently.
+- Treat `oxide-core` as the source of application behavior. Keep `oxide-core` independent of `gpui-kit` and UI state.
+- Use Core's headless tests for deterministic behavior (real shells on PTYs, a fake `gh`, temporary repositories), and use `#[gpui_kit::test]` integration tests in `crates/oxide-app/tests/ui_integration.rs` for UI flows and layout regressions. Do not make ordinary tests depend on installed external tools, logins, network access, or secrets.
+- Keep blocking filesystem, Git, network, and process work off the GPUI UI thread by using `bridge::run_core` or `bridge::bridge_channel`. Follow the existing process-registry patterns for work that needs cancellation.
+- Keep OS-specific APIs and behavior inside `crates/oxide-platform` (`ADR-0019`, `ADR-0022`). Use `if cfg!(windows) { .. } else { .. }` for simple OS-dependent values.
 - `tools/ci/policy.mjs` is the source of truth for CI lane selection, gate evaluation, PR-title validation, release version alignment, and related pipeline policy. Change its pure functions and tests together rather than encoding policy only in workflow YAML.
-- `web/pnpm-workspace.yaml` enforces a seven-day package release age and currently allows no install scripts. Review dependency changes against that policy; keep Tauri Rust and JavaScript major/minor versions aligned.
 - Use the repository branch model: branch from `main` with a type such as `feat`, `fix`, `docs`, `chore`, `refactor`, `test`, or `research`; open PRs against `main`; use Conventional Commit PR titles; include `Closes #<id>` when a change addresses an issue. Do not push directly to `main` or create release tags.
 
 For CI, workflow changes, release work, or changes to checks, read `docs/devops.md` and the relevant files under `docs/agents/` before editing.

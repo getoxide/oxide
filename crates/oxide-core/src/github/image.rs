@@ -185,7 +185,7 @@ fn allowed_image_url(url: &url::Url) -> bool {
     }
 }
 
-/// An image URL the webview asked for: well-formed, `https`, on a GitHub image host.
+/// An image URL requested by the UI: well-formed, `https`, on a GitHub image host.
 fn checked_image_url(url: &str) -> Result<url::Url> {
     if url.is_empty()
         || url.len() > MAX_URL
@@ -394,8 +394,7 @@ fn fetch_with(
     data_url(&bytes)
 }
 
-/// An image embedded in an issue or pull request, as a `data:` URL the webview can show under
-/// its existing Content Security Policy.
+/// An image embedded in an issue or pull request, returned as a verified `data:` URL.
 ///
 /// Network access: one `GET` to a GitHub image host (HTTPS only, no userinfo, default port, a
 /// fixed host allowlist, `github.com` only for attachments and repository assets), with no
