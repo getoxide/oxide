@@ -160,6 +160,18 @@ impl SettingsSectionId {
         }
     }
 
+    pub fn icon(self) -> LucideIcon {
+        match self {
+            Self::Appearance => LucideIcon::Palette,
+            Self::Terminal => LucideIcon::SquareTerminal,
+            Self::Code => LucideIcon::Code,
+            Self::Session => LucideIcon::RotateCcw,
+            Self::Shortcuts => LucideIcon::Keyboard,
+            Self::Github => LucideIcon::Github,
+            Self::Updates => LucideIcon::Download,
+        }
+    }
+
     pub fn test_id(self) -> &'static str {
         match self {
             Self::Appearance => "settings-tab-appearance",
@@ -2295,6 +2307,7 @@ impl Render for SettingsView {
                     .min_h(px(32.0))
                     .px(px(10.0))
                     .py(px(6.0))
+                    .gap(px(8.0))
                     .items_center()
                     .rounded(px(6.0))
                     .text_size(px(13.0))
@@ -2313,6 +2326,7 @@ impl Render for SettingsView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_section(sec, window, cx);
                     }))
+                    .child(Icon::new(sec.icon()).size(px(15.0)).flex_shrink_0())
                     .child(sec.label())
             }),
         );
@@ -2376,11 +2390,22 @@ impl Render for SettingsView {
                             .justify_between()
                             .pt(px(20.0))
                             .child(
-                                div()
-                                    .text_size(px(18.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_bright)
-                                    .child("Settings"),
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        Icon::new(LucideIcon::Settings)
+                                            .size(px(18.0))
+                                            .flex_shrink_0()
+                                            .text_color(p.text_muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(18.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_bright)
+                                            .child("Settings"),
+                                    ),
                             )
                             .child(
                                 h_flex()
@@ -2459,5 +2484,23 @@ mod tests {
             Some(LineNumbersOption::Relative)
         );
         assert_eq!(enum_parse::<LineNumbersOption>("nope"), None);
+    }
+
+    #[test]
+    fn settings_sections_have_loadable_lucide_icons() {
+        use gpui_kit::AssetSource as _;
+
+        let assets = crate::assets::OxideAssets;
+        for sec in SettingsSectionId::ALL {
+            let path = sec.icon().path();
+            assert!(
+                matches!(assets.load(&path), Ok(Some(_))),
+                "missing icon asset for {sec:?}: {path}"
+            );
+        }
+        assert!(matches!(
+            assets.load(&LucideIcon::Settings.path()),
+            Ok(Some(_))
+        ));
     }
 }

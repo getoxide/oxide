@@ -21,7 +21,7 @@ use super::block_parser::{CommandHistory, history_matches};
 use crate::theme::OxideTheme;
 
 const ROW_HEIGHT: f32 = 32.0;
-const MAX_LIST_HEIGHT: f32 = 320.0;
+const MAX_LIST_HEIGHT: f32 = 260.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryEntry {

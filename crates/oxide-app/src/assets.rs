@@ -55,8 +55,11 @@ icon_assets!(
         Code,
         FolderGit2,
         BookMarked,
-        Github,
-        CircleCheck,
+        Palette,
+        SquareTerminal,
+        RotateCcw,
+        Keyboard,
+        Download,
     ]
 );
 

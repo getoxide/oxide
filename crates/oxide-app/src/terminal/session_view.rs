@@ -15,8 +15,8 @@ use gpui_kit::component::input::{
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
-    WindowExt as _, h_flex, scroll::ScrollableElement as _, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex,
+    scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp,
@@ -39,7 +39,8 @@ use super::branch_chip::{
 use super::completion_menu::CompletionMenu;
 use super::grid_element::{
     LineShapeCache, MouseTrackState, TerminalGridElement, TerminalLineCache, TerminalMouseKind,
-    TerminalMouseTrack, encode_mouse_event, has_visible_content, selected_text, total_content_rows,
+    TerminalMouseTrack, encode_mouse_event, first_content_row, has_visible_content, selected_text,
+    total_content_rows,
 };
 use super::history_modal::{TerminalHistoryModal, deduplicate_history};
 use super::sidebar_entries::readable_path;
@@ -85,6 +86,8 @@ pub struct CommandBlock {
     pub selection: Option<((u32, u16), (u32, u16))>,
     /// The parser's screen as last drawn; cleared when output changes it.
     pub screen_cache: Option<Rc<RefCell<vt100::Screen>>>,
+    /// First logical row with content (0 when scrollback exists or the grid is empty).
+    pub start_row: u32,
     /// Content rows of `screen_cache`, counted when it was taken.
     pub content_rows: u32,
     /// Where a drag that selects in this block started.
@@ -120,6 +123,7 @@ impl CommandBlock {
             completed_at_ms: 0,
             selection: None,
             screen_cache: None,
+            start_row: 0,
             content_rows: 1,
             drag_anchor: Rc::new(Cell::new(None)),
             line_cache: Rc::new(RefCell::new(TerminalLineCache::default())),
@@ -153,6 +157,7 @@ impl CommandBlock {
             completed_at_ms: block.completed_at,
             selection: None,
             screen_cache: None,
+            start_row: 0,
             content_rows: 1,
             drag_anchor: Rc::new(Cell::new(None)),
             line_cache: Rc::new(RefCell::new(TerminalLineCache::default())),
@@ -317,6 +322,7 @@ pub struct TerminalSessionView {
     history_cursor: Option<usize>,
     history_draft: Option<String>,
     navigating_history: bool,
+    history_modal: Option<Entity<TerminalHistoryModal>>,
     active_token: Option<String>,
     running: bool,
     show_running: bool,
@@ -483,6 +489,7 @@ impl TerminalSessionView {
             history_cursor: None,
             history_draft: None,
             navigating_history: false,
+            history_modal: None,
             active_token: None,
             running: false,
             show_running: false,
@@ -560,6 +567,7 @@ impl TerminalSessionView {
         self.running = false;
         self.show_running = false;
         self.active_token = None;
+        self.history_modal = None;
         self.alt_screen_filter.reset();
         self.sync_output = false;
         self._sync_flush_task = None;
@@ -731,9 +739,23 @@ impl TerminalSessionView {
         }
     }
 
-    fn process_pty_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
-        let follow = self.follows_output();
-        let palette = OxideTheme::read(cx).palette;
+    fn reset_fullscreen_parser(&mut self) {
+        self.fullscreen_parser = vt100::Parser::new_with_callbacks(
+            nz(self.pty_rows),
+            nz(self.pty_cols),
+            1000,
+            TerminalQueryHandler::default(),
+        );
+        self.fullscreen_screen = None;
+        self.fullscreen_selection = None;
+    }
+
+    fn feed_fullscreen_parser(
+        &mut self,
+        bytes: &[u8],
+        palette: &OxidePalette,
+        cx: &mut Context<Self>,
+    ) {
         let normalized = normalize_vt_sequences(bytes);
         {
             let cb = self.fullscreen_parser.callbacks_mut();
@@ -752,6 +774,11 @@ impl TerminalSessionView {
             self.write_bytes(replies, cx);
         }
         self.sync_output = sync_output;
+    }
+
+    fn process_pty_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        let follow = self.follows_output();
+        let palette = OxideTheme::read(cx).palette;
 
         let decoded = String::from_utf8_lossy(bytes);
         let events = self.block_parser.push(&decoded);
@@ -759,6 +786,7 @@ impl TerminalSessionView {
         for event in events {
             match event {
                 BlockEvent::Output(text) => {
+                    self.feed_fullscreen_parser(text.as_bytes(), &palette, cx);
                     let split = self.alt_screen_filter.push(&text);
                     if let Some(token) = &self.active_token
                         && let Some(block) = self.blocks.iter_mut().find(|b| &b.token == token)
@@ -796,6 +824,7 @@ impl TerminalSessionView {
                 }
                 BlockEvent::Start { token } => {
                     self.alt_screen_filter.reset();
+                    self.reset_fullscreen_parser();
                     if self.active_token.as_deref() == Some(token.as_str())
                         && let Some(block) = self.blocks.iter_mut().find(|b| b.token == token)
                     {
@@ -836,6 +865,7 @@ impl TerminalSessionView {
                 BlockEvent::Closed => {
                     self.closed = true;
                     self.active_token = None;
+                    self.history_modal = None;
                     self.alt_screen_filter.reset();
                     self.sync_output = false;
                     self._sync_flush_task = None;
@@ -882,6 +912,7 @@ impl TerminalSessionView {
             (self.on_running_change)(None, cx);
             return;
         }
+        self.history_modal = None;
         let cmd_for_cb = self.running_command.clone();
         self._indicator_task = Some(cx.spawn(async move |this, cx: &mut AsyncApp| {
             cx.background_executor()
@@ -944,6 +975,7 @@ impl TerminalSessionView {
         self.active_token = Some(token.clone());
         self.history_cursor = None;
         self.history_draft = None;
+        self.history_modal = None;
         self.completion = None;
         self.set_running(true, command.clone(), cx);
         self.composer.update(cx, |input, cx| {
@@ -1312,10 +1344,22 @@ impl TerminalSessionView {
         cx.notify();
     }
 
+    fn close_history_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.history_modal.take().is_some() {
+            if !self.running {
+                self.focus_composer(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
     fn open_history_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.history_modal.is_some() {
+            return;
+        }
+        self.completion = None;
         let view_pick = cx.entity();
         let view_dismiss = cx.entity();
-        let view_close = cx.entity();
         let history = self.history.clone();
         let tab_id = self.tab_id;
         let modal = cx.new(|cx| {
@@ -1323,8 +1367,8 @@ impl TerminalSessionView {
                 tab_id,
                 &history,
                 Rc::new(move |cmd, run_immediately, window, cx| {
-                    window.close_dialog(cx);
                     view_pick.update(cx, |this, cx| {
+                        this.history_modal = None;
                         this.history_cursor = None;
                         this.history_draft = None;
                         if run_immediately {
@@ -1339,35 +1383,22 @@ impl TerminalSessionView {
                     });
                 }),
                 Rc::new(move |window, cx| {
-                    window.close_dialog(cx);
                     view_dismiss.update(cx, |this, cx| {
-                        this.focus_composer(window, cx);
+                        this.close_history_modal(window, cx);
                     });
                 }),
                 window,
                 cx,
             )
         });
-        window.open_dialog(cx, move |dialog, _, _| {
-            let view_close = view_close.clone();
-            dialog
-                .w(px(620.))
-                .p_0()
-                .close_button(false)
-                .overlay_closable(true)
-                .keyboard(true)
-                .on_close(move |_, window, cx| {
-                    view_close.update(cx, |this, cx| {
-                        if !this.running {
-                            this.focus_composer(window, cx);
-                        }
-                    });
-                })
-                .child(modal.clone())
-        });
+        self.history_modal = Some(modal);
+        cx.notify();
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.history_modal.is_some() {
+            return;
+        }
         let m = &event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
         let alt_screen = self.fullscreen_parser.screen().alternate_screen();
@@ -2000,10 +2031,16 @@ impl Render for TerminalSessionView {
             // A capture listener does not stop the action by itself: without stop_propagation the
             // Terminal's own Tab binding would run as well, and complete the line twice.
             .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                if this.history_modal.is_some() {
+                    return;
+                }
                 this.on_tab(false, window, cx);
                 cx.stop_propagation();
             }))
             .capture_action(cx.listener(|this, _: &OutdentInline, window, cx| {
+                if this.history_modal.is_some() {
+                    return;
+                }
                 this.on_tab(true, window, cx);
                 cx.stop_propagation();
             }))
@@ -2012,6 +2049,9 @@ impl Render for TerminalSessionView {
             // The editor moves its caret with the arrows before the Terminal sees them; with the
             // menu open they move through the candidates instead.
             .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
+                if this.history_modal.is_some() {
+                    return;
+                }
                 if let Some(menu) = this.completion.as_mut() {
                     menu.step(true);
                     this.show_completion(window, cx);
@@ -2027,6 +2067,9 @@ impl Render for TerminalSessionView {
                 }
             }))
             .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
+                if this.history_modal.is_some() {
+                    return;
+                }
                 if let Some(menu) = this.completion.as_mut() {
                     menu.step(false);
                     this.show_completion(window, cx);
@@ -2040,6 +2083,9 @@ impl Render for TerminalSessionView {
                 }
             }))
             .capture_action(cx.listener(|this, _: &MoveRight, window, cx| {
+                if this.history_modal.is_some() {
+                    return;
+                }
                 if !this.running
                     && !this.fullscreen_parser.screen().alternate_screen()
                     && this.completion.is_none()
@@ -2062,12 +2108,18 @@ impl Render for TerminalSessionView {
                 }
             }))
             .capture_action(cx.listener(|this, _: &InputEnter, _, cx| {
+                if this.history_modal.is_some() {
+                    return;
+                }
                 if this.completion.take().is_some() {
                     cx.notify();
                     cx.stop_propagation();
                 }
             }))
             .capture_action(cx.listener(|this, _: &InputEscape, window, cx| {
+                if this.history_modal.is_some() {
+                    return;
+                }
                 if let Some(menu) = this.completion.as_mut() {
                     menu.unselect();
                     this.show_completion(window, cx);
@@ -2167,7 +2219,10 @@ impl Render for TerminalSessionView {
                             guard.screen().clone()
                         };
                         block.has_visible_output = has_visible_content(&screen);
-                        block.content_rows = total_content_rows(&screen, is_running);
+                        let start_row = first_content_row(&screen, is_running);
+                        let end_row = total_content_rows(&screen, is_running);
+                        block.start_row = start_row;
+                        block.content_rows = end_row.saturating_sub(start_row).max(1);
                         block.screen_cache = Some(Rc::new(RefCell::new(screen)));
                     }
                 }
@@ -2477,6 +2532,7 @@ impl Render for TerminalSessionView {
                                                         ("block-grid", ix),
                                                         screen,
                                                     )
+                                                    .start_row(block.start_row)
                                                     .content_rows(block.content_rows)
                                                     .soften_default_fg(!is_running)
                                                     .show_cursor(is_running)
@@ -2552,6 +2608,7 @@ impl Render for TerminalSessionView {
                 col.child(
                     h_flex()
                         .flex_none()
+                        .min_h(px(crate::workspace::WORKSPACE_FOOTER_HEIGHT))
                         .px(px(20.))
                         .py(px(10.))
                         .gap(px(12.))
@@ -2578,7 +2635,7 @@ impl Render for TerminalSessionView {
                     h_flex()
                         .w_full()
                         .flex_none()
-                        .h(px(36.))
+                        .h(px(crate::workspace::WORKSPACE_FOOTER_HEIGHT))
                         .pl(px(14.))
                         .pr(px(20.))
                         .gap(px(8.))
@@ -2674,10 +2731,21 @@ impl Render for TerminalSessionView {
                 } else {
                     Vec::new()
                 };
+                let cursor_col = self.composer.read(cx).cursor_position().character;
+                let term_font_size = f32::from(
+                    OxideTheme::read(cx)
+                        .appearance
+                        .font_style(crate::theme::FontRole::Terminal)
+                        .size,
+                );
+                let pane_width = 54.0 + f32::from(self.pty_cols) * (term_font_size * 0.6);
+                let (history_left, history_width) =
+                    history_popup_layout(pane_width, cursor_col, 13.0 * 0.6);
                 col.child(
                     v_flex()
                         .relative()
                         .w_full()
+                        .min_h(px(crate::workspace::WORKSPACE_FOOTER_HEIGHT))
                         .flex_none()
                         .pl(px(14.))
                         .pr(px(20.))
@@ -2773,10 +2841,49 @@ impl Render for TerminalSessionView {
                                             .children(menu_rows),
                                     ),
                             )
+                        })
+                        .when_some(self.history_modal.clone(), |composer, modal| {
+                            composer.child(
+                                div()
+                                    .id(("terminal-history-popover", self.tab_id))
+                                    .test_support()
+                                    .absolute()
+                                    .bottom_full()
+                                    .mb(px(6.))
+                                    .left(px(history_left))
+                                    .w(px(history_width))
+                                    .bg(cx.theme().popover)
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .rounded(cx.theme().radius_lg)
+                                    .shadow_lg()
+                                    .occlude()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                                        this.close_history_modal(window, cx);
+                                    }))
+                                    .child(modal),
+                            )
                         }),
                 )
             })
     }
+}
+
+fn history_popup_layout(pane_width: f32, cursor_col: u32, char_width: f32) -> (f32, f32) {
+    const TEXT_ORIGIN_X: f32 = 34.0;
+    const EDGE_MARGIN: f32 = 14.0;
+    const PREFERRED_WIDTH: f32 = 520.0;
+    const MIN_WIDTH: f32 = 260.0;
+
+    let max_available = (pane_width - EDGE_MARGIN * 2.0).max(MIN_WIDTH);
+    let width = PREFERRED_WIDTH.min(max_available);
+    let cursor_x = TEXT_ORIGIN_X + (cursor_col as f32) * char_width;
+    let max_left = (pane_width - width - EDGE_MARGIN).max(EDGE_MARGIN);
+    let left = cursor_x.clamp(EDGE_MARGIN, max_left);
+    (left, width)
 }
 
 fn format_dropped_paths_text(paths: &[PathBuf], windows: bool) -> Option<String> {
@@ -2941,6 +3048,136 @@ mod tests {
         window.run_until_parked();
         view.read_with(window, |v, cx| {
             assert_eq!(v.composer.read(cx).value(), "draft cmd");
+        });
+    }
+
+    #[test]
+    fn history_popup_layout_anchors_at_cursor_and_clamps_to_pane() {
+        // Empty composer: aligns with composer text origin (34px).
+        let (left, width) = history_popup_layout(900.0, 0, 7.8);
+        assert_eq!(left, 34.0);
+        assert_eq!(width, 520.0);
+
+        // Mid-line cursor shifts popup right to follow the caret.
+        let (left_mid, width_mid) = history_popup_layout(900.0, 20, 7.8);
+        assert!((left_mid - (34.0 + 20.0 * 7.8)).abs() < 0.01);
+        assert_eq!(width_mid, 520.0);
+
+        // Long line clamps so the popup stays inside the right edge margin.
+        let (left_far, width_far) = history_popup_layout(900.0, 120, 7.8);
+        assert_eq!(left_far, 900.0 - 520.0 - 14.0);
+        assert_eq!(width_far, 520.0);
+
+        // Narrow split pane shrinks popup width and stays within margins.
+        let (left_narrow, width_narrow) = history_popup_layout(360.0, 10, 7.8);
+        assert_eq!(width_narrow, 360.0 - 28.0);
+        assert_eq!(left_narrow, 14.0);
+    }
+
+    #[gpui_kit::test]
+    async fn ctrl_r_opens_anchored_history_modal_and_handles_navigation_and_escape(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let storage = crate::storage::UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::init_app(&core, storage, cx);
+        });
+
+        let (view, window) = cx.add_window_view(|window, cx| {
+            let mut v = TerminalSessionView::new(
+                101,
+                None,
+                None,
+                None,
+                false,
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                window,
+                cx,
+            );
+            v.history = vec![
+                CommandHistory {
+                    command: "echo alpha".into(),
+                    at: 100,
+                    exit_code: Some(0),
+                },
+                CommandHistory {
+                    command: "echo beta".into(),
+                    at: 200,
+                    exit_code: Some(0),
+                },
+            ];
+            v.composer.update(cx, |input, cx| {
+                set_command_line(input, "keep", window, cx);
+            });
+            v.focus_composer(window, cx);
+            v
+        });
+
+        window.run_until_parked();
+        window.simulate_keystrokes("ctrl-r");
+        window.run_until_parked();
+        view.read_with(window, |v, _| {
+            assert!(v.history_modal.is_some());
+        });
+
+        // Escape dismisses the anchored popover and leaves composer untouched.
+        window.simulate_keystrokes("escape");
+        window.run_until_parked();
+        view.read_with(window, |v, cx| {
+            assert!(v.history_modal.is_none());
+            assert_eq!(v.composer.read(cx).value(), "keep");
+        });
+
+        // Reopen with Ctrl+R, move down to the second entry ("echo alpha"), and press Enter.
+        window.simulate_keystrokes("ctrl-r");
+        window.run_until_parked();
+        window.simulate_keystrokes("down enter");
+        window.run_until_parked();
+        view.read_with(window, |v, cx| {
+            assert!(v.history_modal.is_none());
+            assert_eq!(v.composer.read(cx).value(), "echo alpha");
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn block_start_resets_fullscreen_parser_cursor_for_dsr(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let storage = crate::storage::UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::init_app(&core, storage, cx);
+        });
+
+        let (view, window) = cx.add_window_view(|window, cx| {
+            TerminalSessionView::new(
+                102,
+                None,
+                None,
+                None,
+                false,
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                window,
+                cx,
+            )
+        });
+
+        window.run_until_parked();
+        view.update(window, |v, cx| {
+            // Simulate prior command output pushing the cursor down to row 10.
+            v.process_pty_bytes(b"\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\nhello", cx);
+            assert!(v.fullscreen_parser.screen().cursor_position().0 >= 9);
+
+            // New block starts: fullscreen_parser resets to (0, 0), so DSR \x1b[6n reports row 1, col 1.
+            v.process_pty_bytes(b"\x1b]633;Oxide;tok-next;start\x07\x1b[6n", cx);
+            assert_eq!(v.fullscreen_parser.screen().cursor_position(), (0, 0));
         });
     }
 }

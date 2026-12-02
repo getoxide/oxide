@@ -82,6 +82,7 @@ pub struct TerminalGridElement {
     show_cursor: bool,
     fill_height: bool,
     measure_only: bool,
+    start_row: u32,
     content_rows: Option<u32>,
     selection: Option<((u32, u16), (u32, u16))>,
     drag_anchor: Option<DragAnchorState>,
@@ -104,6 +105,7 @@ impl TerminalGridElement {
             show_cursor: false,
             fill_height: false,
             measure_only: false,
+            start_row: 0,
             content_rows: None,
             selection: None,
             drag_anchor: None,
@@ -165,6 +167,12 @@ impl TerminalGridElement {
         self
     }
 
+    /// First logical row to render (used to trim leading blank lines in inline blocks).
+    pub fn start_row(mut self, row: u32) -> Self {
+        self.start_row = row;
+        self
+    }
+
     /// The screen's content rows when the caller already counted them, saving a scan per frame.
     pub fn content_rows(mut self, rows: u32) -> Self {
         self.content_rows = Some(rows);
@@ -201,6 +209,8 @@ pub struct GridLayoutState {
     font_family: SharedString,
     font_size: Pixels,
     font_weight: FontWeight,
+    /// First logical row to draw (0 for full-screen grids).
+    start_row: u32,
     /// Rows with content, counted once per frame.
     content_rows: u32,
 }
@@ -286,6 +296,39 @@ pub fn content_row_count(screen: &vt100::Screen) -> u16 {
         }
     }
     last_non_empty.max(1)
+}
+
+/// First logical row with visible content (0 when scrollback exists or the grid is empty).
+pub fn first_content_row(screen: &vt100::Screen, include_cursor: bool) -> u32 {
+    if screen.scrollback_len() > 0 {
+        return 0;
+    }
+    let (rows, cols) = screen.size();
+    let rows = rows.get();
+    let cols = cols.get();
+    let mut first_non_empty: Option<u16> = None;
+    for r in 0..rows {
+        let mut has_content = false;
+        for c in 0..cols {
+            if let Some(cell) = screen.cell(r, c)
+                && (cell.has_contents() || cell.bgcolor() != vt100::Color::Default)
+            {
+                has_content = true;
+                break;
+            }
+        }
+        if has_content {
+            first_non_empty = Some(r);
+            break;
+        }
+    }
+    let Some(mut first) = first_non_empty else {
+        return 0;
+    };
+    if include_cursor && !screen.hide_cursor() {
+        first = first.min(screen.cursor_position().0);
+    }
+    u32::from(first)
 }
 
 /// Total logical rows (scrollback + visible viewport rows up to last non-empty row or cursor).
@@ -544,11 +587,15 @@ impl Element for TerminalGridElement {
             width
         };
 
+        let start_row = if self.fill_height { 0 } else { self.start_row };
         let content_rows = if self.fill_height {
             0
         } else {
-            self.content_rows
-                .unwrap_or_else(|| total_content_rows(&self.screen.borrow(), self.show_cursor))
+            self.content_rows.unwrap_or_else(|| {
+                total_content_rows(&self.screen.borrow(), self.show_cursor)
+                    .saturating_sub(start_row)
+                    .max(1)
+            })
         };
         let layout_style = if self.fill_height {
             Style {
@@ -577,6 +624,7 @@ impl Element for TerminalGridElement {
                 font_family,
                 font_size,
                 font_weight,
+                start_row,
                 content_rows,
             },
         )
@@ -645,12 +693,18 @@ impl Element for TerminalGridElement {
         } else {
             u32::try_from(screen.scrollback_len()).unwrap_or(u32::MAX)
         };
-        let max_rows = if self.fill_height {
+        let start_row = if self.fill_height {
+            0
+        } else {
+            layout.start_row
+        };
+        let total_rows = scrollback_len.saturating_add(u32::from(screen_rows.get()));
+        let visible_rows = if self.fill_height {
             u32::from(screen_rows.get())
         } else {
             layout
                 .content_rows
-                .min(scrollback_len.saturating_add(u32::from(screen_rows.get())))
+                .min(total_rows.saturating_sub(start_row))
         };
         let cols = screen_cols.get();
         let (cursor_row, cursor_col) = screen.cursor_position();
@@ -688,9 +742,10 @@ impl Element for TerminalGridElement {
             }
         }
 
-        for row in 0..max_rows {
-            let y0 = row_y(bounds.origin.y, layout.line_height, row);
-            let y1 = row_y(bounds.origin.y, layout.line_height, row + 1);
+        for visual_row in 0..visible_rows {
+            let row = start_row + visual_row;
+            let y0 = row_y(bounds.origin.y, layout.line_height, visual_row);
+            let y1 = row_y(bounds.origin.y, layout.line_height, visual_row + 1);
             if y0 >= bounds.bottom() || y0 >= visible.bottom() {
                 break;
             }
@@ -1028,7 +1083,7 @@ impl Element for TerminalGridElement {
 
         let viewport_row_offset = scrollback_len;
         let max_col = cols.saturating_sub(1);
-        let max_logical_row = max_rows.saturating_sub(1);
+        let max_logical_row = start_row.saturating_add(visible_rows).saturating_sub(1);
         let max_pty_row = screen_rows.get().saturating_sub(1);
 
         if let Some(on_scroll) = &self.on_scroll {
@@ -1042,9 +1097,9 @@ impl Element for TerminalGridElement {
                     let lines = event.delta.pixel_delta(line_h).y / line_h;
                     let col = (((event.position.x - origin.x) / cell_w).floor().max(0.0) as u16)
                         .min(max_col);
-                    let logical_row = (((event.position.y - origin.y) / line_h).floor().max(0.0)
-                        as u32)
-                        .min(max_logical_row);
+                    let visual_row =
+                        ((event.position.y - origin.y) / line_h).floor().max(0.0) as u32;
+                    let logical_row = visual_row.saturating_add(start_row).min(max_logical_row);
                     let pty_row = u16::try_from(logical_row.saturating_sub(viewport_row_offset))
                         .unwrap_or(max_pty_row)
                         .min(max_pty_row);
@@ -1067,8 +1122,8 @@ impl Element for TerminalGridElement {
                 .unwrap_or_else(|| Rc::new(RefCell::new(TerminalMouseTrack::default())));
             let cell_at = move |pos: gpui_kit::Point<Pixels>| -> (u16, u16) {
                 let col = (((pos.x - origin.x) / cell_w).floor().max(0.0) as u16).min(max_col);
-                let logical_row =
-                    (((pos.y - origin.y) / line_h).floor().max(0.0) as u32).min(max_logical_row);
+                let visual_row = ((pos.y - origin.y) / line_h).floor().max(0.0) as u32;
+                let logical_row = visual_row.saturating_add(start_row).min(max_logical_row);
                 let pty_row = u16::try_from(logical_row.saturating_sub(viewport_row_offset))
                     .unwrap_or(max_pty_row)
                     .min(max_pty_row);
@@ -1195,8 +1250,9 @@ impl Element for TerminalGridElement {
                 {
                     let col = (((event.position.x - origin.x) / cell_w).floor().max(0.0) as u16)
                         .min(max_col);
-                    let row = (((event.position.y - origin.y) / line_h).floor().max(0.0) as u32)
-                        .min(max_logical_row);
+                    let visual_row =
+                        ((event.position.y - origin.y) / line_h).floor().max(0.0) as u32;
+                    let row = visual_row.saturating_add(start_row).min(max_logical_row);
                     anchor_down.set(Some((row, col)));
                     on_sel_down(None, cx);
                 }
@@ -1210,8 +1266,9 @@ impl Element for TerminalGridElement {
                 {
                     let col = (((event.position.x - origin.x) / cell_w).floor().max(0.0) as u16)
                         .min(max_col);
-                    let row = (((event.position.y - origin.y) / line_h).floor().max(0.0) as u32)
-                        .min(max_logical_row);
+                    let visual_row =
+                        ((event.position.y - origin.y) / line_h).floor().max(0.0) as u32;
+                    let row = visual_row.saturating_add(start_row).min(max_logical_row);
                     on_sel_move(Some((start, (row, col))), cx);
                 }
             });
@@ -1368,5 +1425,27 @@ mod tests {
         let text = selected_text(&mut screen, ((0, 0), (0, 6)));
         assert_eq!(text, "line 0");
         assert_eq!(screen.scrollback(), 0);
+    }
+
+    #[test]
+    fn first_content_row_trims_leading_blank_rows_and_preserves_selection() {
+        let mut parser = vt100::Parser::new(nz(20), nz(40), 100);
+        assert_eq!(first_content_row(parser.screen(), false), 0);
+
+        // Program clears screen and positions output at row 13 (1-based) -> 0-based row 12.
+        parser.process(b"\x1b[2J\x1b[13;1HOpenCode");
+        assert_eq!(first_content_row(parser.screen(), false), 12);
+        assert_eq!(total_content_rows(parser.screen(), false), 13);
+
+        let mut screen = parser.screen().clone();
+        assert_eq!(selected_text(&mut screen, ((12, 0), (12, 7))), "OpenCode");
+
+        // With scrollback, first_content_row stays 0.
+        let mut scroll_parser = vt100::Parser::new(nz(4), nz(20), 100);
+        for i in 0..8 {
+            scroll_parser.process(format!("line {i}\r\n").as_bytes());
+        }
+        assert!(scroll_parser.screen().scrollback_len() > 0);
+        assert_eq!(first_content_row(scroll_parser.screen(), false), 0);
     }
 }
