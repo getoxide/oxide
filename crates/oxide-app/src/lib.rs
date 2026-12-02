@@ -17,7 +17,7 @@ pub mod theme;
 pub mod updates;
 pub mod workspace;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::component::TitleBar;
@@ -42,12 +42,77 @@ const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
 const MIN_WINDOW_WIDTH: f32 = 1064.0;
 const MIN_WINDOW_HEIGHT: f32 = 560.0;
 
+/// The folder an installed Oxide keeps its data in.
+const INSTALLED_HOME: &str = ".oxide";
+/// The folder a development build keeps its data in, so it never touches the installed Oxide's.
+const DEVELOPMENT_HOME: &str = ".oxide-dev";
+
+/// Debug builds only: `OXIDE_HOME` names the data folder for one run. This module does not exist
+/// in a release build, and `tests/home_override_is_debug_only.rs` keeps it that way (ADR-0016).
+#[cfg(debug_assertions)]
+mod debug_home_override {
+    pub(super) fn read() -> Option<std::ffi::OsString> {
+        std::env::var_os("OXIDE_HOME")
+    }
+}
+
+#[cfg(debug_assertions)]
+fn home_override() -> Option<std::ffi::OsString> {
+    debug_home_override::read()
+}
+
+#[cfg(not(debug_assertions))]
+fn home_override() -> Option<std::ffi::OsString> {
+    None
+}
+
 fn oxide_home_dir() -> PathBuf {
     let base = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join(".oxide")
+    resolve_home(&base, cfg!(debug_assertions), home_override())
+}
+
+/// Where Oxide keeps its data. A release build always uses `~/.oxide` and ignores the override
+/// (ADR-0016); a development build (`development`) uses `~/.oxide-dev`, or the folder in
+/// `OXIDE_HOME` when it is usable as one (see [`usable_home_override`]).
+fn resolve_home(
+    user_home: &Path,
+    development: bool,
+    home_override: Option<std::ffi::OsString>,
+) -> PathBuf {
+    if !development {
+        return user_home.join(INSTALLED_HOME);
+    }
+    let installed = user_home.join(INSTALLED_HOME);
+    home_override
+        .map(PathBuf::from)
+        .filter(|path| usable_home_override(path) && !same_folder(path, &installed))
+        .unwrap_or_else(|| user_home.join(DEVELOPMENT_HOME))
+}
+
+/// Whether two paths name one folder, through links too when both exist.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(a), Ok(b)) if a == b
+        )
+}
+
+/// Opening a home makes the whole folder private to the user, so an override must not name a
+/// folder holding anything but Oxide's data (a typo such as `OXIDE_HOME=$HOME`): it must be
+/// absolute (a relative one would depend on where the build started) and missing, empty, or an
+/// Oxide data folder already.
+fn usable_home_override(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    match std::fs::read_dir(path) {
+        Ok(mut entries) => entries.next().is_none() || path.join("oxide.db").is_file(),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Initializes `gpui-kit`, bundled fonts, Oxide globals, theme, shortcuts, and the updater.
@@ -167,6 +232,54 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_release_build_uses_the_installed_home_and_ignores_the_override() {
+        let user = Path::new("/home/me");
+        let other = Some(std::env::temp_dir().into_os_string());
+        assert_eq!(resolve_home(user, false, None), user.join(".oxide"));
+        assert_eq!(resolve_home(user, false, other), user.join(".oxide"));
+    }
+
+    #[test]
+    fn a_development_build_has_its_own_home_or_a_usable_override() {
+        let user = Path::new("/home/me");
+        let dev = user.join(".oxide-dev");
+        assert_eq!(resolve_home(user, true, None), dev);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let choose = |path: &Path| resolve_home(user, true, Some(path.as_os_str().to_owned()));
+
+        let missing = dir.path().join("first-launch");
+        assert_eq!(choose(&missing), missing, "a folder still to create");
+        let empty = dir.path().join("empty");
+        std::fs::create_dir(&empty).expect("dir");
+        assert_eq!(choose(&empty), empty, "an empty folder");
+        let copy = dir.path().join("user-state");
+        std::fs::create_dir(&copy).expect("dir");
+        std::fs::write(copy.join("oxide.db"), b"").expect("db");
+        assert_eq!(choose(&copy), copy, "a copy of someone's Oxide data");
+
+        let unrelated = dir.path().join("documents");
+        std::fs::create_dir(&unrelated).expect("dir");
+        std::fs::write(unrelated.join("notes.txt"), b"mine").expect("file");
+        assert_eq!(
+            choose(&unrelated),
+            dev,
+            "a folder of other files stays untouched"
+        );
+        let installed_user = dir.path().join("me");
+        let installed = installed_user.join(".oxide");
+        std::fs::create_dir_all(&installed).expect("dir");
+        std::fs::write(installed.join("oxide.db"), b"").expect("db");
+        assert_eq!(
+            resolve_home(&installed_user, true, Some(installed.into_os_string())),
+            installed_user.join(".oxide-dev"),
+            "the installed Oxide's own folder is never a development home"
+        );
+        for bad in ["", "relative/dir"] {
+            assert_eq!(choose(Path::new(bad)), dev, "{bad:?}");
+        }
+    }
 
     #[test]
     fn main_window_options_configure_platform_titlebar_and_decorations() {

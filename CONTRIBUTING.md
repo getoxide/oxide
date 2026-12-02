@@ -37,6 +37,12 @@ Before every commit, `node tools/check.mjs fast` is enough. To run it automatica
 
 The pipeline's decisions (which lanes a change needs, the merge gate, PR titles, release versions, release notes, Dependabot auto-merge) live as pure functions in `tools/ci/policy.mjs`, with a command-line wrapper in `tools/ci/cli.mjs`. `node --test "tools/**/*.test.mjs"` runs all the tooling tests.
 
+### Development data folder
+
+A development build (`cargo run -p oxide-app`) keeps its data in `~/.oxide-dev`, not in `~/.oxide`, so it can run beside the installed Oxide, even from one of its Terminals, without touching its database, session, preferences or shells. It starts empty; Projects come back through the usual scan. To use another folder for one run (for example an empty one, to see a first launch), set `OXIDE_HOME` to an absolute path of a folder that is missing, empty or a copy of an Oxide data folder: `OXIDE_HOME=/tmp/oxide-first-launch cargo run -p oxide-app`. Any other folder, and the installed Oxide's `~/.oxide`, is ignored, because Oxide makes its data folder private to you. A release-profile build (`cargo run --release`) is not a development build: it uses `~/.oxide` like the installed app. To reset, quit the build and delete the folder. A release build always uses `~/.oxide` and ignores `OXIDE_HOME` ([ADR-0016](docs/adr/0016-security-boundaries.md)).
+
+Two Oxide processes on the same folder never end each other's Terminals: a launch only ends the shells left by a run that is no longer alive.
+
 ### Trying updates locally
 
 A development build never checks for updates. A debug build (`cargo run -p oxide-app`) can be pointed at a local feed, so the Update button can be tried without a release: set `OXIDE_UPDATE_FEED` to the feed address and `OXIDE_UPDATE_CHANNEL` to `in-app` (or `apt`, `dnf`, `none`). A release build ignores both, and a test keeps their code out of it ([ADR-0016](docs/adr/0016-security-boundaries.md)).

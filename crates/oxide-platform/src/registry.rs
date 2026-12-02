@@ -5,7 +5,8 @@
 use crate::ProcessIdentity;
 use crate::diag;
 use crate::process::{
-    attach_running_to_job, leader_runs, process_identity, release_job, terminate_group,
+    attach_running_to_job, leader_runs, process_alive, process_identity, release_job,
+    terminate_group,
 };
 use crate::sync::LockExt as _;
 use serde::{Deserialize, Serialize};
@@ -24,11 +25,24 @@ struct Entry {
     executable: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     identity: Option<ProcessIdentity>,
+    /// The Oxide process that started the group. A record whose owner still runs belongs to a
+    /// live Oxide (another copy on the same folder) and is never stale. `0` for files written
+    /// before owners were recorded, which therefore count as left by a dead run.
+    #[serde(default)]
+    owner: u32,
+}
+
+impl Entry {
+    /// Whether the Oxide that recorded this group is another process that still runs.
+    fn owned_by_other_live_process(&self) -> bool {
+        self.owner != std::process::id() && i32::try_from(self.owner).is_ok_and(process_alive)
+    }
 }
 
 /// The runtime file of live process-group ids.
 ///
-/// Opening it loads what a previous run left behind as *stale*; [`reap_stale`](Self::reap_stale)
+/// Opening it loads what a previous run left behind as *stale*, except the groups of another Oxide
+/// that is still running: those are neither reaped nor dropped from the file; [`reap_stale`](Self::reap_stale)
 /// kills the stale groups whose leader still runs the expected executable. Writes are
 /// best-effort: failing to record a group must never stop a shell from starting.
 pub struct ProcessRegistry {
@@ -40,20 +54,23 @@ pub struct ProcessRegistry {
 struct RegistryState {
     live: Vec<Entry>,
     stale: Vec<Entry>,
+    /// The stale entries this run has dealt with: no longer written to the file.
+    reaped: Vec<Entry>,
 }
 
 impl ProcessRegistry {
     pub fn open(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
-        let stale = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let stale = read_entries(&path)
+            .into_iter()
+            .filter(|e| !e.owned_by_other_live_process())
+            .collect();
         Self {
             path,
             state: Mutex::new(RegistryState {
                 live: Vec::new(),
                 stale,
+                reaped: Vec::new(),
             }),
         }
     }
@@ -69,6 +86,7 @@ impl ProcessRegistry {
             pgid,
             executable: executable.to_string(),
             identity,
+            owner: std::process::id(),
         });
         self.persist(&state);
     }
@@ -87,25 +105,43 @@ impl ProcessRegistry {
         let mut state = self.state.lock_recover();
         let stale = std::mem::take(&mut state.stale);
         let mut killed = Vec::new();
-        for entry in stale {
+        for entry in &stale {
             if leader_runs(entry.pgid, &entry.executable, entry.identity.as_ref()) {
                 terminate_group(entry.pgid, SHUTDOWN_GRACE, || {});
                 killed.push(entry.pgid);
             }
         }
+        state.reaped.extend(stale);
         self.persist(&state);
         killed
     }
 
     fn persist(&self, state: &RegistryState) {
-        let Ok(json) = serde_json::to_vec(&state.live) else {
+        // The file is shared by every Oxide on this folder, and each process only owns its own
+        // records: keep the others', those of a run that died meanwhile included, so the next
+        // launch can still reap them. Only what this run reaped is dropped.
+        let own = std::process::id();
+        let mut entries: Vec<Entry> = read_entries(&self.path)
+            .into_iter()
+            .filter(|e| e.owner != own && !state.reaped.contains(e))
+            .collect();
+        entries.extend(state.live.iter().cloned());
+        let Ok(json) = serde_json::to_vec(&entries) else {
             return;
         };
-        let tmp = self.path.with_extension("json.tmp");
+        // One temporary file per process, so two Oxides writing at once never mix their bytes.
+        let tmp = self.path.with_extension(format!("json.{own}.tmp"));
         if write_private(&tmp, &json).is_ok() {
             diag::best_effort("rename", std::fs::rename(&tmp, &self.path));
         }
     }
+}
+
+fn read_entries(path: &Path) -> Vec<Entry> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
 }
 
 /// Writes `bytes` to `path`; a new file is private to the user, like the rest of Oxide's home.
