@@ -1,4 +1,4 @@
-//! Explicit Git/GitHub CLI setup. No webview shell access.
+//! Explicit Git/GitHub CLI setup. No shell access from UI views.
 use crate::{Error, Result};
 use oxide_platform::command::find_in;
 use serde::Serialize;

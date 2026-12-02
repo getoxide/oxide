@@ -1,5 +1,7 @@
 # Security boundaries
 
+> Amended by [ADR-0024](0024-native-gpui-frontend.md): Oxide no longer uses a Tauri webview or `web/` ESLint rules. Core input validation, path canonicalisation, error/lock/result discipline, hardened Git/gh process builders, private home permissions, download/update signature verification, `unsafe` rules, `cargo-deny`, and `tools/checks/process-builders.mjs` remain enforced across the pure-Rust GPUI app.
+
 Oxide is a desktop app whose webview can call Rust commands that start processes, read and write files and talk to the network, on behalf of the user, and it runs whatever the user types into a terminal. The security review behind #479 found that every weakness was one of a few recurring classes. This ADR records the rules that close them, so review has something to check against and CI fails a change that reintroduces the ones a machine can see. Changing a rule below needs a line in this ADR.
 
 ## Rules

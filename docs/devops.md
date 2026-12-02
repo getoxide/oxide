@@ -20,12 +20,11 @@ Oxide has **CI** (every pull request and every `main` commit is verified) and **
 ## The pipeline
 
 ```
-pull_request ──► CI ─ changes ─┬─ web ─────────────── (Linux)
-                               ├─ rust-fmt ────────── (Linux)
-                               ├─ rust (macos)        Clippy + nextest + bindings
-                               ├─ rust (windows)      Clippy + nextest + bindings
-                               ├─ rust (linux)        Clippy + nextest + bindings
-                               ├─ supply-chain ────── (Linux) deny, alignment, dependency review
+pull_request ──► CI ─ changes ─┬─ rust-fmt ────────── (Linux)
+                               ├─ rust (macos)        Clippy + nextest
+                               ├─ rust (windows)      Clippy + nextest
+                               ├─ rust (linux)        Clippy + nextest
+                               ├─ supply-chain ────── (Linux) deny, dependency review
                                ├─ automation ──────── (Linux) actionlint, zizmor, schemas, tooling tests
                                ├─ pr-title ────────── (Linux)
                                ├─ bundle (macos)      only when packaging inputs change
@@ -42,7 +41,7 @@ tag vX.Y.Z  (immutable once pushed)
 Release Manager reviews and clicks Publish ──► immutable release ──► Verify release (checksums and attestations)
                                                                   └─► [approval: `release`] deploy update site (Cloudflare Workers: `_redirects` + latest stable `rpm/`) ──► update feeds (stable + API) ──► Linux repositories (APT + DNF on updates.getoxide.dev)
 
-daily  ──► Advisories (RustSec + pnpm audit) ──► one tracking issue per ecosystem on failure
+daily  ──► Advisories (RustSec) ──► tracking issue on failure
 weekly ──► Dependabot ──► auto-merge low-risk / `manual-review`
 ```
 
@@ -57,7 +56,7 @@ Every decision the pipeline makes (which lanes a change needs, whether the gate 
 | `release` environment | Required reviewers are exactly the two Release Managers. Any signing secret would be readable only by jobs of this environment, so no release is built, and no key is touched, until one of them approves. Deployment refs are limited to `v*` tags, so a workflow edited on a branch can't request the secrets. |
 | `release tags` ruleset | `refs/tags/v*` can't be updated or deleted by anyone but the repository admin. Creation stays open to write collaborators. |
 | `main protection` ruleset | PR required, required check `gate`, squash only, no force-push, no deletion. The same for `release/**`. |
-| `verify` job | Refuses a tag that isn't on `main` or `release/*`, doesn't match the three manifests, or whose commit has no green `gate`. |
+| `verify` job | Refuses a tag that isn't on `main` or `release/*`, doesn't match `Cargo.toml`, or whose commit has no green `gate`. |
 | Draft releases | The pipeline never publishes. A Release Manager reads the draft and clicks Publish. |
 | Immutable releases | A published release's tag and assets can't change. |
 
@@ -71,7 +70,7 @@ The workflow is [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). Trigg
 
 In the tables, **Blocking** means a red job turns `gate` red. Every job below blocks.
 
-The local runner is `node tools/check.mjs` (everything the PR lanes run on this OS) or `node tools/check.mjs fast` (rustfmt, ESLint, TypeScript). Where a job has no individual command, the entry says so.
+The local runner is `node tools/check.mjs` (everything the PR lanes run on this OS) or `node tools/check.mjs fast` (rustfmt, platform-layer, process-builders, maintainer-scripts). Where a job has no individual command, the entry says so.
 
 Local compilation reuses a persistent Cargo target across runs, with incremental
 development builds and no debug information. It warns above 12 GiB; an explicit
@@ -87,13 +86,6 @@ disk usage" for cache maintenance and output locations. CI keeps its existing
 - **Blocking:** yes, indirectly. It fails open: if the list is missing, truncated or has a path no rule knows, every lane runs.
 - **Local:** `node tools/ci/cli.mjs lanes <file-with-changed-paths>`.
 
-### `web`
-
-- **What:** frozen pnpm install, TypeScript, ESLint, Vitest, production `vite build`.
-- **Why:** the checks are platform-independent (jsdom gives the same answer everywhere), so they run once on Linux and don't queue behind scarce macOS runners. The production build catches Vite, Monaco and Shiki breakage before the bundle job does.
-- **When / where:** `web` lane, Linux.
-- **Local:** `pnpm --dir web install --frozen-lockfile`, then `pnpm --dir web typecheck`, `lint`, `test`, `build`. All are part of `node tools/check.mjs`.
-
 ### `rust-fmt`
 
 - **What:** `cargo fmt --all --check`, then `node tools/checks/process-builders.mjs`, which fails on a `Command::new` of `git` or `gh` outside the hardened builders (`git_command.rs`, `github.rs`; integration tests under `tests/` are exempt). See [ADR-0016](adr/0016-security-boundaries.md). Then `node tools/checks/platform-layer.mjs`, which fails when OS-specific conditional compilation or an OS-only API appears outside `crates/oxide-platform` (and `tests/support/`), compared with the baseline in `tools/checks/platform-layer-baseline.json`, when the macOS, Linux and Windows implementations of the platform layer stop offering the same items or an implementation module has no contract module ([ADR-0022](adr/0022-platform-contract-and-implementations.md)), and when another crate depends on an OS binding crate. See [ADR-0019](adr/0019-platform-layer.md).
@@ -103,17 +95,17 @@ disk usage" for cache maintenance and output locations. CI keeps its existing
 
 ### `rust (macos)`, `rust (windows)` and `rust (linux)`
 
-- **What:** Clippy (`--locked --workspace --all-targets -D warnings`), then `cargo nextest run --locked --workspace --profile ci`, then a check that the generated `web/src/bindings.ts` is committed. Failures list flaky tests in the job summary and upload JUnit.
-- **Why:** all three are shipped platforms, and `cfg`-specific code (Metal and objc2 on macOS; Job Objects, the registry and the PowerShell PTY on Windows; the Unix PTY and `xdg-open` paths on Linux) only compiles on its own OS. The Linux job installs WebKitGTK and the other native libraries through the shared `setup-rust` action. The Arm builds are not run through Clippy and the tests: the Rust code does not differ by architecture, and the bundle jobs prove they compile. Windows is the critical path, so these jobs install no Node and build no frontend: debug builds don't embed `web/dist`.
+- **What:** Clippy (`--locked --workspace --all-targets -D warnings`), then `cargo nextest run --locked --workspace --profile ci`. Failures list flaky tests in the job summary and upload JUnit.
+- **Why:** all three are shipped platforms, and `cfg`-specific code (Metal and objc2 on macOS; Job Objects, the registry and the PowerShell PTY on Windows; the Unix PTY and `xdg-open` paths on Linux) only compiles on its own OS. The Linux job installs GPUI/X11/Wayland/Vulkan and native libraries through the shared `setup-rust` action. The Arm builds are not run through Clippy and the tests: the Rust code does not differ by architecture, and the release builds prove they compile.
 - **When / where:** `rust` lane, macOS, Windows and Linux.
-- **Local:** `node tools/check.mjs` runs Clippy, the tests and the bindings check on your OS. It needs `cargo install --locked cargo-nextest`. The local run uses nextest's default profile, with no retries and no timeouts. Stale bindings: `cargo test -p oxide-app --test bindings_and_capabilities`, then commit `web/src/bindings.ts`.
+- **Local:** `node tools/check.mjs` runs Clippy and the tests on your OS. It needs `cargo install --locked cargo-nextest`. The local run uses nextest's default profile, with no retries and no timeouts.
 
 ### `supply-chain`
 
-- **What:** the Tauri alignment check (the `tauri` crate and `@tauri-apps/*` packages must share a `major.minor`); `cargo deny check bans licenses sources` against the macOS, Windows (x64, arm64) and Linux (x64, arm64) graphs, and against the Vulkan and CUDA worker lockfiles (they ship but are outside the workspace), using [`deny.toml`](../deny.toml); on PRs, GitHub's dependency review (`fail-on-severity: high`, licence allowlist, with a per-package exception for the two bundled font packages under OFL-1.1).
-- **Why:** it is policy over lockfiles and needs no build. It stops a licence we can't ship, a git source, a wildcard version, a new dependency with a high advisory, or a half-landed Tauri bump from reaching `main`.
+- **What:** `cargo deny check bans licenses sources` against the macOS, Windows (x64, arm64) and Linux (x64, arm64) graphs, using [`deny.toml`](../deny.toml); on PRs, GitHub's dependency review (`fail-on-severity: high`, licence allowlist).
+- **Why:** it is policy over lockfiles and needs no build. It stops a licence we can't ship, a git source, a wildcard version, or a new dependency with a high advisory from reaching `main`.
 - **When / where:** `supplyChain` lane (any manifest, lockfile or `deny.toml`), Linux.
-- **Local:** `node tools/ci/cli.mjs tauri-alignment` (in `check.mjs`), and `cargo deny check bans licenses sources` after `cargo install --locked cargo-deny`. Dependency review runs only in CI.
+- **Local:** `cargo deny check bans licenses sources` after `cargo install --locked cargo-deny`. Dependency review runs only in CI.
 
 ### `automation`
 
@@ -131,10 +123,10 @@ disk usage" for cache maintenance and output locations. CI keeps its existing
 
 ### `bundle (macos)`, `bundle (windows)`, `bundle (windows-arm64)`, `bundle (linux)` and `bundle (linux-arm64)`
 
-- **What:** call the shared [`build.yml`](../.github/workflows/build.yml) with `release: false`: an unsigned release-profile `tauri build` (macOS `.app` + `.dmg`; Windows NSIS installer, x64 and arm64; Linux AppImage, `.deb` and `.rpm`, x64 and arm64). The artifact is kept 7 days.
-- **Why:** a debug `cargo test` never runs `tauri build`. This catches config, capability, icon, resource and frontend-embedding breakage.
-- **When / where:** `bundle` lane on PRs (Tauri config or capabilities, icons (release and dev), bundle resources, manifests and lockfiles, build scripts, the build workflow); **always** on `main` and `release/**`, so no commit is released without a proven bundle.
-- **Local:** `node tools/check.mjs` builds your OS's bundle (native architecture). It reports the other OS's bundles as skipped.
+- **What:** call the shared [`build.yml`](../.github/workflows/build.yml) with `release: false`: an unsigned release-profile native GPUI build (`cargo build --release --locked -p oxide-app` + platform packaging). The artifact is kept 7 days.
+- **Why:** a debug `cargo test` never runs a full release build and packaging. This catches icon, resource, asset embedding, and packaging breakage.
+- **When / where:** `bundle` lane on PRs (icons (release and dev), bundle resources, manifests and lockfiles, build scripts, the build workflow); **always** on `main` and `release/**`, so no commit is released without a proven build.
+- **Local:** `node tools/check.mjs` runs the release build on your OS (native architecture). It reports the other OS's builds as skipped.
 
 ### `gate`
 
@@ -150,10 +142,9 @@ disk usage" for cache maintenance and output locations. CI keeps its existing
 
 | Lane | Turns on when the PR changes… |
 | --- | --- |
-| `rust` | crates, Cargo manifests or lock, the toolchain file, Cargo config, the nextest config, the shared Rust setup action, the generated bindings |
-| `web` | the web app, `.node-version` |
-| `bundle` | Tauri config or capabilities, icons (release and dev), bundle resources, Cargo or web manifests and lockfiles, build scripts, the shared build workflow, `.node-version` |
-| `supplyChain` | any manifest or lockfile, `web/pnpm-workspace.yaml`, `deny.toml` |
+| `rust` | crates, Cargo manifests or lock, the toolchain file, Cargo config, the nextest config, the shared Rust setup action |
+| `bundle` | icons (release and dev), bundle resources, Cargo manifests and lockfiles, build scripts, the shared build workflow, `crates/oxide-app/` |
+| `supplyChain` | any Cargo manifest or lockfile, `deny.toml` |
 | `automation` | `.github/`, `tools/` |
 
 Docs and the assets folder (icon masters and palette) match no lane, so a docs-only PR runs `changes`, `pr-title` and `gate` only. The exception is `docs/licenses/`, which is bundled as app resources and turns on `bundle`.
@@ -163,15 +154,13 @@ Docs and the assets folder (icon masters and palette) match no lane, so a docs-o
 | Layer | What it proves | Where |
 | --- | --- | --- |
 | Rust unit tests | Local logic per crate | `rust (macos)`, `rust (windows)`, `rust (linux)` |
-| `oxide-core` integration tests | Behaviour through the Core API (Projects, terminals, files, git, GitHub through a fake `gh`, the upgrade migration…) with temp repositories | both Rust jobs |
-| Bindings and capabilities test | TypeScript bindings match the Tauri commands, and the webview has no filesystem, shell or process capability | both Rust jobs, plus the committed-bindings diff |
-| Web component tests (Vitest, jsdom) | Frontend behaviour against mocked IPC | `web` |
+| `oxide-core` integration tests | Behaviour through the Core API (Projects, terminals, files, git, GitHub through a fake `gh`, the upgrade migration…) with temp repositories | all three Rust jobs |
+| `oxide-app` GPUI UI tests | Native GPUI + `gpui-kit` headless UI integration tests (`#[gpui_kit::test]`) | all three Rust jobs |
 | Tooling tests | Every pipeline decision | `automation` |
-| App bundles | `tauri build` succeeds with the real config, icons, resources and embedded frontend | every `bundle (...)` job |
+| App bundles | Release build succeeds with real icons, resources, and embedded fonts/assets | every `bundle (...)` job |
 | Live language installs (`#[ignore]`) | The language-support downloads still work | A Release Manager's machine, before publishing. Never in CI: they need network |
-| UI regression script (`web/scripts/terminal-regression.cjs`) | The terminal layout in a real window, with a screenshot written to `web/test-results/` (ignored by Git) | By hand during UI work. Not a gate |
 
-nextest runs each test in its own process with the settings in [`.config/nextest.toml`](../.config/nextest.toml): a hard per-test timeout of 5 minutes, one retry (a pass on retry is reported as flaky, not hidden), JUnit output, and a `process-heavy` test group capped at 2 threads for the suites that spawn child processes and PTYs (the Provider adapters, the terminal tests, `thread_checkout_git` and the whole `workbench` binary, whose shell-completion test drives a shell under a 5 s budget), which time out under full parallelism.
+nextest runs each test in its own process with the settings in [`.config/nextest.toml`](../.config/nextest.toml): a hard per-test timeout of 5 minutes, one retry (a pass on retry is reported as flaky, not hidden), JUnit output, and a `process-heavy` test group capped at 2 threads for the suites that spawn child processes and PTYs (the terminal tests, `project_terminals` and the whole `workbench` binary, whose shell-completion test drives a shell under a 5 s budget), which time out under full parallelism.
 
 ## Release workflows
 
@@ -181,7 +170,7 @@ nextest runs each test in its own process with the settings in [`.config/nextest
   - `release: false` (CI): unsigned, caches allowed.
   - `release: true`: no caches at all, frozen installs. Apple signing and notarization would switch on by themselves if the Apple secrets existed; they deliberately don't ([ADR-0013](adr/0013-ship-macos-builds-ad-hoc-signed.md)), so the macOS build is ad-hoc signed (Apple Silicon refuses to launch an app with no signature) and the notes say so.
 - **Why:** PR bundles and release bundles come from one definition, so what `main` proves is what ships. It declares the `release` environment itself, because a job that calls a reusable workflow can't name one, and the approval must guard the job that reads the secrets.
-- **Bundles:** macOS `app,dmg`; Windows `nsis` only; Linux `appimage,deb,rpm`. The disk image opens on a laid-out window (Oxide on the left, Applications on the right, 128 pt icons, the background in `crates/oxide-app/dmg/`): Tauri skips that Finder step when `CI=true`, so the macOS build sets `TAURI_BUNDLER_DMG_IGNORE_CI`. A release build also makes the updater packages and signs them with the update key ([ADR-0021](adr/0021-update-channels-per-platform.md)): it merges `crates/oxide-app/tauri.updater.conf.json` (`createUpdaterArtifacts`) over the app config, so CI builds, which have no key, stay unsigned. The updater packages are the macOS `.app` archive (`Oxide.app.tar.gz`) and, for Windows and Linux, the installer and AppImage that are already downloads. Each has a `.sig` next to it. The first release step after the checkout and tool set-up runs `require-secrets`: a release without `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, `OXIDE_REPOSITORY_SIGNING_KEY` or `OXIDE_REPOSITORY_SIGNING_KEY_PASSPHRASE` in the `release` environment fails there, naming the missing secret, before anything is built. The check passes each secret only as a presence flag (`HAS_<NAME>: ${{ secrets.<NAME> != '' }}`, `require-secrets --present`), so no key's value enters the build jobs' environment through it. Only the Tauri build steps read the update key; the build jobs never read the repository key.
+- **Build & bundles:** `build.yml` compiles the native GPUI binary with `cargo build --release --locked -p oxide-app` (CI runs upload `oxide-app` / `oxide-app.exe`). Release targets expect macOS `Oxide.dmg` and `Oxide.app.tar.gz`, Windows `Oxide-<arch>.exe` (NSIS), and Linux `Oxide-<arch>.AppImage`, `.deb`, and `.rpm` (plus `.sig` minisign signatures for the in-app updater packages, [ADR-0021](adr/0021-update-channels-per-platform.md)). Note: after migrating from Tauri to GPUI, `build.yml` compiles the release binary directly and requires a GPUI native bundler/signing step to populate `target/release/bundle/` before running a full tagged release. The disk image artwork and layout coordinates live in `crates/oxide-app/dmg/`. The first release step after the checkout and tool set-up runs `require-secrets`: a release without `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, `OXIDE_REPOSITORY_SIGNING_KEY` or `OXIDE_REPOSITORY_SIGNING_KEY_PASSPHRASE` in the `release` environment fails there, naming the missing secret, before anything is built. The check passes each secret only as a presence flag (`HAS_<NAME>: ${{ secrets.<NAME> != '' }}`, `require-secrets --present`), so no key's value enters the build jobs' environment through it. The build jobs never read the repository key.
 - **Runners:** Windows on Arm builds natively on `windows-11-arm`, and Linux on `ubuntu-22.04` and `ubuntu-22.04-arm`: an AppImage or `.deb` links the glibc it was built against, so the oldest supported image keeps it running on older distributions. Move to `ubuntu-24.04*` only when 22.04 is retired.
 - **Local:** `node tools/check.mjs` builds an unsigned bundle for your OS. Signed builds are never made locally.
 
@@ -189,12 +178,12 @@ nextest runs each test in its own process with the settings in [`.config/nextest
 
 Trigger: a `v*.*.*` tag. Concurrency is per tag and never cancelled.
 
-1. **`verify`**, **`audit-rust`** and **`audit-js`** (parallel, read-only). `audit-rust` runs `cargo deny --locked check advisories` and `audit-js` runs `pnpm --dir web audit --prod --audit-level high`; `build` needs all three. *Why:* a daily scan only finds an advisory within a day, and nothing else stopped a tag from shipping one; failing here means no signing secret is unlocked and nothing is built. A high advisory with no fix blocks the release until it is resolved. `verify`: the tagged commit is an ancestor of `main` or a `release/*` branch; `checkReleaseVersion` finds the tag equal to the versions in `Cargo.toml`, `crates/oxide-app/tauri.conf.json` and `web/package.json`; `gate` succeeded on that commit's push run. *Why the last one:* the ruleset doesn't require up-to-date branches, so two individually green PRs can break together. Each refusal says what failed and how to fix it.
+1. **`verify`** and **`audit-rust`** (parallel, read-only). `audit-rust` runs `cargo deny --locked check advisories`; `build` needs both. *Why:* a daily scan only finds an advisory within a day, and nothing else stopped a tag from shipping one; failing here means no signing secret is unlocked and nothing is built. A high advisory with no fix blocks the release until it is resolved. `verify`: the tagged commit is an ancestor of `main` or a `release/*` branch; `checkReleaseVersion` finds the tag equal to the version in `Cargo.toml`; `gate` succeeded on that commit's push run. *Why the last one:* the ruleset doesn't require up-to-date branches, so two individually green PRs can break together. Each refusal says what failed and how to fix it.
 2. **`build`** (all five platforms in parallel, `release: true`) waits for approval of the `release` environment.
 3. **`repositories`** (needs `build`; names the `release` environment, so it is approved like the builds; `contents: read`; the only job that reads the repository key). It checks the repository secrets first, downloads the Linux builds and runs [`tools/ci/sign-repositories.sh`](../tools/ci/sign-repositories.sh), which: signs every `.rpm` with the repository key (`rpmsign`); builds the APT flat repository (`dpkg-scanpackages` over the amd64 and arm64 `.deb` files, the pure `aptReleaseFile` for `Release`, then `InRelease` by clear-signing it); exports the public key as `oxide-repository.gpg` (binary, for `signed-by`) and `oxide-repository.asc`; builds the DNF metadata with `createrepo_c --baseurl <the release's assets>` and signs `repomd.xml` (`repomd.xml.asc`); then checks its own output with the public key only (`gpgv`, `gpg --verify`, `rpmkeys --checksig`). Which packages form a repository, and whether the DNF metadata is for the site (stable only), is the tested `repositoryPlan` in `tools/ci/policy.mjs`. It archives `repository/dnf/rpm` into `dnf-site.tar.gz` alongside the signed `.rpm` files and APT flat repository in `repository-release`, so every release keeps its own DNF metadata permanently as a release asset rather than in an expiring workflow artifact. Pre-releases go through it too, so an `-rc` draft's assets can rehearse both repositories, but their metadata is never deployed to the update site. It needs a second approval of the `release` environment (GitHub asks per job); publishing the draft needs none, because everything is already signed.
-4. **`publish`** (the only job with `contents`, `id-token` and `attestations: write`; it holds no signing secrets; it needs `build` and `repositories`): stages the installers, the updater packages and their `.sig` files, under short names with no version, `Oxide.dmg`, `Oxide-<arch>.exe` and `Oxide-<arch>.AppImage`, `.deb` and `.rpm` with `x64` or `arm64` (the tested `INSTALLERS` in `tools/ci/policy.mjs`; `build.yml` renames them from Tauri's names), so `https://github.com/getoxide/oxide/releases/latest/download/<name>` always serves the newest stable release (the README and the website link there), writes `latest.json` from the signatures (the pure `buildUpdateFeed`, which fails on a missing or empty signature; its entries point at this release's own assets) after `checkUpdaterSignature` verified each `.sig` against its package and the app's `plugins.updater.pubkey`, so a release signed with another key or password fails before the draft exists, attests build provenance for all of them, writes `SHA256SUMS.txt` and the SPDX SBOM to the `release-metadata` workflow artifact (so release assets stay clean), embeds the SHA-256 checksums of the installers in the notes (the updater-only assets, the `.app.tar.gz`, the `.sig` files and `latest.json`, are left out of the notes and the Downloads table), copies the `repository-release` files over the build's (so the signed `.rpm` replaces the unsigned one before anything is checksummed or attested; the APT index and the key are left out of the notes' checksum list), and creates a **draft** release (a pre-release when the tag has a suffix such as `-rc.1`).
+4. **`publish`** (the only job with `contents`, `id-token` and `attestations: write`; it holds no signing secrets; it needs `build` and `repositories`): stages the installers, the updater packages and their `.sig` files, under short names with no version, `Oxide.dmg`, `Oxide-<arch>.exe` and `Oxide-<arch>.AppImage`, `.deb` and `.rpm` with `x64` or `arm64` (the tested `INSTALLERS` in `tools/ci/policy.mjs`; `build.yml` renames them to those short names), so `https://github.com/getoxide/oxide/releases/latest/download/<name>` always serves the newest stable release (the README and the website link there), writes `latest.json` from the signatures (the pure `buildUpdateFeed`, which fails on a missing or empty signature; its entries point at this release's own assets) after `checkUpdaterSignature` verified each `.sig` against its package and `UPDATE_PUBKEY_LINE` in `crates/oxide-app/src/updates.rs`, so a release signed with another key or password fails before the draft exists, attests build provenance for all of them, writes `SHA256SUMS.txt` and the SPDX SBOM to the `release-metadata` workflow artifact (so release assets stay clean), embeds the SHA-256 checksums of the installers in the notes (the updater-only assets, the `.app.tar.gz`, the `.sig` files and `latest.json`, are left out of the notes and the Downloads table), copies the `repository-release` files over the build's (so the signed `.rpm` replaces the unsigned one before anything is checksummed or attested; the APT index and the key are left out of the notes' checksum list), and creates a **draft** release (a pre-release when the tag has a suffix such as `-rc.1`).
 
-**Why rebuild at release instead of promoting `main`'s CI bundle:** signing happens inside `tauri build`, so promoting would mean giving every `main` push any signing secrets without approval. A clean, cache-free rebuild of the same commit, with locked dependencies and a pinned toolchain, is the safer trade.
+**Why rebuild at release instead of promoting `main`'s CI bundle:** release signing runs only in the `release` environment, so promoting would mean giving every `main` push signing secrets without approval. A clean, cache-free rebuild of the same commit, with locked dependencies and a pinned toolchain, is the safer trade.
 
 **Why no "prepare release" workflow that opens the bump PR:** a PR made with `GITHUB_TOKEN` triggers no workflows, so its `gate` would never run. Avoiding that needs an extra credential just to save one local command.
 
@@ -233,7 +222,7 @@ Then export its public half into the repository, where the `.deb` picks it up: `
 
 Record the fingerprint where Release Managers can find it. Rotating the key means every user imports the new key by hand (the setup instructions in the README fetch it from the latest release, so an APT user who re-runs them gets it; DNF users re-run `dnf`'s key import).
 
-**Package maintainer scripts** (they run as root on users' systems; ADR-0016). The `.deb` and `.rpm` downloaded from a release add the repository themselves, wired through `bundle.linux.{deb,rpm}` in `tauri.conf.json` and written in POSIX sh under `crates/oxide-app/linux/`:
+**Package maintainer scripts** (they run as root on users' systems; ADR-0016). The `.deb` and `.rpm` packages add the repository themselves, written in POSIX sh under `crates/oxide-app/linux/`:
 
 - `.deb` `postinst` (on `configure`, so on install and upgrade): copies the shipped public key to `/usr/share/keyrings/oxide.gpg` and writes the one-line source to `/etc/apt/sources.list.d/oxide.list`, unless that file or any other APT source already names the repository. `postrm` runs only on `purge`: it deletes `oxide.list` while it is still exactly the line above and the keyring while no source uses it. `apt remove` keeps both.
 - `.rpm` `%post` writes `/etc/yum.repos.d/oxide.repo` (the same content as the documented `oxide.repo`) unless it, or another repo file that names the repository, exists; `%preun` removes it on erase only (`$1` is 0, never on upgrade) while it is unchanged. rpm holds the keyring lock for the whole transaction, so a scriptlet can neither import nor delete a key: `dnf` imports the key from the repo file's `gpgkey` on first use (the prompt the documented setup has), and it stays in the rpm keyring after an erase (remove it by hand with `rpm -qa gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE} %{SUMMARY}\n' | grep -i oxide`, then `sudo rpm -e <that name>`). The repo file sets `skip_if_unavailable=1` so an unreachable repository never breaks the user's `dnf`. Both scripts add nothing when the package's own version is a pre-release (`-` in the `.deb` version, `-`, `_` or `~` in the `.rpm` one), because pre-releases never enter the repositories.
@@ -252,28 +241,27 @@ Every install reads one feed ([ADR-0021](adr/0021-update-channels-per-platform.m
 
 Debug builds may point the app at another feed for local trials (see CONTRIBUTING); a release build ignores that ([ADR-0016](adr/0016-security-boundaries.md)).
 
-The update key is a minisign key pair made with `tauri signer generate`. The public key is in `crates/oxide-app/tauri.conf.json` (`plugins.updater.pubkey`, minisign key ID `692A8984428B953D`); the private key and its password are the `release` environment secrets `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Losing the key means every install updates by hand once. Rotating it means shipping one release signed with the old key that carries the new public key.
+The update key is a minisign Ed25519 key pair. The public key is compiled into `crates/oxide-app/src/updates.rs` (`UPDATE_PUBKEY_LINE`, minisign key ID `692A8984428B953D`); the private key and its password are the `release` environment secrets `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. Losing the key means every install updates by hand once. Rotating it means shipping one release signed with the old key that carries the new public key.
 
 ## Scheduled and automatic workflows
 
 ### `advisories.yml` (Advisories)
 
-- **What:** daily (and on manual dispatch) two jobs. `cargo-deny` runs `cargo deny check advisories` over the whole Rust tree (yanked crates are denied; unmaintained crates are reported for direct dependencies only). `pnpm-audit` runs `pnpm --dir web audit --prod --audit-level high` over the production JavaScript dependencies. On failure each opens, or comments on, its own `needs-triage` tracking issue ("Security advisories found in Rust dependencies" or "... in JavaScript dependencies").
-- **Why not on PRs:** a new advisory against an untouched dependency would block unrelated work. *Why on top of Dependabot alerts:* RustSec also reports unmaintained and yanked crates, and a scheduled `pnpm audit` gives the JavaScript side the same tracking issue and the same release gate (see `release.yml`) instead of relying on alerts alone. The scans are listed in `ADVISORY_SCANS` in `policy.mjs`, and a test requires both workflows to run them.
-- **Blocking:** not for PRs; it does block a release (`audit-rust` and `audit-js` in `release.yml`). **Local:** `cargo deny --locked check advisories`, `pnpm --dir web audit --prod --audit-level high`.
+- **What:** daily (and on manual dispatch) `cargo-deny` runs `cargo deny check advisories` over the whole Rust tree (yanked crates are denied; unmaintained crates are reported for direct dependencies only). On failure it opens, or comments on, its `needs-triage` tracking issue ("Security advisories found in Rust dependencies").
+- **Why not on PRs:** a new advisory against an untouched dependency would block unrelated work. *Why on top of Dependabot alerts:* RustSec also reports unmaintained and yanked crates. The scans are listed in `ADVISORY_SCANS` in `policy.mjs`, and a test requires both workflows to run them.
+- **Blocking:** not for PRs; it does block a release (`audit-rust` in `release.yml`). **Local:** `cargo deny --locked check advisories`.
 
 ### `dependabot-auto-merge.yml` (Dependabot auto-merge)
 
-- **What:** acts only on PRs *authored* by `dependabot[bot]` into `main` (the author, not the actor, so a human re-run still qualifies and a human PR never does). `dependabotDecision` picks: **auto** (patches, and minors of packages at 1.0 or later) enables squash auto-merge, and `gate` stays the only judge; **manual** (majors, 0.x minors, 0.0.x patches, the `tauri` and `specta` groups, anything unreadable) applies the `manual-review` label and a comment.
+- **What:** acts only on PRs *authored* by `dependabot[bot]` into `main` (the author, not the actor, so a human re-run still qualifies and a human PR never does). `dependabotDecision` picks: **auto** (patches, and minors of packages at 1.0 or later) enables squash auto-merge, and `gate` stays the only judge; **manual** (majors, 0.x minors, 0.0.x patches, the `gpui-kit` group, anything unreadable) applies the `manual-review` label and a comment.
 - **Why a GitHub App token:** a merge made with `GITHUB_TOKEN` triggers no `push` workflow, so the merge commit would never get a `gate` result and could never be released. The App credentials are the Dependabot secrets `AUTOMERGE_APP_ID` and `AUTOMERGE_APP_PRIVATE_KEY`. Without them the workflow only labels and comments.
-- **Config:** [`.github/dependabot.yml`](../.github/dependabot.yml) covers Cargo, the pnpm web app, GitHub Actions and the Rust toolchain, weekly on Monday at 07:00 Europe/Rome, with cooldowns (Cargo: 3 days patch, 7 minor, 14 major; pnpm: 7, 7, 14, to match `minimumReleaseAge`; Actions and the toolchain: 7; security updates are not delayed) and groups for packages that break when moved alone. The `supply-chain` job rejects Tauri drift if only half of a bump lands. [CONTRIBUTING](../CONTRIBUTING.md#dependencies-and-supply-chain-policy) has the details.
-- **pnpm:** `web/pnpm-workspace.yaml` sets `minimumReleaseAge` (7 days) and an explicit `allowBuilds` list, because Dependabot's cooldown only protects the updates Dependabot makes.
+- **Config:** [`.github/dependabot.yml`](../.github/dependabot.yml) covers Cargo, GitHub Actions and the Rust toolchain, weekly on Monday at 07:00 Europe/Rome, with cooldowns (Cargo: 3 days patch, 7 minor, 14 major; Actions and the toolchain: 7; security updates are not delayed) and groups (`gpui-kit`, `actions`) for packages that break when moved alone. [CONTRIBUTING](../CONTRIBUTING.md#dependencies-and-supply-chain-policy) has the details.
 
 ## Release runbook
 
 Only a Release Manager does this. Hotfixes on `release/x.y` branches follow the same steps and the same gates.
 
-1. **Bump.** `node tools/ci/cli.mjs bump X.Y.Z` writes the version into `Cargo.toml`, `crates/oxide-app/tauri.conf.json` and `web/package.json` and refreshes the workspace entries of `Cargo.lock`. Open a PR titled `chore(release): vX.Y.Z`, and merge it like any other. Use `X.Y.Z-rc.N` for a release candidate.
+1. **Bump.** `node tools/ci/cli.mjs bump X.Y.Z` writes the version into `Cargo.toml` and refreshes the workspace entries of `Cargo.lock`. Open a PR titled `chore(release): vX.Y.Z`, and merge it like any other. Use `X.Y.Z-rc.N` for a release candidate.
 2. **Wait for `gate`** on the `main` run of the merge commit. That run also builds every bundle.
 3. **Tag** the merged commit, annotated, and push it:
 
@@ -320,7 +308,7 @@ Only a Release Manager does this. Hotfixes on `release/x.y` branches follow the 
 
 ## Secrets and the fork/PR threat model
 
-- **Signing secrets exist only in the `release` environment:** `TAURI_SIGNING_PRIVATE_KEY` (the content of the minisign update key, not a path), `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, `OXIDE_REPOSITORY_SIGNING_KEY` (the armored private OpenPGP key of the APT and DNF repositories) and `OXIDE_REPOSITORY_SIGNING_KEY_PASSPHRASE`. A release fails at its first build step when any is missing. Only the Tauri build steps read the update key, and only the `repositories` job reads the repository key. A Tauri build step also runs the frontend build (`beforeBuildCommand`) and every dependency's build script with the update key in its environment: an accepted exposure, since both lockfiles pin that code and the step runs only after a Release Manager approves. They are readable only by a job for a `v*` tag after a Release Manager approves.
+- **Signing secrets exist only in the `release` environment:** `TAURI_SIGNING_PRIVATE_KEY` (the content of the minisign update key, not a path), `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, `OXIDE_REPOSITORY_SIGNING_KEY` (the armored private OpenPGP key of the APT and DNF repositories) and `OXIDE_REPOSITORY_SIGNING_KEY_PASSPHRASE`. A release fails at its first build step when any is missing. Only the release build/signing steps read the update key, and only the `repositories` job reads the repository key. They are readable only by a job for a `v*` tag after a Release Manager approves.
 - **The Apple secrets are intentionally absent.** Oxide does not join the Apple Developer Program ([ADR-0013](adr/0013-ship-macos-builds-ad-hoc-signed.md)), so `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_API_ISSUER`, `APPLE_API_KEY` and `APPLE_API_PRIVATE_KEY` must not be set. If they ever exist, the Apple step in `build.yml` signs and notarizes with no other change; rehearse on an `-rc` tag before relying on it.
 - **Fork PRs** run on `pull_request` with a read-only token and no secrets. Actions settings require approval for first-time contributors.
 - **No `pull_request_target` workflow checks out PR code.** Untrusted code never gets a write token.
@@ -329,9 +317,9 @@ Only a Release Manager does this. Hotfixes on `release/x.y` branches follow the 
 - **Third-party actions are pinned to a full commit SHA** with a version comment, so a moved tag can't inject code. Dependabot keeps the pins current.
 - **Release builds are clean:** no cache is restored or saved, so a poisoned cache can't reach a shipped binary.
 - **actionlint and zizmor** run on every PR that touches `.github/`.
-- **Dependency intake:** cooldowns on Dependabot, `minimumReleaseAge` and an install-script allowlist in pnpm, `cargo-deny` licences and sources, dependency review on PRs.
+- **Dependency intake:** cooldowns on Dependabot, `cargo-deny` licences and sources, dependency review on PRs.
 - **Users can verify a download** with the SHA-256 checksums in the release notes or `gh attestation verify`, which ties it to the exact workflow run and commit.
-- **CodeQL** (default setup for Actions, JavaScript/TypeScript and Rust) is advisory, not merge-blocking: Rust analysis is young and its false-positive rate here is unknown. Promote it to a code-scanning ruleset rule once the baseline is clean.
+- **CodeQL** (default setup for Actions and Rust) is advisory, not merge-blocking: Rust analysis is young and its false-positive rate here is unknown. Promote it to a code-scanning ruleset rule once the baseline is clean.
 
 ## Pinned versions Dependabot can't bump
 
@@ -340,7 +328,6 @@ Only a Release Manager does this. Hotfixes on `release/x.y` branches follow the 
 | Rust toolchain, rustfmt, clippy | `rust-toolchain.toml` | Dependabot |
 | Actions | full SHA + version comment | Dependabot |
 | Node (22) | `.node-version` | by hand |
-| pnpm | `packageManager` in `web/package.json` | by hand |
 | cargo-nextest | `ci.yml` (`taiki-e/install-action` input) | by hand |
 | cargo-deny | `ci.yml` (`supply-chain`) and `advisories.yml` | by hand |
 | zizmor | `ci.yml` (`taiki-e/install-action` input) | by hand |
@@ -348,7 +335,6 @@ Only a Release Manager does this. Hotfixes on `release/x.y` branches follow the 
 | wrangler (exact version) | `verify-release.yml`, `deploy-site` job | by hand |
 | check-jsonschema | `ci.yml`, `automation` job | by hand |
 | Runner images (`ubuntu-24.04`, `ubuntu-22.04`, `ubuntu-22.04-arm`, `macos-15`, `windows-2025`, `windows-11-arm`) | workflow `runs-on` | by hand, when GitHub announces a deprecation |
-| CUDA Toolkit (12.9.1) and Vulkan SDK (1.4.363.0), with SHA-256 | `GPU_BUILD_SDKS` in `tools/ci/policy.mjs` | by hand. CUDA stays on 12.x (13 drops compute capability below 7.5); a new CUDA major also renames the runtime DLLs, which the tests check |
 
 When bumping a tool by hand, change it everywhere it appears (`grep` for the version) and keep the local install instructions in CONTRIBUTING in step.
 

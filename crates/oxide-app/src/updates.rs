@@ -1,150 +1,27 @@
-//! The App side of in-app updates (ADR-0021): asks the feed through the Tauri updater plugin
-//! at launch and every 4 hours, hands what it found to Core, and pushes Core's state to the window.
-//! The plugin is used from Rust only: the webview has no updater permission and cannot reach it.
+//! Pure-Rust in-app updater (ADR-0021): checks feeds at launch and every 4 hours, verifies
+//! downloads with the compiled-in minisign public key, and delegates installation to `oxide-platform`.
 
+use std::collections::BTreeMap;
+use std::io::Read as _;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use oxide_core::LockExt as _;
-use oxide_core::{BundleKind, Core, DebugOverride, UpdatePlan, diag};
-use semver::Version;
-use serde::Serialize;
-use specta::Type;
-use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_updater::Update;
-use tauri_plugin_updater::UpdaterExt;
+use gpui_kit::{App, AppContext as _, AsyncApp, Context, Entity, Global, Task};
+use minisign_verify::{PublicKey, Signature};
+use oxide_core::diag::SenderExt as _;
+use oxide_core::{BundleKind, Core, DebugOverride, LockExt as _, UpdatePlan, UpdateState, diag};
+use oxide_platform::system::DetectedBundle;
+use serde::Deserialize;
 
-/// The event the window listens to for every change of the update state.
-pub const STATE_EVENT: &str = "update-state-changed";
+use crate::bridge::CoreGlobal;
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-
-#[derive(Debug, Clone, Copy, Serialize, Type)]
-#[serde(rename_all = "camelCase")]
-pub enum InstallChannel {
-    InApp,
-    Apt,
-    Dnf,
-    Development,
-}
-
-/// Whether an install can update itself where it sits: a macOS app outside the Applications
-/// folders must be moved first.
-#[derive(Debug, Clone, Copy, Serialize, Type)]
-#[serde(rename_all = "camelCase")]
-pub enum InstallLocation {
-    Allowed,
-    MoveToApplications,
-}
-
-impl From<oxide_core::InstallLocation> for InstallLocation {
-    fn from(location: oxide_core::InstallLocation) -> Self {
-        match location {
-            oxide_core::InstallLocation::Allowed => Self::Allowed,
-            oxide_core::InstallLocation::MoveToApplications => Self::MoveToApplications,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Type)]
-#[serde(rename_all = "camelCase")]
-pub struct AvailableUpdate {
-    pub version: String,
-    pub release_notes_url: String,
-}
-
-/// A finished check; `at` is Unix seconds (a float: the bindings forbid 64-bit integers).
-#[derive(Debug, Clone, Copy, Serialize, Type)]
-#[serde(rename_all = "camelCase")]
-pub struct LastCheck {
-    pub at: f64,
-    pub succeeded: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Type)]
-#[serde(rename_all = "camelCase")]
-pub struct UpdateState {
-    pub channel: InstallChannel,
-    pub install_location: InstallLocation,
-    pub current_version: String,
-    /// Unix seconds (a float: the bindings forbid 64-bit integers).
-    pub last_checked_at: Option<f64>,
-    /// The last check that finished, successful or not: a failed one shows only in Settings.
-    pub last_check: Option<LastCheck>,
-    /// A check is running.
-    pub checking: bool,
-    pub available: Option<AvailableUpdate>,
-    pub operation: UpdateOperation,
-    /// Why the last install failed; the installed Oxide keeps running and the update is offered again.
-    pub error: Option<String>,
-}
-
-/// Sizes are floats: the bindings forbid 64-bit integers.
-#[derive(Debug, Clone, Copy, Serialize, Type)]
-#[serde(rename_all = "camelCase", tag = "kind")]
-pub enum UpdateOperation {
-    Idle,
-    Downloading {
-        downloaded: f64,
-        total: Option<f64>,
-    },
-    Installing,
-    /// Installed and waiting for a restart. `staged` (Windows): runs when Oxide quits.
-    Installed {
-        staged: bool,
-    },
-}
-
-impl From<oxide_core::UpdateOperation> for UpdateOperation {
-    #[allow(clippy::cast_precision_loss)]
-    fn from(operation: oxide_core::UpdateOperation) -> Self {
-        match operation {
-            oxide_core::UpdateOperation::Idle => Self::Idle,
-            oxide_core::UpdateOperation::Downloading { downloaded, total } => Self::Downloading {
-                downloaded: downloaded as f64,
-                total: total.map(|bytes| bytes as f64),
-            },
-            oxide_core::UpdateOperation::Installing => Self::Installing,
-            oxide_core::UpdateOperation::Installed { staged } => Self::Installed { staged },
-        }
-    }
-}
-
-impl From<oxide_core::InstallChannel> for InstallChannel {
-    fn from(channel: oxide_core::InstallChannel) -> Self {
-        match channel {
-            oxide_core::InstallChannel::InApp => Self::InApp,
-            oxide_core::InstallChannel::Apt => Self::Apt,
-            oxide_core::InstallChannel::Dnf => Self::Dnf,
-            oxide_core::InstallChannel::Development => Self::Development,
-        }
-    }
-}
-
-impl From<oxide_core::UpdateState> for UpdateState {
-    fn from(state: oxide_core::UpdateState) -> Self {
-        Self {
-            channel: state.channel.into(),
-            install_location: state.install_location.into(),
-            current_version: state.current_version,
-            last_checked_at: state.last_checked_at.map(|seconds| seconds as f64),
-            last_check: state.last_check.map(|check| LastCheck {
-                at: check.at as f64,
-                succeeded: check.succeeded,
-            }),
-            checking: state.checking,
-            available: state.available.map(|update| AvailableUpdate {
-                version: update.version,
-                release_notes_url: update.release_notes_url,
-            }),
-            operation: state.operation.into(),
-            error: state.error,
-        }
-    }
-}
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_UPDATE_BYTES: u64 = 512 * 1024 * 1024;
+const UPDATE_PUBKEY_LINE: &str = "RWQ9lYtChIkqaRBQp5Uwv2hUe1hC5/PfKHXb7o4FYMkKtqfhW9KnZpvN";
 
 /// Debug builds only: two environment variables replace the feed address and the install channel
-/// (`in-app`, `apt`, `dnf`, `none`), so `tauri dev` can run the flow against a local feed signed
-/// with a test key. This module does not exist in a release build, and
+/// (`in-app`, `apt`, `dnf`, `none`). This module does not exist in a release build, and
 /// `tests/update_override_is_debug_only.rs` keeps it that way (ADR-0016).
 #[cfg(debug_assertions)]
 mod debug_override {
@@ -173,19 +50,15 @@ fn debug_override() -> DebugOverride {
 }
 
 fn bundle_kind() -> Option<BundleKind> {
-    use tauri::utils::config::BundleType;
-    use tauri::utils::platform::bundle_type;
-    bundle_type().map(|kind| match kind {
-        BundleType::App => BundleKind::App,
-        BundleType::Nsis => BundleKind::Nsis,
-        BundleType::AppImage => BundleKind::AppImage,
-        BundleType::Deb => BundleKind::Deb,
-        BundleType::Rpm => BundleKind::Rpm,
-        _ => BundleKind::Other,
+    oxide_platform::system::detected_bundle_kind().map(|kind| match kind {
+        DetectedBundle::App => BundleKind::App,
+        DetectedBundle::Nsis => BundleKind::Nsis,
+        DetectedBundle::AppImage => BundleKind::AppImage,
+        DetectedBundle::Deb => BundleKind::Deb,
+        DetectedBundle::Rpm => BundleKind::Rpm,
     })
 }
 
-/// A debug build runs from the build folder and is never placed: only a release build is held to the rule.
 fn install_location() -> oxide_core::InstallLocation {
     if cfg!(debug_assertions) {
         return oxide_core::InstallLocation::Allowed;
@@ -205,10 +78,77 @@ fn unix_now() -> i64 {
         .unwrap_or_default()
 }
 
-/// Configures Core with this install's channel and starts the periodic check.
-pub fn start(app: &AppHandle, core: &Arc<Core>) {
-    let current = app.package_info().version.to_string();
-    let plan = Version::parse(&current).ok().map(|version| {
+fn platform_feed_key() -> &'static str {
+    if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            "darwin-aarch64"
+        } else {
+            "darwin-x86_64"
+        }
+    } else if cfg!(windows) {
+        if cfg!(target_arch = "aarch64") {
+            "windows-aarch64"
+        } else {
+            "windows-x86_64"
+        }
+    } else if cfg!(target_arch = "aarch64") {
+        "linux-aarch64"
+    } else {
+        "linux-x86_64"
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct FeedManifest {
+    version: String,
+    #[serde(default)]
+    platforms: BTreeMap<String, FeedPlatform>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct FeedPlatform {
+    url: String,
+    signature: String,
+}
+
+/// Global handle to the [`UpdateModel`] entity and any staged Windows installer.
+#[derive(Clone)]
+pub struct UpdatesGlobal {
+    pub model: Entity<UpdateModel>,
+    staged: Arc<Mutex<Option<Vec<u8>>>>,
+    feed: String,
+    current: String,
+}
+
+impl Global for UpdatesGlobal {}
+
+impl UpdatesGlobal {
+    pub fn read(cx: &App) -> &Self {
+        cx.global::<Self>()
+    }
+}
+
+/// Reactive update state owned by one entity per application.
+pub struct UpdateModel {
+    state: UpdateState,
+    _poll_task: Option<Task<()>>,
+}
+
+impl UpdateModel {
+    pub fn state(&self) -> &UpdateState {
+        &self.state
+    }
+
+    fn set_state(&mut self, next: UpdateState, cx: &mut Context<Self>) {
+        self.state = next;
+        cx.notify();
+    }
+}
+
+/// Configures Core's update channel, creates [`UpdatesGlobal`], and starts the 4-hour poll loop.
+pub fn init(core: &Arc<Core>, cx: &mut App) {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let plan = semver::Version::parse(&current).ok().map(|version| {
         UpdatePlan::resolve(
             &version,
             bundle_kind(),
@@ -216,252 +156,324 @@ pub fn start(app: &AppHandle, core: &Arc<Core>) {
             &debug_override(),
         )
     });
-    // Managed first, whatever the version says: the commands take this state and must never meet it missing.
-    app.manage(Arc::new(Installer {
-        feed: plan.as_ref().map_or_else(
-            || oxide_core::STABLE_FEED.to_string(),
-            |plan| plan.feed.clone(),
-        ),
-        current: current.clone(),
-        staged: Mutex::new(None),
-    }));
-    // An unreadable version leaves Core on the development channel: it never checks or installs.
-    let Some(plan) = plan else {
-        return;
-    };
-    core.configure_updates(plan.channel, &current);
-    core.set_update_install_location(install_location());
-    if !plan.channel.checks() {
-        return;
+
+    if let Some(plan) = &plan {
+        core.configure_updates(plan.channel, &current);
+        core.set_update_install_location(install_location());
     }
-    let app = app.clone();
-    let core = Arc::clone(core);
-    diag::best_effort(
-        "updates thread",
-        std::thread::Builder::new()
-            .name("updates".into())
-            .spawn(move || {
-                loop {
-                    // Skipped (Busy) while an install or another check runs. A failed check is recorded
-                    // for the Updates section; the window shows nothing, the next one is in 4 hours.
-                    let outcome = tauri::async_runtime::block_on(run_check(
-                        &app, &core, &plan.feed, &current,
-                    ));
-                    if outcome != Err(oxide_core::UpdateError::Busy) {
-                        diag::best_effort("update check", outcome);
-                    }
-                    std::thread::sleep(oxide_core::CHECK_INTERVAL);
-                }
-            }),
+
+    let feed = plan.as_ref().map_or_else(
+        || oxide_core::STABLE_FEED.to_string(),
+        |plan| plan.feed.clone(),
     );
-}
+    let checks_enabled = plan.as_ref().is_some_and(|p| p.channel.checks());
+    let initial_state = core.update_state();
+    let staged = Arc::new(Mutex::new(None));
 
-fn build_updater(
-    app: &AppHandle,
-    feed: &str,
-    current: &str,
-) -> Result<tauri_plugin_updater::Updater, String> {
-    let urls = oxide_core::feed_endpoints(feed)
-        .into_iter()
-        .map(|endpoint| endpoint.parse().map_err(|error| format!("{error}")))
-        .collect::<Result<Vec<_>, _>>()?;
-    let current_owned = current.to_string();
-    app.updater_builder()
-        .endpoints(urls)
-        .map_err(|error| error.to_string())?
-        .header("User-Agent", format!("Oxide/{current}"))
-        .map_err(|error| error.to_string())?
-        .timeout(REQUEST_TIMEOUT)
-        .version_comparator(move |_, remote| {
-            oxide_core::is_newer(&current_owned, &remote.version.to_string())
-        })
-        .build()
-        .map_err(|error| error.to_string())
-}
-
-async fn resolve_feed_url(feed: &str) -> Result<String, String> {
-    if feed == oxide_core::PRERELEASE_FEED {
-        return tauri::async_runtime::spawn_blocking(oxide_core::resolve_prerelease_feed_url)
-            .await
-            .map_err(|error| error.to_string())?;
-    }
-    Ok(feed.to_string())
-}
-
-/// The version the feed offers when it is newer than the running one. The plugin verifies nothing
-/// until a package is downloaded; the signature is checked against the compiled-in public key then.
-async fn check(app: &AppHandle, feed: &str, current: &str) -> Result<Option<String>, String> {
-    let resolved = resolve_feed_url(feed).await?;
-    let update = build_updater(app, &resolved, current)?
-        .check()
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(update.map(|update| update.version))
-}
-
-/// One check from start to finish: marks Core as checking, asks the feed, records the outcome and
-/// pushes each change. `Err(Busy)` when an install or another check is running.
-async fn run_check(
-    app: &AppHandle,
-    core: &Arc<Core>,
-    feed: &str,
-    current: &str,
-) -> Result<(), oxide_core::UpdateError> {
-    push(app, core.begin_update_check()?);
-    let state = match check(app, feed, current).await {
-        Ok(found) => core.record_update_check(found.as_deref(), unix_now()),
-        Err(reason) => {
-            diag::best_effort("update check", Err::<(), _>(reason));
-            Some(core.record_update_check_failure(unix_now()))
-        }
-    };
-    if let Some(state) = state {
-        push(app, state);
-    }
-    Ok(())
-}
-
-/// A verified Windows installer kept for the quit: the installer ends the process, so it cannot run before.
-struct Staged {
-    update: Update,
-    bytes: Vec<u8>,
-}
-
-/// What an install needs besides Core's state: where the feed is and the staged installer.
-pub struct Installer {
-    feed: String,
-    current: String,
-    staged: Mutex<Option<Staged>>,
-}
-
-fn push(app: &AppHandle, state: oxide_core::UpdateState) {
-    diag::best_effort("emit", app.emit(STATE_EVENT, UpdateState::from(state)));
-}
-
-/// Downloads (the plugin verifies the signature before returning the bytes), then installs or,
-/// on Windows, stages. Always starts from a fresh check, so an install many releases behind
-/// goes straight to what the feed offers now.
-async fn run_install(
-    app: &AppHandle,
-    core: &Arc<Core>,
-    installer: &Installer,
-) -> Result<bool, String> {
-    let resolved = resolve_feed_url(&installer.feed).await?;
-    let update = build_updater(app, &resolved, &installer.current)?
-        .check()
-        .await
-        .map_err(|error| error.to_string())?
-        .ok_or("The update is no longer available.")?;
-    let mut downloaded: u64 = 0;
-    let mut last_pushed = 0;
-    let bytes = update
-        .download(
-            |chunk, total| {
-                downloaded += chunk as u64;
-                // About a hundred pushes per download, however many chunks arrive.
-                let step = total.map_or(downloaded / (256 * 1024), |size| {
-                    downloaded * 100 / size.max(1)
-                });
-                if step != last_pushed
-                    && let Some(state) = core.record_update_progress(downloaded, total)
-                {
-                    last_pushed = step;
-                    push(app, state);
+    let model = cx.new(|cx| {
+        let poll_task = if checks_enabled {
+            let feed = feed.clone();
+            let current = current.clone();
+            Some(cx.spawn(async move |this, cx: &mut AsyncApp| {
+                loop {
+                    let core = cx.update(|cx| Arc::clone(&CoreGlobal::read(cx).core));
+                    let feed_clone = feed.clone();
+                    let current_clone = current.clone();
+                    let next_state = cx
+                        .background_executor()
+                        .spawn(async move {
+                            run_check_sync(&core, &feed_clone, &current_clone);
+                            core.update_state()
+                        })
+                        .await;
+                    if this
+                        .update(cx, |model: &mut UpdateModel, cx| {
+                            model.set_state(next_state, cx)
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(oxide_core::CHECK_INTERVAL)
+                        .await;
                 }
-            },
-            || {},
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-    if let Some(state) = core.begin_update_installing() {
-        push(app, state);
-    }
-    if cfg!(windows) {
-        *installer.staged.lock_recover() = Some(Staged { update, bytes });
-        return Ok(true);
-    }
-    tauri::async_runtime::spawn_blocking(move || update.install(bytes))
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?;
-    Ok(false)
+            }))
+        } else {
+            None
+        };
+
+        UpdateModel {
+            state: initial_state,
+            _poll_task: poll_task,
+        }
+    });
+
+    cx.set_global(UpdatesGlobal {
+        model,
+        staged,
+        feed,
+        current,
+    });
 }
 
-/// Runs the staged Windows installer when Oxide quits (after Core stopped its shells). Passive
-/// mode: no wizard pages. The installer ends this process and the new version starts.
-pub fn run_staged_install(app: &AppHandle, core: &Core) {
+/// Triggers an on-demand update check from Settings.
+pub fn check_now(cx: &mut App) {
+    let global = UpdatesGlobal::read(cx).clone();
+    let core = Arc::clone(&CoreGlobal::read(cx).core);
+    let Ok(begin_state) = core.begin_update_check() else {
+        return;
+    };
+    global
+        .model
+        .update(cx, |model, cx| model.set_state(begin_state, cx));
+    global.model.clone().update(cx, |_, cx| {
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let feed = global.feed.clone();
+            let current = global.current.clone();
+            let next_state = cx
+                .background_executor()
+                .spawn(async move {
+                    run_check_sync(&core, &feed, &current);
+                    core.update_state()
+                })
+                .await;
+            diag::best_effort(
+                "update model after check",
+                this.update(cx, |model, cx| model.set_state(next_state, cx)),
+            );
+        })
+        .detach();
+    });
+}
+
+/// Downloads, verifies, and installs (or stages on Windows) the available update.
+pub fn install_now(cx: &mut App) {
+    let global = UpdatesGlobal::read(cx).clone();
+    let core = Arc::clone(&CoreGlobal::read(cx).core);
+    let Ok((_, begin_state)) = core.begin_update_install() else {
+        return;
+    };
+    global
+        .model
+        .update(cx, |model, cx| model.set_state(begin_state, cx));
+
+    let feed = global.feed.clone();
+    let current = global.current.clone();
+    let staged = Arc::clone(&global.staged);
+
+    global.model.clone().update(cx, |_, cx| {
+        cx.spawn(async move |this, cx: &mut AsyncApp| {
+            let (tx, rx) = crossbeam_channel::unbounded::<UpdateState>();
+            let bg = cx.background_executor().spawn(async move {
+                match run_install_sync(&core, &feed, &current, &staged, |state| {
+                    tx.tell(state);
+                }) {
+                    Ok(is_staged) => core.finish_update_install(is_staged),
+                    Err(reason) => core.fail_update_install(&reason),
+                }
+            });
+
+            let progress_task = cx.spawn(async move |cx: &mut AsyncApp| {
+                loop {
+                    let mut latest = None;
+                    while let Ok(state) = rx.try_recv() {
+                        latest = Some(state);
+                    }
+                    if let Some(state) = latest
+                        && this
+                            .update(cx, |model: &mut UpdateModel, cx| {
+                                model.set_state(state, cx);
+                            })
+                            .is_err()
+                    {
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                }
+            });
+
+            let finished = bg.await;
+            drop(progress_task);
+            global.model.update(cx, |model: &mut UpdateModel, cx| {
+                model.set_state(finished, cx)
+            });
+        })
+        .detach();
+    });
+}
+
+/// Runs a staged Windows installer on quit after [`Core::quit`] has closed all shells.
+pub fn run_staged_install(core: &Core, cx: &App) {
     if !core.staged_update_due_at_quit() {
         return;
     }
-    let Some(installer) = app.try_state::<Arc<Installer>>() else {
+    if !cx.has_global::<UpdatesGlobal>() {
         return;
-    };
-    let staged = installer.staged.lock_recover().take();
-    if let Some(staged) = staged {
-        // Only a confirmed "Restart now" relaunches Oxide; a plain quit installs and stays closed.
+    }
+    let staged = UpdatesGlobal::read(cx).staged.lock_recover().take();
+    if let Some(payload) = staged {
         let relaunch = core.update_exit_restarts();
         diag::best_effort(
             "staged update install",
-            staged
-                .update
-                .restart_after_install(relaunch)
-                .install(&staged.bytes),
+            oxide_platform::system::install_update_package(&payload, relaunch),
         );
     }
 }
 
-/// Starts the install of the available update and returns at once: progress and the outcome
-/// arrive as `update-state-changed`. Only one operation runs at a time. Outside any checkout, it
-/// downloads the package from the compiled-in feed and, once the plugin has verified its signature
-/// against the compiled-in key, replaces the installed app (macOS, AppImage) or stages the installer
-/// it runs at quit (Windows). It takes no argument from the webview (ADR-0016).
-#[tauri::command]
-#[specta::specta]
-#[allow(clippy::needless_pass_by_value)]
-pub fn install_update(
-    app: AppHandle,
-    core: tauri::State<'_, Arc<Core>>,
-    installer: tauri::State<'_, Arc<Installer>>,
-) -> Result<(), crate::AppError> {
-    let (_, state) = core
-        .begin_update_install()
-        .map_err(|error| crate::AppError {
-            message: error.message().to_string(),
-        })?;
-    push(&app, state);
-    let core = Arc::clone(&core);
-    let installer = Arc::clone(&installer);
-    tauri::async_runtime::spawn(async move {
-        let finished = match run_install(&app, &core, &installer).await {
-            Ok(staged) => core.finish_update_install(staged),
-            Err(reason) => core.fail_update_install(&reason),
-        };
-        push(&app, finished);
-    });
-    Ok(())
+/// Verifies `payload` against `signature_text` using Oxide's compiled-in minisign public key.
+pub fn verify_update_signature(payload: &[u8], signature_text: &str) -> Result<(), String> {
+    verify_with_key(payload, signature_text, UPDATE_PUBKEY_LINE)
 }
 
-/// Checks the feed now, on demand from the Updates section, and returns the new state. A check that
-/// cannot reach the feed is not an error: it is recorded in the state and shown only in Settings.
-#[tauri::command]
-#[specta::specta]
-#[allow(clippy::needless_pass_by_value)]
-pub async fn check_for_updates(
-    app: AppHandle,
-    core: tauri::State<'_, Arc<Core>>,
-    installer: tauri::State<'_, Arc<Installer>>,
-) -> Result<UpdateState, crate::AppError> {
-    run_check(&app, &core, &installer.feed, &installer.current)
-        .await
-        .map_err(|error| crate::AppError {
-            message: error.message().to_string(),
-        })?;
-    Ok(core.update_state().into())
+fn verify_with_key(payload: &[u8], signature_text: &str, pubkey_b64: &str) -> Result<(), String> {
+    let key = PublicKey::from_base64(pubkey_b64)
+        .map_err(|err| format!("invalid update public key: {err}"))?;
+    let sig = Signature::decode(signature_text)
+        .map_err(|err| format!("invalid update signature: {err}"))?;
+    key.verify(payload, &sig, false)
+        .map_err(|err| format!("update signature verification failed: {err}"))
 }
 
-#[tauri::command]
-#[specta::specta]
-#[allow(clippy::needless_pass_by_value)]
-pub fn update_state(core: tauri::State<'_, Arc<Core>>) -> UpdateState {
-    core.update_state().into()
+fn resolve_feed_url(feed: &str) -> Result<String, String> {
+    if feed == oxide_core::PRERELEASE_FEED {
+        return oxide_core::resolve_prerelease_feed_url();
+    }
+    Ok(feed.to_string())
+}
+
+fn fetch_manifest(feed: &str, current: &str) -> Result<FeedManifest, String> {
+    let resolved = resolve_feed_url(feed)?;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .user_agent(format!("Oxide/{current}"))
+        .build()
+        .map_err(|err| err.to_string())?;
+    let mut last_error = None;
+    for endpoint in oxide_core::feed_endpoints(&resolved) {
+        match client.get(endpoint).send() {
+            Ok(resp) if resp.status().is_success() => {
+                return resp
+                    .json::<FeedManifest>()
+                    .map_err(|err| format!("invalid update manifest: {err}"));
+            }
+            Ok(resp) => {
+                last_error = Some(format!("HTTP {} from update feed", resp.status()));
+            }
+            Err(err) => {
+                last_error = Some(err.to_string());
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "could not reach update feed".to_string()))
+}
+
+fn run_check_sync(core: &Core, feed: &str, current: &str) {
+    match fetch_manifest(feed, current) {
+        Ok(manifest) => {
+            let offered =
+                oxide_core::is_newer(current, &manifest.version).then_some(manifest.version);
+            let _state = core.record_update_check(offered.as_deref(), unix_now());
+        }
+        Err(reason) => {
+            diag::best_effort("update check", Err::<(), _>(reason));
+            let _state = core.record_update_check_failure(unix_now());
+        }
+    }
+}
+
+fn run_install_sync(
+    core: &Core,
+    feed: &str,
+    current: &str,
+    staged: &Mutex<Option<Vec<u8>>>,
+    mut on_progress: impl FnMut(UpdateState),
+) -> Result<bool, String> {
+    let manifest = fetch_manifest(feed, current)?;
+    if !oxide_core::is_newer(current, &manifest.version) {
+        return Err("The update is no longer available.".to_string());
+    }
+    let key = platform_feed_key();
+    let target = manifest
+        .platforms
+        .get(key)
+        .ok_or_else(|| format!("No update package for platform {key}."))?;
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(DOWNLOAD_TIMEOUT)
+        .user_agent(format!("Oxide/{current}"))
+        .build()
+        .map_err(|err| err.to_string())?;
+    let mut response = client
+        .get(&target.url)
+        .send()
+        .map_err(|err| err.to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("Download failed with HTTP {}", response.status()));
+    }
+    let total = response.content_length();
+    if let Some(len) = total
+        && len > MAX_UPDATE_BYTES
+    {
+        return Err("Update package exceeds maximum allowed size.".to_string());
+    }
+
+    let mut payload = Vec::new();
+    let mut buf = [0u8; 32 * 1024];
+    let mut downloaded: u64 = 0;
+    let mut last_step = 0u64;
+    loop {
+        let read = response.read(&mut buf).map_err(|err| err.to_string())?;
+        if read == 0 {
+            break;
+        }
+        downloaded = downloaded.saturating_add(read as u64);
+        if downloaded > MAX_UPDATE_BYTES {
+            return Err("Update package exceeds maximum allowed size.".to_string());
+        }
+        payload.extend_from_slice(&buf[..read]);
+        let step = total.map_or(downloaded / (256 * 1024), |size| {
+            downloaded * 100 / size.max(1)
+        });
+        if step != last_step
+            && let Some(state) = core.record_update_progress(downloaded, total)
+        {
+            last_step = step;
+            on_progress(state);
+        }
+    }
+
+    verify_update_signature(&payload, &target.signature)?;
+
+    if let Some(state) = core.begin_update_installing() {
+        on_progress(state);
+    }
+
+    if cfg!(windows) {
+        *staged.lock_recover() = Some(payload);
+        return Ok(true);
+    }
+
+    oxide_platform::system::install_update_package(&payload, false)
+        .map_err(|err| err.to_string())?;
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_minisign_signature() {
+        let err = verify_update_signature(b"payload", "invalid signature")
+            .expect_err("must reject invalid signature");
+        assert!(err.contains("signature"));
+    }
+
+    #[test]
+    fn resolves_platform_feed_key() {
+        assert!(!platform_feed_key().is_empty());
+    }
 }

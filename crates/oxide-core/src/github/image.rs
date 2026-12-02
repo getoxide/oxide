@@ -185,7 +185,7 @@ fn allowed_image_url(url: &url::Url) -> bool {
     }
 }
 
-/// An image URL the webview asked for: well-formed, `https`, on a GitHub image host.
+/// An image URL requested by the UI: well-formed, `https`, on a GitHub image host.
 fn checked_image_url(url: &str) -> Result<url::Url> {
     if url.is_empty()
         || url.len() > MAX_URL
@@ -394,8 +394,7 @@ fn fetch_with(
     data_url(&bytes)
 }
 
-/// An image embedded in an issue or pull request, as a `data:` URL the webview can show under
-/// its existing Content Security Policy.
+/// An image embedded in an issue or pull request, returned as a verified `data:` URL.
 ///
 /// Network access: one `GET` to a GitHub image host (HTTPS only, no userinfo, default port, a
 /// fixed host allowlist, `github.com` only for attachments and repository assets), with no
@@ -549,26 +548,6 @@ mod tests {
             let parsed = url::Url::parse(url).unwrap();
             assert_eq!(allowed_hop(&parsed), ok, "{url}");
         }
-    }
-
-    /// The webview skips URLs Core would refuse, by its own copy of the host list: they must agree.
-    #[test]
-    fn the_webview_allows_the_same_image_hosts() {
-        let ts = include_str!("../../../../web/src/shared/githubImages.ts");
-        let list = ts
-            .split_once("const HOSTS = new Set([")
-            .and_then(|(_, rest)| rest.split_once("]);"))
-            .map(|(list, _)| list)
-            .expect("the HOSTS set in githubImages.ts");
-        let mut web: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
-        web.sort_unstable();
-        let mut core: Vec<&str> = IMAGE_HOSTS
-            .iter()
-            .copied()
-            .filter(|host| *host != "github.com")
-            .collect();
-        core.sort_unstable();
-        assert_eq!(web, core);
     }
 
     #[test]

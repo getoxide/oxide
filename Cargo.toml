@@ -37,12 +37,18 @@ tempfile = "3.27.0"
 thiserror = "2.0.21"
 windows-sys = "0.61.2"
 
-# Tauri integration tests link large binaries. Omit debug symbols to keep the
+# Integration tests link large GPUI binaries. Omit debug symbols to keep the
 # persistent cache small, and reuse incremental work when workspace code changes.
 # The test profile inherits these development settings; release is unaffected.
 [profile.dev]
 debug = 0
 incremental = true
+
+# Optimize every dependency (GPUI, vt100, …) in the development profile: unoptimized they make
+# typing and scrolling the Terminal stutter. The workspace crates stay unoptimized, so they rebuild
+# fast and debug normally.
+[profile.dev.package."*"]
+opt-level = 2
 
 # Optimize cryptographic hashing even in development profile so verifying downloaded
 # models or cold artifacts runs at near-release speed instead of 14 seconds unoptimized.

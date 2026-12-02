@@ -8,18 +8,11 @@ What the app and its tests read. The full brand kit (marks, logos, favicon, avat
 
 `icons/oxide-app-icon-dev.svg` is the same icon with an amber hazard band along the bottom edge, for development builds (`Oxide Dev`). It never ships in a release.
 
-The bundled icons are generated from the masters. From the repository root:
-
-```sh
-web/node_modules/.bin/tauri icon assets/icons/oxide-app-icon.svg -o crates/oxide-app/icons
-web/node_modules/.bin/tauri icon assets/icons/oxide-app-icon-dev.svg -o crates/oxide-app/icons-dev
-```
-
-Keep only the files `tauri.conf.json` and `tauri.dev.conf.json` list (the generator also writes mobile and Store icons).
+`crates/oxide-app/icons/` and `crates/oxide-app/icons-dev/` hold the pre-rendered icon sizes (`32x32.png`, `64x64.png`, `128x128.png`, `128x128@2x.png`, `icon.icns`, `icon.ico`, `icon.png`). `crates/oxide-app/src/assets.rs` embeds the SVGs (from `crates/oxide-app/assets/icons/`) and `crates/oxide-app/icons-dev/128x128@2x.png` (for the macOS dev Dock icon).
 
 ## Palette
 
-The Titanium palette, dark and light. The app's colours in `web/src/appearance.ts` and the editor and terminal themes must match these files; their tests read them.
+The Titanium palette, dark and light. The app's theme tokens in `crates/oxide-app/src/theme/mod.rs` and the editor and terminal themes mirror these files.
 
 | File | Contents |
 | --- | --- |

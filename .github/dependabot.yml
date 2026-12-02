@@ -9,9 +9,6 @@
 # Named groups take every update type, majors included, so interdependent
 # packages move together. Outside them, minor and patch updates share one
 # catch-all group per ecosystem and each major gets its own PR.
-#
-# The Rust `tauri` group and the web `tauri` group run on the same schedule; the
-# `supply-chain` CI job fails if one lands without the other.
 version: 2
 
 updates:
@@ -32,61 +29,12 @@ updates:
     commit-message:
       prefix: chore(deps)
     groups:
-      # `=`-pinned release candidates that must stay mutually compatible.
-      specta:
-        patterns: ["specta", "specta-*", "tauri-specta"]
-      tauri:
-        patterns: ["tauri", "tauri-*"]
-        exclude-patterns: ["tauri-specta"]
+      gpui-kit:
+        patterns: ["gpui-kit", "gpui-component", "gpui-base", "gpui-pre", "gpui-pre-*"]
       minor-and-patch:
         patterns: ["*"]
         update-types: [minor, patch]
       cargo-security:
-        applies-to: security-updates
-        patterns: ["*"]
-
-  - package-ecosystem: npm # pnpm lockfiles use the npm ecosystem
-    directory: /web
-    schedule:
-      interval: weekly
-      day: monday
-      time: "07:00"
-      timezone: Europe/Rome
-    cooldown:
-      default-days: 7
-      # 7, not 3: web/pnpm-workspace.yaml sets `minimumReleaseAge` to 7 days,
-      # and pnpm rejects a lockfile entry younger than that.
-      semver-patch-days: 7
-      semver-minor-days: 7
-      semver-major-days: 14
-    open-pull-requests-limit: 5
-    labels: [dependencies, javascript]
-    commit-message:
-      prefix: chore(deps)
-      prefix-development: chore(deps-dev)
-    groups:
-      tauri:
-        patterns: ["@tauri-apps/*"]
-      react:
-        patterns: ["react", "react-dom", "@types/react", "@types/react-dom"]
-      lint:
-        patterns:
-          - "eslint"
-          - "@eslint/*"
-          - "eslint-plugin-*"
-          - "typescript-eslint"
-          - "@typescript-eslint/*"
-          - "globals"
-      build-test:
-        patterns: ["vite", "vitest", "@vitejs/*", "@vitest/*"]
-      xterm:
-        patterns: ["@xterm/*"]
-      monaco:
-        patterns: ["monaco-editor", "@monaco-editor/*"]
-      minor-and-patch:
-        patterns: ["*"]
-        update-types: [minor, patch]
-      npm-security:
         applies-to: security-updates
         patterns: ["*"]
 

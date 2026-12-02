@@ -1,7 +1,67 @@
 //! Native system integration on Linux: `xdg-open`. Linux has no Dock icon.
 
 use crate::diag;
+use crate::system::DetectedBundle;
+use std::io::Write as _;
 use std::path::Path;
+
+fn appimage_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPIMAGE")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+pub fn detected_bundle_kind() -> Option<DetectedBundle> {
+    if appimage_path().is_some() {
+        return Some(DetectedBundle::AppImage);
+    }
+    let exe = std::env::current_exe().ok()?;
+    if !exe.starts_with("/usr") {
+        return None;
+    }
+    if Path::new("/usr/share/oxide/repository/oxide-repository.gpg").exists() {
+        return Some(DetectedBundle::Deb);
+    }
+    if Path::new("/etc/yum.repos.d/oxide.repo").exists() || Path::new("/var/lib/rpm").exists() {
+        return Some(DetectedBundle::Rpm);
+    }
+    None
+}
+
+pub fn install_update_package(payload: &[u8], relaunch: bool) -> std::io::Result<()> {
+    let target = appimage_path().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "in-app updates are only supported for AppImage builds on Linux",
+        )
+    })?;
+    let parent = target.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "AppImage path has no parent directory",
+        )
+    })?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".oxide-update-")
+        .tempfile_in(parent)?;
+    temp.write_all(payload)?;
+    temp.as_file().sync_all()?;
+    crate::fs::make_executable(temp.path())?;
+    temp.persist(&target).map_err(|err| err.error)?;
+    if relaunch {
+        let _child = crate::command::resolved_command(&target).spawn()?;
+    }
+    Ok(())
+}
+
+pub fn relaunch_current_app() -> std::io::Result<()> {
+    let target = match appimage_path() {
+        Some(path) => path,
+        None => std::env::current_exe()?,
+    };
+    let _child = crate::command::resolved_command(target).spawn()?;
+    Ok(())
+}
 
 /// `xdg-open`.
 pub fn open_url(url: &str) {

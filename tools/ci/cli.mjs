@@ -6,7 +6,6 @@
 //   node tools/ci/cli.mjs pr-title                      env PR_TITLE
 //   node tools/ci/cli.mjs release-version <tag>
 //   node tools/ci/cli.mjs check-prerelease <tag> <true|false>   fails when the release's pre-release flag disagrees with its tag
-//   node tools/ci/cli.mjs tauri-alignment
 //   node tools/ci/cli.mjs release-notes <tag> [<previous-tag>]
 //   node tools/ci/cli.mjs downloads <dir>               prints the Downloads table for the installers in <dir>
 //   node tools/ci/cli.mjs require-secrets [--present] <NAME>...   fails naming each secret the environment leaves unset or empty
@@ -23,7 +22,7 @@
 //   node tools/ci/cli.mjs check-apt <tag> <dir>         <dir> has Release, Packages and the published .deb files
 //   node tools/ci/cli.mjs check-dnf <tag> <dir>         <dir> has repomd.xml, the primary file and the published .rpm files
 //   node tools/ci/cli.mjs dependabot                    env DEPENDENCIES_JSON
-//   node tools/ci/cli.mjs bump <version>                writes the three manifests and Cargo.lock
+//   node tools/ci/cli.mjs bump <version>                writes Cargo.toml and Cargo.lock
 //
 // Untrusted values (titles, file lists) arrive through files and environment
 // variables, never through workflow expressions in a shell script.
@@ -34,14 +33,14 @@ import { basename, join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 import {
-  bumpVersion, checkPrTitle, checkPrerelease, checkReleaseVersion, checkTauriAlignment, dependabotDecision, evaluateGate, lanesFor,
+  bumpVersion, checkPrTitle, checkPrerelease, checkReleaseVersion, dependabotDecision, evaluateGate, lanesFor,
   aptReleaseFile, checkAptRepository, checkDnfRepository, dnfRepoFile, downloadsSection, prereleaseFeedUrl, previousReleaseTag, releaseNotes, repositoryPlan, UPDATER_PLATFORMS, buildUpdateFeed, checkPublishedFeeds, checkUpdaterSignature, feedUrls, missingPresent, missingSecrets, releaseChecksums,
 } from "./policy.mjs";
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 const read = (path) => readFileSync(join(repoRoot, path), "utf8");
 const MANIFESTS = {
-  cargoToml: "Cargo.toml", tauriConf: "crates/oxide-app/tauri.conf.json", webPackage: "web/package.json", cargoLock: "Cargo.lock",
+  cargoToml: "Cargo.toml", cargoLock: "Cargo.lock",
 };
 
 const readIn = (dir, name) => readFileSync(join(dir, name), "utf8");
@@ -91,13 +90,10 @@ const commands = {
     report(checkPrTitle(process.env.PR_TITLE));
   },
   "release-version"([tag]) {
-    report(checkReleaseVersion({ tag, cargoToml: read(MANIFESTS.cargoToml), tauriConf: read(MANIFESTS.tauriConf), webPackage: read(MANIFESTS.webPackage) }));
+    report(checkReleaseVersion({ tag, cargoToml: read(MANIFESTS.cargoToml) }));
   },
   "check-prerelease"([tag, prerelease]) {
     report(checkPrerelease({ tag, prerelease }));
-  },
-  "tauri-alignment"() {
-    report(checkTauriAlignment({ cargoLock: read(MANIFESTS.cargoLock), pnpmLock: read("web/pnpm-lock.yaml") }));
   },
   "release-notes"([tag, previous = previousReleaseTag(tag, earlierTags(tag))]) {
     const range = previous ? `${previous}..${tag}` : tag;
@@ -119,7 +115,9 @@ const commands = {
   },
   "updater-feed"([tag, dir]) {
     const signatures = {};
-    const pubkey = JSON.parse(read("crates/oxide-app/tauri.conf.json")).plugins.updater.pubkey;
+    const pubkeyLine = read("crates/oxide-app/src/updates.rs").match(/const UPDATE_PUBKEY_LINE:\s*&str\s*=\s*"([^"]+)"/)?.[1];
+    if (!pubkeyLine) throw new Error("Cannot find UPDATE_PUBKEY_LINE in crates/oxide-app/src/updates.rs.");
+    const pubkey = Buffer.from(`untrusted comment: minisign public key\n${pubkeyLine}\n`, "utf8").toString("base64");
     for (const { asset: name } of UPDATER_PLATFORMS) {
       const path = join(dir, `${name}.sig`);
       if (!existsSync(path)) continue;

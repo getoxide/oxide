@@ -1,0 +1,669 @@
+//! Single authoritative [`WorkspaceModel`] entity owning projects, terminal tabs,
+//! active selection, panel visibility, split layouts, and session persistence.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+use gpui_kit::{App, Context, Task, Window};
+use oxide_core::{ProjectSummary, TerminalPlace};
+
+use super::session::{
+    PersistedTerminalTab, PersistedTerminals, SessionSnapshot, read_session, write_session,
+};
+use super::split_layout::{Half, ProjectLayouts};
+use crate::bridge::{CoreGlobal, run_core};
+use crate::shared::github_cache::GithubProjectCache;
+use crate::storage::{UiStorage, keys};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RightTool {
+    Issues,
+    PullRequests,
+}
+
+impl RightTool {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Issues => "Issues",
+            Self::PullRequests => "Pull request",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalTab {
+    pub id: u32,
+    pub shell_id: Option<u32>,
+    pub project_id: Option<u32>,
+    pub folder: Option<String>,
+    pub repository: Option<String>,
+    pub name: String,
+    pub custom_name: bool,
+    pub running: Option<String>,
+}
+
+/// Authoritative workspace state for one Oxide window.
+pub struct WorkspaceModel {
+    pub projects: Vec<ProjectSummary>,
+    pub tabs: Vec<TerminalTab>,
+    pub selected_tab_id: Option<u32>,
+    pub next_tab_id: u32,
+    pub folded_projects: BTreeSet<u32>,
+    pub show_sidebar: bool,
+    pub show_tools: bool,
+    pub active_tool: RightTool,
+    pub show_settings: bool,
+    pub files_open: bool,
+    pub sidebar_width: Option<f32>,
+    pub tools_width: Option<f32>,
+    pub layouts: ProjectLayouts,
+    pub last_half: BTreeMap<u32, Half>,
+    pub open_error: Option<String>,
+    _layout_save_task: Option<Task<()>>,
+}
+
+impl WorkspaceModel {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let storage = CoreGlobal::read(cx).storage.clone();
+        let restored = read_session(&storage);
+
+        let (tabs, selected_tab_id, next_tab_id, last_half, folded_projects) =
+            if let Some(snap) = restored {
+                let tabs = snap
+                    .terminals
+                    .tabs
+                    .into_iter()
+                    .map(|t| TerminalTab {
+                        id: t.id,
+                        shell_id: None,
+                        project_id: t.project_id,
+                        folder: None,
+                        repository: None,
+                        name: t.name,
+                        custom_name: t.custom_name,
+                        running: None,
+                    })
+                    .collect();
+                (
+                    tabs,
+                    snap.terminals.selected_id,
+                    snap.terminals.next_id,
+                    snap.last_half,
+                    snap.folded.into_iter().collect(),
+                )
+            } else {
+                let default_tab = TerminalTab {
+                    id: 1,
+                    shell_id: None,
+                    project_id: None,
+                    folder: None,
+                    repository: None,
+                    name: "Terminal 1".to_string(),
+                    custom_name: false,
+                    running: None,
+                };
+                (
+                    vec![default_tab],
+                    Some(1),
+                    2,
+                    BTreeMap::new(),
+                    BTreeSet::new(),
+                )
+            };
+
+        let sidebar_width = storage.read::<f32>(&keys::panel_size("sidebar"));
+        let tools_width = storage.read::<f32>(&keys::panel_size("tools"));
+        let layouts = storage
+            .read::<ProjectLayouts>(keys::SPLIT_LAYOUTS)
+            .unwrap_or_default();
+
+        let model = Self {
+            projects: Vec::new(),
+            tabs,
+            selected_tab_id,
+            next_tab_id,
+            folded_projects,
+            show_sidebar: true,
+            show_tools: false,
+            active_tool: RightTool::Issues,
+            show_settings: false,
+            files_open: false,
+            sidebar_width,
+            tools_width,
+            layouts,
+            last_half,
+            open_error: None,
+            _layout_save_task: None,
+        };
+
+        model.load_projects(cx);
+        model
+    }
+
+    pub fn selected_tab(&self) -> Option<&TerminalTab> {
+        self.selected_tab_id
+            .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+    }
+
+    pub fn selected_project(&self) -> Option<&ProjectSummary> {
+        let project_id = self.selected_tab()?.project_id?;
+        self.projects
+            .iter()
+            .find(|p| p.id == project_id && !p.hidden)
+    }
+
+    pub fn load_projects(&self, cx: &mut Context<Self>) {
+        run_core(
+            cx,
+            |core| core.list_projects(),
+            |this, result, cx| match result {
+                Ok(projects) => {
+                    this.projects = projects;
+                    this.open_error = None;
+                    let mut prefetched = Vec::new();
+                    if let Some(pid) = this.selected_project().map(|p| p.id) {
+                        prefetched.push(pid);
+                        GithubProjectCache::prefetch(pid, cx);
+                    }
+                    for tab in &this.tabs {
+                        if prefetched.len() >= 3 {
+                            break;
+                        }
+                        if let Some(pid) = tab.project_id
+                            && !prefetched.contains(&pid)
+                            && this.projects.iter().any(|p| p.id == pid && !p.hidden)
+                        {
+                            prefetched.push(pid);
+                            GithubProjectCache::prefetch(pid, cx);
+                        }
+                    }
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.open_error = Some(err.to_string());
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+
+        run_core(
+            cx,
+            |core| core.rescan_projects(),
+            |this, result, cx| {
+                if let Ok(projects) = result {
+                    this.projects = projects;
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+    }
+
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.show_sidebar = !self.show_sidebar;
+        cx.notify();
+    }
+
+    pub fn toggle_tools(&mut self, cx: &mut Context<Self>) {
+        self.show_tools = !self.show_tools;
+        if self.show_tools {
+            self.show_settings = false;
+        }
+        cx.notify();
+    }
+
+    pub fn select_tool(&mut self, tool: RightTool, cx: &mut Context<Self>) {
+        self.active_tool = tool;
+        self.show_tools = true;
+        self.show_settings = false;
+        cx.notify();
+    }
+
+    pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
+        self.show_settings = !self.show_settings;
+        cx.notify();
+    }
+
+    pub fn open_files_view(&mut self, cx: &mut Context<Self>) {
+        self.show_sidebar = true;
+        self.show_settings = false;
+        self.files_open = true;
+        cx.notify();
+    }
+
+    pub fn show_terminals_view(&mut self, cx: &mut Context<Self>) {
+        self.files_open = false;
+        cx.notify();
+    }
+
+    pub fn open_terminal(&mut self, project_id: Option<u32>, cx: &mut Context<Self>) {
+        self.open_terminal_with_folder(project_id, None, cx);
+    }
+
+    pub fn open_terminal_at_folder(&mut self, folder: String, cx: &mut Context<Self>) {
+        self.open_terminal_with_folder(None, Some(folder), cx);
+    }
+
+    pub fn open_terminal_for_project(&mut self, project_id: u32, cx: &mut Context<Self>) {
+        self.open_terminal(Some(project_id), cx);
+        run_core(
+            cx,
+            move |core| core.mark_project_used(project_id),
+            |this, result, cx| {
+                if let Ok(updated) = result {
+                    if let Some(existing) = this.projects.iter_mut().find(|p| p.id == updated.id) {
+                        *existing = updated;
+                    } else {
+                        this.projects.push(updated);
+                    }
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+    }
+
+    fn open_terminal_with_folder(
+        &mut self,
+        project_id: Option<u32>,
+        folder: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = self.next_tab_id;
+        self.next_tab_id = self.next_tab_id.saturating_add(1);
+        let tab = TerminalTab {
+            id,
+            shell_id: None,
+            project_id,
+            folder,
+            repository: None,
+            name: format!("Terminal {id}"),
+            custom_name: false,
+            running: None,
+        };
+        self.tabs.push(tab);
+        self.selected_tab_id = Some(id);
+        self.show_settings = false;
+        self.files_open = false;
+        if let Some(pid) = project_id {
+            self.folded_projects.remove(&pid);
+            GithubProjectCache::prefetch(pid, cx);
+        }
+        self.persist_session(&CoreGlobal::read(cx).storage);
+        cx.notify();
+    }
+
+    pub fn select_terminal(&mut self, tab_id: u32, cx: &mut Context<Self>) {
+        if !self.tabs.iter().any(|t| t.id == tab_id) {
+            return;
+        }
+        self.selected_tab_id = Some(tab_id);
+        self.show_settings = false;
+        self.files_open = false;
+        if let Some(project_id) = self.selected_tab().and_then(|t| t.project_id) {
+            self.folded_projects.remove(&project_id);
+        }
+        self.persist_session(&CoreGlobal::read(cx).storage);
+        cx.notify();
+    }
+
+    pub fn rename_terminal(&mut self, tab_id: u32, new_name: &str, cx: &mut Context<Self>) {
+        let trimmed = new_name.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.name = trimmed;
+            tab.custom_name = true;
+            self.persist_session(&CoreGlobal::read(cx).storage);
+            cx.notify();
+        }
+    }
+
+    pub fn close_terminal(&mut self, tab_id: u32, cx: &mut Context<Self>) {
+        let Some(pos) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let removed = self.tabs.remove(pos);
+        if let Some(shell_id) = removed.shell_id {
+            run_core(
+                cx,
+                move |core| {
+                    oxide_core::diag::best_effort("close terminal", core.close_terminal(shell_id));
+                },
+                |_, _, _| {},
+            )
+            .detach();
+        }
+        if self.selected_tab_id == Some(tab_id) {
+            self.selected_tab_id = if self.tabs.is_empty() {
+                None
+            } else {
+                let next_ix = pos.min(self.tabs.len() - 1);
+                Some(self.tabs[next_ix].id)
+            };
+        }
+        let storage = &CoreGlobal::read(cx).storage;
+        storage.remove(&keys::terminal_session(&tab_id.to_string()));
+        storage.remove(&keys::terminal_history(&tab_id.to_string()));
+        self.persist_session(storage);
+        cx.notify();
+    }
+
+    pub fn close_project_terminals(&mut self, project_id: u32, cx: &mut Context<Self>) {
+        let ids: Vec<u32> = self
+            .tabs
+            .iter()
+            .filter(|t| t.project_id == Some(project_id))
+            .map(|t| t.id)
+            .collect();
+        for id in ids {
+            self.close_terminal(id, cx);
+        }
+    }
+
+    pub fn toggle_project_fold(&mut self, project_id: u32, cx: &mut Context<Self>) {
+        if !self.folded_projects.remove(&project_id) {
+            self.folded_projects.insert(project_id);
+        }
+        self.persist_session(&CoreGlobal::read(cx).storage);
+        cx.notify();
+    }
+
+    pub fn add_terminal_as_project(&mut self, tab_id: u32, cx: &mut Context<Self>) {
+        let Some(shell_id) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.shell_id)
+        else {
+            return;
+        };
+        run_core(
+            cx,
+            move |core| core.add_terminal_project(shell_id),
+            move |this, result, cx| {
+                if let Ok(project) = result {
+                    let pid = project.id;
+                    if let Some(existing) = this.projects.iter_mut().find(|p| p.id == pid) {
+                        *existing = project;
+                    } else {
+                        this.projects.push(project);
+                    }
+                    if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.project_id = Some(pid);
+                    }
+                    this.persist_session(&CoreGlobal::read(cx).storage);
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+    }
+
+    pub fn step_terminal(&mut self, direction: isize, cx: &mut Context<Self>) {
+        let order: Vec<u32> = self.tabs.iter().map(|t| t.id).collect();
+        self.step_terminal_in_order(&order, direction, cx);
+    }
+
+    pub fn step_terminal_in_order(
+        &mut self,
+        order: &[u32],
+        direction: isize,
+        cx: &mut Context<Self>,
+    ) {
+        if order.len() < 2 {
+            return;
+        }
+        let Some(current_id) = self.selected_tab_id else {
+            return;
+        };
+        let Some(ix) = order.iter().position(|&id| id == current_id) else {
+            return;
+        };
+        let len = order.len() as isize;
+        let next = ((ix as isize + direction).rem_euclid(len)) as usize;
+        self.select_terminal(order[next], cx);
+    }
+
+    pub fn update_terminal_place(
+        &mut self,
+        tab_id: u32,
+        place: TerminalPlace,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            let changed_pid = tab.project_id != place.project_id;
+            tab.folder = Some(place.folder);
+            tab.project_id = place.project_id;
+            tab.repository = place.repository;
+            if changed_pid && let Some(pid) = place.project_id {
+                GithubProjectCache::prefetch(pid, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn set_terminal_running(
+        &mut self,
+        tab_id: u32,
+        running: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+            && tab.running != running
+        {
+            tab.running = running;
+            cx.notify();
+        }
+    }
+
+    pub fn set_terminal_shell_id(&mut self, tab_id: u32, shell_id: u32, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.shell_id = Some(shell_id);
+            cx.notify();
+        }
+    }
+
+    fn schedule_layout_save(&mut self, cx: &mut Context<Self>) {
+        self._layout_save_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+            let _updated = weak.update(cx, |this, cx| {
+                this._layout_save_task = None;
+                this.flush_pending_layout(cx);
+            });
+        }));
+    }
+
+    /// Immediately persists sidebar/tools/split layout sizes to [`UiStorage`].
+    pub fn flush_pending_layout(&self, cx: &App) {
+        let storage = &CoreGlobal::read(cx).storage;
+        match self.sidebar_width {
+            Some(w) => storage.write(&keys::panel_size("sidebar"), &w),
+            None => storage.remove(&keys::panel_size("sidebar")),
+        }
+        match self.tools_width {
+            Some(w) => storage.write(&keys::panel_size("tools"), &w),
+            None => storage.remove(&keys::panel_size("tools")),
+        }
+        storage.write(keys::SPLIT_LAYOUTS, &self.layouts);
+    }
+
+    pub fn set_split_divider(
+        &mut self,
+        project_id: u32,
+        divider: Option<f32>,
+        cx: &mut Context<Self>,
+    ) {
+        let entry = self.layouts.entry(project_id).or_default();
+        if entry.divider == divider {
+            return;
+        }
+        entry.divider = divider;
+        if divider.is_some() {
+            self.schedule_layout_save(cx);
+        } else {
+            self._layout_save_task = None;
+            self.persist_layouts(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn set_sidebar_width(&mut self, width: Option<f32>, cx: &mut Context<Self>) {
+        let rounded = width.map(|w| w.round());
+        if self.sidebar_width == rounded {
+            return;
+        }
+        self.sidebar_width = rounded;
+        if rounded.is_some() {
+            self.schedule_layout_save(cx);
+        } else {
+            self._layout_save_task = None;
+            CoreGlobal::read(cx)
+                .storage
+                .remove(&keys::panel_size("sidebar"));
+        }
+        cx.notify();
+    }
+
+    pub fn set_tools_width(&mut self, width: Option<f32>, cx: &mut Context<Self>) {
+        let rounded = width.map(|w| w.round());
+        if self.tools_width == rounded {
+            return;
+        }
+        self.tools_width = rounded;
+        if rounded.is_some() {
+            self.schedule_layout_save(cx);
+        } else {
+            self._layout_save_task = None;
+            CoreGlobal::read(cx)
+                .storage
+                .remove(&keys::panel_size("tools"));
+        }
+        cx.notify();
+    }
+
+    pub fn dismiss_open_error(&mut self, cx: &mut Context<Self>) {
+        if self.open_error.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_maximize_half(&mut self, half: Half, cx: &mut Context<Self>) {
+        let Some(project_id) = self.selected_project().map(|p| p.id) else {
+            return;
+        };
+        let entry = self.layouts.entry(project_id).or_default();
+        entry.maximized = if entry.maximized == Some(half) {
+            None
+        } else {
+            Some(half)
+        };
+        self.last_half.insert(project_id, half);
+        self.persist_layouts(cx);
+        self.persist_session(&CoreGlobal::read(cx).storage);
+        cx.notify();
+    }
+
+    pub fn set_last_half(&mut self, half: Half, cx: &mut Context<Self>) {
+        let Some(project_id) = self.selected_project().map(|p| p.id) else {
+            return;
+        };
+        self.last_half.insert(project_id, half);
+        self.persist_session(&CoreGlobal::read(cx).storage);
+        cx.notify();
+    }
+
+    fn persist_layouts(&self, cx: &App) {
+        CoreGlobal::read(cx)
+            .storage
+            .write(keys::SPLIT_LAYOUTS, &self.layouts);
+    }
+
+    pub fn request_quit(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_pending_layout(cx);
+        let dirty_count = CoreGlobal::read(cx).core.dirty_editor_count();
+        if dirty_count == 0 {
+            cx.quit();
+            return;
+        }
+        let label = if dirty_count == 1 {
+            "1 file has unsaved changes.".to_string()
+        } else {
+            format!("{dirty_count} files have unsaved changes.")
+        };
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::component::button::ButtonVariant;
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            alert
+                .title("Quit Oxide?")
+                .description(label.clone())
+                .confirm()
+                .ok_text("Quit without saving")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(|_, _, cx| {
+                    cx.quit();
+                    true
+                })
+        });
+    }
+
+    pub fn open_external_link(&self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let core = Arc::clone(&CoreGlobal::read(cx).core);
+        match core.open_link(url) {
+            Ok(()) => {}
+            Err(oxide_core::Error::UnlistedLinkHost { host }) => {
+                use gpui_kit::component::WindowExt as _;
+                let url_for_ok = url.to_string();
+                window.open_alert_dialog(cx, move |alert, _, _| {
+                    let core = Arc::clone(&core);
+                    let url_inner = url_for_ok.clone();
+                    alert
+                        .title(format!("Open external link to {host}?"))
+                        .description(url_for_ok.clone())
+                        .confirm()
+                        .ok_text("Open")
+                        .on_ok(move |_, _, _| {
+                            oxide_core::diag::best_effort(
+                                "open confirmed link",
+                                core.open_confirmed_link(&url_inner),
+                            );
+                            true
+                        })
+                });
+            }
+            Err(err) => {
+                use gpui_kit::component::WindowExt as _;
+                window.push_notification(err.to_string(), cx);
+            }
+        }
+    }
+
+    fn persist_session(&self, storage: &UiStorage) {
+        let snapshot = SessionSnapshot {
+            terminals: PersistedTerminals {
+                tabs: self
+                    .tabs
+                    .iter()
+                    .map(|t| PersistedTerminalTab {
+                        id: t.id,
+                        project_id: t.project_id,
+                        name: t.name.clone(),
+                        custom_name: t.custom_name,
+                    })
+                    .collect(),
+                selected_id: self.selected_tab_id,
+                next_id: self.next_tab_id,
+            },
+            code: Vec::new(),
+            last_half: self.last_half.clone(),
+            folded: self.folded_projects.iter().copied().collect(),
+        };
+        write_session(storage, &snapshot);
+    }
+}
+
+use std::sync::Arc;

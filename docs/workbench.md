@@ -45,16 +45,15 @@ integration or Warp's AI service.
 
 The Code workspace opens files in tabs. The Files view navigates the checkout:
 a click selects a file and a double click (or Enter/Space on a focused row) opens
-it here, in the Code half. Monaco provides syntax highlighting, automatic
-indentation, bracket pairing, folding, multiple cursors, undo/redo, Find/Replace
-and its command palette. Local LSP servers add completion, hover information,
-definitions, references, rename and formatting where the server supports them.
-Problems shows errors and warnings in open files and jumps to their locations.
+it here, in the Code half. The native `gpui-kit` `Editor` provides tree-sitter
+syntax highlighting, indentation, bracket pairing, undo/redo, and Find/Replace.
+Local LSP servers add diagnostics, completion, hover information, and go-to-definition
+where supported. Problems shows errors and warnings in open files and jumps to
+their locations.
 
-- The **Find file** button finds a file by name in the Project.
+- The **Find file** button (or Quick Open) finds a file by name in the Project.
 - Ctrl+S / ⌘S: save; Ctrl+Shift+S / ⌘Shift+S: save all.
-- Ctrl+F / ⌘F and Ctrl+H / ⌘H: Monaco's Find and Replace.
-- F12: definition; Shift+F12: references; F2: rename, when supported by LSP.
+- Ctrl+F / ⌘F: Find in file.
 
 The editor handles complete UTF-8 text files up to 1 MiB. Larger and binary files
 are not opened for editing; they remain listed in Files. Saves replace files
@@ -85,8 +84,7 @@ Escape or a click outside closes it and returns focus to the button. Language
 server messages point here rather than to Settings.
 
 The editor has no Save or Format buttons and no file path row under the tabs:
-save with Ctrl+S / ⌘S, format with Shift+Alt+F, the command palette or the
-editor's context menu, and find the full path on the tab's tooltip, the open
+save with Ctrl+S / ⌘S, and find the full path on the tab's tooltip, the open
 files list or the tab's Copy path.
 
 | Files | Server |
@@ -138,15 +136,9 @@ application homes; ordinary CI skips these network-dependent tests:
 cargo test -p oxide-core --test language_install_live -- --ignored --nocapture
 ```
 
-The browser regression uses the real Core PTY through a test-only JSON-lines
-bridge. With Node.js, Python, Playwright/Chromium and the web dev server available:
+Headless GPUI UI integration tests cover the shell layout, Terminal view,
+Settings, and Code workbench:
 
 ```sh
-cargo build -p oxide-core --example terminal_harness
-node web/scripts/terminal-regression.cjs
+cargo nextest run -p oxide-app --test ui_integration
 ```
-
-Set `OXIDE_PLAYWRIGHT_PATH` to an existing Playwright module installation when it
-is not on Node's module path. `OXIDE_TEST_URL` overrides the default dev server
-(`http://127.0.0.1:1420`). The test checks stable full-screen geometry, real shell
-completion, Right-arrow history completion and the Up history picker, and writes a screenshot to `web/test-results/terminal-regression/` (ignored by Git; `OXIDE_TEST_OUTPUT` changes the folder).

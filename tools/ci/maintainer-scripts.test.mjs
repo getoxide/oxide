@@ -11,7 +11,6 @@ import { APT_KEYRING_PATH, APT_SOURCE_PATH, DNF_REPO_PATH, aptSourceFile, dnfRep
 const root = join(dirname(fileURLToPath(import.meta.url)), "../..");
 const app = join(root, "crates/oxide-app");
 const read = (path) => readFileSync(join(root, path), "utf8");
-const conf = JSON.parse(read("crates/oxide-app/tauri.conf.json"));
 const SHARE = "/usr/share/oxide/repository";
 const SCRIPTS = {
   debPostInstall: "crates/oxide-app/linux/deb/postinst",
@@ -22,16 +21,10 @@ const SCRIPTS = {
 const KEY_FILE = "oxide-repository.gpg";
 
 describe("Linux package maintainer scripts", () => {
-  test("tauri.conf.json wires each script and ships the key files", () => {
-    const { deb, rpm } = conf.bundle.linux;
-    assert.equal(deb.postInstallScript, "linux/deb/postinst");
-    assert.equal(deb.postRemoveScript, "linux/deb/postrm");
-    assert.equal(rpm.postInstallScript, "linux/rpm/post.sh");
-    assert.equal(rpm.preRemoveScript, "linux/rpm/preun.sh");
-    assert.deepEqual(deb.files, { [`${SHARE}/${KEY_FILE}`]: `linux/repository/${KEY_FILE}` });
-    assert.equal(rpm.files, undefined, "the .rpm cannot import a key in a scriptlet");
-    for (const path of [...Object.values(deb.files), deb.postInstallScript, deb.postRemoveScript, rpm.postInstallScript, rpm.preRemoveScript]) {
-      assert.ok(existsSync(join(app, path)), path);
+  test("every maintainer script and the repository key file exist", () => {
+    assert.ok(existsSync(join(app, `linux/repository/${KEY_FILE}`)), KEY_FILE);
+    for (const path of Object.values(SCRIPTS)) {
+      assert.ok(existsSync(join(root, path)), path);
     }
   });
 

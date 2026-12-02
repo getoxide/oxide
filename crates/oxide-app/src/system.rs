@@ -1,17 +1,9 @@
-//! The host shell integration of Core: opening links and showing folders. What needs an OS API
-//! is the platform layer's (`oxide_platform::system`); this is the Tauri side.
+//! The host shell integration of Core: opening links and showing folders via `oxide_platform::system`.
 
 use oxide_core::System;
 use oxide_platform::system as os;
-use tauri::AppHandle;
 
 pub struct HostSystem;
-
-impl HostSystem {
-    pub fn new(_app: AppHandle) -> Self {
-        Self
-    }
-}
 
 impl System for HostSystem {
     fn open_url(&self, url: &str) {

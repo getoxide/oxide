@@ -18,9 +18,9 @@ export function withBuildSession(repoRoot, env, run, log = console.log) {
     target,
     env: { ...env, CARGO_TARGET_DIR: target },
     reportOutputs(command) {
-      if (!/(?:^|[/\\])tauri(?:\.cmd)?$/.test(command[0]) || !command.includes("build")) return;
+      if (command[0] !== "cargo" || command[1] !== "build" || !command.includes("--release")) return;
       const triple = argument(command, "--target");
-      const profile = argument(command, "--profile") ?? (command.includes("--debug") ? "debug" : "release");
+      const profile = argument(command, "--profile") ?? "release";
       const source = join(target, ...(triple ? [triple] : []), profile);
       if (!["bundle", "oxide-app", "oxide-app.exe"].some((name) => existsSync(join(source, name)))) {
         throw new Error(`No final app binary or bundle was found at ${source}. Compiler cache retained.`);

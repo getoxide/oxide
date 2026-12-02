@@ -1,0 +1,718 @@
+//! Oxide keyboard actions, customizable bindings, Terminal priority, and native menu bar.
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use gpui_kit::{
+    Action, App, Global, KeyBinding, KeyBindingContextPredicate, Menu, MenuItem, OsAction, actions,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::storage::{UiStorage, keys};
+
+actions!(
+    oxide,
+    [
+        OpenSettings,
+        ToggleSidebar,
+        ToggleTools,
+        NewTerminalPicker,
+        NewTerminal,
+        CloseTerminal,
+        PreviousTerminal,
+        NextTerminal,
+        OpenFiles,
+        OpenIssues,
+        OpenPullRequests,
+        ToggleMaximizeHalf,
+        SaveFile,
+        SaveAllFiles,
+        QuickOpen,
+        FindInFile,
+        Undo,
+        Redo,
+        Cut,
+        Copy,
+        Paste,
+        SelectAll,
+        Quit,
+        CloseWindow,
+        TerminalTab,
+        TerminalTabPrev,
+    ]
+);
+
+pub const WORKSPACE_CONTEXT: &str = "OxideWorkspace";
+pub const TERMINAL_CONTEXT: &str = "OxideTerminal";
+pub const CODE_CONTEXT: &str = "OxideCode";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ShortcutActionId {
+    OpenSettings,
+    ToggleSidebar,
+    ToggleTools,
+    NewTerminalPicker,
+    NewTerminal,
+    CloseTerminal,
+    PreviousTerminal,
+    NextTerminal,
+    OpenFiles,
+    OpenIssues,
+    OpenPullRequests,
+    ToggleMaximizeHalf,
+    SaveFile,
+    SaveAllFiles,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutCategory {
+    Navigation,
+    ProjectsAndTerminals,
+    SurfacesAndPanels,
+    Code,
+}
+
+impl ShortcutCategory {
+    pub const ALL: [Self; 4] = [
+        Self::Navigation,
+        Self::ProjectsAndTerminals,
+        Self::SurfacesAndPanels,
+        Self::Code,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Navigation => "Navigation",
+            Self::ProjectsAndTerminals => "Projects & Terminals",
+            Self::SurfacesAndPanels => "Surfaces & Panels",
+            Self::Code => "Code",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortcutScope {
+    Global,
+    Code,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ShortcutSpec {
+    pub id: ShortcutActionId,
+    pub category: ShortcutCategory,
+    pub label: &'static str,
+    pub default_binding: &'static str,
+    pub scope: ShortcutScope,
+}
+
+pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
+    ShortcutSpec {
+        id: ShortcutActionId::OpenSettings,
+        category: ShortcutCategory::Navigation,
+        label: "Open Settings",
+        default_binding: "Mod+,",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::ToggleSidebar,
+        category: ShortcutCategory::Navigation,
+        label: "Toggle sidebar",
+        default_binding: "Mod+Shift+B",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::ToggleTools,
+        category: ShortcutCategory::Navigation,
+        label: "Toggle right dock",
+        default_binding: "Mod+\\",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::NewTerminalPicker,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "New terminal",
+        default_binding: "Mod+N",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::NewTerminal,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "New terminal beside the selected one",
+        default_binding: "Mod+Shift+T",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::CloseTerminal,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Close terminal",
+        default_binding: "Mod+Shift+W",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::PreviousTerminal,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Previous terminal",
+        default_binding: "Mod+PageUp",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::NextTerminal,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Next terminal",
+        default_binding: "Mod+PageDown",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::OpenFiles,
+        category: ShortcutCategory::SurfacesAndPanels,
+        label: "Open Files view",
+        default_binding: "Mod+Shift+E",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::OpenIssues,
+        category: ShortcutCategory::SurfacesAndPanels,
+        label: "Open Issues",
+        default_binding: "Mod+Shift+I",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::OpenPullRequests,
+        category: ShortcutCategory::SurfacesAndPanels,
+        label: "Open Pull requests",
+        default_binding: "Mod+Shift+G",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::ToggleMaximizeHalf,
+        category: ShortcutCategory::SurfacesAndPanels,
+        label: "Maximize / Restore active centre half",
+        default_binding: "Mod+Shift+Enter",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SaveFile,
+        category: ShortcutCategory::Code,
+        label: "Save file",
+        default_binding: "Mod+S",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SaveAllFiles,
+        category: ShortcutCategory::Code,
+        label: "Save all files",
+        default_binding: "Mod+Shift+S",
+        scope: ShortcutScope::Code,
+    },
+];
+
+pub type ShortcutOverrides = BTreeMap<ShortcutActionId, String>;
+
+/// Parsed representation of a canonical shortcut string (e.g. `Mod+Shift+T`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedShortcut {
+    pub mod_key: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub meta: bool,
+    pub key: String,
+}
+
+impl ParsedShortcut {
+    pub fn parse(binding: &str) -> Option<Self> {
+        let trimmed = binding.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut parts: Vec<&str> = trimmed
+            .split('+')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if trimmed.ends_with('+') && !parts.is_empty() {
+            parts.push("+");
+        }
+        if parts.is_empty() {
+            return None;
+        }
+
+        let mut mod_key = false;
+        let mut ctrl = false;
+        let mut alt = false;
+        let mut shift = false;
+        let mut meta = false;
+        let mut key: Option<String> = None;
+
+        for (index, part) in parts.iter().enumerate() {
+            let lower = part.to_ascii_lowercase();
+            let is_last = index + 1 == parts.len();
+            if !is_last && matches!(lower.as_str(), "mod" | "cmdorctrl") {
+                mod_key = true;
+            } else if !is_last && matches!(lower.as_str(), "ctrl" | "control") {
+                ctrl = true;
+            } else if !is_last && matches!(lower.as_str(), "alt" | "option") {
+                alt = true;
+            } else if !is_last && lower == "shift" {
+                shift = true;
+            } else if !is_last && matches!(lower.as_str(), "meta" | "cmd" | "super") {
+                meta = true;
+            } else if is_last {
+                key = normalize_key_name(part);
+            } else {
+                return None;
+            }
+        }
+
+        key.map(|k| Self {
+            mod_key,
+            ctrl,
+            alt,
+            shift,
+            meta,
+            key: k,
+        })
+    }
+
+    /// Converts to a GPUI [`KeyBinding`] keystroke string (using `secondary-` for `Mod`).
+    pub fn to_gpui_keystroke(&self) -> String {
+        let mut tokens = Vec::new();
+        if self.ctrl {
+            tokens.push("ctrl".to_string());
+        }
+        if self.alt {
+            tokens.push("alt".to_string());
+        }
+        if self.shift {
+            tokens.push("shift".to_string());
+        }
+        if self.meta {
+            tokens.push("cmd".to_string());
+        }
+        if self.mod_key {
+            tokens.push("secondary".to_string());
+        }
+        let key = match self.key.as_str() {
+            "Enter" => "enter".to_string(),
+            "Escape" => "escape".to_string(),
+            "Backspace" => "backspace".to_string(),
+            "Delete" => "delete".to_string(),
+            "Tab" => "tab".to_string(),
+            " " => "space".to_string(),
+            "PageUp" => "pageup".to_string(),
+            "PageDown" => "pagedown".to_string(),
+            "Home" => "home".to_string(),
+            "End" => "end".to_string(),
+            "ArrowUp" => "up".to_string(),
+            "ArrowDown" => "down".to_string(),
+            "ArrowLeft" => "left".to_string(),
+            "ArrowRight" => "right".to_string(),
+            other => other.to_ascii_lowercase(),
+        };
+        tokens.push(key);
+        tokens.join("-")
+    }
+
+    /// Returns `true` if `binding` collides with bare `Ctrl+<letter>` or `Escape` in a Terminal.
+    pub fn is_terminal_conflict(&self, is_mac: bool) -> bool {
+        if self.key == "Escape"
+            && !self.mod_key
+            && !self.ctrl
+            && !self.alt
+            && !self.shift
+            && !self.meta
+        {
+            return true;
+        }
+        let has_ctrl = self.ctrl || (!is_mac && self.mod_key);
+        let has_other = self.alt || self.shift || self.meta || (is_mac && self.mod_key);
+        has_ctrl
+            && !has_other
+            && self.key.len() == 1
+            && self.key.chars().all(|c| c.is_ascii_alphabetic())
+    }
+}
+
+fn normalize_key_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let named = match lower.as_str() {
+        "enter" | "return" => Some("Enter"),
+        "escape" | "esc" => Some("Escape"),
+        "backspace" => Some("Backspace"),
+        "delete" | "del" => Some("Delete"),
+        "tab" => Some("Tab"),
+        "space" => Some(" "),
+        "pageup" => Some("PageUp"),
+        "pagedown" => Some("PageDown"),
+        "home" => Some("Home"),
+        "end" => Some("End"),
+        "arrowup" | "up" => Some("ArrowUp"),
+        "arrowdown" | "down" => Some("ArrowDown"),
+        "arrowleft" | "left" => Some("ArrowLeft"),
+        "arrowright" | "right" => Some("ArrowRight"),
+        _ => None,
+    };
+    if let Some(n) = named {
+        return Some(n.to_string());
+    }
+    if lower.starts_with('f')
+        && let Ok(num) = lower[1..].parse::<u8>()
+        && (1..=12).contains(&num)
+    {
+        return Some(format!("F{num}"));
+    }
+    if trimmed.len() == 1 {
+        return Some(lower);
+    }
+    Some(trimmed.to_string())
+}
+
+/// Formats a canonical shortcut string for tooltips, menus, and Settings.
+pub fn format_shortcut(binding: &str, is_mac: bool) -> String {
+    let parts = format_shortcut_parts(binding, is_mac);
+    parts.join(if is_mac { "" } else { "+" })
+}
+
+/// The visible keys of a shortcut, one entry per key cap (modifiers first, then the key).
+pub fn format_shortcut_parts(binding: &str, is_mac: bool) -> Vec<String> {
+    let Some(parsed) = ParsedShortcut::parse(binding) else {
+        return Vec::new();
+    };
+    let key_label = if is_mac {
+        match parsed.key.as_str() {
+            "Enter" => "↵".to_string(),
+            "Backspace" => "⌫".to_string(),
+            "Delete" => "⌦".to_string(),
+            "Escape" => "Esc".to_string(),
+            "PageUp" => "PgUp".to_string(),
+            "PageDown" => "PgDn".to_string(),
+            "ArrowUp" => "↑".to_string(),
+            "ArrowDown" => "↓".to_string(),
+            "ArrowLeft" => "←".to_string(),
+            "ArrowRight" => "→".to_string(),
+            " " => "Space".to_string(),
+            other if other.len() == 1 => other.to_ascii_uppercase(),
+            other => other.to_string(),
+        }
+    } else if parsed.key == " " {
+        "Space".to_string()
+    } else if parsed.key.len() == 1 {
+        parsed.key.to_ascii_uppercase()
+    } else {
+        parsed.key.clone()
+    };
+
+    let mut parts = Vec::new();
+    if is_mac {
+        if parsed.ctrl {
+            parts.push("⌃".to_string());
+        }
+        if parsed.alt {
+            parts.push("⌥".to_string());
+        }
+        if parsed.shift {
+            parts.push("⇧".to_string());
+        }
+        if parsed.mod_key || parsed.meta {
+            parts.push("⌘".to_string());
+        }
+        parts.push(key_label);
+        parts
+    } else {
+        if parsed.mod_key || parsed.ctrl {
+            parts.push("Ctrl".to_string());
+        }
+        if parsed.meta {
+            parts.push("Meta".to_string());
+        }
+        if parsed.alt {
+            parts.push("Alt".to_string());
+        }
+        if parsed.shift {
+            parts.push("Shift".to_string());
+        }
+        parts.push(key_label);
+        parts
+    }
+}
+
+/// Global shortcut registry holding defaults + persisted user overrides.
+#[derive(Debug, Clone)]
+pub struct ShortcutsGlobal {
+    pub overrides: ShortcutOverrides,
+    pub resolved: BTreeMap<ShortcutActionId, String>,
+}
+
+impl Global for ShortcutsGlobal {}
+
+impl ShortcutsGlobal {
+    pub fn load(storage: &UiStorage) -> Self {
+        let overrides = storage
+            .read::<ShortcutOverrides>(keys::SHORTCUTS)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, binding)| binding.is_empty() || ParsedShortcut::parse(binding).is_some())
+            .collect();
+        Self::from_overrides(overrides)
+    }
+
+    pub fn from_overrides(overrides: ShortcutOverrides) -> Self {
+        let mut resolved = BTreeMap::new();
+        for spec in SHORTCUT_SPECS {
+            let binding = overrides
+                .get(&spec.id)
+                .cloned()
+                .unwrap_or_else(|| spec.default_binding.to_string());
+            resolved.insert(spec.id, binding);
+        }
+        Self {
+            overrides,
+            resolved,
+        }
+    }
+
+    pub fn binding(&self, id: ShortcutActionId) -> &str {
+        self.resolved.get(&id).map(String::as_str).unwrap_or("")
+    }
+
+    pub fn is_explicit_override(&self, id: ShortcutActionId) -> bool {
+        let Some(default) = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.default_binding)
+        else {
+            return false;
+        };
+        self.overrides
+            .get(&id)
+            .is_some_and(|value| value != default)
+    }
+
+    pub fn title_with_shortcut(&self, title: &str, id: ShortcutActionId) -> String {
+        let formatted = format_shortcut(self.binding(id), cfg!(target_os = "macos"));
+        if formatted.is_empty() {
+            title.to_string()
+        } else {
+            format!("{title} ({formatted})")
+        }
+    }
+
+    /// Saves overrides, updates the global, and rebinds GPUI keys + native menus.
+    pub fn save_and_apply(overrides: ShortcutOverrides, storage: &UiStorage, cx: &mut App) {
+        let clean: ShortcutOverrides = overrides
+            .into_iter()
+            .filter(|(id, binding)| {
+                let is_default = SHORTCUT_SPECS
+                    .iter()
+                    .find(|s| s.id == *id)
+                    .is_some_and(|s| s.default_binding == binding);
+                !is_default && (binding.is_empty() || ParsedShortcut::parse(binding).is_some())
+            })
+            .collect();
+        storage.write(keys::SHORTCUTS, &clean);
+        let next = Self::from_overrides(clean);
+        cx.set_global(next);
+        apply_keybindings_and_menus(cx);
+    }
+}
+
+/// Binds all active shortcuts and builds the native application menu bar.
+///
+/// Keybindings MUST be registered before `cx.set_menus` so GPUI bakes shortcuts into menu items.
+pub fn apply_keybindings_and_menus(cx: &mut App) {
+    let shortcuts = cx.global::<ShortcutsGlobal>().clone();
+    let mut bindings = Vec::new();
+
+    let preserved: Vec<KeyBinding> = cx
+        .key_bindings()
+        .borrow()
+        .bindings()
+        .filter(|binding| !binding.action().name().starts_with("oxide::"))
+        .cloned()
+        .collect();
+
+    // Tab belongs to the Terminal (completion, or the running program), not to focus traversal.
+    let terminal = KeyBindingContextPredicate::parse(TERMINAL_CONTEXT)
+        .ok()
+        .map(Rc::new);
+    for (keystroke, action) in [
+        ("tab", Box::new(TerminalTab) as Box<dyn Action>),
+        ("shift-tab", Box::new(TerminalTabPrev)),
+    ] {
+        if let Ok(binding) = KeyBinding::load(keystroke, action, terminal.clone(), false, None, cx)
+        {
+            bindings.push(binding);
+        }
+    }
+
+    for spec in SHORTCUT_SPECS {
+        let raw = shortcuts.binding(spec.id);
+        let Some(parsed) = ParsedShortcut::parse(raw) else {
+            continue;
+        };
+        let keystroke = parsed.to_gpui_keystroke();
+        let is_mac = cfg!(target_os = "macos");
+        let context_expr: String = match spec.scope {
+            ShortcutScope::Global => {
+                if parsed.is_terminal_conflict(is_mac) && !shortcuts.is_explicit_override(spec.id) {
+                    format!("{WORKSPACE_CONTEXT} && !{TERMINAL_CONTEXT}")
+                } else {
+                    WORKSPACE_CONTEXT.to_string()
+                }
+            }
+            ShortcutScope::Code => CODE_CONTEXT.to_string(),
+        };
+        let predicate = KeyBindingContextPredicate::parse(&context_expr)
+            .ok()
+            .map(Rc::new);
+        let action: Box<dyn Action> = match spec.id {
+            ShortcutActionId::OpenSettings => Box::new(OpenSettings),
+            ShortcutActionId::ToggleSidebar => Box::new(ToggleSidebar),
+            ShortcutActionId::ToggleTools => Box::new(ToggleTools),
+            ShortcutActionId::NewTerminalPicker => Box::new(NewTerminalPicker),
+            ShortcutActionId::NewTerminal => Box::new(NewTerminal),
+            ShortcutActionId::CloseTerminal => Box::new(CloseTerminal),
+            ShortcutActionId::PreviousTerminal => Box::new(PreviousTerminal),
+            ShortcutActionId::NextTerminal => Box::new(NextTerminal),
+            ShortcutActionId::OpenFiles => Box::new(OpenFiles),
+            ShortcutActionId::OpenIssues => Box::new(OpenIssues),
+            ShortcutActionId::OpenPullRequests => Box::new(OpenPullRequests),
+            ShortcutActionId::ToggleMaximizeHalf => Box::new(ToggleMaximizeHalf),
+            ShortcutActionId::SaveFile => Box::new(SaveFile),
+            ShortcutActionId::SaveAllFiles => Box::new(SaveAllFiles),
+        };
+        if let Ok(binding) = KeyBinding::load(&keystroke, action, predicate, false, None, cx) {
+            bindings.push(binding);
+        }
+    }
+
+    let code_predicate = KeyBindingContextPredicate::parse(CODE_CONTEXT)
+        .ok()
+        .map(Rc::new);
+    if let Ok(binding) = KeyBinding::load(
+        "secondary-p",
+        Box::new(QuickOpen),
+        code_predicate.clone(),
+        false,
+        None,
+        cx,
+    ) {
+        bindings.push(binding);
+    }
+    if let Ok(binding) = KeyBinding::load(
+        "secondary-f",
+        Box::new(FindInFile),
+        code_predicate,
+        false,
+        None,
+        cx,
+    ) {
+        bindings.push(binding);
+    }
+
+    if let Ok(binding) = KeyBinding::load("secondary-q", Box::new(Quit), None, false, None, cx) {
+        bindings.push(binding);
+    }
+    let workspace_predicate = KeyBindingContextPredicate::parse(WORKSPACE_CONTEXT)
+        .ok()
+        .map(Rc::new);
+    if let Ok(binding) = KeyBinding::load(
+        "secondary-w",
+        Box::new(CloseWindow),
+        workspace_predicate,
+        false,
+        None,
+        cx,
+    ) {
+        bindings.push(binding);
+    }
+
+    cx.clear_key_bindings();
+    cx.bind_keys(preserved);
+    cx.bind_keys(bindings);
+    cx.set_menus(build_menus());
+}
+
+fn build_menus() -> Vec<Menu> {
+    vec![
+        Menu {
+            name: "Oxide".into(),
+            items: vec![
+                MenuItem::action("Settings…", OpenSettings),
+                MenuItem::separator(),
+                MenuItem::action("Quit Oxide", Quit),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "File".into(),
+            items: vec![
+                MenuItem::action("New Terminal…", NewTerminalPicker),
+                MenuItem::action("New Terminal Here", NewTerminal),
+                MenuItem::action("Close Terminal", CloseTerminal),
+                MenuItem::separator(),
+                MenuItem::action("Save", SaveFile),
+                MenuItem::action("Save All", SaveAllFiles),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "Edit".into(),
+            items: vec![
+                MenuItem::os_action("Undo", Undo, OsAction::Undo),
+                MenuItem::os_action("Redo", Redo, OsAction::Redo),
+                MenuItem::separator(),
+                MenuItem::os_action("Cut", Cut, OsAction::Cut),
+                MenuItem::os_action("Copy", Copy, OsAction::Copy),
+                MenuItem::os_action("Paste", Paste, OsAction::Paste),
+                MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "View".into(),
+            items: vec![
+                MenuItem::action("Toggle Sidebar", ToggleSidebar),
+                MenuItem::action("Toggle Right Dock", ToggleTools),
+                MenuItem::action("Files", OpenFiles),
+                MenuItem::action("Issues", OpenIssues),
+                MenuItem::action("Pull requests", OpenPullRequests),
+                MenuItem::separator(),
+                MenuItem::action("Maximize / Restore Half", ToggleMaximizeHalf),
+            ],
+            disabled: false,
+        },
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_and_formats_shortcuts_across_platforms() {
+        let parsed = ParsedShortcut::parse("Mod+Shift+T").expect("valid shortcut");
+        assert_eq!(parsed.to_gpui_keystroke(), "shift-secondary-t");
+        assert_eq!(format_shortcut("Mod+Shift+T", true), "⇧⌘T");
+        assert_eq!(format_shortcut("Mod+Shift+T", false), "Ctrl+Shift+T");
+    }
+
+    #[test]
+    fn terminal_priority_detects_bare_ctrl_letter_and_escape() {
+        let ctrl_c = ParsedShortcut::parse("Ctrl+C").expect("ctrl+c");
+        assert!(ctrl_c.is_terminal_conflict(true));
+        assert!(ctrl_c.is_terminal_conflict(false));
+
+        let esc = ParsedShortcut::parse("Escape").expect("escape");
+        assert!(esc.is_terminal_conflict(true));
+
+        let mod_n = ParsedShortcut::parse("Mod+N").expect("mod+n");
+        assert!(!mod_n.is_terminal_conflict(true));
+        assert!(mod_n.is_terminal_conflict(false));
+    }
+}
