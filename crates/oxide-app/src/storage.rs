@@ -186,4 +186,41 @@ mod tests {
         let reopened = UiStorage::open(dir.path());
         assert_eq!(reopened.read::<bool>(keys::RESTORE_SESSION), Some(true));
     }
+
+    /// Every key and key prefix declared in `keys` has a row in `docs/data.md`.
+    #[test]
+    fn every_ui_state_key_is_listed_in_the_data_dictionary() {
+        const DATA_DOC: &str =
+            include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/data.md"));
+        const SOURCE: &str = include_str!("storage.rs");
+        let declaration = SOURCE
+            .split("pub mod keys {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("the keys module");
+        // A constant is a whole key; a builder is a prefix, written `prefix<context>` in the doc.
+        let mut names = Vec::new();
+        for line in declaration.lines().map(str::trim) {
+            let marker = if line.starts_with("pub const ") {
+                line.split('"').nth(1).map(|key| format!("`{key}`"))
+            } else if line.starts_with("format!(\"") {
+                line.split('"')
+                    .nth(1)
+                    .and_then(|f| f.split('{').next())
+                    .map(|prefix| format!("`{prefix}<"))
+            } else {
+                None
+            };
+            names.extend(marker);
+        }
+        assert!(names.len() >= 7, "parsed too few keys: {names:?}");
+        let missing: Vec<&String> = names
+            .iter()
+            .filter(|marker| !DATA_DOC.contains(marker.as_str()))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "docs/data.md has no row for ui-state.json key(s) {missing:?}"
+        );
+    }
 }
