@@ -879,6 +879,40 @@ impl Core {
         files::create_file(Path::new(&folder), path)
     }
 
+    /// Creates a directory inside the Terminal's folder, refusing paths that leave it or stale folders.
+    pub fn create_terminal_dir(
+        &self,
+        terminal_id: u32,
+        expected_folder: &str,
+        path: &str,
+    ) -> Result<()> {
+        let folder = self.terminal_folder(terminal_id, expected_folder)?;
+        files::create_dir(Path::new(&folder), path)
+    }
+
+    /// Renames an entry inside the Terminal's folder, refusing paths that leave it or stale folders.
+    pub fn rename_terminal_entry(
+        &self,
+        terminal_id: u32,
+        expected_folder: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<()> {
+        let folder = self.terminal_folder(terminal_id, expected_folder)?;
+        files::rename_entry(Path::new(&folder), from, to)
+    }
+
+    /// Deletes a file or directory inside the Terminal's folder, refusing paths that leave it or stale folders.
+    pub fn delete_terminal_entry(
+        &self,
+        terminal_id: u32,
+        expected_folder: &str,
+        path: &str,
+    ) -> Result<()> {
+        let folder = self.terminal_folder(terminal_id, expected_folder)?;
+        files::delete_entry(Path::new(&folder), path)
+    }
+
     /// Watches the Terminal's folder and the given folders inside it (`""` is the folder
     /// itself), each without its subfolders, so the Files list can follow the disk. A shell that
     /// has moved away from `expected_folder` refuses, like `create_terminal_file`.
