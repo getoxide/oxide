@@ -1,0 +1,137 @@
+# Data dictionary
+
+What Oxide stores on disk, one table per store: each field or key, its type, its valid values, the crate that owns it, whether it is live or a leftover, and when it is written. Read it before adding a field, a key or a migration, and before trusting a field that looks unused. The code is the contract; this file says where to look.
+
+"Live" means current code reads or writes it. "Leftover" means it is kept (for a rollback, for an older version's data, or because dropping it costs a migration) but nothing reads it. Terms (Project, Terminal) are those of [GLOSSARY.md](../GLOSSARY.md).
+
+## Where the files live
+
+One folder holds everything except the Terminals' own data: Oxide's home. `~` is `HOME`, or `USERPROFILE` when `HOME` is unset (the same code runs on every OS; `oxide_home_dir` in `crates/oxide-app/src/lib.rs`).
+
+| Build | Home folder | Notes |
+| --- | --- | --- |
+| Release | `~/.oxide` | Always; `OXIDE_HOME` is ignored ([ADR-0016](adr/0016-security-boundaries.md)) |
+| Development (debug) | `~/.oxide-dev` | Or the absolute folder in `OXIDE_HOME` when it is missing, empty or already an Oxide home, and not `~/.oxide` |
+
+| OS | Release home |
+| --- | --- |
+| macOS, Linux | `$HOME/.oxide` |
+| Windows | `%USERPROFILE%\.oxide` |
+
+The home is made private to the user when Core opens it (`oxide_platform::fs::prepare_private_home`, `crates/oxide-platform/src/fs.rs`). Files written by Oxide into it are private too.
+
+| Path in the home | Store | Owner crate | Section |
+| --- | --- | --- | --- |
+| `oxide.db` (+ `-wal`, `-shm`, `oxide.db.bak-<version>`) | SQLite database | `oxide-core` | [oxide.db](#oxidedb) |
+| `ui-state.json` | JSON key-value file | `oxide-app` | [ui-state.json](#ui-statejson) |
+| `processes.json` | JSON list | `oxide-platform`, opened by `oxide-core` | [processes.json](#processesjson) |
+| `language-servers.json` | JSON object | `oxide-core` | [language-servers.json](#language-serversjson) |
+| `tools/` | Downloaded programs | `oxide-core` | [tools/](#tools) |
+
+Nothing else in the home is a store. Temporary files (`.ui-state-<pid>.tmp`, `processes.json.<pid>.tmp`) exist only while a write is in progress.
+
+## oxide.db
+
+Owner: `oxide-core` (`crates/oxide-core/src/db.rs`, `lib.rs`). SQLite in WAL mode. The schema is the list `MIGRATIONS`; `PRAGMA user_version` is the number of migrations applied. Before applying a migration Oxide copies the file to `oxide.db.bak-<version being left>`. A database written before the baseline existed (`application_id` 0) is adopted in place by `adopt_legacy`, which keeps its Projects and the `selection` row and drops every other table (ADR-0018).
+
+### Migrations
+
+| Version | What it does |
+| --- | --- |
+| `user_version` 1 | Baseline: sets `application_id` 1331185988 ("OXID"); creates `projects` and `app_state` |
+| `user_version` 2 | Adds `projects.last_used_at`; seeds it from `opened_at` |
+
+### projects
+
+One row per folder Oxide knows as a Project, whether the user opened it or a scan found it.
+
+| Column | Type | Valid values | Status | Written when |
+| --- | --- | --- | --- | --- |
+| `projects.id` | INTEGER PRIMARY KEY | Assigned by SQLite; Core exposes it as `u32` | Live | On insert |
+| `projects.name` | TEXT NOT NULL | The folder's name (its full path for a root folder) | Live | On insert, by `add_project`, `rescan_projects`, create and clone |
+| `projects.path` | TEXT NOT NULL UNIQUE | Canonical absolute path of the folder | Live | On insert; `INSERT OR IGNORE`, so opening a folder twice yields one row |
+| `projects.created_at` | TEXT NOT NULL | UTC ISO-8601, `%Y-%m-%dT%H:%M:%fZ` | Live, not shown | Default on insert |
+| `projects.hidden` | INTEGER NOT NULL | `0` or `1`; default `0` | Live as a filter (`hidden = 0` rows are the known Projects); no product code sets it to `1` | Reset to `0` by `add_project` (which `add_terminal_project` calls); only tests write `1` |
+| `projects.opened_at` | TEXT, NULL allowed | UTC ISO-8601 or NULL | **Leftover: kept, no longer read** ([ADR-0023](adr/0023-terminals-follow-their-folder-into-projects.md)). Migration 2 copied it once into `last_used_at`; `adopt_legacy` still fills it when it converts an old database | Never written by current code: NULL on rows inserted since the baseline |
+| `projects.acted_upon` | INTEGER NOT NULL | `0` or `1`; default `0` | Live: Oxide fetches the Project's remote in the background only when `1` | `mark_project_acted_upon` (a prompt, a Terminal command, Pull or Push); never reset |
+| `projects.last_used_at` | TEXT, NULL allowed | UTC ISO-8601 or NULL while never used | Live: orders the New Terminal picker | `mark_project_used`, when the user opens or selects one of the Project's Terminals |
+
+### app_state
+
+Small app-level facts as text rows. Only the keys below exist; a new key needs a row here.
+
+| Column | Type | Valid values | Status | Written when |
+| --- | --- | --- | --- | --- |
+| `app_state.key` | TEXT PRIMARY KEY | One of the keys below | Live | On upsert |
+| `app_state.value` | TEXT NOT NULL | Text; JSON for every key below | Live | On upsert |
+
+| Key | Value | Status | Written when |
+| --- | --- | --- | --- |
+| `app_state.terminal_settings` | JSON `{"shell": ..., "loadUserConfig": bool}`; `shell` is `default`, `zsh`, `bash`, `powershell` or `pwsh`, and must be supported on this OS (ADR-0016) or the default is used. Default: `{"shell":"default","loadUserConfig":true}` | Live; read by `terminal_settings` (type `TerminalSettings`, `crates/oxide-core/src/lib.rs`; `ShellKind`, `crates/oxide-platform/src/terminal.rs`) | `set_terminal_settings`, when the user saves Terminal settings |
+| `app_state.selection` | JSON `[project_id, terminal_id or null]` | Leftover from the version that kept Terminals per Project. Read once by `previous_selection` to convert that version's saved session; only the Project of the pair is used | Not written by current code; `adopt_legacy` keeps it |
+
+Other rows an older version left (`favourite_models`, `last_scan`, ...) are not read; `adopt_legacy` drops them when it converts an old database.
+
+## ui-state.json
+
+Owner: `oxide-app` (`crates/oxide-app/src/storage.rs`, `UiStorage`). One JSON object, key to JSON value, in the home. Best-effort: a missing or corrupt file reads as empty, a value that does not parse reads as absent, and each write replaces the file atomically through a private temporary file. Interface preferences and the saved session live here; Terminal shell settings are in `oxide.db` (`app_state.terminal_settings`), not here. Keys are declared in `storage::keys`; a `<context>` key is the prefix plus an id.
+
+| Key | Value | Status | Written when |
+| --- | --- | --- | --- |
+| `oxide:appearance:v1` | `Appearance` (`crates/oxide-app/src/theme/mod.rs`): `themeName` (`Oxide Dark`, `Oxide Light` or the system theme name), `fonts` and `typography` per role (`ui`, `code`, `terminal`, optional `surfaces`). An invalid value falls back to the default | Live | `Appearance::save`, from Settings |
+| `oxide:code-editor:v1` | `CodeEditorSettings` (`crates/oxide-app/src/editor/settings.rs`): tab size, spaces, wrapping, line numbers, minimap and the other editor options; normalised on load | Live | `CodeEditorSettings::save`, from Settings |
+| `oxide:shortcuts:v1` | `ShortcutOverrides`: map of shortcut action id to key string | Live | Settings, when the user changes a shortcut |
+| `oxide:restore-session:v1` | bool; absent or `true` means on | Live | `set_restore_session`; turning it off also removes `oxide:session:v2` and every `oxide:terminal-session:` key |
+| `oxide:session:v2` | `SessionSnapshot` (`crates/oxide-app/src/workspace/session.rs`): `terminals` (`tabs`, `selectedId`, `nextId`), `code`, `lastHalf`, `folded` | Live; read at launch only when restore is on | `write_session`, as the workbench changes, only when restore is on |
+| `oxide:terminal-session:<context>` | `PersistedTerminalSession`: `cwd` and the last Command blocks (`SESSION_BLOCKS` = 10, output capped at `SESSION_OUTPUT` = 16 KiB). `<context>` is the Terminal's id | Live | While the Terminal runs (`session_view.rs`); removed when the Terminal closes or restore is turned off |
+| `oxide:terminal-history:global:v1` | List of `CommandHistory` (`command`, `at`, `exitCode`), newest last, at most 300 | Live: one history shared by all Terminals | When a command starts and again when its exit code is known |
+| `oxide:terminal-history:<context>` | List of `CommandHistory` | Leftover: the per-context history of an older version. `keys::terminal_history` has no caller; the legacy keys are only read, merged into the global history when it is absent | Not written by current code |
+| `oxide:split-layouts:v1` | Map of Project id to `{divider, maximized}`; `maximized` is `terminal` or `code` | Live | When the user moves a divider or maximises a half |
+| `oxide.layout.<panel>` | f32 width in pixels; `<panel>` is `sidebar` or `tools` | Live | When the user resizes the panel; removed when it returns to the default |
+| `oxide:code-tabs:<context>` | List of file paths open in the code editor; `<context>` is a Project id | Written, not read: no code in `oxide-app` reads it back | When the open tabs of a Project change |
+| `oxide:language-dismissed:<language>` | bool; `<language>` is `python`, `cpp`, `typescript` or `rust` | Live | When the user dismisses the first-use language support offer ([docs/workbench.md](workbench.md)) |
+
+## processes.json
+
+Owner: `oxide-platform` (`crates/oxide-platform/src/registry.rs`, `ProcessRegistry`); Core opens it as `processes.json` in the home (`PROCESSES_FILE`, `crates/oxide-core/src/lib.rs`). A runtime file, not user data: the process groups of the Terminals' shells and language servers that are running, so the next launch can stop what a crash left behind. A JSON array of entries.
+
+| Field | Type | Valid values | Status | Written when |
+| --- | --- | --- | --- | --- |
+| `pgid` | integer | Process group id (the leader's pid) | Live | A shell or language server starts; the entry is removed when it ends |
+| `executable` | string | The program the leader was started from, as given to the spawn call | Live | With `pgid` |
+| `identity` | object, optional | OS-specific proof of which process the pid was (`ProcessIdentity`); omitted when unavailable | Live | With `pgid` |
+| `owner` | integer | Pid of the Oxide that started the group; `0` in files written before owners were recorded | Live | With `pgid` |
+
+At launch, entries whose owner is another running Oxide are left alone; the rest are stale and `reap_stale` stops a group only if its leader still runs the recorded executable. Several Oxides can share one home, so each rewrites only its own entries.
+
+## language-servers.json
+
+Owner: `oxide-core` (`crates/oxide-core/src/language_server.rs`). Optional: absent until a language server is configured. A JSON object from language id to `LanguageServerConfig`.
+
+| Field | Type | Valid values | Status | Written when |
+| --- | --- | --- | --- | --- |
+| key | string | `python`, `cpp`, `typescript`, `rust` (`LANGUAGES`) | Live | See below |
+| `command` | string | Absolute path of an existing executable file, no control characters | Live | `configure`, when the user saves a custom server in Settings and at the end of a first-use install |
+| `args` | array of strings | No control characters | Live | With `command` |
+| `interpreter` | string or null | Free text, kept across an install | Live | With `command` |
+
+A file that does not parse reads as empty, and `configure` refuses to overwrite it until repaired. Without an entry the built-in command for the language is used.
+
+## tools/
+
+Owner: `oxide-core` (`crates/oxide-core/src/language_install.rs`, `language_server.rs`). Programs downloaded on first use of a language, after a SHA-256 check against pins (`language_pins.rs`). Not user data: deleting a folder only makes Oxide offer the install again.
+
+| Path under `tools/` | Content | Written when |
+| --- | --- | --- |
+| `node/` | Pinned private Node.js runtime (`node.exe` on Windows, `bin/node` elsewhere) | First npm-based install (Python, TypeScript) |
+| `language-servers/python/`, `language-servers/typescript/` | An npm prefix: `package.json`, `package-lock.json`, `node_modules/` (the `.bin` shims are looked up first when starting a server) | Install of that language |
+| `language-servers/bin/` | Downloaded server executables (C/C++, Rust) | Install of that language |
+
+## Keeping it current
+
+Two Rust tests fail until this file names what they find:
+
+- `crates/oxide-core/tests/data_dictionary.rs`: every entry of `MIGRATIONS` needs a row in "Migrations" (the text `user_version` N), every column of every table in `oxide.db` needs a `table.column` row, and `terminal_settings` and `selection` need an `app_state.<key>` row.
+- `every_ui_state_key_is_listed_in_the_data_dictionary` in `crates/oxide-app/src/storage.rs`: every constant and key builder in `storage::keys` needs a row.
+
+No test covers a new `app_state` key outside those two, the files other than `oxide.db` and `ui-state.json`, or the status and "written when" cells. The pull request that adds a migration, an `app_state` key, a `ui-state.json` key, a field of `processes.json` or `language-servers.json`, or a path under `tools/` updates this file; so does the one that stops reading or writing one (mark it leftover, do not delete the row while the data can still be on a user's disk).
