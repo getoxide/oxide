@@ -23,6 +23,7 @@ use super::images::{
     GithubImageCache, ImageEntry, is_github_image_url, open_image_lightbox, request_cached_image,
     resolve_signed_url, retry_cached_image,
 };
+use super::loading::render_image_loading_placeholder;
 use crate::assets::LucideIcon;
 use crate::theme::{OxideTheme, mix_hsla};
 use crate::workspace::model::WorkspaceModel;
@@ -561,44 +562,8 @@ pub fn render_markdown(
                             )
                             .into_any_element()
                     }
-                    None if loadable => div()
-                        .w_full()
-                        .max_w(px(320.0))
-                        .h(px(96.0))
-                        .rounded(radius)
-                        .bg(palette.elevated)
-                        .border_1()
-                        .border_color(palette.border)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .text_color(palette.text_muted)
-                        .child(if alt.is_empty() {
-                            "Loading image…".to_string()
-                        } else {
-                            format!("Loading {alt}…")
-                        })
-                        .into_any_element(),
-                    Some(ImageEntry::Loading) => div()
-                        .w_full()
-                        .max_w(px(320.0))
-                        .h(px(96.0))
-                        .rounded(radius)
-                        .bg(palette.elevated)
-                        .border_1()
-                        .border_color(palette.border)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .text_color(palette.text_muted)
-                        .child(if alt.is_empty() {
-                            "Loading image…".to_string()
-                        } else {
-                            format!("Loading {alt}…")
-                        })
-                        .into_any_element(),
+                    None if loadable => render_image_loading_placeholder(&alt, radius, cx),
+                    Some(ImageEntry::Loading) => render_image_loading_placeholder(&alt, radius, cx),
                     _ => {
                         let wm = md.workspace_model.clone();
                         let open_url = url.clone();

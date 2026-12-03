@@ -4,6 +4,7 @@
 pub mod avatar;
 pub mod github_cache;
 pub mod images;
+pub mod loading;
 pub mod markdown;
 pub mod markdown_editor;
 pub mod menu;

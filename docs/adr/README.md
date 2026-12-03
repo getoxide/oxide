@@ -20,7 +20,7 @@ Status: Accepted. Date: 2026-12-03.
 
 - **Status** is `Accepted`, or `Superseded by [ADR-NNNN](NNNN-title.md)` once a newer ADR replaces the decision whole. A decision that is only amended stays `Accepted`.
 - **Date** is the day the ADR is accepted, as `YYYY-MM-DD`.
-- The amends line is `> Amends [ADR-NNNN](file.md) (what changes).` or `> Supersedes [ADR-NNNN](file.md) (what it replaces).`, one per line, as in ADR-0024 and ADR-0025.
+- The amends line is `> Amends [ADR-NNNN](file.md) (what changes).` or `> Supersedes [ADR-NNNN](file.md) (what it replaces).`, one per line, as in [ADR-0024](0024-native-gpui-frontend.md) and [ADR-0025](0025-native-packaging-without-bundler.md).
 
 ## Pointer in the older ADR
 

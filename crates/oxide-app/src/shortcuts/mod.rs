@@ -166,7 +166,7 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
     ShortcutSpec {
         id: ShortcutActionId::OpenFiles,
         category: ShortcutCategory::SurfacesAndPanels,
-        label: "Open Files view",
+        label: "Focus Files",
         default_binding: "Mod+Shift+E",
         scope: ShortcutScope::Global,
     },

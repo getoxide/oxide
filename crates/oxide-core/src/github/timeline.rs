@@ -266,15 +266,15 @@ impl LaterPages {
     }
 }
 
-const ACTOR: &str = "actor{login} createdAt";
+const ACTOR: &str = "actor{__typename login} createdAt";
 
 /// The fields read for each kind of timeline entry; a kind not listed is skipped.
 fn item_fields(subject: Subject) -> String {
     let mut fields = format!(
         "__typename \
-         ... on IssueComment{{id author{{login}} body bodyHTML createdAt {REACTION_FIELDS}}} \
-         ... on AssignedEvent{{{ACTOR} assignee{{... on User{{login}} ... on Bot{{login}} ... on Mannequin{{login}} ... on Organization{{login}}}}}} \
-         ... on UnassignedEvent{{{ACTOR} assignee{{... on User{{login}} ... on Bot{{login}} ... on Mannequin{{login}} ... on Organization{{login}}}}}} \
+         ... on IssueComment{{id author{{__typename login}} body bodyHTML createdAt {REACTION_FIELDS}}} \
+         ... on AssignedEvent{{{ACTOR} assignee{{__typename ... on User{{login}} ... on Bot{{login}} ... on Mannequin{{login}} ... on Organization{{login}}}}}} \
+         ... on UnassignedEvent{{{ACTOR} assignee{{__typename ... on User{{login}} ... on Bot{{login}} ... on Mannequin{{login}} ... on Organization{{login}}}}}} \
          ... on LabeledEvent{{{ACTOR} label{{name color}}}} \
          ... on UnlabeledEvent{{{ACTOR} label{{name color}}}} \
          ... on ClosedEvent{{{ACTOR} stateReason}} \
@@ -286,12 +286,12 @@ fn item_fields(subject: Subject) -> String {
     );
     if let Subject::PullRequest = subject {
         fields.push_str(&format!(
-            " ... on PullRequestReview{{id author{{login}} body bodyHTML state createdAt submittedAt {REACTION_FIELDS}}} \
+            " ... on PullRequestReview{{id author{{__typename login}} body bodyHTML state createdAt submittedAt {REACTION_FIELDS}}} \
              ... on PullRequestCommit{{commit{{oid abbreviatedOid messageHeadline committedDate url \
                author{{name user{{login}}}} signature{{isValid}} statusCheckRollup{{state}}}}}} \
              ... on HeadRefForcePushedEvent{{{ACTOR} ref{{name}} beforeCommit{{oid abbreviatedOid}} afterCommit{{oid abbreviatedOid}}}} \
-             ... on ReviewRequestedEvent{{{ACTOR} requestedReviewer{{... on User{{login}} ... on Team{{name}} ... on Mannequin{{login}} ... on Bot{{login}}}}}} \
-             ... on ReviewRequestRemovedEvent{{{ACTOR} requestedReviewer{{... on User{{login}} ... on Team{{name}} ... on Mannequin{{login}} ... on Bot{{login}}}}}} \
+             ... on ReviewRequestedEvent{{{ACTOR} requestedReviewer{{__typename ... on User{{login}} ... on Team{{name}} ... on Mannequin{{login}} ... on Bot{{login}}}}}} \
+             ... on ReviewRequestRemovedEvent{{{ACTOR} requestedReviewer{{__typename ... on User{{login}} ... on Team{{name}} ... on Mannequin{{login}} ... on Bot{{login}}}}}} \
              ... on MergedEvent{{{ACTOR} mergeRefName commit{{abbreviatedOid}}}} \
              ... on ConvertToDraftEvent{{{ACTOR}}} \
              ... on ReadyForReviewEvent{{{ACTOR}}} \
@@ -659,7 +659,16 @@ fn login(value: &serde_json::Value) -> String {
         .as_str()
         .or_else(|| value["name"].as_str())
         .unwrap_or_default();
-    if login.is_empty() { "ghost" } else { login }.to_string()
+    if login.is_empty() {
+        return "ghost".to_string();
+    }
+    if value["__typename"].as_str() == Some("Bot")
+        && !login.starts_with("app/")
+        && !login.ends_with("[bot]")
+    {
+        return format!("{login}[bot]");
+    }
+    login.to_string()
 }
 
 fn https(value: &serde_json::Value) -> String {
@@ -800,4 +809,49 @@ fn item_from(v: &serde_json::Value, repository: &str) -> Option<TimelineItem> {
         }
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bot_actors_and_authors_preserve_bot_identity() {
+        let comment = serde_json::json!({
+            "__typename": "IssueComment",
+            "id": "IC_1",
+            "author": { "__typename": "Bot", "login": "dependabot" },
+            "body": "hello",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "reactionGroups": []
+        });
+        match item_from(&comment, "https://github.com/o/r") {
+            Some(TimelineItem::Comment(c)) => assert_eq!(c.author, "dependabot[bot]"),
+            other => panic!("unexpected item: {other:?}"),
+        }
+
+        let labeled = serde_json::json!({
+            "__typename": "LabeledEvent",
+            "actor": { "__typename": "Bot", "login": "dependabot" },
+            "createdAt": "2026-01-01T00:00:00Z",
+            "label": { "name": "dependencies", "color": "0366d6" }
+        });
+        match item_from(&labeled, "https://github.com/o/r") {
+            Some(TimelineItem::Labeled(l)) => assert_eq!(l.actor, "dependabot[bot]"),
+            other => panic!("unexpected item: {other:?}"),
+        }
+
+        let user_comment = serde_json::json!({
+            "__typename": "IssueComment",
+            "id": "IC_2",
+            "author": { "__typename": "User", "login": "octocat" },
+            "body": "hi",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "reactionGroups": []
+        });
+        match item_from(&user_comment, "https://github.com/o/r") {
+            Some(TimelineItem::Comment(c)) => assert_eq!(c.author, "octocat"),
+            other => panic!("unexpected item: {other:?}"),
+        }
+    }
 }

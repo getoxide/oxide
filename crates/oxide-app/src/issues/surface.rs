@@ -34,6 +34,10 @@ use crate::bridge::run_core;
 use crate::shared::avatar::render_avatar;
 use crate::shared::github_cache::GithubProjectCache;
 use crate::shared::images::GithubImageCache;
+use crate::shared::loading::{
+    GithubListSkeletonKind, render_compact_spinner, render_github_list_skeleton,
+    render_issue_detail_skeleton, render_templates_skeleton, render_title_skeleton,
+};
 use crate::shared::markdown::{
     MarkdownContext, format_opened_ago, format_relative_iso, render_label_badge, render_markdown,
 };
@@ -94,6 +98,16 @@ fn render_issue_state_icon(phase: IssuePhase, size_px: f32, cx: &gpui_kit::App) 
         .into_any_element()
 }
 
+struct IssueHeroProps<'a> {
+    pid: Option<u32>,
+    phase: IssuePhase,
+    blocked_by_count: u32,
+    author: &'a str,
+    created_at: &'a str,
+    parent: Option<LinkedIssue>,
+    labels: Option<&'a [PullRequestLabel]>,
+}
+
 /// Right-dock GitHub Issues surface.
 type OpenPrCallback = Arc<dyn Fn(u32, &mut gpui_kit::App) + Send + Sync>;
 
@@ -109,15 +123,22 @@ pub struct IssuesSurface {
     mine_filter: bool,
     search_input: Entity<InputState>,
     loading: bool,
+    awaiting_prefetch: bool,
+    list_request_id: u64,
+    _list_fetch_task: Option<Task<()>>,
     error: Option<String>,
 
     detail: Option<IssueDetail>,
     detail_loading: bool,
+    detail_request_id: u64,
+    detail_scroll_generation: u64,
+    _detail_fetch_task: Option<Task<()>>,
     candidates: Option<PullRequestCandidates>,
     body_open: bool,
     sub_issues_open: bool,
     blocked_by_open: bool,
     blocking_open: bool,
+    title_expanded: bool,
     copied_link: bool,
     _copy_reset_task: Option<Task<()>>,
 
@@ -251,14 +272,21 @@ impl IssuesSurface {
             mine_filter: false,
             search_input,
             loading: false,
+            awaiting_prefetch: false,
+            list_request_id: 0,
+            _list_fetch_task: None,
             error: None,
             detail: None,
             detail_loading: false,
+            detail_request_id: 0,
+            detail_scroll_generation: 0,
+            _detail_fetch_task: None,
             candidates: None,
             body_open: true,
             sub_issues_open: true,
             blocked_by_open: true,
             blocking_open: true,
+            title_expanded: false,
             copied_link: false,
             _copy_reset_task: None,
             editing_title: false,
@@ -336,6 +364,10 @@ impl IssuesSurface {
         }
         if has_data && !prefetching {
             self.loading = false;
+            self.awaiting_prefetch = false;
+        } else if self.awaiting_prefetch && !prefetching {
+            self.awaiting_prefetch = false;
+            self.loading = false;
         }
         (has_data, fresh, prefetching)
     }
@@ -377,6 +409,11 @@ impl IssuesSurface {
         if self.mode != IssuesMode::List {
             self.mode = IssuesMode::List;
             self.issue_stack.clear();
+            self.title_expanded = false;
+            self.detail = None;
+            self.detail_loading = false;
+            self.detail_request_id = self.detail_request_id.wrapping_add(1);
+            self._detail_fetch_task = None;
             self.editing_title = false;
             self.editing_body = false;
             self.editing_comment = None;
@@ -395,6 +432,13 @@ impl IssuesSurface {
         self.state = None;
         self.issues.clear();
         self.detail = None;
+        self.detail_loading = false;
+        self.detail_request_id = self.detail_request_id.wrapping_add(1);
+        self.detail_scroll_generation = self.detail_scroll_generation.wrapping_add(1);
+        self._detail_fetch_task = None;
+        self.list_request_id = self.list_request_id.wrapping_add(1);
+        self._list_fetch_task = None;
+        self.awaiting_prefetch = false;
         self.candidates = None;
         self.templates = None;
         self.chosen_template = None;
@@ -409,6 +453,7 @@ impl IssuesSurface {
                 }
             } else if prefetching {
                 self.loading = true;
+                self.awaiting_prefetch = true;
                 cx.notify();
             } else {
                 self.refresh(cx);
@@ -463,6 +508,7 @@ impl IssuesSurface {
                                 && this.mode == IssuesMode::Detail(number)
                             {
                                 this.detail = Some(detail);
+                                this.detail_loading = false;
                                 cx.notify();
                             }
                         }
@@ -479,14 +525,17 @@ impl IssuesSurface {
             return;
         };
         self.loading = true;
+        self.awaiting_prefetch = false;
         self.error = None;
+        self.list_request_id = self.list_request_id.wrapping_add(1);
+        let req_id = self.list_request_id;
         cx.notify();
 
-        run_core(
+        self._list_fetch_task = Some(run_core(
             cx,
             move |core| core.issues_state(pid),
             move |this, result, cx| {
-                if this.project_id != Some(pid) {
+                if req_id != this.list_request_id || this.project_id != Some(pid) {
                     return;
                 }
                 match result {
@@ -509,8 +558,7 @@ impl IssuesSurface {
                 }
                 cx.notify();
             },
-        )
-        .detach();
+        ));
     }
 
     pub fn load_list(&mut self, cx: &mut Context<Self>) {
@@ -521,11 +569,16 @@ impl IssuesSurface {
         let mine = self.mine_filter;
         let search = self.search_input.read(cx).value().trim().to_string();
         let key = (closed, mine, search.clone());
+        self.list_request_id = self.list_request_id.wrapping_add(1);
+        let req_id = self.list_request_id;
+        self._list_fetch_task = None;
+
         if let Some(cache) = GithubProjectCache::try_entity(cx)
             && let Some((cached, at)) = cache.read(cx).get_issues_list(pid, &key).cloned()
         {
             self.issues = cached;
             self.loading = false;
+            self.awaiting_prefetch = false;
             self.error = None;
             cx.notify();
             if GithubProjectCache::is_fresh(at) {
@@ -533,42 +586,44 @@ impl IssuesSurface {
             }
         } else {
             self.loading = true;
+            self.awaiting_prefetch = false;
             self.error = None;
             cx.notify();
         }
 
-        run_core(
+        self._list_fetch_task = Some(run_core(
             cx,
             move |core| core.list_issues(pid, closed, mine, &search),
             move |this, result, cx| {
-                if this.project_id != Some(pid) {
+                if let Ok(ref list) = result
+                    && let Some(cache) = GithubProjectCache::try_entity(cx)
+                {
+                    cache.update(cx, |c, _| c.put_issues_list(pid, key, list.clone()));
+                }
+                if req_id != this.list_request_id || this.project_id != Some(pid) {
                     return;
                 }
                 this.loading = false;
                 match result {
-                    Ok(list) => {
-                        if let Some(cache) = GithubProjectCache::try_entity(cx) {
-                            cache.update(cx, |c, _| c.put_issues_list(pid, key, list.clone()));
-                        }
-                        this.issues = list;
-                    }
+                    Ok(list) => this.issues = list,
                     Err(err) => this.error = Some(err.to_string()),
                 }
                 cx.notify();
             },
-        )
-        .detach();
+        ));
     }
 
     pub fn open_detail(&mut self, number: u32, cx: &mut Context<Self>) {
         if self.issue_stack.last().copied() != Some(number) {
             self.issue_stack.push(number);
         }
+        self.title_expanded = false;
         self.fetch_detail(number, cx);
     }
 
     fn navigate_back_from_detail(&mut self, cx: &mut Context<Self>) {
         self.issue_stack.pop();
+        self.title_expanded = false;
         self.editing_title = false;
         self.editing_body = false;
         self.editing_comment = None;
@@ -576,6 +631,10 @@ impl IssuesSurface {
             self.fetch_detail(prev, cx);
         } else {
             self.mode = IssuesMode::List;
+            self.detail = None;
+            self.detail_loading = false;
+            self.detail_request_id = self.detail_request_id.wrapping_add(1);
+            self._detail_fetch_task = None;
             self.load_list(cx);
             cx.notify();
         }
@@ -585,25 +644,41 @@ impl IssuesSurface {
         let Some(pid) = self.project_id else {
             return;
         };
+        let switching_issue = self.mode != IssuesMode::Detail(number);
         self.mode = IssuesMode::Detail(number);
+        if switching_issue {
+            self.detail_scroll_generation = self.detail_scroll_generation.wrapping_add(1);
+            self.title_expanded = false;
+            self.copied_link = false;
+            self._copy_reset_task = None;
+            self.sub_issues_open = true;
+            self.blocked_by_open = true;
+            self.blocking_open = true;
+        }
         self.editing_title = false;
         self.editing_body = false;
         self.editing_comment = None;
         self.body_open = true;
         self.error = None;
 
+        self.detail_request_id = self.detail_request_id.wrapping_add(1);
+        let req_id = self.detail_request_id;
+
         let cached_detail = GithubProjectCache::try_entity(cx)
             .and_then(|c| c.read(cx).get_issue_detail(pid, number).cloned());
         if let Some((detail, _)) = cached_detail {
             self.detail = Some(detail);
             self.detail_loading = false;
-            cx.notify();
+        } else if self.detail.as_ref().is_some_and(|d| d.number == number) {
+            // Already showing this exact issue; silently refresh without blanking.
+            self.detail_loading = false;
         } else {
+            self.detail = None;
             self.detail_loading = true;
-            cx.notify();
         }
+        cx.notify();
 
-        run_core(
+        self._detail_fetch_task = Some(run_core(
             cx,
             move |core| {
                 let detail = core.issue_detail(pid, number)?;
@@ -611,35 +686,50 @@ impl IssuesSurface {
                 Ok::<_, oxide_core::Error>((detail, candidates))
             },
             move |this, result, cx| {
-                if this.project_id != Some(pid) || this.mode != IssuesMode::Detail(number) {
-                    return;
-                }
-                this.detail_loading = false;
-                match result {
-                    Ok((detail, candidates)) => {
-                        if let Some(cache) = GithubProjectCache::try_entity(cx) {
-                            cache.update(cx, |c, _| {
-                                c.put_issue_detail(pid, number, detail.clone());
-                                if let Some(ref cands) = candidates {
-                                    c.put_candidates(pid, cands.clone());
-                                }
-                            });
-                        }
-                        this.detail = Some(detail);
-                        if candidates.is_some() {
-                            this.candidates = candidates;
-                        }
-                    }
-                    Err(err) => {
-                        if this.detail.is_none() {
-                            this.error = Some(err.to_string());
-                        }
-                    }
-                }
-                cx.notify();
+                this.apply_detail_result(req_id, pid, number, result, cx);
             },
-        )
-        .detach();
+        ));
+    }
+
+    fn apply_detail_result(
+        &mut self,
+        req_id: u64,
+        pid: u32,
+        number: u32,
+        result: oxide_core::Result<(IssueDetail, Option<PullRequestCandidates>)>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok((ref detail, ref candidates)) = result
+            && let Some(cache) = GithubProjectCache::try_entity(cx)
+        {
+            cache.update(cx, |c, _| {
+                c.put_issue_detail(pid, number, detail.clone());
+                if let Some(cands) = candidates {
+                    c.put_candidates(pid, cands.clone());
+                }
+            });
+        }
+        if req_id != self.detail_request_id
+            || self.project_id != Some(pid)
+            || self.mode != IssuesMode::Detail(number)
+        {
+            return;
+        }
+        self.detail_loading = false;
+        match result {
+            Ok((detail, candidates)) => {
+                self.detail = Some(detail);
+                if candidates.is_some() {
+                    self.candidates = candidates;
+                }
+            }
+            Err(err) => {
+                if self.detail.as_ref().is_none_or(|d| d.number != number) {
+                    self.error = Some(err.to_string());
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn open_linked_issue(
@@ -677,6 +767,9 @@ impl IssuesSurface {
             return;
         };
         self.mode = IssuesMode::Create;
+        self.detail_loading = false;
+        self.detail_request_id = self.detail_request_id.wrapping_add(1);
+        self._detail_fetch_task = None;
         self.error = None;
         self.chosen_template = None;
         self.create_labels.clear();
@@ -1418,7 +1511,6 @@ impl IssuesSurface {
 impl Render for IssuesSurface {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let radius = cx.theme().radius;
-        let transparent = cx.theme().transparent;
         let mono_font = cx.theme().mono_font_family.clone();
         let theme_state = OxideTheme::read(cx);
         let palette = theme_state.palette;
@@ -1551,6 +1643,15 @@ impl Render for IssuesSurface {
                                             ),
                                     ),
                             )
+                            .when(self.loading && !self.issues.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .id("issues-list-refresh-spinner")
+                                        .test_support()
+                                        .flex_shrink_0()
+                                        .child(render_compact_spinner(cx)),
+                                )
+                            })
                             .child(
                                 Popover::new("issues-filter-popover")
                                     .trigger(
@@ -1647,16 +1748,14 @@ impl Render for IssuesSurface {
                             .flex_1()
                             .min_h_0()
                             .p_2p5()
-                            .gap_1()
+                            .gap_2()
                             .overflow_y_scrollbar()
                             .when(self.loading && self.issues.is_empty(), |col| {
-                                col.child(
-                                    div()
-                                        .p_3()
-                                        .text_xs()
-                                        .text_color(palette.text_muted)
-                                        .child("Loading issues…"),
-                                )
+                                col.child(render_github_list_skeleton(
+                                    "issues",
+                                    GithubListSkeletonKind::Issues,
+                                    cx,
+                                ))
                             })
                             .when(!self.loading && self.issues.is_empty(), |col| {
                                 col.child(
@@ -1715,14 +1814,16 @@ impl Render for IssuesSurface {
 
                                 h_flex()
                                     .id(SharedString::from(format!("issue-row-{number}")))
+                                    .test_support()
                                     .w_full()
-                                    .px_2p5()
-                                    .py_2()
+                                    .px_3()
+                                    .py_2p5()
                                     .gap_2p5()
                                     .items_start()
                                     .rounded(radius)
                                     .border_1()
-                                    .border_color(transparent)
+                                    .border_color(palette.border)
+                                    .bg(palette.surface)
                                     .cursor_pointer()
                                     .hover(|el| {
                                         el.bg(palette.elevated)
@@ -2139,12 +2240,7 @@ impl IssuesSurface {
                         )
                         .into_any_element()
                 } else {
-                    div()
-                        .p_3()
-                        .text_xs()
-                        .text_color(palette.text_muted)
-                        .child("Loading issue templates…")
-                        .into_any_element()
+                    render_templates_skeleton("issues", cx)
                 })
                 .into_any_element();
         };
@@ -2592,12 +2688,181 @@ impl IssuesSurface {
             .into_any_element()
     }
 
+    fn render_issue_hero_metadata(
+        &self,
+        props: IssueHeroProps<'_>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let IssueHeroProps {
+            pid,
+            phase,
+            blocked_by_count,
+            author,
+            created_at,
+            parent,
+            labels,
+        } = props;
+        let mono_font = cx.theme().mono_font_family.clone();
+        let palette = OxideTheme::read(cx).palette;
+        let (pill_bg, pill_border, pill_fg) = match phase {
+            IssuePhase::Open => (
+                palette.tint(palette.success, 0.13),
+                palette.tint(palette.success, 0.32),
+                palette.green_on_tint(),
+            ),
+            IssuePhase::Completed => (
+                palette.tint(palette.hint, 0.13),
+                palette.tint(palette.hint, 0.32),
+                palette.purple_on_tint(),
+            ),
+            IssuePhase::NotPlanned => (palette.element, palette.element_border, palette.text_muted),
+        };
+
+        v_flex()
+            .id("issue-detail-header-meta")
+            .test_support()
+            .gap_2()
+            .when_some(parent, |col, parent| {
+                let p_phase = issue_phase(&parent.state, &parent.state_reason);
+                let p_clone = parent.clone();
+                col.child(
+                    h_flex()
+                        .id("issue-parent-pill")
+                        .max_w_full()
+                        .h(px(24.0))
+                        .px_2p5()
+                        .gap_1p5()
+                        .items_center()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(palette.elevated))
+                        .active(|s| s.bg(palette.element_active))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_linked_issue(&p_clone, window, cx);
+                        }))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_semibold()
+                                .text_color(palette.text_disabled)
+                                .child("Parent"),
+                        )
+                        .child(render_issue_state_icon(p_phase, 12.0, cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(palette.text)
+                                .child(parent.title),
+                        )
+                        .child(
+                            div()
+                                .font_family(mono_font.clone())
+                                .text_size(px(11.5))
+                                .text_color(palette.text_disabled)
+                                .child(format!("#{}", parent.number)),
+                        ),
+                )
+            })
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .h(px(22.0))
+                            .px_2()
+                            .gap_1()
+                            .items_center()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(pill_border)
+                            .bg(pill_bg)
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(pill_fg)
+                            .child(render_issue_state_icon(phase, 13.0, cx))
+                            .child(issue_phase_label(phase)),
+                    )
+                    .when(blocked_by_count > 0, |row| {
+                        row.child(
+                            h_flex()
+                                .h(px(22.0))
+                                .px_2()
+                                .gap_1()
+                                .items_center()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(palette.tint(palette.error, 0.35))
+                                .bg(palette.tint(palette.error, 0.14))
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(palette.red_on_tint())
+                                .child(Icon::new(LucideIcon::Ban).size(px(12.0)))
+                                .child(if blocked_by_count > 1 {
+                                    format!("Blocked · {blocked_by_count}")
+                                } else {
+                                    "Blocked".to_string()
+                                }),
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .child(render_avatar(author, 20.0, pid, cx))
+                            .child(
+                                div()
+                                    .font_semibold()
+                                    .text_color(palette.text_bright)
+                                    .child(author.to_string()),
+                            )
+                            .when(!created_at.is_empty(), |r| {
+                                r.child(format_opened_ago(created_at))
+                            }),
+                    ),
+            )
+            .when_some(labels.filter(|l| !l.is_empty()), |col, lbls| {
+                col.child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .items_center()
+                        .children(lbls.iter().map(|l| render_label_badge(l, cx))),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_detail(&self, number: u32, cx: &mut Context<Self>) -> AnyElement {
         let mono_font = cx.theme().mono_font_family.clone();
         let radius_lg = cx.theme().radius_lg;
         let palette = OxideTheme::read(cx).palette;
         let pid = self.project_id;
-        let detail = self.detail.clone();
+        // Strictly gate detail rendering so a previous issue's detail can never render here.
+        let detail = self.detail.as_ref().filter(|d| d.number == number).cloned();
+        let summary = if detail.is_none() {
+            self.issues.iter().find(|i| i.number == number).cloned()
+        } else {
+            None
+        };
+        let header_title = detail
+            .as_ref()
+            .map(|d| d.title.as_str())
+            .or_else(|| summary.as_ref().map(|s| s.title.as_str()));
+        let header_url = detail
+            .as_ref()
+            .map(|d| d.url.clone())
+            .or_else(|| summary.as_ref().map(|s| s.url.clone()))
+            .filter(|u| !u.is_empty());
         let back_label = if self.issue_stack.len() > 1 {
             format!("#{}", self.issue_stack[self.issue_stack.len() - 2])
         } else {
@@ -2656,25 +2921,33 @@ impl IssuesSurface {
                             })),
                     )
                     .into_any_element()
-            } else if let Some(d) = &detail {
+            } else if let Some(title) = header_title {
                 h_flex()
+                    .id("issue-detail-nav-title")
+                    .test_support()
                     .w_full()
                     .min_w_0()
                     .gap_1()
-                    .items_baseline()
+                    .items_center()
                     .child(
                         div()
+                            .id("issue-detail-title")
                             .flex_1()
                             .min_w_0()
-                            .truncate()
+                            .when(!self.title_expanded, |d| d.truncate())
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.title_expanded = !this.title_expanded;
+                                cx.notify();
+                            }))
                             .text_sm()
                             .font_semibold()
                             .text_color(palette.text_bright)
-                            .child(d.title.clone()),
+                            .child(title.to_string()),
                     )
                     .child(
                         div()
-                            .font_family(mono_font.clone())
+                            .font_family(mono_font)
                             .text_xs()
                             .text_color(palette.text_disabled)
                             .flex_shrink_0()
@@ -2682,38 +2955,54 @@ impl IssuesSurface {
                     )
                     .into_any_element()
             } else {
-                div()
-                    .font_family(mono_font.clone())
-                    .text_xs()
-                    .text_color(palette.text_muted)
-                    .child(format!("#{number}"))
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(render_title_skeleton("issue", cx)),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono_font)
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .flex_shrink_0()
+                            .child(format!("#{number}")),
+                    )
                     .into_any_element()
             }))
-            .when_some(detail.as_ref().filter(|_| !self.editing_title), |row, d| {
-                let d_title = d.title.clone();
-                let url_copy = d.url.clone();
-                let url_open = d.url.clone();
+            .when_some(header_url.filter(|_| !self.editing_title), |row, url| {
+                let edit_title = detail.as_ref().map(|d| d.title.clone());
+                let url_copy = url.clone();
+                let url_open = url;
                 let wm = self.workspace_model.clone();
                 row.child(
                     h_flex()
                         .gap(px(2.0))
                         .items_center()
                         .flex_shrink_0()
-                        .child(
-                            Button::new("issue-title-edit-btn")
-                                .ghost()
-                                .xsmall()
-                                .icon(LucideIcon::Pencil)
-                                .tooltip("Edit title")
-                                .disabled(self.submitting)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    let t = d_title.clone();
-                                    this.edit_title_input
-                                        .update(cx, |s, cx| s.set_value(t, window, cx));
-                                    this.editing_title = true;
-                                    cx.notify();
-                                })),
-                        )
+                        .when_some(edit_title, |actions, d_title| {
+                            actions.child(
+                                Button::new("issue-title-edit-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(LucideIcon::Pencil)
+                                    .tooltip("Edit title")
+                                    .disabled(self.submitting)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let t = d_title.clone();
+                                        this.edit_title_input
+                                            .update(cx, |s, cx| s.set_value(t, window, cx));
+                                        this.editing_title = true;
+                                        cx.notify();
+                                    })),
+                            )
+                        })
                         .child(
                             Button::new("issue-copy-link")
                                 .ghost()
@@ -2750,21 +3039,6 @@ impl IssuesSurface {
         let body_and_footer = if let Some(d) = detail {
             let phase = issue_phase(&d.state, &d.state_reason);
             let is_open = phase == IssuePhase::Open;
-            let (pill_bg, pill_border, pill_fg) = match phase {
-                IssuePhase::Open => (
-                    palette.tint(palette.success, 0.13),
-                    palette.tint(palette.success, 0.32),
-                    palette.green_on_tint(),
-                ),
-                IssuePhase::Completed => (
-                    palette.tint(palette.hint, 0.13),
-                    palette.tint(palette.hint, 0.32),
-                    palette.purple_on_tint(),
-                ),
-                IssuePhase::NotPlanned => {
-                    (palette.element, palette.element_border, palette.text_muted)
-                }
-            };
             let callbacks = self.timeline_callbacks(cx);
             let md_ctx = MarkdownContext {
                 project_id: pid,
@@ -2814,129 +3088,33 @@ impl IssuesSurface {
                 cx,
             );
 
+            let hero = self.render_issue_hero_metadata(
+                IssueHeroProps {
+                    pid,
+                    phase,
+                    blocked_by_count: d.blocked_by_count,
+                    author: &d.author,
+                    created_at: &d.created_at,
+                    parent: d.parent.clone(),
+                    labels: None,
+                },
+                cx,
+            );
+
             let scroll_area = v_flex()
-                .id("issue-detail-scroll")
                 .flex_1()
                 .min_h_0()
                 .p_3()
                 .gap_3()
                 .overflow_y_scrollbar()
+                .id(("issue-detail-scroll", self.detail_scroll_generation))
                 // 1. Hero
-                .child(
-                    v_flex()
-                        .gap_2()
-                        .when_some(d.parent.clone(), |col, parent| {
-                            let p_phase = issue_phase(&parent.state, &parent.state_reason);
-                            let p_clone = parent.clone();
-                            col.child(
-                                h_flex()
-                                    .id("issue-parent-pill")
-                                    .max_w_full()
-                                    .h(px(24.0))
-                                    .px_2p5()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(palette.border)
-                                    .bg(palette.surface)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(palette.elevated))
-                                    .active(|s| s.bg(palette.element_active))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_linked_issue(&p_clone, window, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .font_semibold()
-                                            .text_color(palette.text_disabled)
-                                            .child("Parent"),
-                                    )
-                                    .child(render_issue_state_icon(p_phase, 12.0, cx))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(palette.text)
-                                            .child(parent.title),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family(mono_font.clone())
-                                            .text_size(px(11.5))
-                                            .text_color(palette.text_disabled)
-                                            .child(format!("#{}", parent.number)),
-                                    ),
-                            )
-                        })
-                        .child(
-                            h_flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    h_flex()
-                                        .h(px(22.0))
-                                        .px_2()
-                                        .gap_1()
-                                        .items_center()
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(pill_border)
-                                        .bg(pill_bg)
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(pill_fg)
-                                        .child(render_issue_state_icon(phase, 13.0, cx))
-                                        .child(issue_phase_label(phase)),
-                                )
-                                .when(d.blocked_by_count > 0, |row| {
-                                    row.child(
-                                        h_flex()
-                                            .h(px(22.0))
-                                            .px_2()
-                                            .gap_1()
-                                            .items_center()
-                                            .rounded_full()
-                                            .border_1()
-                                            .border_color(palette.tint(palette.error, 0.35))
-                                            .bg(palette.tint(palette.error, 0.14))
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(palette.red_on_tint())
-                                            .child(Icon::new(LucideIcon::Ban).size(px(12.0)))
-                                            .child(if d.blocked_by_count > 1 {
-                                                format!("Blocked · {}", d.blocked_by_count)
-                                            } else {
-                                                "Blocked".to_string()
-                                            }),
-                                    )
-                                })
-                                .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .items_center()
-                                        .text_xs()
-                                        .text_color(palette.text_muted)
-                                        .child(render_avatar(&d.author, 20.0, pid, cx))
-                                        .child(
-                                            div()
-                                                .font_semibold()
-                                                .text_color(palette.text_bright)
-                                                .child(d.author.clone()),
-                                        )
-                                        .when(!d.created_at.is_empty(), |r| {
-                                            r.child(format_opened_ago(&d.created_at))
-                                        }),
-                                ),
-                        ),
-                )
+                .child(hero)
                 // 2. Description card (.pr-entry)
                 .child(
                     h_flex()
+                        .id("issue-detail-description")
+                        .test_support()
                         .w_full()
                         .gap_2p5()
                         .items_start()
@@ -3455,6 +3633,8 @@ impl IssuesSurface {
             };
 
             v_flex()
+                .id("issue-detail-loaded")
+                .test_support()
                 .flex_1()
                 .min_h_0()
                 .w_full()
@@ -3462,11 +3642,37 @@ impl IssuesSurface {
                 .child(footer)
                 .into_any_element()
         } else if self.detail_loading {
-            div()
+            let summary_hero = summary.as_ref().map(|s| {
+                let phase = issue_phase(&s.state, &s.state_reason);
+                self.render_issue_hero_metadata(
+                    IssueHeroProps {
+                        pid,
+                        phase,
+                        blocked_by_count: s.blocked_by_count,
+                        author: &s.author,
+                        created_at: &s.created_at,
+                        parent: s.parent.clone(),
+                        labels: Some(s.labels.as_slice()),
+                    },
+                    cx,
+                )
+            });
+            let skeleton = render_issue_detail_skeleton(
+                "issue",
+                summary_hero.is_none(),
+                summary.as_ref().map(|s| s.author.as_str()),
+                pid,
+                cx,
+            );
+            v_flex()
+                .flex_1()
+                .min_h_0()
                 .p_3()
-                .text_xs()
-                .text_color(palette.text_muted)
-                .child("Loading issue…")
+                .gap_3()
+                .overflow_y_scrollbar()
+                .id(("issue-detail-scroll", self.detail_scroll_generation))
+                .when_some(summary_hero, |col, hero| col.child(hero))
+                .child(skeleton)
                 .into_any_element()
         } else {
             div().into_any_element()
@@ -3490,5 +3696,279 @@ impl IssuesSurface {
             })
             .child(body_and_footer)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{Bounds, WindowBounds, WindowOptions, size};
+    use oxide_core::Core;
+
+    fn sample_summary(number: u32, title: &str) -> IssueSummary {
+        IssueSummary {
+            number,
+            title: title.to_string(),
+            state: "OPEN".to_string(),
+            state_reason: String::new(),
+            author: format!("author-{number}"),
+            url: format!("https://github.com/org/repo/issues/{number}"),
+            comments_count: 2,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            labels: vec![PullRequestLabel {
+                name: "bug".to_string(),
+                color: "d73a4a".to_string(),
+            }],
+            assignees: vec![],
+            parent: None,
+            sub_issues_total: 0,
+            sub_issues_completed: 0,
+            blocked_by_count: 0,
+        }
+    }
+
+    fn sample_detail(number: u32, title: &str, body: &str) -> IssueDetail {
+        IssueDetail {
+            number,
+            title: title.to_string(),
+            body: body.to_string(),
+            state: "OPEN".to_string(),
+            state_reason: String::new(),
+            author: format!("author-{number}"),
+            url: format!("https://github.com/org/repo/issues/{number}"),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            labels: vec![PullRequestLabel {
+                name: "bug".to_string(),
+                color: "d73a4a".to_string(),
+            }],
+            assignees: vec![],
+            viewer: "me".to_string(),
+            node_id: format!("I_node_{number}"),
+            participants: vec![],
+            timeline: vec![],
+            timeline_truncated: false,
+            reactions: vec![],
+            signed_images: vec![],
+            parent: None,
+            sub_issues_total: 0,
+            sub_issues_completed: 0,
+            sub_issues: vec![],
+            blocked_by_count: 0,
+            blocked_by: vec![],
+            blocking: vec![],
+        }
+    }
+
+    fn setup_surface(
+        cx: &mut gpui_kit::TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        gpui_kit::AnyWindowHandle,
+        Entity<IssuesSurface>,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(Core::open(temp.path()).expect("open core"));
+        let storage = crate::storage::UiStorage::in_memory();
+        let mut surface_slot: Option<Entity<IssuesSurface>> = None;
+        let (handle, _) = cx.update(|cx| {
+            crate::init_app(&core, storage, cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(480.), px(720.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    let model = cx.new(WorkspaceModel::new);
+                    let surface = cx.new(|cx| IssuesSurface::new(model, window, cx));
+                    surface_slot = Some(surface.clone());
+                    surface
+                },
+            )
+            .expect("open window")
+        });
+        (temp, handle, surface_slot.expect("surface created"))
+    }
+
+    #[gpui_kit::test]
+    fn switching_from_loaded_issue_to_uncached_clears_stale_detail_and_renders_summary_skeleton(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_temp, handle, surface) = setup_surface(cx);
+        let d1 = sample_detail(1, "Issue One", "Body for issue one");
+        let s1 = sample_summary(1, "Issue One");
+        let s2 = sample_summary(2, "Issue Two");
+
+        cx.update_window(handle, |_, window, cx| {
+            GithubProjectCache::try_entity(cx)
+                .expect("cache global")
+                .update(cx, |cache, _| {
+                    cache.put_state(
+                        1,
+                        IssuesState {
+                            availability: GithubAvailability::Ready,
+                            guidance: None,
+                        },
+                    );
+                    cache.put_issues_list(1, (false, false, String::new()), vec![s1, s2]);
+                    cache.put_issue_detail(1, 1, d1);
+                });
+
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+                s.open_detail(1, cx);
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("issue-detail-loaded").is_some());
+            assert!(window.try_find("issue-detail-description").is_some());
+            assert!(window.try_find("issue-detail-skeleton").is_none());
+
+            let prev_scroll_gen = surface.read(cx).detail_scroll_generation;
+            surface.update(cx, |s, cx| {
+                s.open_detail(2, cx);
+            });
+            window.render_frame(cx);
+
+            let state = surface.read(cx);
+            assert_eq!(state.mode, IssuesMode::Detail(2));
+            assert!(state.detail.is_none());
+            assert!(state.detail_loading);
+            assert_eq!(state.detail_scroll_generation, prev_scroll_gen + 1);
+
+            // Issue 1's loaded view must disappear immediately and Issue 2's header + skeleton show.
+            assert!(window.try_find("issue-detail-loaded").is_none());
+            assert!(window.try_find("issue-detail-description").is_none());
+            assert!(window.try_find("issue-detail-nav-title").is_some());
+            assert!(window.try_find("issue-detail-header-meta").is_some());
+            assert!(window.try_find("issue-detail-skeleton").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn late_out_of_order_response_for_previous_issue_does_not_overwrite_current_issue(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_temp, handle, surface) = setup_surface(cx);
+        let d1 = sample_detail(1, "Issue One", "Stale body 1");
+        let d2 = sample_detail(2, "Issue Two", "Fresh body 2");
+
+        cx.update_window(handle, |_, window, cx| {
+            GithubProjectCache::try_entity(cx)
+                .expect("cache global")
+                .update(cx, |cache, _| {
+                    cache.put_state(
+                        1,
+                        IssuesState {
+                            availability: GithubAvailability::Ready,
+                            guidance: None,
+                        },
+                    );
+                    cache.put_issues_list(
+                        1,
+                        (false, false, String::new()),
+                        vec![
+                            sample_summary(1, "Issue One"),
+                            sample_summary(2, "Issue Two"),
+                        ],
+                    );
+                });
+
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+                s.open_detail(1, cx);
+            });
+            let req_1 = surface.read(cx).detail_request_id;
+
+            surface.update(cx, |s, cx| {
+                s.open_detail(2, cx);
+            });
+            let req_2 = surface.read(cx).detail_request_id;
+            assert_ne!(req_1, req_2);
+
+            // Simulate a late response for Issue 1 arriving while Issue 2 is selected.
+            surface.update(cx, |s, cx| {
+                s.apply_detail_result(req_1, 1, 1, Ok((d1, None)), cx);
+            });
+            window.render_frame(cx);
+
+            let state = surface.read(cx);
+            assert_eq!(state.mode, IssuesMode::Detail(2));
+            assert!(state.detail.is_none());
+            assert!(state.detail_loading);
+            assert!(window.try_find("issue-detail-loaded").is_none());
+            assert!(window.try_find("issue-detail-skeleton").is_some());
+
+            // Now deliver Issue 2's response.
+            surface.update(cx, |s, cx| {
+                s.apply_detail_result(req_2, 1, 2, Ok((d2, None)), cx);
+            });
+            window.render_frame(cx);
+
+            let state = surface.read(cx);
+            assert_eq!(state.detail.as_ref().map(|d| d.number), Some(2));
+            assert!(!state.detail_loading);
+            assert!(window.try_find("issue-detail-loaded").is_some());
+            assert!(window.try_find("issue-detail-skeleton").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn switching_to_cached_issue_renders_immediately_without_skeleton(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_temp, handle, surface) = setup_surface(cx);
+        let d1 = sample_detail(1, "Issue One", "Body 1");
+        let d3 = sample_detail(3, "Issue Three", "Body 3");
+
+        cx.update_window(handle, |_, window, cx| {
+            GithubProjectCache::try_entity(cx)
+                .expect("cache global")
+                .update(cx, |cache, _| {
+                    cache.put_state(
+                        1,
+                        IssuesState {
+                            availability: GithubAvailability::Ready,
+                            guidance: None,
+                        },
+                    );
+                    cache.put_issues_list(
+                        1,
+                        (false, false, String::new()),
+                        vec![
+                            sample_summary(1, "Issue One"),
+                            sample_summary(3, "Issue Three"),
+                        ],
+                    );
+                    cache.put_issue_detail(1, 1, d1);
+                    cache.put_issue_detail(1, 3, d3);
+                });
+
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+                s.open_detail(1, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(surface.read(cx).detail.as_ref().map(|d| d.number), Some(1));
+
+            surface.update(cx, |s, cx| {
+                s.open_detail(3, cx);
+            });
+            window.render_frame(cx);
+
+            let state = surface.read(cx);
+            assert_eq!(state.mode, IssuesMode::Detail(3));
+            assert_eq!(state.detail.as_ref().map(|d| d.number), Some(3));
+            assert!(!state.detail_loading);
+            assert!(window.try_find("issue-detail-skeleton").is_none());
+            assert!(window.try_find("issue-detail-loaded").is_some());
+            assert!(window.try_find("issue-detail-description").is_some());
+        })
+        .unwrap();
     }
 }
