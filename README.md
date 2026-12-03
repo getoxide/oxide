@@ -164,6 +164,8 @@ flowchart LR
   Core --> Tools["git · gh · language servers"]
 ```
 
+The running parts, the external systems and the contract of each flow are in [docs/architecture.md](docs/architecture.md).
+
 - `crates/oxide-platform`: the only crate with OS-specific code, plus the process, lock and diagnostics primitives: contract modules at its root, one private implementation per OS under `src/imp/` ([ADR-0019](docs/adr/0019-platform-layer.md), [ADR-0022](docs/adr/0022-platform-contract-and-implementations.md)).
 - `crates/oxide-core`: Projects, SQLite storage, terminals and their shells, files, Git, GitHub and language servers. It has no UI dependency.
 - `crates/oxide-app`: the native GPUI + `gpui-kit` desktop app, grouped into `theme/`, `shortcuts/`, `workspace/`, `projects/`, `terminal/`, `editor/`, `issues/`, `pull_requests/`, `settings/`, `shared/`, `updates/`, and `platform_ui/`. It renders a custom GPU-accelerated `vt100` terminal grid, the native `gpui-kit` Code editor with tree-sitter syntax highlighting, and the GitHub Surfaces directly in Rust, keeping blocking work off the UI thread.
