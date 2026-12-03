@@ -182,6 +182,8 @@ fn a_file_is_created_only_in_the_folder_the_caller_saw() {
     assert!(!f.home.join("seen/late.txt").exists());
 
     assert!(f.core.create_terminal_file(9999, &folder, "x.txt").is_err());
+    assert!(f.core.reveal_terminal_folder(9999).is_err());
+    assert!(f.core.watch_terminal_folders(9999, &folder, &[]).is_err());
     assert!(f.core.list_terminal_dir(9999, "").is_err());
     f.core.close_terminal(terminal).unwrap();
 }
@@ -199,12 +201,29 @@ fn the_watcher_sees_entries_change_in_watched_folders_only_while_the_shell_stays
 
     let watcher = f
         .core
-        .watch_terminal_folders(terminal, &folder, &["open".to_string()])
+        .watch_terminal_folders(
+            terminal,
+            &folder,
+            &[
+                "open".to_string(),
+                "..".to_string(),
+                f.home.to_string_lossy().into_owned(),
+            ],
+        )
         .unwrap()
         .expect("the system watches the folder");
     // A fresh watcher may report its own setup; start from a quiet state.
     std::thread::sleep(Duration::from_millis(300));
     watcher.take_changed();
+
+    // Folders outside the Terminal's folder are skipped, not watched.
+    std::fs::write(f.home.join("outside.txt"), "x").unwrap();
+    std::fs::write(f.home.join("watched/open/deep/nested.txt"), "x").unwrap();
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(
+        !watcher.take_changed(),
+        "a folder outside or below the watched ones is not reported"
+    );
 
     std::fs::write(f.home.join("watched/open/new.txt"), "x").unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);

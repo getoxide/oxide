@@ -209,10 +209,12 @@ impl FilesView {
     /// subfolders changed.
     fn rewatch(&mut self, cx: &mut Context<Self>) {
         self.watch_generation += 1;
-        self.watcher = None;
         let (Some(terminal_id), Some(folder)) = (self.terminal_id, self.folder.clone()) else {
+            self.watcher = None;
             return;
         };
+        // The old watcher keeps reporting until the new one replaces it, so a change made while
+        // the new one starts is not missed.
         let generation = self.watch_generation;
         let mut dirs: Vec<String> = vec![String::new()];
         dirs.extend(self.expanded.iter().cloned());
@@ -407,15 +409,13 @@ impl FilesView {
         .detach();
     }
 
-    /// Opens a file of the folder in its Project's Code workspace; outside every Project there
-    /// is no Code workspace to open it in.
+    /// Opens a file of the folder in the Code workspace of the innermost Project holding it,
+    /// which may sit below a folder outside every Project; a file outside every Project has no
+    /// Code workspace to open it in, so nothing happens.
     fn open_file(&mut self, rel_path: String, pin: bool, cx: &mut Context<Self>) {
         let (Some(terminal_id), Some(folder)) = (self.terminal_id, self.folder.clone()) else {
             return;
         };
-        if !self.in_project {
-            return;
-        }
         let on_open_file = Rc::clone(&self.on_open_file);
         run_core(
             cx,

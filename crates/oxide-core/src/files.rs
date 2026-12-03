@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
+use oxide_platform::diag::{self, SenderExt as _};
 
 /// Largest slice of a file Core hands to the editor; the rest is cut off.
 pub const MAX_FILE_BYTES: u64 = 1_048_576;
@@ -257,7 +258,7 @@ pub fn watch_folders(root: &Path, relative_dirs: &[String]) -> Option<FolderWatc
             && !matches!(event.kind, EventKind::Access(_))
         {
             // The watcher's owner is gone when this fails; it is about to be dropped too.
-            let _gone = sender.send(());
+            sender.tell(());
         }
     })
     .ok()?;
@@ -266,11 +267,47 @@ pub fn watch_folders(root: &Path, relative_dirs: &[String]) -> Option<FolderWatc
             && path.is_dir()
         {
             // A folder the system will not watch just stops following the disk.
-            let _unwatched = watcher.watch(&path, RecursiveMode::NonRecursive);
+            diag::best_effort(
+                "watch a Files folder",
+                watcher.watch(&path, RecursiveMode::NonRecursive),
+            );
         }
     }
     Some(FolderWatcher {
         _watcher: watcher,
         changes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "a failed unwrap is a test failure")]
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_watcher_reports_changes_in_its_folders_and_skips_folders_outside_the_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join("open/deep")).unwrap();
+        let watcher = watch_folders(&root, &["open".to_string(), "..".to_string()]).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        watcher.take_changed();
+
+        std::fs::write(base.join("outside.txt"), "x").unwrap();
+        std::fs::write(root.join("open/deep/nested.txt"), "x").unwrap();
+        std::thread::sleep(Duration::from_millis(1000));
+        assert!(
+            !watcher.take_changed(),
+            "only the listed folders are watched"
+        );
+
+        std::fs::write(root.join("open/new.txt"), "x").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !watcher.take_changed() {
+            assert!(Instant::now() < deadline, "a new file is never reported");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
