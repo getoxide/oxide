@@ -1,5 +1,57 @@
 //! Terminals: which shells a Terminal may run, how to start one, how to run Command blocks in it
 //! and how to end it with everything it started.
+//!
+//! # The shell-integration markers
+//!
+//! The one written contract of the markers a Terminal's PTY stream carries besides the shell's own
+//! output. Producers and parsers link here; a change to a marker changes every shell and both
+//! parsers in one pull request, and this section with them.
+//!
+//! **Frame.** `ESC ] 633;Oxide;<payload> BEL` (`\x1b]633;Oxide;` ... `\x07`), fields separated by
+//! `;`. A folder is the last field and may itself contain `;`, so a reader takes everything after
+//! the previous separators as the folder.
+//!
+//! | Marker | Payload | Printed by | Read by |
+//! |---|---|---|---|
+//! | start | `<token>;start` | the block wrapper of [`block_script`] (`imp/posix`, `imp/windows`), before the command | app `BlockParser` (`Start`); Core ignores it |
+//! | end | `<token>;end;<exit>;<folder>` | the block wrapper after the command, or the shell's prompt hook when the wrapper could not finish (Ctrl+C): zsh `precmd`, bash `PROMPT_COMMAND`, PowerShell `prompt` | Core `ShellMarkers` (token and folder; ignores `<exit>`); app `BlockParser` (`End`, `<exit>` must be an integer, else the marker is dropped) |
+//! | prompt | `prompt;<folder>` | the same prompt hooks, only outside a block | Core `ShellMarkers`; the app ignores it (it is consumed, not shown) |
+//! | complete | `complete;<id>;<base64 JSON>` | [`completion_script`], PowerShell only: `<id>` is a number Core chose for the request, the JSON holds `replacementIndex`, `replacementLength` and `matches` | `terminal_completion::complete` in Core, which scans the raw stream for its own `<id>`; `ShellMarkers` and the app ignore it |
+//! | closed | `closed` | Core itself, to the subscribers of a Terminal's output, once the shell's output ends; never the shell | app `BlockParser` (`Closed`); `ShellMarkers` never sees it |
+//!
+//! **Fields.** `<token>` is the Command block's token: ASCII letters, digits and `-`, chosen by the
+//! app per block and checked by [`block_script`] (the shell code embeds it, ADR-0016). `<exit>` is
+//! the decimal exit code. `<folder>` is the shell's current folder as the shell prints it (`$PWD`,
+//! PowerShell `$pwd.ProviderPath`).
+//!
+//! **Delivery.** Core reads the PTY in chunks and runs every chunk through `ShellMarkers`, then
+//! passes the chunk to the subscribers unchanged, markers included; the app's `BlockParser` takes
+//! them out of the text it shows. Both parsers keep a marker split across reads until its `BEL`
+//! arrives, and an unknown or malformed marker moves nothing. A marker still open past 8 KiB is
+//! not a marker: Core drops the pending bytes (`ShellMarkers::LIMIT`); the app shows them as
+//! output (`MAX_PENDING_BYTES`). Each parser has its own prefix and limit constants.
+//!
+//! **Validation.** A program inside a block can print any marker, so Core trusts a folder only
+//! from an `end` carrying the token of the block that runs now (the token is then cleared, so the
+//! end counts once) or from a `prompt` outside any block, and only when the folder is absolute and
+//! an existing directory. Anything else moves nothing. The token only tells the
+//! running block's own end from one a program printed.
+//!
+//! **A Terminal's place is not a marker.** Which Project a Terminal belongs to is worked out by
+//! Core from the folder and sent on a channel of its own, because a program could print a fake
+//! marker (ADR-0023). Markers carry only the folder.
+//!
+//! **Pinned by.** `crates/oxide-core/src/terminal.rs` (`markers_are_read_across_split_reads`,
+//! `only_end_and_prompt_markers_are_read_and_an_unfinished_one_is_dropped_past_8_kib`,
+//! `only_the_running_block_or_a_prompt_outside_one_moves_the_folder`);
+//! `crates/oxide-app/src/terminal/block_parser.rs` (`parses_split_osc_633_markers_across_chunks`,
+//! `reads_closed_and_ignores_the_markers_the_app_has_no_use_for`,
+//! `an_unfinished_marker_past_8_kib_is_shown_as_output`); this file
+//! (`the_block_wrapper_refuses_a_token_that_could_break_out_of_it`);
+//! `crates/oxide-platform/src/imp/posix/terminal.rs` (`the_block_wrapper_is_one_line_that_runs_the_command_unchanged`);
+//! `crates/oxide-core/tests/project_terminals.rs` and `workbench.rs` (real shells print the
+//! start, end and prompt markers). **Kept current by** those tests and by the rule that a change to
+//! a marker updates this section in the same pull request.
 
 use crate::imp::terminal as imp;
 use portable_pty::MasterPty;

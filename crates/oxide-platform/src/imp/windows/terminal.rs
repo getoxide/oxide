@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 
-/// Oxide's prompt and `oxideEnd`, which returns the end marker of the running block (and forgets
+/// Oxide's prompt and `oxideEnd` (the marker contract is in the module docs of `crates/oxide-platform/src/terminal.rs`), which returns the end marker of the running block (and forgets
 /// its token) for the prompt to write and the block wrapper to emit as pipeline output. Outside a
 /// block the prompt writes a `prompt` marker with the folder; its first one tells Core the
 /// profile has run and the REPL reads input.

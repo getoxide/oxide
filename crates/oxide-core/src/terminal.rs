@@ -449,7 +449,7 @@ fn follow(state: &OutputState, marker: ShellMarker) {
 }
 
 /// A marker the shell hooks print: `ESC ] 633;Oxide;<token>;end;<exit>;<folder> BEL` at the end
-/// of a block, `ESC ] 633;Oxide;prompt;<folder> BEL` at a prompt outside one.
+/// of a block, `ESC ] 633;Oxide;prompt;<folder> BEL` at a prompt outside one. See the marker contract in `oxide_platform::terminal` (`crates/oxide-platform/src/terminal.rs`).
 #[derive(Debug, PartialEq)]
 enum ShellMarker {
     End { token: String, folder: String },
@@ -546,6 +546,28 @@ mod tests {
                     folder: "/a;b".into()
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn only_end_and_prompt_markers_are_read_and_an_unfinished_one_is_dropped_past_8_kib() {
+        let mut markers = ShellMarkers::default();
+        // start, complete, closed and unknown markers, and an end without its folder, are not Core's.
+        assert_eq!(
+            markers.push(
+                b"\x1b]633;Oxide;t1;start\x07\x1b]633;Oxide;complete;7;e30=\x07\x1b]633;Oxide;closed\x07\x1b]633;Oxide;t1;end;0\x07\x1b]633;Oxide;t1;other;1;/a\x07"
+            ),
+            vec![]
+        );
+        // A marker that never ends is kept while it can still end, then dropped past the limit.
+        let mut unfinished = b"\x1b]633;Oxide;prompt;".to_vec();
+        unfinished.resize(ShellMarkers::LIMIT + 1, b'x');
+        assert_eq!(markers.push(&unfinished), vec![]);
+        assert_eq!(
+            markers.push(b"\x1b]633;Oxide;prompt;/a\x07"),
+            vec![ShellMarker::Prompt {
+                folder: "/a".into()
+            }]
         );
     }
 
