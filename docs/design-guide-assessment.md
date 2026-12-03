@@ -297,8 +297,8 @@ and it cannot drift from the work because it is the work queue.
 
 **Verdict: partial.** Issue numbers are referenced by pull requests (`Closes #<id>`), branch names
 (`feat/<id>-<topic>`, docs/agents/git-workflow.md) and some ADRs (ADR-0023 → #635). Tests do not reference them: no
-test in `crates/*/tests/` cites an issue number. Code comments cite ADRs instead (52 `ADR-00xx` references under
-`crates/`). **Recommendation:** [R9](#r9-record-that-issue-specs-are-oxides-requirements). Keep the identifiers
+test in `crates/*/tests/` cites an issue number. Code comments cite ADRs instead (52 lines under `crates/` name an
+`ADR-00xx`). **Recommendation:** [R9](#r9-record-that-issue-specs-are-oxides-requirements). Keep the identifiers
 in pull requests, branches and ADRs, and do not require them in tests.
 
 ### Class and method names in the final UML diagrams match the code
