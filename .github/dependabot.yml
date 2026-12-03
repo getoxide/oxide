@@ -30,7 +30,7 @@ updates:
       prefix: chore(deps)
     groups:
       gpui-kit:
-        patterns: ["gpui-kit", "gpui-component", "gpui-base", "gpui-pre", "gpui-pre-*"]
+        patterns: ["gpui-kit", "gpui-kit-*", "gpui-component", "gpui-component-*", "gpui-base", "gpui-pre", "gpui-pre-*", "gpui-fast", "gpui-fast-*"]
       minor-and-patch:
         patterns: ["*"]
         update-types: [minor, patch]

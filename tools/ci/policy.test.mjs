@@ -364,11 +364,23 @@ describe("localPlan", () => {
     for (const { reason } of plan.skipped) assert.ok(reason.length > 0);
   });
 
-  test("fast has rustfmt and the two text checks on every platform", () => {
+  test("fast has rustfmt, process-builders, platform-layer and maintainer-scripts on every platform", () => {
     for (const platform of ["darwin", "win32", "linux"]) {
       assert.deepEqual(lines(localPlan(platform, "fast")), [
-        "cargo fmt --all --check", "node tools/checks/process-builders.mjs", "node tools/checks/platform-layer.mjs",
+        "cargo fmt --all --check",
+        "node tools/checks/process-builders.mjs",
+        "node tools/checks/platform-layer.mjs",
+        "node --test tools/ci/maintainer-scripts.test.mjs",
       ]);
+    }
+    const fastIds = localPlan("linux", "fast").run.map(({ id }) => id);
+    const docsRoot = fileURLToPath(new URL("../../", import.meta.url));
+    for (const doc of ["AGENTS.md", "docs/devops.md"]) {
+      const text = readFileSync(join(docsRoot, doc), "utf8");
+      for (const id of fastIds) {
+        const name = id === "rust-fmt" ? "rustfmt" : id;
+        assert.ok(text.includes(name), `${doc} should list ${name} for fast`);
+      }
     }
   });
 
@@ -376,11 +388,10 @@ describe("localPlan", () => {
     for (const platform of ["darwin", "win32", "linux"]) assert.ok(lines(localPlan(platform)).includes("node tools/checks/platform-layer.mjs"), platform);
   });
 
-  test("the windows tier cross-compiles and lints for Windows on macOS and Linux only", () => {
+  test("the windows tier cross-compiles and lints the full workspace for Windows on macOS and Linux only", () => {
     for (const platform of ["darwin", "linux"]) {
       const [line] = lines(localPlan(platform, "windows"));
-      assert.match(line, /^cargo xwin clippy --locked --target x86_64-pc-windows-msvc --workspace /);
-      assert.match(line, /--all-targets -- -D warnings$/);
+      assert.equal(line, "cargo xwin clippy --locked --target x86_64-pc-windows-msvc --workspace --all-targets -- -D warnings");
     }
     const onWindows = localPlan("win32", "windows");
     assert.deepEqual(onWindows.run, []);
@@ -915,6 +926,51 @@ describe("the update pipeline", () => {
       assert.ok(core.includes(url), url);
       assert.ok(verify.includes(url), url);
     }
+  });
+});
+
+describe("supply-chain policy", () => {
+  const repoFile = (path) => readFileSync(fileURLToPath(new URL(`../../${path}`, import.meta.url)), "utf8");
+
+  test("dependency-review allow-licenses matches deny.toml allowlist", () => {
+    const deny = repoFile("deny.toml");
+    const allowBlock = deny.match(/\[licenses\][\s\S]*?allow\s*=\s*\[([\s\S]*?)\]/);
+    assert.ok(allowBlock, "deny.toml must define [licenses] allow");
+    const denyLicences = [...allowBlock[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]).sort();
+    assert.ok(denyLicences.length > 0);
+
+    const ci = repoFile(".github/workflows/ci.yml");
+    const reviewBlock = ci.match(/allow-licenses:\s*>-\s*\n((?:[ \t]{12,}[^\n]+\n?)+)/);
+    assert.ok(reviewBlock, "ci.yml must define dependency-review allow-licenses");
+    const ciLicences = reviewBlock[1].split(",").map((s) => s.trim()).filter(Boolean).sort();
+    assert.deepEqual(ciLicences, denyLicences);
+  });
+
+  test("every GPUI-stack crate in Cargo.lock is in the manual-review Dependabot group and never auto-merges", () => {
+    const lock = repoFile("Cargo.lock");
+    const gpuiCrates = [...new Set([...lock.matchAll(/^name = "(gpui-[^"]+)"$/gm)].map((m) => m[1]))].sort();
+    assert.ok(gpuiCrates.length > 0, "Cargo.lock must contain gpui-* crates");
+
+    const dependabot = repoFile(".github/dependabot.yml");
+    const groupMatch = dependabot.match(/\bgpui-kit:\s*\n\s+patterns:\s*\[([^\]]+)\]/);
+    assert.ok(groupMatch, "dependabot.yml must define the gpui-kit group patterns");
+    const patterns = [...groupMatch[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    const matchers = patterns.map((p) => new RegExp(`^${p.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*")}$`));
+
+    const uncovered = gpuiCrates.filter((crate) => !matchers.some((re) => re.test(crate)));
+    assert.deepEqual(uncovered, [], `GPUI crates missing from dependabot gpui-kit group: ${uncovered.join(", ")}`);
+
+    for (const crate of gpuiCrates) {
+      const decision = dependabotDecision([{
+        dependencyName: crate,
+        updateType: "version-update:semver-patch",
+        prevVersion: "1.0.0",
+        newVersion: "1.0.1",
+        dependencyGroup: "gpui-kit",
+      }]);
+      assert.equal(decision.decision, "manual", `${crate} in gpui-kit group must never auto-merge`);
+    }
+    assert.match(repoFile(".github/workflows/dependabot-auto-merge.yml"), /manual-review/);
   });
 });
 
