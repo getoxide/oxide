@@ -96,10 +96,11 @@ files list or the tab's Copy path.
 
 Tools install under Oxide's `tools/` directory in its application home.
 clangd and rust-analyzer come from their official GitHub releases. Python and
-TypeScript use npm packages in a private prefix, with a private Node.js LTS runtime
-downloaded from nodejs.org if npm is unavailable. Node downloads verify SHA-256
-checksums; GitHub asset digests are verified when supplied. No elevated installer
-is used by the default Install action.
+TypeScript use npm packages in a private prefix, run by a private Node.js
+downloaded from nodejs.org. Every download is pinned and verified by SHA-256
+before it is used. No elevated installer is used by the default Install action.
+The sources, pins and checksum rules are in
+[docs/contracts.md](contracts.md#language-support-downloads).
 
 TypeScript uses a Project's JavaScript SDK when available, otherwise its compatible
 managed TypeScript 6 SDK. TypeScript 7's native package does not ship tsserver.js.

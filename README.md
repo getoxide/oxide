@@ -284,6 +284,7 @@ Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for the branc
 - [GLOSSARY.md](GLOSSARY.md): the domain language
 - [docs/adr/](docs/adr/): architecture decisions
 - [docs/devops.md](docs/devops.md): CI, releases and the release runbook
+- [docs/contracts.md](docs/contracts.md): what Oxide reads from `gh`, the update feeds and language downloads
 - [docs/data.md](docs/data.md): what Oxide stores on disk, field by field
 - [AGENTS.md](AGENTS.md): instructions for coding agents working on Oxide
 - [SUPPORT.md](SUPPORT.md): where to ask questions and report bugs

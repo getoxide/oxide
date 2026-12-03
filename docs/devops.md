@@ -246,6 +246,8 @@ Every install reads one feed ([ADR-0021](adr/0021-update-channels-per-platform.m
 | Stable | installs whose version has no pre-release suffix | `https://updates.getoxide.dev/latest.json` | redirects (302) via Cloudflare `_redirects` to the `latest.json` asset of the latest stable release (`releases/latest/download/latest.json`) |
 | Pre-release | installs whose version is `-rc.N` | `https://api.github.com/repos/getoxide/oxide/releases?per_page=10` | GitHub's releases API; Oxide picks the newest published release (pre-releases included) and reads its `latest.json` asset |
 
+The format of `latest.json` and what the app checks is in [docs/contracts.md](contracts.md#the-update-feeds).
+
 Debug builds may point the app at another feed for local trials (see CONTRIBUTING); a release build ignores that ([ADR-0016](adr/0016-security-boundaries.md)).
 
 The update key is a minisign Ed25519 key pair. The public key is compiled into `crates/oxide-app/src/updates.rs` (`UPDATE_PUBKEY_LINE`, minisign key ID `692A8984428B953D`); the private key and its password are the `release` environment secrets `OXIDE_UPDATE_SIGNING_KEY` and `OXIDE_UPDATE_SIGNING_KEY_PASSWORD`. Losing the key means every install updates by hand once. Rotating it means shipping one release signed with the old key that carries the new public key.
