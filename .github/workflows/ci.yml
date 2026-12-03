@@ -34,6 +34,8 @@ jobs:
     outputs:
       rust: ${{ steps.lanes.outputs.rust }}
       bundle: ${{ steps.lanes.outputs.bundle }}
+      bundlePlatforms: ${{ steps.lanes.outputs.bundlePlatforms }}
+      bundleMatrix: ${{ steps.lanes.outputs.bundleMatrix }}
       supplyChain: ${{ steps.lanes.outputs.supplyChain }}
       automation: ${{ steps.lanes.outputs.automation }}
     steps:
@@ -282,12 +284,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { label: macos, platform: macos-aarch64 }
-          - { label: windows, platform: windows-x64 }
-          - { label: windows-arm64, platform: windows-aarch64 }
-          - { label: linux, platform: linux-x64 }
-          - { label: linux-arm64, platform: linux-aarch64 }
+        include: ${{ fromJSON(needs.changes.outputs.bundleMatrix) }}
     # Unsigned release-profile bundles: verify native GPUI packaging.
     uses: ./.github/workflows/build.yml
     with:

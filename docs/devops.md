@@ -125,7 +125,7 @@ disk usage" for cache maintenance and output locations. CI keeps its existing
 
 - **What:** call the shared [`build.yml`](../.github/workflows/build.yml) with `release: false`: an unsigned release-profile native GPUI build (`cargo build --release --locked -p oxide-app` + platform packaging). The artifact is kept 7 days.
 - **Why:** a debug `cargo test` never runs a full release build and packaging. This catches icon, resource, asset embedding, and packaging breakage.
-- **When / where:** `bundle` lane on PRs (icons (release and dev), bundle resources, manifests and lockfiles, build scripts, the build workflow); **always** on `main` and `release/**`, so no commit is released without a proven build.
+- **When / where:** `bundle` lane on PRs, running only the platforms whose packaging inputs changed (shared inputs like manifests, lockfiles, toolchain, `setup-rust`, `build.yml`, and embedded app assets run all five; platform-specific icons, installer resources, maintainer scripts, and packaging scripts run only that OS); **always** all five shipped platforms on `main` and `release/**`, so no commit is released without a proven build.
 - **Local:** `node tools/check.mjs` runs the release build on your OS (native architecture). It reports the other OS's builds as skipped.
 
 ### `gate`
@@ -142,8 +142,8 @@ disk usage" for cache maintenance and output locations. CI keeps its existing
 
 | Lane | Turns on when the PR changes… |
 | --- | --- |
-| `rust` | crates, Cargo manifests or lock, the toolchain file, Cargo config, the nextest config, the shared Rust setup action |
-| `bundle` | icons (release and dev), bundle resources, Cargo manifests and lockfiles, build scripts, the shared build workflow, `crates/oxide-app/` |
+| `rust` | crates, Cargo manifests or lock, the toolchain file, Cargo config, the nextest config, `clippy.toml`, the shared Rust setup action |
+| `bundle` | selective by platform on PRs: shared inputs (Cargo manifests and lockfiles, `rust-toolchain.toml`, `setup-rust`, `build.yml`, `crates/oxide-app/assets/` and `icons-dev/`) run all five platforms; macOS (`dmg/`, `icon.icns`, `tools/packaging/`), Windows (`windows/`, `icon.ico`, `build.rs`, `package-windows.mjs`), and Linux (`linux/`, PNG icons, `package-linux.mjs`, `linux-packaging.mjs`) inputs run only that OS (`docs/licenses/` runs macOS and Linux). All five platforms run on `main` and `release/**` |
 | `supplyChain` | any Cargo manifest or lockfile, `deny.toml` |
 | `automation` | `.github/`, `tools/` |
 

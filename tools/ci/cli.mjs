@@ -84,8 +84,22 @@ const commands = {
       : undefined;
     const total = Number.parseInt(process.env.CHANGED_FILES_TOTAL ?? "", 10);
     const lanes = lanesFor(files, process.env.GITHUB_EVENT_NAME, Number.isNaN(total) ? {} : { total });
-    console.log(Object.entries(lanes).map(([lane, on]) => `${lane}: ${on ? "on" : "off"}`).join("\n"));
-    output(lanes);
+    const selected = new Set(lanes.bundlePlatforms);
+    const bundleMatrix = buildMatrix().filter(({ platform }) => selected.has(platform));
+    console.log([
+      `rust: ${lanes.rust ? "on" : "off"}`,
+      `bundle: ${lanes.bundle ? lanes.bundlePlatforms.join(", ") : "off"}`,
+      `supplyChain: ${lanes.supplyChain ? "on" : "off"}`,
+      `automation: ${lanes.automation ? "on" : "off"}`,
+    ].join("\n"));
+    output({
+      rust: lanes.rust,
+      bundle: lanes.bundle,
+      bundlePlatforms: JSON.stringify(lanes.bundlePlatforms),
+      bundleMatrix: JSON.stringify(bundleMatrix),
+      supplyChain: lanes.supplyChain,
+      automation: lanes.automation,
+    });
   },
   gate() {
     const needs = JSON.parse(process.env.NEEDS_JSON || "{}");
