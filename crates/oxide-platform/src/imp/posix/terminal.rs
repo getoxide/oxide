@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-/// The `printf` format of a block's end marker: its token, exit code and folder.
+/// The `printf` format of a block's end marker: its token, exit code and folder. See the marker contract in `oxide_platform::terminal` (`crates/oxide-platform/src/terminal.rs`).
 macro_rules! end_marker {
     () => {
         r"'\033]633;Oxide;%s;end;%s;%s\007'"
