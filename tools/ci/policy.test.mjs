@@ -34,6 +34,12 @@ describe("lanesFor", () => {
     }
   });
 
+  test("the Linux packaging script and config module turn on bundle and automation", () => {
+    for (const path of ["tools/package-linux.mjs", "tools/ci/linux-packaging.mjs"]) {
+      assert.deepEqual(lanesFor([path], "pull_request"), { ...ALL_OFF, bundle: true, automation: true }, path);
+    }
+  });
+
   test("a bundled licence file under docs turns on bundle", () => {
     assert.deepEqual(lanesFor(["docs/licenses/inter.txt"], "pull_request"), { ...ALL_OFF, bundle: true });
   });
@@ -904,6 +910,14 @@ describe("the update pipeline", () => {
   test("the build stages deliverables and verifies updater signatures from the release manifest", () => {
     const build = read("build.yml");
     assert.match(build, /cli\.mjs stage /);
+  });
+
+  test("the Linux build packages AppImage, .deb, and .rpm and signs the updater package on release", () => {
+    const build = read("build.yml");
+    assert.match(build, /node tools\/package-linux\.mjs/);
+    assert.match(build, /cli\.mjs sign-updater/);
+    assert.ok(build.indexOf("tools/package-linux.mjs") < build.indexOf("cli.mjs stage"));
+    assert.ok(build.indexOf("cli.mjs sign-updater") < build.indexOf("cli.mjs stage"));
   });
 
   test("the release publishes latest.json made from the signatures and keeps updater assets out of the notes", () => {

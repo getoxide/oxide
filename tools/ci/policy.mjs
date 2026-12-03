@@ -23,7 +23,7 @@ const PATH_RULES = [
   // tools/ci/maintainer-scripts.test.mjs (the automation lane).
   [/^crates\/oxide-app\/linux\//, ["bundle", "automation"]],
   [/^(Cargo\.toml|Cargo\.lock|crates\/[^/]+\/Cargo\.toml)$/, ["bundle", "supplyChain"]],
-  [/^(crates\/[^/]+\/build\.rs|tools\/build\.mjs|tools\/checks\/.*)$/, ["bundle"]],
+  [/^(crates\/[^/]+\/build\.rs|tools\/(build|package-[^/]+)\.mjs|tools\/ci\/linux-packaging\.mjs|tools\/checks\/.*)$/, ["bundle"]],
   [/^tools\/packaging\//, ["bundle"]],
   [new RegExp(`^${escapeRegExp(BUILD_WORKFLOW)}$`), ["bundle"]],
   [/^deny\.toml$/, ["supplyChain"]],
