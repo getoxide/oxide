@@ -314,7 +314,6 @@ pub struct TerminalSessionView {
     tab_id: u32,
     project_id: Option<u32>,
     shell_id: Option<u32>,
-    shell_name: String,
     cwd: String,
     shell_cwd: Option<String>,
     restore_cwd: Option<String>,
@@ -570,11 +569,6 @@ impl TerminalSessionView {
             tab_id,
             project_id,
             shell_id: None,
-            shell_name: if cfg!(windows) {
-                "PowerShell".to_string()
-            } else {
-                "Shell".to_string()
-            },
             cwd: readable_path(initial_cwd),
             shell_cwd: restored_cwd.clone(),
             restore_cwd: restored_cwd,
@@ -679,9 +673,6 @@ impl TerminalSessionView {
             |this, result, cx| match result {
                 Ok((summary, out_rx, place_rx, branch_rx)) => {
                     this.shell_id = Some(summary.id);
-                    if !summary.shell.is_empty() {
-                        this.shell_name = summary.shell;
-                    }
                     (this.on_shell_start)(summary.id, cx);
 
                     if let Some(cwd) = this.restore_cwd.take() {
@@ -1712,18 +1703,8 @@ impl TerminalSessionView {
         false
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_prompt_context(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let chip = branch_chip_view(self.branch.as_ref());
-        let agent = self
-            .running
-            .then(|| {
-                self.active_token
-                    .as_ref()
-                    .and_then(|token| self.blocks.iter().find(|b| &b.token == token))
-                    .and_then(|b| b.agent)
-                    .or_else(|| detect_cli_agent(Some(&self.running_command)))
-            })
-            .flatten();
         let palette = OxideTheme::read(cx).palette;
         let mono = cx.theme().mono_font_family.clone();
         let view_entity = cx.entity();
@@ -1742,42 +1723,34 @@ impl TerminalSessionView {
 
         h_flex()
             .w_full()
-            .h(px(36.))
-            .flex_none()
-            .px(px(20.))
-            .gap(px(8.))
+            .min_w_0()
+            .gap(px(6.))
             .items_center()
-            .bg(cx.theme().tab_bar)
-            .border_b_1()
-            .border_color(palette.border)
-            .text_size(px(12.))
-            .text_color(palette.text_muted)
-            .child(if let Some(cli_agent) = agent {
-                img(cli_agent.asset_path)
-                    .size_4()
-                    .flex_none()
-                    .into_any_element()
-            } else {
-                Icon::new(IconName::SquareTerminal)
-                    .with_size(px(16.))
-                    .text_color(palette.text_muted)
-                    .into_any_element()
-            })
             .child(
-                div()
-                    .flex_none()
-                    .font_medium()
-                    .text_color(palette.text)
-                    .child(self.shell_name.clone()),
-            )
-            .child(
-                div()
+                h_flex()
                     .min_w_0()
-                    .truncate()
-                    .font_family(mono.clone())
-                    .text_size(px(11.))
-                    .text_color(palette.text_disabled)
-                    .child(self.cwd.clone()),
+                    .h(px(20.))
+                    .px(px(7.))
+                    .gap(px(5.))
+                    .items_center()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
+                    .child(
+                        Icon::new(IconName::Folder)
+                            .with_size(px(12.))
+                            .text_color(palette.text_muted),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono.clone())
+                            .text_size(px(11.))
+                            .text_color(palette.text_muted)
+                            .child(self.cwd.clone()),
+                    ),
             )
             .when_some(chip, |row, chip| {
                 let tone = branch_tone_color(chip.state.tone, &palette);
@@ -2300,7 +2273,6 @@ impl Render for TerminalSessionView {
             .on_drop(cx.listener(Self::on_drop_sidebar_file))
             .size_full()
             .bg(terminal_bg)
-            .child(self.render_header(cx))
             .when_some(self.error.as_ref(), |col, err| {
                 col.child(
                     div()
@@ -2890,8 +2862,10 @@ impl Render for TerminalSessionView {
                         .pl(px(14.))
                         .pr(px(20.))
                         .py(px(6.))
+                        .gap(px(6.))
                         .border_t_1()
                         .border_color(palette.border)
+                        .child(self.render_prompt_context(cx))
                         .child(
                             h_flex()
                                 .w_full()

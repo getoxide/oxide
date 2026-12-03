@@ -118,6 +118,7 @@ pub struct IssuesSurface {
     sub_issues_open: bool,
     blocked_by_open: bool,
     blocking_open: bool,
+    title_expanded: bool,
     copied_link: bool,
     _copy_reset_task: Option<Task<()>>,
 
@@ -259,6 +260,7 @@ impl IssuesSurface {
             sub_issues_open: true,
             blocked_by_open: true,
             blocking_open: true,
+            title_expanded: false,
             copied_link: false,
             _copy_reset_task: None,
             editing_title: false,
@@ -564,11 +566,13 @@ impl IssuesSurface {
         if self.issue_stack.last().copied() != Some(number) {
             self.issue_stack.push(number);
         }
+        self.title_expanded = false;
         self.fetch_detail(number, cx);
     }
 
     fn navigate_back_from_detail(&mut self, cx: &mut Context<Self>) {
         self.issue_stack.pop();
+        self.title_expanded = false;
         self.editing_title = false;
         self.editing_body = false;
         self.editing_comment = None;
@@ -1418,7 +1422,6 @@ impl IssuesSurface {
 impl Render for IssuesSurface {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let radius = cx.theme().radius;
-        let transparent = cx.theme().transparent;
         let mono_font = cx.theme().mono_font_family.clone();
         let theme_state = OxideTheme::read(cx);
         let palette = theme_state.palette;
@@ -1647,7 +1650,7 @@ impl Render for IssuesSurface {
                             .flex_1()
                             .min_h_0()
                             .p_2p5()
-                            .gap_1()
+                            .gap_2()
                             .overflow_y_scrollbar()
                             .when(self.loading && self.issues.is_empty(), |col| {
                                 col.child(
@@ -1716,13 +1719,14 @@ impl Render for IssuesSurface {
                                 h_flex()
                                     .id(SharedString::from(format!("issue-row-{number}")))
                                     .w_full()
-                                    .px_2p5()
-                                    .py_2()
+                                    .px_3()
+                                    .py_2p5()
                                     .gap_2p5()
                                     .items_start()
                                     .rounded(radius)
                                     .border_1()
-                                    .border_color(transparent)
+                                    .border_color(palette.border)
+                                    .bg(palette.surface)
                                     .cursor_pointer()
                                     .hover(|el| {
                                         el.bg(palette.elevated)
@@ -2661,12 +2665,18 @@ impl IssuesSurface {
                     .w_full()
                     .min_w_0()
                     .gap_1()
-                    .items_baseline()
+                    .items_center()
                     .child(
                         div()
+                            .id("issue-detail-title")
                             .flex_1()
                             .min_w_0()
-                            .truncate()
+                            .when(!self.title_expanded, |d| d.truncate())
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.title_expanded = !this.title_expanded;
+                                cx.notify();
+                            }))
                             .text_sm()
                             .font_semibold()
                             .text_color(palette.text_bright)
