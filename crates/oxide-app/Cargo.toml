@@ -57,5 +57,8 @@ vt100 = "0.18.1"
 gpui-kit = { version = "0.12.0", default-features = false, features = ["gpui-pre", "component", "assets", "web-threads", "test-support"] }
 tempfile = { workspace = true }
 
+[build-dependencies]
+embed-resource = "3.0.12"
+
 [lints]
 workspace = true
