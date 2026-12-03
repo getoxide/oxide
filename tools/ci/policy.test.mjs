@@ -1345,3 +1345,33 @@ describe("CI Rust and packaging caches", () => {
     assert.match(devops, /actions:\s*write/);
   });
 });
+
+describe("startup check policy", () => {
+  const repoFile = (rel) => readFileSync(fileURLToPath(new URL(`../../${rel}`, import.meta.url)), "utf8");
+
+  test("setup-rust installs xvfb and mesa-vulkan-drivers on Linux for headless startup checks", () => {
+    const action = repoFile(".github/actions/setup-rust/action.yml");
+    assert.match(action, /\bxvfb\b/);
+    assert.match(action, /\bmesa-vulkan-drivers\b/);
+  });
+
+  test("ci.yml runs startup-check on the debug binary across macOS, Windows, and Linux", () => {
+    const ci = repoFile(".github/workflows/ci.yml");
+    assert.match(ci, /cargo build --locked -p oxide-app/);
+    assert.match(ci, /tools\/ci\/startup-check\.mjs --os "\$\{\{ matrix\.label \}\}"/);
+  });
+
+  test("build.yml runs startup-check on the packaged macOS, Linux, and Windows apps", () => {
+    const build = repoFile(".github/workflows/build.yml");
+    assert.match(build, /tools\/ci\/startup-check\.mjs --os "\$\{\{ inputs\.platform \}\}" --binary "target\/release\/bundle\/macos\/Oxide\.app\/Contents\/MacOS\/oxide-app"/);
+    assert.match(build, /APPIMAGE_EXTRACT_AND_RUN: "1"/);
+    assert.match(build, /tools\/ci\/startup-check\.mjs --os "\$\{\{ inputs\.platform \}\}" --binary "\$appimage"/);
+    assert.match(build, /tools\/ci\/startup-check\.mjs --os "\$PLATFORM" --binary "\$\{install_dir\}\/oxide-app\.exe"/);
+  });
+
+  test("ADR-0016 records that OXIDE_STARTUP_CHECK=1 is honoured in release builds", () => {
+    const adr = repoFile("docs/adr/0016-security-boundaries.md");
+    assert.match(adr, /OXIDE_STARTUP_CHECK=1/);
+    assert.match(adr, /release builds/);
+  });
+});

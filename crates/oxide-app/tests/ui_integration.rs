@@ -16,13 +16,13 @@ use gpui_kit::{
     Styled as _, TestAppContext, Window, WindowBounds, WindowOptions, div, px, size,
 };
 use oxide_app_lib::editor::workbench::CodeWorkbenchView;
-use oxide_app_lib::init_app;
 use oxide_app_lib::shared::menu::context_menu_item;
 use oxide_app_lib::shortcuts::{ShortcutActionId, ShortcutsGlobal};
 use oxide_app_lib::storage::UiStorage;
 use oxide_app_lib::theme::{OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
 use oxide_app_lib::workspace::model::RightTool;
 use oxide_app_lib::workspace::shell::WorkspaceShell;
+use oxide_app_lib::{init_app, schedule_startup_check};
 use oxide_core::Core;
 
 #[gpui_kit::test]
@@ -310,4 +310,26 @@ fn context_menu_item_renders_and_dispatches_click(cx: &mut TestAppContext) {
 
     cx.run_until_parked();
     assert_eq!(clicked.get(), 1);
+}
+
+#[gpui_kit::test]
+fn startup_check_runs_on_ready_and_leaves_normal_mode_alone(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+
+    let normal_called = Rc::new(Cell::new(false));
+    let normal_flag = Rc::clone(&normal_called);
+    cx.update(|cx| {
+        schedule_startup_check(false, cx, move || normal_flag.set(true));
+    });
+    cx.run_until_parked();
+    assert!(!normal_called.get(), "disabled startup check must not run");
+
+    let ready_called = Rc::new(Cell::new(false));
+    let ready_flag = Rc::clone(&ready_called);
+
+    cx.update(|cx| {
+        schedule_startup_check(true, cx, move || ready_flag.set(true));
+    });
+    cx.run_until_parked();
+    assert!(ready_called.get(), "enabled startup check must print ready");
 }
