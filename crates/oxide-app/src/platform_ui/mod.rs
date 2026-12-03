@@ -17,6 +17,9 @@ use gpui_kit::{
 
 use crate::shortcuts::{ShortcutActionId, ShortcutsGlobal};
 
+/// Trailing inset of the macOS titlebar buttons, matching the traffic lights' leading margin.
+const TRAILING_INSET: f32 = 10.0;
+
 pub type TitlebarAction = Box<dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App) + 'static>;
 
 pub struct TitlebarProps<'a> {
@@ -64,6 +67,10 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
         h_flex()
             .w_full()
             .h_full()
+            // gpui-kit pads only the leading edge (for the traffic lights). On macOS nothing
+            // follows our trailing buttons, so inset them to mirror the traffic lights' margin;
+            // elsewhere the window controls sit to the right and provide the separation.
+            .when(cfg!(target_os = "macos"), |row| row.pr(px(TRAILING_INSET)))
             .justify_between()
             .items_center()
             .gap_2()

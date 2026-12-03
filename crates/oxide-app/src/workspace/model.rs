@@ -42,6 +42,14 @@ pub struct TerminalTab {
     pub running: Option<String>,
 }
 
+/// The storage name of the Files view's share of the sidebar.
+const FILES_PANEL: &str = "sidebar-files";
+/// The sidebar opens split in half between the Terminals and the Files view.
+pub const DEFAULT_FILES_FRACTION: f32 = 0.5;
+/// Neither pane can be dragged smaller than this share of the sidebar.
+pub const MIN_FILES_FRACTION: f32 = 0.15;
+pub const MAX_FILES_FRACTION: f32 = 0.85;
+
 /// Authoritative workspace state for one Oxide window.
 pub struct WorkspaceModel {
     pub projects: Vec<ProjectSummary>,
@@ -53,8 +61,9 @@ pub struct WorkspaceModel {
     pub show_tools: bool,
     pub active_tool: RightTool,
     pub show_settings: bool,
-    pub files_open: bool,
     pub sidebar_width: Option<f32>,
+    /// The Files view's share of the sidebar's height; `None` is [`DEFAULT_FILES_FRACTION`].
+    pub files_fraction: Option<f32>,
     pub tools_width: Option<f32>,
     pub layouts: ProjectLayouts,
     pub last_half: BTreeMap<u32, Half>,
@@ -113,6 +122,10 @@ impl WorkspaceModel {
 
         let sidebar_width = storage.read::<f32>(&keys::panel_size("sidebar"));
         let tools_width = storage.read::<f32>(&keys::panel_size("tools"));
+        let files_fraction = storage
+            .read::<f32>(&keys::panel_size(FILES_PANEL))
+            .filter(|f| f.is_finite())
+            .map(|f| f.clamp(MIN_FILES_FRACTION, MAX_FILES_FRACTION));
         let layouts = storage
             .read::<ProjectLayouts>(keys::SPLIT_LAYOUTS)
             .unwrap_or_default();
@@ -127,8 +140,8 @@ impl WorkspaceModel {
             show_tools: false,
             active_tool: RightTool::Issues,
             show_settings: false,
-            files_open: false,
             sidebar_width,
+            files_fraction,
             tools_width,
             layouts,
             last_half,
@@ -225,15 +238,35 @@ impl WorkspaceModel {
         cx.notify();
     }
 
-    pub fn open_files_view(&mut self, cx: &mut Context<Self>) {
-        self.show_sidebar = true;
-        self.show_settings = false;
-        self.files_open = true;
-        cx.notify();
+    /// Shows the sidebar, and so the Files view, if it is hidden.
+    pub fn show_sidebar(&mut self, cx: &mut Context<Self>) {
+        if !self.show_sidebar {
+            self.show_sidebar = true;
+            cx.notify();
+        }
     }
 
-    pub fn show_terminals_view(&mut self, cx: &mut Context<Self>) {
-        self.files_open = false;
+    /// The Files view's share of the sidebar's height, for laying it out.
+    pub fn files_fraction(&self) -> f32 {
+        self.files_fraction.unwrap_or(DEFAULT_FILES_FRACTION)
+    }
+
+    /// Sets the Files view's share of the sidebar's height; `None` restores the default.
+    pub fn set_files_fraction(&mut self, fraction: Option<f32>, cx: &mut Context<Self>) {
+        let fraction = fraction
+            .filter(|f| f.is_finite())
+            .map(|f| (f.clamp(MIN_FILES_FRACTION, MAX_FILES_FRACTION) * 1000.0).round() / 1000.0);
+        if self.files_fraction == fraction {
+            return;
+        }
+        self.files_fraction = fraction;
+        if fraction.is_some() {
+            self.schedule_layout_save(cx);
+        } else {
+            CoreGlobal::read(cx)
+                .storage
+                .remove(&keys::panel_size(FILES_PANEL));
+        }
         cx.notify();
     }
 
@@ -285,7 +318,6 @@ impl WorkspaceModel {
         self.tabs.push(tab);
         self.selected_tab_id = Some(id);
         self.show_settings = false;
-        self.files_open = false;
         if let Some(pid) = project_id {
             self.folded_projects.remove(&pid);
             GithubProjectCache::prefetch(pid, cx);
@@ -300,7 +332,6 @@ impl WorkspaceModel {
         }
         self.selected_tab_id = Some(tab_id);
         self.show_settings = false;
-        self.files_open = false;
         if let Some(project_id) = self.selected_tab().and_then(|t| t.project_id) {
             self.folded_projects.remove(&project_id);
         }
@@ -487,6 +518,10 @@ impl WorkspaceModel {
         match self.tools_width {
             Some(w) => storage.write(&keys::panel_size("tools"), &w),
             None => storage.remove(&keys::panel_size("tools")),
+        }
+        match self.files_fraction {
+            Some(f) => storage.write(&keys::panel_size(FILES_PANEL), &f),
+            None => storage.remove(&keys::panel_size(FILES_PANEL)),
         }
         storage.write(keys::SPLIT_LAYOUTS, &self.layouts);
     }

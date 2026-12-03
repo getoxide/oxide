@@ -96,18 +96,30 @@ fn workspace_shell_vertical_slice_flows(cx: &mut TestAppContext) {
         window.click("titlebar-show-sidebar", cx);
         assert!(window.try_find("workspace-sidebar").is_some());
 
-        // Switch sidebar to Files view and back to Terminals.
+        // The sidebar shows the Terminals and the Files view together, split by a divider whose
+        // share is clamped and resets to half.
+        assert!(window.try_find("sidebar-terminals").is_some());
+        assert!(window.try_find("sidebar-files").is_some());
+        assert!(window.try_find("files-view").is_some());
+        assert!(window.try_find("sidebar-files-resize-handle").is_some());
         let model = shell.read(cx).model().clone();
         model.update(cx, |m, cx| {
-            m.open_files_view(cx);
+            assert_eq!(m.files_fraction(), 0.5);
+            m.set_files_fraction(Some(0.99), cx);
+            assert_eq!(m.files_fraction(), 0.85);
+            m.set_files_fraction(Some(0.3), cx);
+            assert_eq!(m.files_fraction(), 0.3);
+            m.set_files_fraction(None, cx);
+            assert_eq!(m.files_fraction(), 0.5);
         });
         window.render_frame(cx);
-        assert!(window.try_find("files-view").is_some());
-        window.click("files-back-to-terminals", cx);
-        assert!(window.try_find("files-view").is_none());
 
+        // Settings opens from the app menu (Oxide > Settings…), not from a sidebar button.
+        assert!(window.try_find("sidebar-settings").is_none());
         // Open Settings, verify sections & restore-session toggle, and toggle Oxide Light <-> Dark.
-        window.click("sidebar-settings", cx);
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| m.toggle_settings(cx));
+        window.render_frame(cx);
         assert!(window.try_find("workspace-settings-centre").is_some());
         assert!(window.try_find("settings-view").is_some());
         window.click("theme-oxide-light", cx);

@@ -39,7 +39,7 @@ pub use branch::{BranchChoice, GitOperation, TerminalBranch};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use db::MIGRATIONS;
 pub use error::{Error, Result};
-pub use files::{FileContent, FileEntry};
+pub use files::{FileContent, FileEntry, FolderListing};
 pub use git::FETCH_INTERVAL;
 pub use github::{
     CheckState, GithubAccountStatus, GithubAvailability, GithubRepository, IssueCloseReason,
@@ -854,6 +854,72 @@ impl Core {
     /// root), without `.git` or gitignored entries.
     pub fn list_dir(&self, project_id: u32, path: &str) -> Result<Vec<FileEntry>> {
         files::list_dir(Path::new(&self.checkout_path(project_id)?), path)
+    }
+
+    /// The children of one directory of the Terminal's folder (`""` is the folder itself),
+    /// without `.git` or gitignored entries. `path` is resolved inside the folder and may not
+    /// leave it.
+    pub fn list_terminal_dir(&self, terminal_id: u32, path: &str) -> Result<FolderListing> {
+        let folder = self.terminal(terminal_id)?.live_cwd();
+        let entries = files::list_dir(Path::new(&folder), path)?;
+        Ok(FolderListing { folder, entries })
+    }
+
+    /// Creates an empty file in the Terminal's folder. Writes outside a checkout: the folder is
+    /// wherever the user took the shell. `path` is resolved inside the folder and may not leave
+    /// it; `expected_folder` is the folder the caller showed, and a shell that has moved since
+    /// refuses the write instead of creating the file somewhere the user did not see.
+    pub fn create_terminal_file(
+        &self,
+        terminal_id: u32,
+        expected_folder: &str,
+        path: &str,
+    ) -> Result<()> {
+        let folder = self.terminal_folder(terminal_id, expected_folder)?;
+        files::create_file(Path::new(&folder), path)
+    }
+
+    /// The Project holding a file of the Terminal's folder and the file's path inside that
+    /// Project's folder, for opening it in the Code workspace; `None` outside every Project.
+    /// `path` is resolved inside the folder and may not leave it.
+    pub fn terminal_file_in_project(
+        &self,
+        terminal_id: u32,
+        expected_folder: &str,
+        path: &str,
+    ) -> Result<Option<(u32, String)>> {
+        let folder = self.terminal_folder(terminal_id, expected_folder)?;
+        let full = files::resolve(Path::new(&folder), path)?;
+        let projects = Arc::clone(&self.known_projects.lock_recover());
+        Ok(projects
+            .iter()
+            .filter(|project| full.starts_with(&project.root))
+            .max_by_key(|project| project.root.components().count())
+            .and_then(|project| {
+                let inside = full.strip_prefix(&project.root).ok()?;
+                let parts: Vec<_> = inside
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                    .collect();
+                Some((project.id, parts.join("/")))
+            }))
+    }
+
+    /// Shows the Terminal's folder in the OS file manager. Opens something outside the app.
+    pub fn reveal_terminal_folder(&self, terminal_id: u32) -> Result<()> {
+        let folder = self.terminal(terminal_id)?.live_cwd();
+        self.system().reveal_in_finder(Path::new(&folder));
+        Ok(())
+    }
+
+    /// The Terminal's folder, refusing one that is no longer `expected`.
+    fn terminal_folder(&self, terminal_id: u32, expected: &str) -> Result<String> {
+        let folder = self.terminal(terminal_id)?.live_cwd();
+        if folder == expected {
+            Ok(folder)
+        } else {
+            Err(Error::InvalidPath(expected.to_string()))
+        }
     }
 
     /// A file of the Project's folder, read and bounded by Core. Capped at 1 MiB.

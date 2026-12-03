@@ -17,6 +17,17 @@ pub struct FileEntry {
     pub is_dir: bool,
 }
 
+/// One directory of a Terminal's folder, with the folder it was listed in: the shell may have
+/// moved on by the time the listing arrives, and a caller drops a listing of a folder it left.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderListing {
+    /// The Terminal's folder, as its shell reported it.
+    pub folder: String,
+    /// The children of the listed directory; each `path` is relative to `folder`.
+    pub entries: Vec<FileEntry>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileContent {
