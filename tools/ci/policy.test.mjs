@@ -3,6 +3,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { generateMinisignKeypair, signUpdaterPackage } from "./minisign.mjs";
 import {
   bumpVersion, checkPrTitle, checkPrerelease, checkReleaseVersion, commandLine, dependabotDecision, evaluateGate, lanesFor,
   ADVISORY_SCANS, downloadsSection, localPlan, previousReleaseTag, releaseNotes,
@@ -967,6 +968,71 @@ describe("the update pipeline", () => {
       assert.ok(core.includes(url), url);
       assert.ok(verify.includes(url), url);
     }
+  });
+
+  test("release.yml assembles every promised asset, signs and attests them, and has no stale audit-js reference", () => {
+    const release = read("release.yml");
+    assert.doesNotMatch(release, /audit-js/i, "release.yml still mentions audit-js");
+    const assemble = release.slice(release.indexOf("Assemble the deliverables"), release.indexOf("Upload release metadata"));
+    for (const pattern of ["*.dmg", "*.exe", "*.AppImage", "*.deb", "*.rpm", "*.app.tar.gz", "*.sig"]) {
+      assert.ok(assemble.includes(pattern), `Assemble step missing ${pattern}`);
+    }
+    assert.match(assemble, /staged-repository\/\*/);
+    assert.match(assemble, /updater-feed "\$TAG" release > release\/latest\.json/);
+    assert.ok(release.indexOf("sha256sum") < release.indexOf("attest-build-provenance"), "checksums before attestation");
+    assert.ok(release.indexOf("attest-build-provenance") < release.indexOf("gh release create"), "attestation before draft creation");
+    assert.match(release, /case "\$TAG" in \*-\*\) flags\+=\(--prerelease\) ;; esac/);
+  });
+
+  test("verify-release.yml chains verify -> deploy-site -> update-feeds -> linux-repositories and reports failures", () => {
+    const verify = read("verify-release.yml");
+    const jobBlock = (name) => {
+      const start = verify.indexOf(`\n  ${name}:`);
+      assert.ok(start >= 0, `verify-release.yml missing job ${name}`);
+      const next = verify.slice(start + 1).search(/\n  [a-z][\w-]*:/);
+      return next >= 0 ? verify.slice(start, start + 1 + next) : verify.slice(start);
+    };
+    assert.match(jobBlock("verify"), /sha256sum --check/);
+    assert.match(jobBlock("verify"), /gh attestation verify/);
+    assert.match(jobBlock("deploy-site"), /needs: verify/);
+    assert.match(jobBlock("update-feeds"), /needs: deploy-site/);
+    assert.match(jobBlock("linux-repositories"), /needs: update-feeds/);
+    for (const name of ["verify", "deploy-site", "update-feeds", "linux-repositories"]) {
+      const block = jobBlock(name);
+      assert.match(block, /if: failure\(\)/, `${name} missing failure handler`);
+      assert.match(block, /--label needs-triage/, `${name} failure handler missing needs-triage label`);
+    }
+  });
+
+  test("an -rc tag signs all 5 updater packages, builds latest.json, verifies every signature, and passes checkPublishedFeeds", () => {
+    const tag = "v1.0.3-rc.1";
+    const version = "1.0.3-rc.1";
+    const { publicKey, secretKey } = generateMinisignKeypair();
+    const payloads = new Map();
+    const signatures = {};
+    for (const { asset } of UPDATER_PLATFORMS) {
+      const data = Buffer.from(`payload-for-${asset}`);
+      payloads.set(asset, data);
+      signatures[asset] = signUpdaterPackage({ secretKey, data, fileName: asset, version });
+    }
+    const feed = buildUpdateFeed({ tag, repository: "getoxide/oxide", signatures, pubDate: "2026-12-03T00:00:00Z" });
+    assert.equal(feed.version, version);
+    assert.deepEqual(Object.keys(feed.platforms), UPDATER_PLATFORMS.map((p) => p.key));
+    const verified = verifyUpdaterPackages({
+      pubkey: publicKey,
+      packages: UPDATER_PLATFORMS.map(({ key, asset }) => ({
+        name: asset,
+        data: payloads.get(asset),
+        signature: feed.platforms[key].signature,
+      })),
+    });
+    assert.equal(verified.ok, true, verified.message);
+    const stableFeed = {
+      version: "1.0.2",
+      platforms: { "darwin-aarch64": { url: "https://github.com/getoxide/oxide/releases/download/v1.0.2/Oxide.app.tar.gz", signature: "sig" } },
+    };
+    assert.equal(checkPublishedFeeds({ tag, stable: stableFeed, prerelease: feed }).ok, true);
+    assert.equal(checkPublishedFeeds({ tag, stable: feed, prerelease: feed }).ok, false);
   });
 });
 
