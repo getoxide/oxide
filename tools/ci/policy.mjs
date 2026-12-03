@@ -24,6 +24,7 @@ const PATH_RULES = [
   [/^crates\/oxide-app\/linux\//, ["bundle", "automation"]],
   [/^(Cargo\.toml|Cargo\.lock|crates\/[^/]+\/Cargo\.toml)$/, ["bundle", "supplyChain"]],
   [/^(crates\/[^/]+\/build\.rs|tools\/build\.mjs|tools\/checks\/.*)$/, ["bundle"]],
+  [/^tools\/packaging\//, ["bundle"]],
   [new RegExp(`^${escapeRegExp(BUILD_WORKFLOW)}$`), ["bundle"]],
   [/^deny\.toml$/, ["supplyChain"]],
   [/^(\.github|tools)\//, ["automation"]],
@@ -231,6 +232,14 @@ export function releaseNotes(commits, { repository, previousTag, tag }) {
   if (filled.length === 0) return `No changes${previousTag ? ` since ${previousTag}` : ""}.\n\n${changelog}\n`;
   return `${filled.map((name) => `### ${name}\n\n${sections[name].join("\n")}\n`).join("\n")}\n${changelog}\n`;
 }
+
+/** Frozen 1.0.x application identity shared by all native installers (ADR-0025). */
+export const APP_IDENTITY = {
+  name: "Oxide",
+  identifier: "dev.oxide.app",
+  executable: "oxide-app",
+  minMacos: "11.0",
+};
 
 /**
  * The one release manifest for every shipped platform: runner, Rust target, how to launch the built app,
