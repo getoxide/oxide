@@ -1573,6 +1573,7 @@ impl Render for WorkspaceShell {
             false,
         );
         let sidebar_visible = layout.sidebar_visible;
+        let settings_open = m.show_settings;
         let dock_visible = layout.tools_visible;
         let sidebar_min = layout.sidebar.min;
         let sidebar_max = layout.sidebar.max;
@@ -1603,6 +1604,7 @@ impl Render for WorkspaceShell {
         );
 
         let model_sidebar = self.model.clone();
+        let model_settings = self.model.clone();
         let model_dock = self.model.clone();
         let model_dismiss = self.model.clone();
         let model_close = self.model.clone();
@@ -1636,6 +1638,7 @@ impl Render for WorkspaceShell {
             .child(render_titlebar(
                 TitlebarProps {
                     sidebar_visible,
+                    settings_open,
                     dock_visible,
                     error_text: error_text.as_deref(),
                     update_available_version: update_version.as_deref(),
@@ -1647,6 +1650,9 @@ impl Render for WorkspaceShell {
                     },
                     on_toggle_sidebar: Box::new(move |_, cx| {
                         model_sidebar.update(cx, |m, cx| m.toggle_sidebar(cx));
+                    }),
+                    on_toggle_settings: Box::new(move |_, cx| {
+                        model_settings.update(cx, |m, cx| m.toggle_settings(cx));
                     }),
                     on_toggle_dock: Box::new(move |_, cx| {
                         model_dock.update(cx, |m, cx| m.toggle_tools(cx));

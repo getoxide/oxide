@@ -18,6 +18,7 @@ use gpui_kit::{
 use oxide_core::{PullRequestCandidates, PullRequestLabel, PullRequestReviewer, ReviewState};
 
 use super::avatar::render_avatar;
+use super::loading::render_compact_spinner;
 use super::markdown::{parse_hex_label_color, render_label_badge};
 use crate::assets::LucideIcon;
 use crate::theme::OxideTheme;
@@ -114,6 +115,7 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
                 format!("{id_prefix}-reviewers"),
                 "Request review from",
                 pid,
+                busy,
                 all_users,
                 selected,
                 filter_ent,
@@ -217,6 +219,7 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
             format!("{id_prefix}-assignees"),
             "Assign up to 10 people",
             pid,
+            busy,
             all_users,
             selected,
             props.assignee_filter.clone(),
@@ -294,6 +297,7 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
         let selected: Vec<String> = props.labels.iter().map(|l| l.name.clone()).collect();
         Some(render_label_picker_popover(
             format!("{id_prefix}-labels"),
+            busy,
             all_labels,
             selected,
             props.label_filter.clone(),
@@ -371,11 +375,30 @@ fn render_field_section(
         .into_any_element()
 }
 
+fn render_picker_header(title: &'static str, busy: bool, cx: &App) -> AnyElement {
+    let palette = OxideTheme::read(cx).palette;
+    h_flex()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .text_xs()
+                .font_semibold()
+                .text_color(palette.text_bright)
+                .child(title),
+        )
+        .when(busy, |row| row.child(render_compact_spinner(cx)))
+        .into_any_element()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_user_picker_popover(
     id_prefix: String,
     title: &'static str,
     project_id: Option<u32>,
+    busy: bool,
     users: Vec<String>,
     selected: Vec<String>,
     filter_input: Entity<InputState>,
@@ -404,13 +427,7 @@ fn render_user_picker_popover(
                 .w(px(240.0))
                 .max_h(px(280.0))
                 .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(palette.text_bright)
-                        .child(title),
-                )
+                .child(render_picker_header(title, busy, cx))
                 .child(Input::new(&filter_input).small().cleanable(true))
                 .child(if filtered.is_empty() {
                     div()
@@ -425,6 +442,7 @@ fn render_user_picker_popover(
                         .max_h(px(200.0))
                         .gap_0p5()
                         .overflow_y_scrollbar()
+                        .when(busy, |el| el.opacity(0.45))
                         .children(filtered.into_iter().enumerate().map(|(idx, user)| {
                             let is_on = selected.iter().any(|s| s == &user);
                             let uname = user.clone();
@@ -437,10 +455,12 @@ fn render_user_picker_popover(
                                 .gap_2()
                                 .items_center()
                                 .rounded(px(5.0))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(palette.element_hover))
-                                .active(|s| s.bg(palette.element_active))
-                                .on_click(move |_, _, cx| cb(uname.clone(), !is_on, cx))
+                                .when(!busy, |el| {
+                                    el.cursor_pointer()
+                                        .hover(|s| s.bg(palette.element_hover))
+                                        .active(|s| s.bg(palette.element_active))
+                                        .on_click(move |_, _, cx| cb(uname.clone(), !is_on, cx))
+                                })
                                 .child(
                                     div()
                                         .w(px(14.0))
@@ -475,6 +495,7 @@ fn render_user_picker_popover(
 
 fn render_label_picker_popover(
     id_prefix: String,
+    busy: bool,
     labels: Vec<PullRequestLabel>,
     selected: Vec<String>,
     filter_input: Entity<InputState>,
@@ -503,13 +524,7 @@ fn render_label_picker_popover(
                 .w(px(240.0))
                 .max_h(px(280.0))
                 .gap_2()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(palette.text_bright)
-                        .child("Apply labels"),
-                )
+                .child(render_picker_header("Apply labels", busy, cx))
                 .child(Input::new(&filter_input).small().cleanable(true))
                 .child(if filtered.is_empty() {
                     div()
@@ -524,6 +539,7 @@ fn render_label_picker_popover(
                         .max_h(px(200.0))
                         .gap_0p5()
                         .overflow_y_scrollbar()
+                        .when(busy, |el| el.opacity(0.45))
                         .children(filtered.into_iter().enumerate().map(|(idx, lbl)| {
                             let is_on = selected.iter().any(|s| s == &lbl.name);
                             let lname = lbl.name.clone();
@@ -538,10 +554,12 @@ fn render_label_picker_popover(
                                 .gap_2()
                                 .items_center()
                                 .rounded(px(5.0))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(palette.element_hover))
-                                .active(|s| s.bg(palette.element_active))
-                                .on_click(move |_, _, cx| cb(lname.clone(), !is_on, cx))
+                                .when(!busy, |el| {
+                                    el.cursor_pointer()
+                                        .hover(|s| s.bg(palette.element_hover))
+                                        .active(|s| s.bg(palette.element_active))
+                                        .on_click(move |_, _, cx| cb(lname.clone(), !is_on, cx))
+                                })
                                 .child(
                                     div()
                                         .w(px(14.0))

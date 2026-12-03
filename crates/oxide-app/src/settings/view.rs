@@ -1212,6 +1212,7 @@ impl SettingsView {
                             .h_full()
                             .p(px(8.0))
                             .items_end()
+                            .rounded_l(px(5.0))
                             .bg(dark.editor_bg)
                             .child(aa(dark.editor_fg)),
                     )
@@ -1222,6 +1223,7 @@ impl SettingsView {
                             .p(px(8.0))
                             .items_end()
                             .justify_end()
+                            .rounded_r(px(5.0))
                             .bg(light.editor_bg)
                             .child(dots(&light)),
                     )

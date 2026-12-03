@@ -1364,6 +1364,8 @@ impl IssuesSurface {
                     .min_h(px(36.0))
                     .px_3()
                     .gap_2()
+                    .rounded_t(radius_lg)
+                    .when(!open || items.is_empty(), |el| el.rounded_b(radius_lg))
                     .items_center()
                     .when(!items.is_empty(), |el| {
                         el.cursor_pointer()

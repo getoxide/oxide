@@ -123,29 +123,82 @@ pub fn write_file(root: &Path, relative: &str, expected: &str, content: &str) ->
     Ok(())
 }
 
+/// Resolves the path of a new file or directory inside `root`, refusing traversal or non-normal components.
+fn resolve_new_target(root: &Path, relative: &str) -> Result<PathBuf> {
+    let rel = Path::new(relative);
+    let name = rel
+        .file_name()
+        .ok_or_else(|| Error::InvalidPath(relative.into()))?;
+    if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return Err(Error::InvalidPath(relative.into()));
+    }
+    let parent = rel.parent().unwrap_or_else(|| Path::new(""));
+    let parent = resolve(root, &parent.to_string_lossy())?;
+    Ok(parent.join(name))
+}
+
+/// Resolves an existing non-root entry inside `root`.
+fn resolve_non_root(root: &Path, relative: &str) -> Result<PathBuf> {
+    let path = resolve(root, relative)?;
+    let canonical_root = root.canonicalize().map_err(|source| Error::Io {
+        path: root.to_path_buf(),
+        source,
+    })?;
+    if path == canonical_root {
+        return Err(Error::InvalidPath(relative.into()));
+    }
+    Ok(path)
+}
+
 /// The children of one directory of the checkout, skipping `.git` and
 /// anything ignored by `.gitignore`; directories first, then by name.
 pub fn create_file(root: &Path, relative: &str) -> Result<()> {
-    let name = Path::new(relative)
-        .file_name()
-        .ok_or_else(|| Error::InvalidPath(relative.into()))?;
-    let parent = Path::new(relative)
-        .parent()
-        .unwrap_or_else(|| Path::new(""));
-    let parent = resolve(root, &parent.to_string_lossy())?;
-    if Path::new(relative)
-        .components()
-        .any(|c| !matches!(c, Component::Normal(_)))
-    {
-        return Err(Error::InvalidPath(relative.into()));
-    }
-    let path = parent.join(name);
+    let path = resolve_new_target(root, relative)?;
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&path)
         .map_err(|source| Error::Io { path, source })?;
     Ok(())
+}
+
+/// Creates a new directory inside `root`, failing if it already exists.
+pub fn create_dir(root: &Path, relative: &str) -> Result<()> {
+    let path = resolve_new_target(root, relative)?;
+    std::fs::create_dir(&path).map_err(|source| Error::Io { path, source })
+}
+
+/// Renames or moves an entry inside `root`, refusing to overwrite an existing target.
+pub fn rename_entry(root: &Path, from: &str, to: &str) -> Result<()> {
+    let from_path = resolve_non_root(root, from)?;
+    let to_path = resolve_new_target(root, to)?;
+    if to_path.exists() {
+        return Err(Error::Io {
+            path: to_path,
+            source: std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "An entry with that name already exists.",
+            ),
+        });
+    }
+    std::fs::rename(&from_path, &to_path).map_err(|source| Error::Io {
+        path: to_path,
+        source,
+    })
+}
+
+/// Deletes a file, symlink, or directory tree inside `root`.
+pub fn delete_entry(root: &Path, relative: &str) -> Result<()> {
+    let path = resolve_non_root(root, relative)?;
+    let meta = std::fs::symlink_metadata(&path).map_err(|source| Error::Io {
+        path: path.clone(),
+        source,
+    })?;
+    if meta.file_type().is_dir() {
+        std::fs::remove_dir_all(&path).map_err(|source| Error::Io { path, source })
+    } else {
+        std::fs::remove_file(&path).map_err(|source| Error::Io { path, source })
+    }
 }
 
 pub fn find_files(root: &Path, query: &str) -> Vec<String> {
@@ -309,5 +362,26 @@ mod tests {
             assert!(Instant::now() < deadline, "a new file is never reported");
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn creates_renames_and_deletes_entries_within_root_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        create_dir(root, "src").unwrap();
+        create_file(root, "src/one.txt").unwrap();
+        assert!(root.join("src/one.txt").is_file());
+
+        rename_entry(root, "src/one.txt", "src/two.txt").unwrap();
+        assert!(!root.join("src/one.txt").exists());
+        assert!(root.join("src/two.txt").is_file());
+
+        assert!(rename_entry(root, "src/two.txt", "../escape.txt").is_err());
+        assert!(delete_entry(root, "").is_err());
+        assert!(delete_entry(root, "..").is_err());
+
+        delete_entry(root, "src").unwrap();
+        assert!(!root.join("src").exists());
     }
 }

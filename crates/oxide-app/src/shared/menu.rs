@@ -8,19 +8,22 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div, rems,
 };
 
+use crate::assets::LucideIcon;
 use crate::theme::OxideTheme;
 
-/// Builds a [`PopupMenuItem`] with pointer cursor, hover highlight, and pressed
-/// (`active`) visual feedback matching the rest of Oxide.
-pub fn context_menu_item(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    icon: Option<IconName>,
+#[derive(Clone)]
+enum MenuIcon {
+    Component(IconName),
+    Lucide(LucideIcon),
+}
+
+fn build_context_menu_item(
+    id: ElementId,
+    label: SharedString,
+    icon: Option<MenuIcon>,
     reserve_icon_space: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> PopupMenuItem {
-    let id = id.into();
-    let label: SharedString = label.into();
     let a11y_label = label.clone();
 
     PopupMenuItem::element(move |_, cx| {
@@ -44,8 +47,9 @@ pub fn context_menu_item(
             .cursor_pointer()
             .hover(move |s| s.bg(palette.element_hover).text_color(palette.text_bright))
             .active(move |s| s.bg(palette.element_active).text_color(palette.text_bright))
-            .when_some(icon_opt, |row, icon_name| {
-                row.child(Icon::new(icon_name).xsmall())
+            .when_some(icon_opt, |row, menu_icon| match menu_icon {
+                MenuIcon::Component(name) => row.child(Icon::new(name).xsmall()),
+                MenuIcon::Lucide(name) => row.child(Icon::new(name).xsmall()),
             })
             .when(icon.is_none() && reserve_icon_space, |row| {
                 row.child(Icon::empty().xsmall())
@@ -62,4 +66,38 @@ pub fn context_menu_item(
     })
     .accessibility_label(a11y_label)
     .on_click(on_click)
+}
+
+/// Builds a [`PopupMenuItem`] with pointer cursor, hover highlight, and pressed
+/// (`active`) visual feedback matching the rest of Oxide.
+pub fn context_menu_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: Option<IconName>,
+    reserve_icon_space: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> PopupMenuItem {
+    build_context_menu_item(
+        id.into(),
+        label.into(),
+        icon.map(MenuIcon::Component),
+        reserve_icon_space,
+        on_click,
+    )
+}
+
+/// Builds a [`PopupMenuItem`] using an embedded [`LucideIcon`].
+pub fn context_menu_item_lucide(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: LucideIcon,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> PopupMenuItem {
+    build_context_menu_item(
+        id.into(),
+        label.into(),
+        Some(MenuIcon::Lucide(icon)),
+        true,
+        on_click,
+    )
 }

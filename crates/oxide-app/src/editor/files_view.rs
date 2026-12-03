@@ -22,9 +22,10 @@ use gpui_kit::{
 };
 use oxide_core::{FileEntry, FolderWatcher};
 
+use crate::assets::LucideIcon;
 use crate::bridge::run_core;
 use crate::editor::file_icons::{file_icon_path, folder_icon_path};
-use crate::shared::menu::context_menu_item;
+use crate::shared::menu::{context_menu_item, context_menu_item_lucide};
 use crate::terminal::sidebar_entries::readable_path;
 use crate::theme::OxideTheme;
 
@@ -99,8 +100,12 @@ pub struct FilesView {
     _copy_reset_task: Option<Task<()>>,
     scroll_handle: UniformListScrollHandle,
     new_file_parent: Option<String>,
+    new_file_is_dir: bool,
     new_file_input: Option<Entity<InputState>>,
     _new_file_sub: Option<Subscription>,
+    rename_target: Option<String>,
+    rename_input: Option<Entity<InputState>>,
+    _rename_sub: Option<Subscription>,
     /// Watches the folder and its open subfolders, so the list follows the disk on its own.
     watcher: Option<FolderWatcher>,
     /// Bumped on each new watch, so a watcher that arrives late does not replace a newer one.
@@ -127,8 +132,12 @@ impl FilesView {
             _copy_reset_task: None,
             scroll_handle: UniformListScrollHandle::new(),
             new_file_parent: None,
+            new_file_is_dir: false,
             new_file_input: None,
             _new_file_sub: None,
+            rename_target: None,
+            rename_input: None,
+            _rename_sub: None,
             watcher: None,
             watch_generation: 0,
             _watch_poll: cx.spawn(async move |weak, cx| {
@@ -315,18 +324,29 @@ impl FilesView {
     }
 
     pub fn start_new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let parent = self.active_parent_dir();
+        self.start_new_entry_in(parent, false, window, cx);
+    }
+
+    fn start_new_entry_in(
+        &mut self,
+        parent: String,
+        is_dir: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.terminal_id.is_none() || self.folder.is_none() {
             return;
         }
-        let parent = self.active_parent_dir();
+        self.cancel_rename(cx);
         if !parent.is_empty() && self.expanded.insert(parent.clone()) {
             if !self.entries.contains_key(&parent) {
                 self.load_dir(parent.clone(), cx);
             }
             self.rewatch(cx);
         }
-        // Like a code editor's explorer: an unnamed file row appears in the tree; Enter with a
-        // name creates the file, Enter without one does nothing, and leaving the row drops it.
+        // Like a code editor's explorer: an unnamed row appears in the tree; Enter with a
+        // name creates the entry, Enter without one does nothing, and leaving the row drops it.
         let input = cx.new(|cx| InputState::new(window, cx));
         let sub = cx.subscribe_in(
             &input,
@@ -339,6 +359,7 @@ impl FilesView {
         );
         input.update(cx, |s, cx| s.focus(window, cx));
         self.new_file_parent = Some(parent);
+        self.new_file_is_dir = is_dir;
         self.new_file_input = Some(input);
         self._new_file_sub = Some(sub);
         self.error = None;
@@ -355,6 +376,7 @@ impl FilesView {
             return;
         }
         self.new_file_parent = None;
+        self.new_file_is_dir = false;
         self.new_file_input = None;
         self._new_file_sub = None;
         self.rebuild_flattened_rows();
@@ -378,12 +400,19 @@ impl FilesView {
             }
             _ => raw,
         };
+        let is_dir = self.new_file_is_dir;
         self.cancel_new_file(cx);
 
         let rel_for_work = rel.clone();
         run_core(
             cx,
-            move |core| core.create_terminal_file(terminal_id, &folder, &rel_for_work),
+            move |core| {
+                if is_dir {
+                    core.create_terminal_dir(terminal_id, &folder, &rel_for_work)
+                } else {
+                    core.create_terminal_file(terminal_id, &folder, &rel_for_work)
+                }
+            },
             move |this, result, cx| match result {
                 Ok(()) => {
                     let parent = rel
@@ -397,7 +426,13 @@ impl FilesView {
                     }
                     this.load_dir(parent, cx);
                     this.error = None;
-                    this.open_file(rel, true, cx);
+                    if is_dir {
+                        this.expanded.insert(rel.clone());
+                        this.load_dir(rel, cx);
+                        this.rewatch(cx);
+                    } else {
+                        this.open_file(rel, true, cx);
+                    }
                     cx.notify();
                 }
                 Err(err) => {
@@ -407,6 +442,154 @@ impl FilesView {
             },
         )
         .detach();
+    }
+
+    fn start_rename(&mut self, rel_path: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.terminal_id.is_none() || self.folder.is_none() {
+            return;
+        }
+        self.cancel_new_file(cx);
+        let current_name = rel_path
+            .rsplit_once('/')
+            .map(|(_, name)| name)
+            .unwrap_or(rel_path.as_str())
+            .to_string();
+        let input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx);
+            state.set_value(current_name, window, cx);
+            state
+        });
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } => this.commit_rename(window, cx),
+                InputEvent::Blur => this.cancel_rename(cx),
+                _ => {}
+            },
+        );
+        input.update(cx, |s, cx| s.focus(window, cx));
+        self.rename_target = Some(rel_path);
+        self.rename_input = Some(input);
+        self._rename_sub = Some(sub);
+        self.error = None;
+        cx.notify();
+    }
+
+    fn cancel_rename(&mut self, cx: &mut Context<Self>) {
+        if self.rename_input.is_none() {
+            return;
+        }
+        self.rename_target = None;
+        self.rename_input = None;
+        self._rename_sub = None;
+        cx.notify();
+    }
+
+    fn commit_rename(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(terminal_id), Some(folder)) = (self.terminal_id, self.folder.clone()) else {
+            return;
+        };
+        let (Some(from), Some(input)) = (self.rename_target.clone(), self.rename_input.clone())
+        else {
+            return;
+        };
+        let raw = input.read(cx).value().trim().to_string();
+        self.cancel_rename(cx);
+        if raw.is_empty() {
+            return;
+        }
+        let parent = from
+            .rsplit_once('/')
+            .map(|(p, _)| p.to_string())
+            .unwrap_or_default();
+        let to = if !parent.is_empty() && !raw.contains('/') {
+            format!("{parent}/{raw}")
+        } else {
+            raw
+        };
+        if to == from {
+            return;
+        }
+        let from_for_work = from.clone();
+        let to_for_work = to.clone();
+        run_core(
+            cx,
+            move |core| {
+                core.rename_terminal_entry(terminal_id, &folder, &from_for_work, &to_for_work)
+            },
+            move |this, result, cx| match result {
+                Ok(()) => {
+                    if this.selected_path.as_deref() == Some(from.as_str()) {
+                        this.selected_path = Some(to.clone());
+                    }
+                    if this.expanded.remove(&from) {
+                        this.expanded.insert(to);
+                        this.rewatch(cx);
+                    }
+                    this.load_dir(parent, cx);
+                    this.error = None;
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.error = Some(err.to_string());
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+    }
+
+    fn delete_entry(&mut self, rel_path: String, cx: &mut Context<Self>) {
+        let (Some(terminal_id), Some(folder)) = (self.terminal_id, self.folder.clone()) else {
+            return;
+        };
+        let rel_for_work = rel_path.clone();
+        run_core(
+            cx,
+            move |core| core.delete_terminal_entry(terminal_id, &folder, &rel_for_work),
+            move |this, result, cx| match result {
+                Ok(()) => {
+                    if this.selected_path.as_deref() == Some(rel_path.as_str()) {
+                        this.selected_path = None;
+                    }
+                    this.expanded.retain(|dir| {
+                        dir != &rel_path && !dir.starts_with(&format!("{rel_path}/"))
+                    });
+                    let parent = rel_path
+                        .rsplit_once('/')
+                        .map(|(p, _)| p.to_string())
+                        .unwrap_or_default();
+                    this.load_dir(parent, cx);
+                    this.rewatch(cx);
+                    this.error = None;
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.error = Some(err.to_string());
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+    }
+
+    fn copy_relative_path(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(rel_path.to_string()));
+        self.copied_path = Some(rel_path.to_string());
+        cx.notify();
+        let target = rel_path.to_string();
+        self._copy_reset_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            let _updated = weak.update(cx, |this, cx| {
+                if this.copied_path.as_deref() == Some(target.as_str()) {
+                    this.copied_path = None;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// Opens a file of the folder in the Code workspace of the innermost Project holding it,
@@ -761,17 +944,50 @@ impl Render for FilesView {
                                             let typed_name = input
                                                 .map(|input| input.read(cx).value().to_string())
                                                 .unwrap_or_default();
-                                            return new_file_row(
+                                            let icon_path = if this.new_file_is_dir {
+                                                folder_icon_path(
+                                                    typed_name.trim(),
+                                                    false,
+                                                    !palette.is_dark,
+                                                )
+                                            } else {
+                                                file_icon_path(typed_name.trim(), !palette.is_dark)
+                                            };
+                                            return inline_name_row(
+                                                "files-new-file-row",
+                                                "files-new-file-input",
                                                 input,
-                                                &typed_name,
+                                                icon_path,
                                                 row.depth,
-                                                !palette.is_dark,
                                                 theme,
                                             );
                                         }
                                         let path = row.entry.path.clone();
                                         let name = row.entry.name.clone();
                                         let is_dir = row.entry.is_dir;
+                                        if this.rename_target.as_deref() == Some(path.as_str()) {
+                                            let input = this.rename_input.as_ref();
+                                            let typed_name = input
+                                                .map(|input| input.read(cx).value().to_string())
+                                                .unwrap_or_else(|| name.clone());
+                                            let icon_path = if is_dir {
+                                                folder_icon_path(
+                                                    typed_name.trim(),
+                                                    false,
+                                                    !palette.is_dark,
+                                                )
+                                            } else {
+                                                file_icon_path(typed_name.trim(), !palette.is_dark)
+                                            };
+                                            return inline_name_row(
+                                                "files-rename-row",
+                                                "files-rename-input",
+                                                input,
+                                                icon_path,
+                                                row.depth,
+                                                theme,
+                                            );
+                                        }
                                         let is_expanded = is_dir && this.expanded.contains(&path);
                                         let is_selected =
                                             this.selected_path.as_deref() == Some(path.as_str());
@@ -835,9 +1051,28 @@ impl Render for FilesView {
                                             ))
                                             .context_menu(move |menu, _, _| {
                                                 let p_open = path_for_ctx.clone();
+                                                let p_new_file = path_for_ctx.clone();
+                                                let p_new_dir = path_for_ctx.clone();
+                                                let p_rename = path_for_ctx.clone();
+                                                let p_delete = path_for_ctx.clone();
                                                 let p_copy = path_for_ctx.clone();
+                                                let p_copy_rel = path_for_ctx.clone();
+                                                let target_parent = if is_dir {
+                                                    path_for_ctx.clone()
+                                                } else {
+                                                    path_for_ctx
+                                                        .rsplit_once('/')
+                                                        .map(|(p, _)| p.to_string())
+                                                        .unwrap_or_default()
+                                                };
+                                                let target_parent_dir = target_parent.clone();
                                                 let ent_open = entity_ctx.clone();
+                                                let ent_new_file = entity_ctx.clone();
+                                                let ent_new_dir = entity_ctx.clone();
+                                                let ent_rename = entity_ctx.clone();
+                                                let ent_delete = entity_ctx.clone();
                                                 let ent_copy = entity_ctx.clone();
+                                                let ent_copy_rel = entity_ctx.clone();
                                                 let ent_reveal = entity_ctx.clone();
                                                 menu.when(is_dir || in_project, |menu| {
                                                     menu.item(context_menu_item(
@@ -873,6 +1108,75 @@ impl Render for FilesView {
                                                 })
                                                 .item(context_menu_item(
                                                     SharedString::from(format!(
+                                                        "ctx-file-new-file-{p_new_file}"
+                                                    )),
+                                                    "New File…",
+                                                    Some(IconName::Plus),
+                                                    true,
+                                                    move |_, window, cx| {
+                                                        ent_new_file.update(cx, |this, cx| {
+                                                            this.start_new_entry_in(
+                                                                target_parent.clone(),
+                                                                false,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    },
+                                                ))
+                                                .item(context_menu_item(
+                                                    SharedString::from(format!(
+                                                        "ctx-file-new-folder-{p_new_dir}"
+                                                    )),
+                                                    "New Folder…",
+                                                    Some(IconName::Folder),
+                                                    true,
+                                                    move |_, window, cx| {
+                                                        ent_new_dir.update(cx, |this, cx| {
+                                                            this.start_new_entry_in(
+                                                                target_parent_dir.clone(),
+                                                                true,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    },
+                                                ))
+                                                .separator()
+                                                .item(context_menu_item_lucide(
+                                                    SharedString::from(format!(
+                                                        "ctx-file-rename-{p_rename}"
+                                                    )),
+                                                    "Rename…",
+                                                    LucideIcon::Pencil,
+                                                    move |_, window, cx| {
+                                                        ent_rename.update(cx, |this, cx| {
+                                                            this.start_rename(
+                                                                p_rename.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    },
+                                                ))
+                                                .item(context_menu_item_lucide(
+                                                    SharedString::from(format!(
+                                                        "ctx-file-delete-{p_delete}"
+                                                    )),
+                                                    "Delete",
+                                                    LucideIcon::Trash,
+                                                    move |_, _, cx| {
+                                                        ent_delete.update(cx, |this, cx| {
+                                                            this.delete_entry(
+                                                                p_delete.clone(),
+                                                                cx,
+                                                            );
+                                                        });
+                                                    },
+                                                ))
+                                                .separator()
+                                                .item(context_menu_item(
+                                                    SharedString::from(format!(
                                                         "ctx-file-copy-{p_copy}"
                                                     )),
                                                     "Copy path",
@@ -884,7 +1188,22 @@ impl Render for FilesView {
                                                         });
                                                     },
                                                 ))
-                                                .separator()
+                                                .item(context_menu_item(
+                                                    SharedString::from(format!(
+                                                        "ctx-file-copy-rel-{p_copy_rel}"
+                                                    )),
+                                                    "Copy relative path",
+                                                    Some(IconName::Copy),
+                                                    true,
+                                                    move |_, _, cx| {
+                                                        ent_copy_rel.update(cx, |this, cx| {
+                                                            this.copy_relative_path(
+                                                                &p_copy_rel,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    },
+                                                ))
                                                 .item(context_menu_item(
                                                     SharedString::from(format!(
                                                         "ctx-file-reveal-{path_for_ctx}"
@@ -977,16 +1296,17 @@ impl Render for FilesView {
     }
 }
 
-/// The unnamed file row of the tree: an icon and the field where its name is typed.
-fn new_file_row(
+/// Inline editable row for creating or renaming an entry in the tree.
+fn inline_name_row(
+    row_id: &'static str,
+    input_id: &'static str,
     input: Option<&Entity<InputState>>,
-    typed_name: &str,
+    icon_path: SharedString,
     depth: usize,
-    light: bool,
     theme: &gpui_kit::component::Theme,
 ) -> gpui_kit::AnyElement {
     h_flex()
-        .id("files-new-file-row")
+        .id(row_id)
         .w_full()
         .h_8()
         .pl(px(8.0 + (depth as f32) * 14.0))
@@ -994,15 +1314,11 @@ fn new_file_row(
         .gap_1p5()
         .items_center()
         .child(div().w_3())
-        .child(
-            img(file_icon_path(typed_name.trim(), light))
-                .size_4()
-                .flex_none(),
-        )
+        .child(img(icon_path).size_4().flex_none())
         .when_some(input, |row, input| {
             row.child(
                 div()
-                    .id("files-new-file-input")
+                    .id(input_id)
                     .test_support()
                     .flex_1()
                     .min_w_0()
