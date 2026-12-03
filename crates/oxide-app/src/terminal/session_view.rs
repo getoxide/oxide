@@ -166,6 +166,40 @@ impl CommandBlock {
     }
 }
 
+/// Extracts the visible output text of a command block from its VT screen.
+fn block_output_text(block: &CommandBlock) -> String {
+    if !block.has_visible_output {
+        return String::new();
+    }
+    let mut screen = oxide_core::LockExt::lock_recover(&*block.parser)
+        .screen()
+        .clone();
+    if !has_visible_content(&screen) {
+        return String::new();
+    }
+    let start_row = first_content_row(&screen, false);
+    let end_row = total_content_rows(&screen, false);
+    if end_row <= start_row {
+        return String::new();
+    }
+    let max_col = screen.size().1.get().saturating_sub(1);
+    selected_text(&mut screen, ((start_row, 0), (end_row - 1, max_col)))
+        .trim_end_matches('\n')
+        .to_string()
+}
+
+/// Formats both the command and output of a block for clipboard copy.
+fn block_command_and_output(block: &CommandBlock) -> String {
+    let cmd = block.command.trim_end_matches('\n');
+    let out = block_output_text(block);
+    match (cmd.is_empty(), out.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => cmd.to_string(),
+        (true, false) => out,
+        (false, false) => format!("{cmd}\n{out}"),
+    }
+}
+
 /// Puts `value` in the command line with the caret after it, where typing goes on (`set_value`
 /// alone leaves a multi-line editor's caret at the start).
 fn set_command_line(
@@ -1702,6 +1736,24 @@ impl TerminalSessionView {
         false
     }
 
+    fn copy_block(&self, token: &str, cx: &mut App) {
+        if let Some(block) = self.blocks.iter().find(|b| b.token == token) {
+            let text = block_command_and_output(block);
+            if !text.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+        }
+    }
+
+    fn copy_block_output(&self, token: &str, cx: &mut App) {
+        if let Some(block) = self.blocks.iter().find(|b| b.token == token) {
+            let text = block_output_text(block);
+            if !text.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+        }
+    }
+
     fn render_prompt_context(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let chip = branch_chip_view(self.branch.as_ref());
         let palette = OxideTheme::read(cx).palette;
@@ -2549,6 +2601,8 @@ impl Render for TerminalSessionView {
                                 let view_sel = view_entity.clone();
                                 let view_ctx = view_entity.clone();
                                 let block_cmd = block.command.clone();
+                                let block_token = block.token.clone();
+                                let has_output = block.has_visible_output;
                                 let anchor = block.drag_anchor.clone();
 
                                 v_flex()
@@ -2579,8 +2633,11 @@ impl Render for TerminalSessionView {
                                             )
                                             .context_menu(move |menu, _, _| {
                                                 let v_copy = view_ctx.clone();
+                                                let v_copy_out = view_ctx.clone();
                                                 let v_clear = view_ctx.clone();
                                                 let cmd_copy = block_cmd.clone();
+                                                let token_copy = block_token.clone();
+                                                let token_out = block_token.clone();
                                                 menu.item(context_menu_item(
                                                     ("ctx-blk-copy", ix),
                                                     "Copy",
@@ -2588,7 +2645,9 @@ impl Render for TerminalSessionView {
                                                     false,
                                                     move |_, _, cx| {
                                                         v_copy.update(cx, |this, cx| {
-                                                            let _ = this.copy_selection(cx);
+                                                            if !this.copy_selection(cx) {
+                                                                this.copy_block(&token_copy, cx);
+                                                            }
                                                         });
                                                     },
                                                 ))
@@ -2596,13 +2655,24 @@ impl Render for TerminalSessionView {
                                                     ("ctx-blk-copy-cmd", ix),
                                                     "Copy command",
                                                     None,
-                                                    false,
+                                                    cmd_copy.is_empty(),
                                                     move |_, _, cx| {
                                                         cx.write_to_clipboard(
                                                             ClipboardItem::new_string(
                                                                 cmd_copy.clone(),
                                                             ),
                                                         );
+                                                    },
+                                                ))
+                                                .item(context_menu_item(
+                                                    ("ctx-blk-copy-output", ix),
+                                                    "Copy output",
+                                                    None,
+                                                    !has_output,
+                                                    move |_, _, cx| {
+                                                        v_copy_out.update(cx, |this, cx| {
+                                                            this.copy_block_output(&token_out, cx);
+                                                        });
                                                     },
                                                 ))
                                                 .separator()
@@ -3393,5 +3463,18 @@ mod tests {
             focused,
             "clicking an empty area of an idle terminal should focus the composer"
         );
+    }
+
+    #[test]
+    fn block_copy_extracts_command_and_output() {
+        let mut block = CommandBlock::new("t-1".into(), "echo hello".into(), 4, 40);
+        assert_eq!(block_output_text(&block), "");
+        assert_eq!(block_command_and_output(&block), "echo hello");
+
+        oxide_core::LockExt::lock_recover(&*block.parser).process(b"hello\r\nworld");
+        block.has_visible_output = true;
+
+        assert_eq!(block_output_text(&block), "hello\nworld");
+        assert_eq!(block_command_and_output(&block), "echo hello\nhello\nworld");
     }
 }
