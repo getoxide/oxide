@@ -18,11 +18,12 @@ use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
-    UniformListScrollHandle, Window, div, px, uniform_list,
+    UniformListScrollHandle, Window, div, img, px, uniform_list,
 };
 use oxide_core::{FileEntry, FolderWatcher};
 
 use crate::bridge::run_core;
+use crate::editor::file_icons::{file_icon_path, folder_icon_path};
 use crate::shared::menu::context_menu_item;
 use crate::terminal::sidebar_entries::readable_path;
 use crate::theme::OxideTheme;
@@ -51,6 +52,7 @@ struct DraggedFileGhost {
 impl Render for DraggedFileGhost {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let light = !OxideTheme::read(cx).palette.is_dark;
         h_flex()
             .px_2p5()
             .py_1()
@@ -64,13 +66,13 @@ impl Render for DraggedFileGhost {
             .shadow_md()
             .text_xs()
             .child(
-                Icon::new(if self.is_dir {
-                    IconName::Folder
+                img(if self.is_dir {
+                    folder_icon_path(&self.label, false, light)
                 } else {
-                    IconName::File
+                    file_icon_path(&self.label, light)
                 })
-                .xsmall()
-                .text_color(theme.muted_foreground),
+                .size_3p5()
+                .flex_none(),
             )
             .child(self.label.clone())
     }
@@ -755,9 +757,15 @@ impl Render for FilesView {
                                     .filter_map(|ix| this.cached_rows.get(ix).cloned())
                                     .map(|row| {
                                         if row.pending {
+                                            let input = this.new_file_input.as_ref();
+                                            let typed_name = input
+                                                .map(|input| input.read(cx).value().to_string())
+                                                .unwrap_or_default();
                                             return new_file_row(
-                                                this.new_file_input.as_ref(),
+                                                input,
+                                                &typed_name,
                                                 row.depth,
+                                                !palette.is_dark,
                                                 theme,
                                             );
                                         }
@@ -910,17 +918,17 @@ impl Render for FilesView {
                                                         div().w_3().into_any_element()
                                                     })
                                                     .child(
-                                                        Icon::new(if is_dir {
-                                                            if is_expanded {
-                                                                IconName::FolderOpen
-                                                            } else {
-                                                                IconName::Folder
-                                                            }
+                                                        img(if is_dir {
+                                                            folder_icon_path(
+                                                                &name,
+                                                                is_expanded,
+                                                                !palette.is_dark,
+                                                            )
                                                         } else {
-                                                            IconName::File
+                                                            file_icon_path(&name, !palette.is_dark)
                                                         })
-                                                        .small()
-                                                        .text_color(theme.muted_foreground),
+                                                        .size_4()
+                                                        .flex_none(),
                                                     )
                                                     .child(
                                                         div()
@@ -972,7 +980,9 @@ impl Render for FilesView {
 /// The unnamed file row of the tree: an icon and the field where its name is typed.
 fn new_file_row(
     input: Option<&Entity<InputState>>,
+    typed_name: &str,
     depth: usize,
+    light: bool,
     theme: &gpui_kit::component::Theme,
 ) -> gpui_kit::AnyElement {
     h_flex()
@@ -985,9 +995,9 @@ fn new_file_row(
         .items_center()
         .child(div().w_3())
         .child(
-            Icon::new(IconName::File)
-                .small()
-                .text_color(theme.muted_foreground),
+            img(file_icon_path(typed_name.trim(), light))
+                .size_4()
+                .flex_none(),
         )
         .when_some(input, |row, input| {
             row.child(
