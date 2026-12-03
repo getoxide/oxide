@@ -30,6 +30,7 @@ exit status together. `cd` and shell variables carry over between commands.
   the folder the shell last reported: at the end of the running block, or at a
   prompt outside any block. A long command is typed in short lines, so one sent
   while startup files run is not cut at the terminal's line limit.
+- Each Terminal's states, what every event does in each of them, and how its Project membership changes: [docs/terminal-lifecycle.md](terminal-lifecycle.md).
 - The Terminal header shows the shell and its current directory, which follows
   every `cd`. A Command block shows only its command and one status: a spinner
   while it runs, then its duration, or `exit N` beside the duration when it
