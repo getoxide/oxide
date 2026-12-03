@@ -178,8 +178,9 @@ mod tests {
             project(2, "oxide", Some("2026-11-30T10:00:00Z")),
         ];
         let rows = picker_rows(&projects, "");
+        // Home, then alpha (used last), then oxide.
+        assert_eq!(rows[2], PickerRow::Project(projects[1].clone()));
         assert_eq!(initial_highlight(&rows, Some(2)), 2);
-        assert_eq!(rows[0], PickerRow::Home);
         assert_eq!(initial_highlight(&rows, None), 0);
         assert_eq!(initial_highlight(&rows, Some(99)), 0);
     }

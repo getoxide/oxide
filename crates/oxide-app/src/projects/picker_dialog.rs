@@ -44,6 +44,8 @@ pub struct PickerCallbacks {
 /// Modal picker opened by New terminal (`Mod+N`).
 pub struct NewTerminalPicker {
     projects: Vec<ProjectSummary>,
+    /// The Project of the selected Terminal, highlighted while the filter is empty.
+    current_project: Option<u32>,
     callbacks: PickerCallbacks,
     step: PickerStep,
     highlight_ix: usize,
@@ -89,9 +91,17 @@ impl NewTerminalPicker {
             cx.subscribe_in(
                 &search_input,
                 window,
-                |this, _, event, window, cx| match event {
+                |this, state, event, window, cx| match event {
                     InputEvent::Change => {
-                        this.highlight_ix = 0;
+                        // An emptied filter shows the opening list again, highlighted as it opened.
+                        this.highlight_ix = if state.read(cx).value().trim().is_empty() {
+                            initial_highlight(
+                                &picker_rows(&this.projects, ""),
+                                this.current_project,
+                            )
+                        } else {
+                            0
+                        };
                         cx.notify();
                     }
                     InputEvent::PressEnter { .. } => {
@@ -139,6 +149,7 @@ impl NewTerminalPicker {
         let highlight_ix = initial_highlight(&picker_rows(&projects, ""), current_project);
         Self {
             projects,
+            current_project,
             callbacks,
             step: PickerStep::Browse,
             highlight_ix,
