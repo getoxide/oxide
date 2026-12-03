@@ -917,3 +917,58 @@ describe("the update pipeline", () => {
     }
   });
 });
+
+describe("CI network resilience", () => {
+  const read = (name) => readFileSync(fileURLToPath(new URL(`../../.github/workflows/${name}`, import.meta.url)), "utf8");
+
+  test("zizmor runs offline in CI and online daily in advisories.yml with issue reporting", () => {
+    const ci = read("ci.yml");
+    const zizmorStep = ci.split(/\n {6}- /).find((step) => step.includes("name: zizmor"));
+    assert.ok(zizmorStep, "ci.yml has a zizmor step");
+    assert.match(zizmorStep, /zizmor --offline\b/);
+    assert.doesNotMatch(zizmorStep, /GH_TOKEN/);
+
+    const advisories = read("advisories.yml");
+    assert.match(advisories, /zizmor --format/);
+    assert.doesNotMatch(advisories, /zizmor --offline/);
+    assert.match(advisories, /gh issue (create|comment)/);
+  });
+
+  test("changes job retries changed-files listing with a short timeout and fails open", () => {
+    const ci = read("ci.yml");
+    const step = ci.split(/\n {6}- /).find((entry) => entry.includes("name: List the changed files"));
+    assert.ok(step, "ci.yml has a List the changed files step");
+    const timeout = Number(step.match(/timeout-minutes:\s*(\d+)/)?.[1]);
+    assert.ok(timeout > 0 && timeout <= 2, `expected timeout-minutes <= 2, got ${timeout}`);
+    assert.match(step, /\btimeout\s+\d+s?\s+gh api\b/);
+    assert.match(step, /\bfor\s+\w+\s+in\b/);
+    assert.match(step, /rm -f\s+"?\$\{RUNNER_TEMP\}\/changed-files\.txt"?/);
+    assert.match(step, /GitHub API/);
+    assert.match(step, /exit 0/);
+  });
+
+  test("every network-dependent step in ci.yml has a step timeout of at most 2 minutes and names the service on failure", () => {
+    const ci = read("ci.yml");
+    const isNetworkStep = (step) =>
+      /^\s*uses:/m.test(step) ||
+      /\b(gh api|rustup|curl|pip install|cargo deny|apt-get)\b/.test(step) ||
+      /https?:\/\//.test(step) ||
+      (/^\s*(?:run:\s*)?zizmor\b/m.test(step) && !/--offline\b/.test(step));
+
+    const steps = ci
+      .split(/\n {2}(?=[a-z][\w-]*:$)/m)
+      .flatMap((job) => job.split(/\n {6}- /).slice(1));
+    const networkSteps = steps.filter(isNetworkStep);
+    assert.ok(networkSteps.length >= 10, `expected at least 10 network steps, found ${networkSteps.length}`);
+
+    for (const step of networkSteps) {
+      const label = step.split("\n")[0].trim();
+      const timeout = Number(step.match(/^\s*timeout-minutes:\s*(\d+)/m)?.[1]);
+      assert.ok(timeout > 0 && timeout <= 2, `network step "${label}" must set timeout-minutes <= 2 (got ${timeout})`);
+    }
+
+    for (const service of ["GitHub API", "Rustup", "GitHub Releases", "crates.io", "PyPI", "Dependency Review API"]) {
+      assert.ok(ci.includes(service), `ci.yml failure messages must name ${service}`);
+    }
+  });
+});
