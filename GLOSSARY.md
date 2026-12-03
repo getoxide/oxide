@@ -35,7 +35,7 @@ The top of the sidebar, above the **Files view**: the Terminals, in the order th
 _Avoid_: Terminals tab, Projects view
 
 **Files view**:
-The bottom of the sidebar, below the **Terminals view** and split from it by a divider that is dragged up and down (a double click restores half and half): the file tree of the folder the selected Terminal's shell is in, inside or outside a Project. It follows the shell and the disk: a `cd` shows the new folder, and the end of each command or a change on disk reloads it. A click selects a file and previews it, and a double click (or Enter/Space) opens it, in the **Code workspace** of the Project holding it; outside every Project a file can be dragged, copied as a path or revealed, not opened. Its shortcut focuses it (ADR-0025).
+The bottom of the sidebar, below the **Terminals view** and split from it by a divider that is dragged up and down (a double click restores half and half): the file tree of the folder the selected Terminal's shell is in, inside or outside a Project. It follows the shell and the disk: a `cd` shows the new folder, and the end of each command or a change on disk reloads it. A click selects a file and previews it, and a double click (or Enter/Space) opens it, in the **Code workspace** of the Project holding it; outside every Project a file can be dragged, copied as a path or revealed, not opened. Its shortcut focuses it (ADR-0026).
 _Avoid_: Files panel, Files Surface, explorer, navigator
 
 **Code workspace**:

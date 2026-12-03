@@ -4,7 +4,7 @@ The centre shows the selected Terminal: a shell in the home folder or in a
 Project's folder (ADR-0018, ADR-0023). Opening a file from the **Files view** shows that Project's Code
 workspace in a half beside the Terminal, with a divider and maximize/restore
 buttons; switching keeps open buffers and terminal processes alive. The Files view,
-the lower part of the sidebar below the Terminals (ADR-0025), is the navigator for the
+the lower part of the sidebar below the Terminals (ADR-0026), is the navigator for the
 selected Terminal's current folder, not an editor: it follows the shell's `cd`, a single
 click selects a file, and a double click (or Enter/Space on a focused row) opens it in
 the Code half of the Project holding it.
@@ -31,6 +31,7 @@ exit status together. `cd` and shell variables carry over between commands.
   the folder the shell last reported: at the end of the running block, or at a
   prompt outside any block. A long command is typed in short lines, so one sent
   while startup files run is not cut at the terminal's line limit.
+- Each Terminal's states, what every event does in each of them, and how its Project membership changes: [docs/terminal-lifecycle.md](terminal-lifecycle.md).
 - The Terminal header shows the shell and its current directory, which follows
   every `cd`. A Command block shows only its command and one status: a spinner
   while it runs, then its duration, or `exit N` beside the duration when it
@@ -97,10 +98,11 @@ files list or the tab's Copy path.
 
 Tools install under Oxide's `tools/` directory in its application home.
 clangd and rust-analyzer come from their official GitHub releases. Python and
-TypeScript use npm packages in a private prefix, with a private Node.js LTS runtime
-downloaded from nodejs.org if npm is unavailable. Node downloads verify SHA-256
-checksums; GitHub asset digests are verified when supplied. No elevated installer
-is used by the default Install action.
+TypeScript use npm packages in a private prefix, run by a private Node.js
+downloaded from nodejs.org. Every download is pinned and verified by SHA-256
+before it is used. No elevated installer is used by the default Install action.
+The sources, pins and checksum rules are in
+[docs/contracts.md](contracts.md#language-support-downloads).
 
 TypeScript uses a Project's JavaScript SDK when available, otherwise its compatible
 managed TypeScript 6 SDK. TypeScript 7's native package does not ship tsserver.js.

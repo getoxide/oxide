@@ -43,6 +43,11 @@ export const PATH_RULES = [
   [new RegExp(`^${escapeRegExp(BUILD_WORKFLOW)}$`), { bundle: ["all"] }],
   [/^deny\.toml$/, { lanes: ["supplyChain"] }],
   [/^(\.github|tools)\//, { lanes: ["automation"] }],
+  [/^docs\/adr\//, { lanes: ["automation"] }], // tools/checks/adr-numbers.test.mjs runs on the repository's own docs/adr/
+  // Documents that tests read: docs/data.md (Rust data-dictionary tests), docs/contracts.md (Rust and
+  // tools/ci/contracts.test.mjs), and the update feed reader that contracts.test.mjs parses.
+  [/^docs\/(data|contracts)\.md$/, { lanes: ["rust", "automation"] }],
+  [/^crates\/oxide-app\/src\/updates\.rs$/, { lanes: ["automation"] }],
   [/^(docs|assets)\//, {}],
   [/^[^/]+\.md$/, {}],
   [/^(LICENSE|llms\.txt|\.gitignore|\.gitattributes)$/, {}],
@@ -894,6 +899,8 @@ const CHECKS = [
   { id: "process-builders", tiers: ["fast", "pr"], platforms: EVERY_OS, command: ["node", "tools/checks/process-builders.mjs"] },
   // ADR-0019: OS-specific code lives in crates/oxide-platform. Pure Node, so it is cheap enough for `fast`.
   { id: "platform-layer", tiers: ["fast", "pr"], platforms: EVERY_OS, command: ["node", "tools/checks/platform-layer.mjs"] },
+  // docs/adr/README.md: ADR numbers are unique. Pure Node, so it is cheap enough for `fast`.
+  { id: "adr-numbers", tiers: ["fast", "pr"], platforms: EVERY_OS, command: ["node", "tools/checks/adr-numbers.mjs"] },
   // ADR-0016: Maintainer scripts run as root; pure Node test, cheap enough for `fast` (`pr` runs it via `tooling-tests`).
   { id: "maintainer-scripts", tiers: ["fast"], platforms: EVERY_OS, command: ["node", "--test", "tools/ci/maintainer-scripts.test.mjs"] },
   { id: "tooling-tests", tiers: ["pr"], platforms: EVERY_OS, command: ["node", "--test", "tools/**/*.test.mjs"] },

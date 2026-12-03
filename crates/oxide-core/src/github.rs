@@ -693,7 +693,7 @@ impl Gh {
 
     fn default_branch(&self, cwd: &Path) -> Result<String> {
         self.default_branches.get_or(&cwd.to_path_buf(), || {
-            let json = self.run(cwd, &["repo", "view", "--json", "defaultBranchRef"])?;
+            let json = self.run(cwd, &["repo", "view", "--json", REPO_DEFAULT_BRANCH_FIELDS])?;
             let value: serde_json::Value = parse(&json)?;
             value["defaultBranchRef"]["name"]
                 .as_str()
@@ -711,6 +711,23 @@ impl Gh {
 }
 
 const PR_FIELDS: &str = "number,title,url,state,isDraft,baseRefName,headRefName,isCrossRepository,author,createdAt,mergedAt";
+
+/// Added to [`PR_FIELDS`] when one pull request is opened. Every `--json` field set is listed in
+/// docs/contracts.md, and a test fails until it names them.
+const PR_DETAIL_EXTRA_FIELDS: &str = "body,headRefOid,comments,reviews,latestReviews,reviewRequests,assignees,labels,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup";
+
+/// The merge settings of the repository `gh repo view` resolves from the checkout.
+const REPO_SETTINGS_FIELDS: &str =
+    "mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed,deleteBranchOnMerge";
+
+/// The people and labels a pull request or an issue can be given.
+const REPO_PEOPLE_FIELDS: &str = "assignableUsers,labels";
+
+/// What the repository picker shows for each repository of the user.
+const REPO_LIST_FIELDS: &str = "nameWithOwner,description,isPrivate";
+
+/// `gh repo view --json` field for the default branch name.
+const REPO_DEFAULT_BRANCH_FIELDS: &str = "defaultBranchRef";
 
 /// Most pull requests the list shows.
 const MAX_LISTED: &str = "100";
@@ -1125,10 +1142,7 @@ pub fn pull_request_detail(
 ) -> Result<PullRequestDetail> {
     gh.require_ready(cwd)?;
     let n = number.to_string();
-    let fields = format!(
-        "{PR_FIELDS},body,headRefOid,comments,reviews,latestReviews,reviewRequests,assignees,labels,\
-         additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup"
-    );
+    let fields = format!("{PR_FIELDS},{PR_DETAIL_EXTRA_FIELDS}");
     // Independent round trips to GitHub: run them side by side.
     let (view, settings, default_method, viewer, required, timeline) =
         std::thread::scope(|scope| {
@@ -1370,7 +1384,7 @@ pub fn update_pull_request_branch(gh: &Gh, cwd: &Path, number: u32) -> Result<()
 /// Who can review or be assigned, and the labels the repository has.
 pub fn pull_request_candidates(gh: &Gh, cwd: &Path) -> Result<PullRequestCandidates> {
     gh.require_ready(cwd)?;
-    let repo = parse(&gh.run(cwd, &["repo", "view", "--json", "assignableUsers,labels"])?)?;
+    let repo = parse(&gh.run(cwd, &["repo", "view", "--json", REPO_PEOPLE_FIELDS])?)?;
     let mut users: Vec<String> = repo["assignableUsers"]
         .as_array()
         .into_iter()
@@ -1469,6 +1483,35 @@ pub fn confirmed_url(url: &str) -> Result<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// docs/contracts.md "The `gh` CLI": the fields Oxide asks `gh` for.
+    const CONTRACTS_DOC: &str = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../docs/contracts.md"
+    ));
+
+    #[test]
+    fn every_json_field_asked_of_gh_is_listed_in_the_contracts_doc() {
+        let missing: Vec<String> = [
+            PR_FIELDS,
+            PR_DETAIL_EXTRA_FIELDS,
+            ISSUE_FIELDS,
+            ISSUE_DETAIL_FIELDS,
+            REPO_SETTINGS_FIELDS,
+            REPO_PEOPLE_FIELDS,
+            REPO_LIST_FIELDS,
+            REPO_DEFAULT_BRANCH_FIELDS,
+        ]
+        .iter()
+        .flat_map(|set| set.split(','))
+        .map(|field| format!("`{field}`"))
+        .filter(|marker| !CONTRACTS_DOC.contains(marker))
+        .collect();
+        assert!(
+            missing.is_empty(),
+            "docs/contracts.md does not list {missing:?}: add one row per field under \"The gh CLI\""
+        );
+    }
 
     #[test]
     fn listed_hosts_and_fixed_documentation_open_directly() {
@@ -1746,15 +1789,7 @@ fn merge_settings(gh: &Gh, cwd: &Path) -> Result<(Vec<MergeMethod>, bool)> {
 }
 
 fn read_merge_settings(gh: &Gh, cwd: &Path) -> Result<(Vec<MergeMethod>, bool)> {
-    let repo = parse(&gh.run(
-        cwd,
-        &[
-            "repo",
-            "view",
-            "--json",
-            "mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed,deleteBranchOnMerge",
-        ],
-    )?)?;
+    let repo = parse(&gh.run(cwd, &["repo", "view", "--json", REPO_SETTINGS_FIELDS])?)?;
     let allowed = |key: &str| repo[key].as_bool().unwrap_or(false);
     let methods = [
         ("mergeCommitAllowed", MergeMethod::Merge),
@@ -1982,14 +2017,7 @@ pub fn search_repositories(gh: &Gh, cwd: &Path, query: &str) -> Result<Vec<Githu
     gh.require_ready(cwd)?;
     let list = parse(&gh.run(
         cwd,
-        &[
-            "repo",
-            "list",
-            "--limit",
-            "200",
-            "--json",
-            "nameWithOwner,description,isPrivate",
-        ],
+        &["repo", "list", "--limit", "200", "--json", REPO_LIST_FIELDS],
     )?)?;
     let query = query.trim().to_lowercase();
     Ok(list

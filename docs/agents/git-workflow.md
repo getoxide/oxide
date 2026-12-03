@@ -43,6 +43,10 @@ gh pr create --base main
 # the issue closes by itself via `Closes #<id>` in the PR body
 ```
 
+## Gaps in the docs
+
+Fill the PR template's "Details the docs did not answer" section with each detail you had to decide because no doc covered it (write "none" when none). The maintainer turns each item into a doc change or a follow-up issue.
+
 ## Issue auto-close
 
 `main` is the repository's **default branch**, so `Closes #<id>` in a PR body links the PR to the issue and closes it when the PR merges.

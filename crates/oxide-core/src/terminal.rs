@@ -449,7 +449,8 @@ fn follow(state: &OutputState, marker: ShellMarker) {
 }
 
 /// A marker the shell hooks print: `ESC ] 633;Oxide;<token>;end;<exit>;<folder> BEL` at the end
-/// of a block, `ESC ] 633;Oxide;prompt;<folder> BEL` at a prompt outside one.
+/// of a block, `ESC ] 633;Oxide;prompt;<folder> BEL` at a prompt outside one. See the marker
+/// contract in `oxide_platform::terminal` (`crates/oxide-platform/src/terminal.rs`).
 #[derive(Debug, PartialEq)]
 enum ShellMarker {
     End { token: String, folder: String },
@@ -549,6 +550,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn only_end_and_prompt_markers_are_read_and_an_unfinished_one_is_dropped_past_8_kib() {
+        let mut markers = ShellMarkers::default();
+        // start, complete, closed and unknown markers, and an end without its folder, are not Core's.
+        assert_eq!(
+            markers.push(
+                b"\x1b]633;Oxide;t1;start\x07\x1b]633;Oxide;complete;7;e30=\x07\x1b]633;Oxide;closed\x07\x1b]633;Oxide;t1;end;0\x07\x1b]633;Oxide;t1;other;1;/a\x07"
+            ),
+            vec![]
+        );
+        // A marker that never ends is kept while it can still end, then dropped past the limit.
+        let mut unfinished = b"\x1b]633;Oxide;prompt;".to_vec();
+        unfinished.resize(ShellMarkers::LIMIT + 1, b'x');
+        assert_eq!(markers.push(&unfinished), vec![]);
+        assert_eq!(
+            markers.push(b"\x1b]633;Oxide;prompt;/a\x07"),
+            vec![ShellMarker::Prompt {
+                folder: "/a".into()
+            }]
+        );
+    }
+
     fn state(token: Option<&str>) -> OutputState {
         OutputState {
             subscribers: Arc::default(),
@@ -594,6 +617,29 @@ mod tests {
             .into_owned();
         follow(&state, prompt(&root));
         assert_eq!(cwd(), root);
+    }
+
+    #[test]
+    fn a_project_added_while_a_block_runs_regroups_the_terminal_at_once() {
+        use crate::place::KnownProject;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_string_lossy().into_owned();
+        let projects = KnownProjects::default();
+        let state = OutputState {
+            place: Arc::new(PlaceTracker::new(&folder, Arc::clone(&projects))),
+            ..state(Some("mine"))
+        };
+        assert_eq!(state.place.current().project_id, None);
+
+        // The shell has not moved and its block still runs, but the new Project holds its folder.
+        *projects.lock_recover() = Arc::new(vec![KnownProject {
+            id: 7,
+            root: dir.path().canonicalize().unwrap(),
+        }]);
+        state.place.refresh();
+
+        assert_eq!(state.place.current().project_id, Some(7));
+        assert_eq!(state.block_token.lock_recover().as_deref(), Some("mine"));
     }
 
     #[test]

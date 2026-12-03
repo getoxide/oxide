@@ -17,7 +17,7 @@ Read by `/verify`, `/judge`, `/build`, `/ship`, `/ui` and `/release`.
 
 - setup: install `cargo-nextest` (`cargo install --locked cargo-nextest`); an `oxide-core` test (`language_server_transports_unsaved_diagnostics_and_completion`) runs a fixture language server with the command `python`, so a modern `python` must be on the PATH, not only `python3` (macOS ships only `python3`: symlink it into a directory on the PATH). Without it `rust-test` fails with "Pyright is not installed", which is misleading
 - checks:
-  - `node tools/check.mjs fast` (rustfmt, process-builders, platform-layer)
+  - `node tools/check.mjs fast` (rustfmt, platform-layer, process-builders, maintainer-scripts, adr-numbers)
   - `node tools/check.mjs` (everything the PR lanes run on this OS: fast checks, tooling tests, Clippy, Rust + GPUI tests, release build)
 - run: `cargo run -p oxide-app`, a native GPUI desktop window
 - exercise: Core through the `oxide-core` Rust tests (real shells on PTYs, a fake `gh`, temporary repositories); the UI through `#[gpui_kit::test]` integration tests (`crates/oxide-app/tests/ui_integration.rs`) and by running the app

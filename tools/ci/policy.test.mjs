@@ -25,6 +25,20 @@ describe("lanesFor", () => {
     assert.deepEqual(lanesFor(["docs/workbench.md", "README.md", "assets/README.md", "GLOSSARY.md"], "pull_request"), ALL_OFF);
   });
 
+  test("a change under docs/adr/ runs automation, whose tooling tests check that ADR numbers are unique", () => {
+    assert.deepEqual(lanesFor(["docs/adr/0026-files-follow-the-terminal-in-a-split-sidebar.md"], "pull_request"), { ...ALL_OFF, automation: true });
+  });
+
+  test("a change to a document that tests read runs the lanes of those tests", () => {
+    for (const path of ["docs/data.md", "docs/contracts.md"]) {
+      assert.deepEqual(lanesFor([path], "pull_request"), { ...ALL_OFF, rust: true, automation: true }, path);
+    }
+  });
+
+  test("a change to the update feed reader runs automation, whose contracts test reads it", () => {
+    assert.deepEqual(lanesFor(["crates/oxide-app/src/updates.rs"], "pull_request"), { ...ALL_OFF, rust: true, automation: true });
+  });
+
   test("repository metadata files turn every lane off", () => {
     assert.deepEqual(lanesFor([".gitattributes", "llms.txt"], "pull_request"), ALL_OFF);
   });
@@ -414,12 +428,13 @@ describe("localPlan", () => {
     for (const { reason } of plan.skipped) assert.ok(reason.length > 0);
   });
 
-  test("fast has rustfmt, process-builders, platform-layer and maintainer-scripts on every platform", () => {
+  test("fast has rustfmt, process-builders, platform-layer, adr-numbers and maintainer-scripts on every platform", () => {
     for (const platform of ["darwin", "win32", "linux"]) {
       assert.deepEqual(lines(localPlan(platform, "fast")), [
         "cargo fmt --all --check",
         "node tools/checks/process-builders.mjs",
         "node tools/checks/platform-layer.mjs",
+        "node tools/checks/adr-numbers.mjs",
         "node --test tools/ci/maintainer-scripts.test.mjs",
       ]);
     }

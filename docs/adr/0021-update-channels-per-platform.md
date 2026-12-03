@@ -1,6 +1,7 @@
 # Update channels per platform
 
 > Amended by [ADR-0024](0024-native-gpui-frontend.md): in-app updates now run in pure Rust inside `crates/oxide-app/src/updates.rs` (`minisign-verify` + `reqwest` + `oxide_platform::system::install_update_package`) instead of the Tauri updater plugin, keeping the same feed URLs, manifest format, minisign key, and Linux repositories.
+> Amended by [ADR-0025](0025-native-packaging-without-bundler.md) (the in-app update packages are built by Oxide's own packaging, not the Tauri bundler).
 
 Oxide keeps itself up to date again. How it updates depends on how it was installed, and every channel takes the same GitHub release at the moment a Release Manager publishes it.
 

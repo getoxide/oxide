@@ -21,7 +21,8 @@ pub enum BlockEvent {
     Closed,
 }
 
-/// Incremental parser for Oxide's OSC 633 shell markers, resilient to chunk splits.
+/// Incremental parser for Oxide's OSC 633 shell markers, resilient to chunk splits. See the marker
+/// contract in `oxide_platform::terminal` (`crates/oxide-platform/src/terminal.rs`).
 #[derive(Default)]
 pub struct BlockParser {
     pending: String,
@@ -282,6 +283,35 @@ mod tests {
                     cwd: "/tmp;a".to_string(),
                 }
             ]
+        );
+    }
+
+    #[test]
+    fn reads_closed_and_ignores_the_markers_the_app_has_no_use_for() {
+        let mut parser = BlockParser::default();
+        assert_eq!(
+            parser.push("a\x1b]633;Oxide;prompt;/tmp\x07b\x1b]633;Oxide;complete;7;e30=\x07c\x1b]633;Oxide;closed\x07"),
+            vec![
+                BlockEvent::Output("a".to_string()),
+                BlockEvent::Output("b".to_string()),
+                BlockEvent::Output("c".to_string()),
+                BlockEvent::Closed,
+            ]
+        );
+        // An end whose exit code is not a number is dropped, not guessed.
+        assert_eq!(parser.push("\x1b]633;Oxide;t;end;x;/tmp\x07"), vec![]);
+    }
+
+    #[test]
+    fn an_unfinished_marker_past_8_kib_is_shown_as_output() {
+        let mut parser = BlockParser::default();
+        let text = format!("{PREFIX}{}", "x".repeat(MAX_PENDING_BYTES));
+        assert_eq!(parser.push(&text), vec![BlockEvent::Output(text)]);
+        assert_eq!(
+            parser.push("\x1b]633;Oxide;t;start\x07"),
+            vec![BlockEvent::Start {
+                token: "t".to_string()
+            }]
         );
     }
 
