@@ -14,7 +14,7 @@ flowchart LR
   Core -- "argument array, JSON on stdout (4)" --> Gh["gh child process"]
   Gh -- "HTTPS" --> GitHub[("GitHub")]
   Core -- "LSP over stdio (5)" --> LS["one language server<br/>per managed language"]
-  Core -- "HTTPS GET (6)" --> Feeds[("update feeds<br/>updates.getoxide.dev,<br/>GitHub releases API")]
+  UI -- "HTTPS GET (6)" --> Feeds[("update feeds<br/>updates.getoxide.dev,<br/>GitHub releases API")]
   Core -- "HTTPS GET + checksum (7)" --> Sources[("language support sources<br/>GitHub releases, nodejs.org, npm")]
   Pkg[("APT and DNF repositories<br/>updates.getoxide.dev")] -- "package manager (8)" --> Installed["installed Oxide"]
   Readme["README.md"] -- "content sync (9)" --> Site[("getoxide/website")]

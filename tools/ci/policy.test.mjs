@@ -29,6 +29,16 @@ describe("lanesFor", () => {
     assert.deepEqual(lanesFor(["docs/adr/0026-files-follow-the-terminal-in-a-split-sidebar.md"], "pull_request"), { ...ALL_OFF, automation: true });
   });
 
+  test("a change to a document that tests read runs the lanes of those tests", () => {
+    for (const path of ["docs/data.md", "docs/contracts.md"]) {
+      assert.deepEqual(lanesFor([path], "pull_request"), { ...ALL_OFF, rust: true, automation: true }, path);
+    }
+  });
+
+  test("a change to the update feed reader runs automation, whose contracts test reads it", () => {
+    assert.deepEqual(lanesFor(["crates/oxide-app/src/updates.rs"], "pull_request"), { ...ALL_OFF, rust: true, automation: true });
+  });
+
   test("repository metadata files turn every lane off", () => {
     assert.deepEqual(lanesFor([".gitattributes", "llms.txt"], "pull_request"), ALL_OFF);
   });

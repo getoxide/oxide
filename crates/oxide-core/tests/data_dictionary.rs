@@ -64,7 +64,7 @@ fn every_column_of_oxide_db_is_listed_in_the_data_dictionary() {
 }
 
 #[test]
-fn every_app_state_key_core_writes_is_listed_in_the_data_dictionary() {
+fn every_app_state_key_core_knows_is_listed_in_the_data_dictionary() {
     for key in ["terminal_settings", "selection"] {
         assert!(
             DATA_DOC.contains(&format!("`app_state.{key}`")),

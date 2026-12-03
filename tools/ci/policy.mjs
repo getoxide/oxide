@@ -44,6 +44,10 @@ export const PATH_RULES = [
   [/^deny\.toml$/, { lanes: ["supplyChain"] }],
   [/^(\.github|tools)\//, { lanes: ["automation"] }],
   [/^docs\/adr\//, { lanes: ["automation"] }], // tools/checks/adr-numbers.test.mjs runs on the repository's own docs/adr/
+  // Documents that tests read: docs/data.md (Rust data-dictionary tests), docs/contracts.md (Rust and
+  // tools/ci/contracts.test.mjs), and the update feed reader that contracts.test.mjs parses.
+  [/^docs\/(data|contracts)\.md$/, { lanes: ["rust", "automation"] }],
+  [/^crates\/oxide-app\/src\/updates\.rs$/, { lanes: ["automation"] }],
   [/^(docs|assets)\//, {}],
   [/^[^/]+\.md$/, {}],
   [/^(LICENSE|llms\.txt|\.gitignore|\.gitattributes)$/, {}],

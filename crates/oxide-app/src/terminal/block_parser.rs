@@ -21,7 +21,8 @@ pub enum BlockEvent {
     Closed,
 }
 
-/// Incremental parser for Oxide's OSC 633 shell markers, resilient to chunk splits. See the marker contract in `oxide_platform::terminal` (`crates/oxide-platform/src/terminal.rs`).
+/// Incremental parser for Oxide's OSC 633 shell markers, resilient to chunk splits. See the marker
+/// contract in `oxide_platform::terminal` (`crates/oxide-platform/src/terminal.rs`).
 #[derive(Default)]
 pub struct BlockParser {
     pending: String,

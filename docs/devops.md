@@ -148,12 +148,12 @@ disk usage" for cache maintenance and output locations. CI keeps its existing
 
 | Lane | Turns on when the PR changes… |
 | --- | --- |
-| `rust` | crates, Cargo manifests or lock, the toolchain file, Cargo config, the nextest config, `clippy.toml`, the shared Rust setup action |
+| `rust` | crates, Cargo manifests or lock, the toolchain file, Cargo config, the nextest config, `clippy.toml`, the shared Rust setup action, `docs/data.md` and `docs/contracts.md` (Rust tests read them) |
 | `bundle` | selective by platform on PRs: shared inputs (Cargo manifests and lockfiles, `rust-toolchain.toml`, `setup-rust`, `build.yml`, `crates/oxide-app/assets/` and `icons-dev/`) run all five platforms; macOS (`dmg/`, `icon.icns`, `tools/packaging/`), Windows (`windows/`, `icon.ico`, `build.rs`, `package-windows.mjs`), and Linux (`linux/`, PNG icons, `package-linux.mjs`, `linux-packaging.mjs`) inputs run only that OS (`docs/licenses/` runs macOS and Linux). All five platforms run on `main` and `release/**` |
 | `supplyChain` | any Cargo manifest or lockfile, `deny.toml` |
-| `automation` | `.github/`, `tools/`, `docs/adr/` (the tooling tests include the ADR-number check) |
+| `automation` | `.github/`, `tools/`, `docs/adr/` (the tooling tests include the ADR-number check), `docs/contracts.md` and `crates/oxide-app/src/updates.rs` (read by `tools/ci/contracts.test.mjs`) |
 
-Docs and the assets folder (icon masters and palette) match no lane, so a docs-only PR runs `changes`, `pr-title` and `gate` only. The exceptions are `docs/licenses/`, which is bundled as app resources and turns on `bundle`, and `docs/adr/`, which turns on `automation` so the ADR-number test runs.
+Docs and the assets folder (icon masters and palette) match no lane, so a docs-only PR runs `changes`, `pr-title` and `gate` only. The exceptions are `docs/licenses/`, which is bundled as app resources and turns on `bundle`, `docs/adr/`, which turns on `automation` so the ADR-number test runs, and `docs/data.md` and `docs/contracts.md`, which turn on the lanes of the tests that read them.
 
 ## Test layers
 

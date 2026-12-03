@@ -190,7 +190,7 @@ stateDiagram-v2
 | `cd` at a prompt (E2) | Worked out for the new folder. | `follow`, `locate` |
 | End of a block (E4) | Worked out for the folder the shell reports at the end. | `follow`, `locate` |
 | `cd` or any folder change inside a running block | Nothing until its end marker. | `follow` |
-| A Project is added, hidden Projects are shown again, or Projects are scanned again (E8) | Every open shell's place is worked out again, in every state that has a shell, including while a command runs. | `Core::refresh_places` |
+| A Project is added (which also shows a hidden one again), or Projects are scanned again (E8) | Every open shell's place is worked out again, in every state that has a shell, including while a command runs. | `Core::refresh_places` |
 | Add as Project on a Terminal that is in no Project but in a repository | Registers the repository root and the Terminal joins it at once, in any state that has a shell. It fails for a Terminal in a Project or in no repository. | `Core::add_terminal_project` |
 | The folder of a known Project is missing | It groups no Terminal until the Projects are read again, even when the folder is back. | `known_projects` (ADR-0023 "Consequences") |
 
@@ -198,6 +198,8 @@ A change of Project changes the sidebar grouping and the tools that follow the T
 the shell, its blocks and its id stay.
 
 ## What the code decides beyond the ADRs
+
+Each case below waits on a decision: change the code or amend ADR-0023 ([#683](https://github.com/getoxide/oxide/issues/683)).
 
 - ADR-0023 says membership never changes while a command runs. That holds for moves: the folder moves only at a prompt or at the end of a
   block. A Project added while a command runs does regroup the Terminal at once (E8 in Running).

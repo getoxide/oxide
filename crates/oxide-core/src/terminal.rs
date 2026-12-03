@@ -449,7 +449,8 @@ fn follow(state: &OutputState, marker: ShellMarker) {
 }
 
 /// A marker the shell hooks print: `ESC ] 633;Oxide;<token>;end;<exit>;<folder> BEL` at the end
-/// of a block, `ESC ] 633;Oxide;prompt;<folder> BEL` at a prompt outside one. See the marker contract in `oxide_platform::terminal` (`crates/oxide-platform/src/terminal.rs`).
+/// of a block, `ESC ] 633;Oxide;prompt;<folder> BEL` at a prompt outside one. See the marker
+/// contract in `oxide_platform::terminal` (`crates/oxide-platform/src/terminal.rs`).
 #[derive(Debug, PartialEq)]
 enum ShellMarker {
     End { token: String, folder: String },
