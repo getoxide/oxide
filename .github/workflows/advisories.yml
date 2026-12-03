@@ -57,3 +57,52 @@ jobs:
       - name: Fail the run
         if: steps.scan.outputs.status != '0'
         run: exit 1
+
+  zizmor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        timeout-minutes: 2
+        with:
+          tool: zizmor@1.31.1
+      - id: scan
+        name: zizmor
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          zizmor --format github .github 2>&1 | tee "${RUNNER_TEMP}/zizmor.txt"
+          echo "status=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+      - name: Open or update the tracking issue
+        if: steps.scan.outputs.status != '0'
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Workflow audit findings from zizmor"
+          {
+            echo "The daily online \`zizmor\` workflow audit failed: ${RUN_URL}"
+            echo
+            echo '```'
+            tail -c 50000 "${RUNNER_TEMP}/zizmor.txt"
+            echo '```'
+          } > "${RUNNER_TEMP}/body.md"
+          existing=$(gh issue list --state open --label needs-triage --search "\"${title}\" in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body-file "${RUNNER_TEMP}/body.md"
+          else
+            gh issue create --title "$title" --label needs-triage --body-file "${RUNNER_TEMP}/body.md"
+          fi
+      - name: Fail the run
+        if: steps.scan.outputs.status != '0'
+        run: exit 1
