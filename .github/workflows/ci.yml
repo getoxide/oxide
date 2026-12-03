@@ -130,6 +130,7 @@ jobs:
         uses: ./.github/actions/setup-rust
         timeout-minutes: 2
         with:
+          cache-key: rust-${{ matrix.label }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
       - if: failure() && steps.setup-rust.outcome == 'failure'
         run: echo "::error::Rust setup failed (Rustup, GitHub Actions Cache, or OS package index)."
@@ -311,3 +312,37 @@ jobs:
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: node tools/ci/cli.mjs gate
+
+  prune-caches:
+    name: prune-caches
+    needs: [gate]
+    if: always() && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        timeout-minutes: 2
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Prune superseded main caches
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?ref=refs/heads/main&per_page=100" \
+            --jq '.actions_caches[]' | jq -s '.' > "${RUNNER_TEMP}/caches.json"; then
+            echo "::warning::GitHub API failed to list repository caches; skipping cache pruning."
+            exit 0
+          fi
+          for id in $(node tools/ci/cli.mjs prune-caches "${RUNNER_TEMP}/caches.json"); do
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/${id}" || \
+              echo "::warning::GitHub API failed to delete superseded cache ${id}."
+          done

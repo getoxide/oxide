@@ -136,6 +136,12 @@ disk usage" for cache maintenance and output locations. CI keeps its existing
 - **When / where:** every run, Linux. On a `main` push, a green `gate` is what makes the commit releasable.
 - **Local:** `node tools/check.mjs`.
 
+### `prune-caches` (main only, non-blocking)
+
+- **What:** runs `cachePrunePlan` (`node tools/ci/cli.mjs prune-caches`) over `refs/heads/main` Actions caches and deletes superseded or legacy `v0-rust-` entries via the GitHub API.
+- **Why:** GitHub caps repository caches at **10 GB** and evicts least-recently-used entries once exceeded. Keeping one cache per lane and OS/platform (`rust-macos`, `rust-windows`, `rust-linux`, and one `bundle-<platform>` per shipped platform), saving only from `main` (PRs restore `main`'s cache read-only; `release: true` tag builds use no cache), and pruning superseded `main` caches prevents eviction-driven cache misses on Linux and other runners.
+- **When / where:** `main` only, after `gate`, Linux. Holds `actions: write` (the only job in `ci.yml` that does) and warns rather than failing `main` on transient GitHub API errors.
+
 ## Lanes
 
 `lanesFor` turns lanes on from the paths a PR changes. Pushes, schedules and manual runs turn everything on, and so does any input it can't judge.
@@ -167,7 +173,7 @@ nextest runs each test in its own process with the settings in [`.config/nextest
 ### `build.yml` (shared build)
 
 - **What:** the one place installers are built. Inputs: `platform` (`macos-aarch64`, `windows-x64`, `windows-aarch64`, `linux-x64` or `linux-aarch64`) and `release`.
-  - `release: false` (CI): unsigned, caches allowed.
+  - `release: false` (CI): unsigned; `main` pushes restore and save a per-platform release-profile cache (`bundle-<platform>`), and PRs restore `main`'s cache read-only without saving.
   - `release: true`: no caches at all, frozen installs. Apple signing and notarization would switch on by themselves if the Apple secrets existed; they deliberately don't ([ADR-0013](adr/0013-ship-macos-builds-ad-hoc-signed.md)), so the macOS build is ad-hoc signed (Apple Silicon refuses to launch an app with no signature) and the notes say so.
 - **Why:** PR bundles and release bundles come from one definition, so what `main` proves is what ships. It declares the `release` environment itself, because a job that calls a reusable workflow can't name one, and the approval must guard the job that reads the secrets.
 - **Build & bundles:** `build.yml` compiles the native GPUI binary with `cargo build --release --locked -p oxide-app` (CI runs upload `oxide-app` / `oxide-app.exe`). Release targets expect macOS `Oxide.dmg` and `Oxide.app.tar.gz`, Windows `Oxide-<arch>.exe` (NSIS), and Linux `Oxide-<arch>.AppImage`, `.deb`, and `.rpm` (plus `.sig` minisign signatures for the in-app updater packages, [ADR-0021](adr/0021-update-channels-per-platform.md), [ADR-0025](adr/0025-native-packaging-without-bundler.md)). `Stage the release deliverables` runs `node tools/ci/cli.mjs stage` using `RELEASE_MANIFEST` in `tools/ci/policy.mjs` and verifies every updater package against `UPDATE_PUBKEY_LINE` in `crates/oxide-app/src/updates.rs`. The disk image artwork and layout coordinates live in `crates/oxide-app/dmg/`. The first release step after the checkout and tool set-up runs `require-secrets`: a release without `OXIDE_UPDATE_SIGNING_KEY`, `OXIDE_UPDATE_SIGNING_KEY_PASSWORD`, `OXIDE_REPOSITORY_SIGNING_KEY` or `OXIDE_REPOSITORY_SIGNING_KEY_PASSPHRASE` in the `release` environment fails there, naming the missing secret, before anything is built. The check passes each secret only as a presence flag (`HAS_<NAME>: ${{ secrets.<NAME> != '' }}`, `require-secrets --present`), so no key's value enters the build jobs' environment through it. The build jobs never read the repository key.
@@ -316,7 +322,7 @@ Only a Release Manager does this. Hotfixes on `release/x.y` branches follow the 
 - **The Apple secrets are intentionally absent.** Oxide does not join the Apple Developer Program ([ADR-0013](adr/0013-ship-macos-builds-ad-hoc-signed.md)), so `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_API_ISSUER`, `APPLE_API_KEY` and `APPLE_API_PRIVATE_KEY` must not be set. If they ever exist, the Apple step in `build.yml` signs and notarizes with no other change; rehearse on an `-rc` tag before relying on it.
 - **Fork PRs** run on `pull_request` with a read-only token and no secrets. Actions settings require approval for first-time contributors.
 - **No `pull_request_target` workflow checks out PR code.** Untrusted code never gets a write token.
-- **Every workflow starts from `contents: read`** (auto-merge from none) and grants more per job: `publish` alone writes releases and attestations, `verify-release` writes failure issues (and `deploy-site` deploys to Cloudflare using `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`), `advisories` alone writes issues, and the auto-merge job alone writes pull requests. Auto-merge also mints a short-lived GitHub App token, scoped to contents, pull requests and workflows, only for low-risk Dependabot PRs.
+- **Every workflow starts from `contents: read`** (auto-merge from none) and grants more per job: `prune-caches` in `ci.yml` alone writes Actions caches (`actions: write`, `main` only), `publish` alone writes releases and attestations, `verify-release` writes failure issues (and `deploy-site` deploys to Cloudflare using `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`), `advisories` alone writes issues, and the auto-merge job alone writes pull requests. Auto-merge also mints a short-lived GitHub App token, scoped to contents, pull requests and workflows, only for low-risk Dependabot PRs.
 - **Checkouts don't persist credentials,** so later steps can't push with the token.
 - **Third-party actions are pinned to a full commit SHA** with a version comment, so a moved tag can't inject code. Dependabot keeps the pins current.
 - **Release builds are clean:** no cache is restored or saved, so a poisoned cache can't reach a shipped binary.

@@ -84,8 +84,9 @@ jobs:
 
       - uses: ./.github/actions/setup-rust
         with:
-          # A release is a clean build: it neither reads nor writes a cache.
-          save-cache: "false"
+          cache-key: bundle-${{ inputs.platform }}
+          # Main CI pushes restore and save; PRs restore main's cache read-only; releases use no cache.
+          save-cache: ${{ !inputs.release && github.ref == 'refs/heads/main' }}
           use-cache: ${{ !inputs.release }}
 
       - name: Apple signing and notarization

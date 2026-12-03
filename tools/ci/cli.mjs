@@ -26,6 +26,7 @@
 //   node tools/ci/cli.mjs check-apt <tag> <dir>         <dir> has Release, Packages and the published .deb files
 //   node tools/ci/cli.mjs check-dnf <tag> <dir>         <dir> has repomd.xml, the primary file and the published .rpm files
 //   node tools/ci/cli.mjs dependabot                    env DEPENDENCIES_JSON
+//   node tools/ci/cli.mjs prune-caches <caches.json>    prints IDs of superseded main Rust caches to delete
 //   node tools/ci/cli.mjs bump <version>                writes Cargo.toml and Cargo.lock
 //
 // Untrusted values (titles, file lists) arrive through files and environment
@@ -40,6 +41,7 @@ import { generateMinisignKeypair, signUpdaterPackage } from "./minisign.mjs";
 import {
   bumpVersion, checkPrTitle, checkPrerelease, checkReleaseVersion, dependabotDecision, evaluateGate, lanesFor,
   aptReleaseFile, checkAptRepository, checkDnfRepository, dnfRepoFile, downloadsSection, prereleaseFeedUrl, previousReleaseTag, releaseNotes, repositoryPlan, UPDATER_PLATFORMS, buildMatrix, buildUpdateFeed, checkPublishedFeeds, extractUpdatePublicKey, feedUrls, missingPresent, missingSecrets, releaseChecksums, stagePlan, verifyUpdaterPackages,
+  cachePrunePlan,
 } from "./policy.mjs";
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
@@ -244,6 +246,13 @@ const commands = {
     const { decision, reason } = dependabotDecision(dependencies);
     console.log(`${decision}: ${reason}`);
     output({ decision, reason });
+  },
+  "prune-caches"([cachesFile]) {
+    const raw = JSON.parse(readFileSync(cachesFile, "utf8"));
+    const caches = Array.isArray(raw) ? raw : (raw.actions_caches ?? []);
+    const plan = cachePrunePlan(caches);
+    for (const cache of plan.delete) console.log(cache.id);
+    console.error(`Keeping ${plan.keep.length} cache(s) (${plan.totalKeptBytes} bytes); deleting ${plan.delete.length} cache(s) (${plan.totalDeletedBytes} bytes).`);
   },
   bump([version]) {
     const current = Object.fromEntries(Object.entries(MANIFESTS).map(([key, path]) => [key, read(path)]));

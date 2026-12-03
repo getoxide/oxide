@@ -2,6 +2,10 @@ name: Set up Rust
 description: Pinned toolchain, Rust cache and native build requirements. The single place to change them.
 
 inputs:
+  cache-key:
+    description: Cache slot name (one per lane and OS/platform, e.g. rust-linux or bundle-linux-x64).
+    default: ""
+
   save-cache:
     description: Whether this run may save the Rust cache ("true" or "false").
     default: "false"
@@ -26,6 +30,7 @@ runs:
       if: inputs.use-cache == 'true'
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
+        shared-key: ${{ inputs.cache-key }}
         save-if: ${{ inputs.save-cache }}
 
     - name: Install the Linux native libraries

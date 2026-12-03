@@ -10,6 +10,7 @@ import {
   ADVISORY_SCANS, downloadsSection, localPlan, previousReleaseTag, releaseNotes,
   INSTALLERS, RELEASE_MANIFEST, UPDATER_PLATFORMS, UPDATE_SECRETS, buildMatrix, buildUpdateFeed, checkPublishedFeeds, checkUpdaterSignature, extractUpdatePublicKey, feedUrls, isUpdaterOnlyAsset, missingSecrets, prereleaseFeedUrl, releaseChecksums, stagePlan, verifyUpdaterPackages,
   APT_REPOSITORY_FILES, REPOSITORY_KEY_FILES, REPOSITORY_SECRETS, aptReleaseFile, checkAptRepository, checkDnfRepository, dnfRepoFile, aptSourceFile, APT_KEYRING_PATH, APT_SOURCE_PATH, DNF_REPO_PATH, isRepositoryAsset, missingPresent, repositoryPlan,
+  RUST_CACHE_SLOTS, cachePrunePlan,
 } from "./policy.mjs";
 
 const ALL_PLATFORMS = RELEASE_MANIFEST.map((entry) => entry.platform);
@@ -1268,5 +1269,79 @@ describe("RELEASE_MANIFEST", () => {
     assert.match(build, /tools\/ci\/cli\.mjs sign-updater/);
     assert.match(build, /tools\/ci\/cli\.mjs stage/);
     assert.match(build, /staged\/\*/);
+  });
+});
+
+describe("CI Rust and packaging caches", () => {
+  const readRepo = (rel) => readFileSync(fileURLToPath(new URL(`../../${rel}`, import.meta.url)), "utf8");
+
+  test("setup-rust scopes caches per lane and OS/platform via shared-key", () => {
+    const action = readRepo(".github/actions/setup-rust/action.yml");
+    assert.match(action, /cache-key:/);
+    assert.match(action, /shared-key:\s*\$\{\{\s*inputs\.cache-key\s*\}\}/);
+    assert.match(action, /save-if:\s*\$\{\{\s*inputs\.save-cache\s*\}\}/);
+  });
+
+  test("ci.yml rust lane keys caches by matrix label and saves only on main", () => {
+    const ci = readRepo(".github/workflows/ci.yml");
+    const rustJob = ci.slice(ci.indexOf("\n  rust:"), ci.indexOf("\n  supply-chain:"));
+    assert.match(rustJob, /cache-key:\s*rust-\$\{\{\s*matrix\.label\s*\}\}/);
+    assert.match(rustJob, /save-cache:\s*\$\{\{\s*github\.ref == 'refs\/heads\/main'\s*\}\}/);
+  });
+
+  test("build.yml keys caches by platform, saves on main CI pushes only, and disables cache on release", () => {
+    const build = readRepo(".github/workflows/build.yml");
+    assert.match(build, /cache-key:\s*bundle-\$\{\{\s*inputs\.platform\s*\}\}/);
+    assert.match(build, /save-cache:\s*\$\{\{\s*!inputs\.release && github\.ref == 'refs\/heads\/main'\s*\}\}/);
+    assert.match(build, /use-cache:\s*\$\{\{\s*!inputs\.release\s*\}\}/);
+  });
+
+  test("cachePrunePlan keeps the newest cache per slot on main and deletes superseded or legacy Rust caches", () => {
+    assert.deepEqual(RUST_CACHE_SLOTS, [
+      "rust-macos",
+      "rust-windows",
+      "rust-linux",
+      "bundle-macos-aarch64",
+      "bundle-windows-x64",
+      "bundle-windows-aarch64",
+      "bundle-linux-x64",
+      "bundle-linux-aarch64",
+    ]);
+
+    const caches = [
+      { id: 1, key: "v0-rust-rust-linux-linux-abc", ref: "refs/heads/main", created_at: "2026-12-01T00:00:00Z", size_in_bytes: 1000 },
+      { id: 2, key: "v0-rust-rust-linux-linux-def", ref: "refs/heads/main", created_at: "2026-12-02T00:00:00Z", size_in_bytes: 1200 },
+      { id: 3, key: "v0-rust-bundle-linux-x64-linux-111", ref: "refs/heads/main", created_at: "2026-12-02T01:00:00Z", size_in_bytes: 900 },
+      { id: 4, key: "v0-rust-Linux-legacy-key", ref: "refs/heads/main", created_at: "2026-12-01T00:00:00Z", size_in_bytes: 1500 },
+      { id: 5, key: "v0-rust-rust-linux-linux-pr", ref: "refs/pull/42/merge", created_at: "2026-12-02T02:00:00Z", size_in_bytes: 1000 },
+      { id: 6, key: "node-modules-unrelated", ref: "refs/heads/main", created_at: "2026-12-01T00:00:00Z", size_in_bytes: 500 },
+    ];
+
+    const plan = cachePrunePlan(caches);
+    assert.deepEqual(plan.keep.map((c) => c.id), [2, 3]);
+    assert.deepEqual(plan.delete.map((c) => c.id), [1, 4]);
+    assert.equal(plan.totalKeptBytes, 2100);
+    assert.equal(plan.totalDeletedBytes, 2500);
+  });
+
+  test("ci.yml prunes superseded main caches after gate with minimal actions:write permission", () => {
+    const ci = readRepo(".github/workflows/ci.yml");
+    const prune = ci.slice(ci.indexOf("\n  prune-caches:"));
+    assert.ok(ci.includes("\n  prune-caches:"), "ci.yml defines prune-caches job");
+    assert.match(prune, /needs:\s*\[?gate\]?/);
+    assert.match(prune, /if:\s*always\(\)\s*&&\s*github\.ref == 'refs\/heads\/main'/);
+    assert.match(prune, /actions:\s*write/);
+    assert.match(prune, /cli\.mjs prune-caches/);
+    assert.match(prune, /gh api -X DELETE/);
+    // Only prune-caches holds actions: write in ci.yml.
+    const beforePrune = ci.slice(0, ci.indexOf("\n  prune-caches:"));
+    assert.doesNotMatch(beforePrune, /actions:\s*write/);
+  });
+
+  test("docs/devops.md documents the Rust and bundle caching strategy and 10 GB budget", () => {
+    const devops = readRepo("docs/devops.md");
+    assert.match(devops, /10\s*GB/);
+    assert.match(devops, /prune-caches/);
+    assert.match(devops, /actions:\s*write/);
   });
 });
