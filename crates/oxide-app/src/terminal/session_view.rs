@@ -314,6 +314,7 @@ pub struct TerminalSessionView {
     tab_id: u32,
     project_id: Option<u32>,
     shell_id: Option<u32>,
+    pty_write_queue: Option<Arc<PtyWriteQueue>>,
     cwd: String,
     shell_cwd: Option<String>,
     restore_cwd: Option<String>,
@@ -569,6 +570,7 @@ impl TerminalSessionView {
             tab_id,
             project_id,
             shell_id: None,
+            pty_write_queue: None,
             cwd: readable_path(initial_cwd),
             shell_cwd: restored_cwd.clone(),
             restore_cwd: restored_cwd,
@@ -642,6 +644,7 @@ impl TerminalSessionView {
 
     pub fn start_shell(&mut self, cx: &mut Context<Self>) {
         if let Some(old_id) = self.shell_id.take() {
+            self.pty_write_queue = None;
             let core = Arc::clone(&CoreGlobal::read(cx).core);
             cx.background_executor()
                 .spawn(async move {
@@ -673,6 +676,7 @@ impl TerminalSessionView {
             |this, result, cx| match result {
                 Ok((summary, out_rx, place_rx, branch_rx)) => {
                     this.shell_id = Some(summary.id);
+                    this.pty_write_queue = Some(Arc::new(PtyWriteQueue::new(summary.id)));
                     (this.on_shell_start)(summary.id, cx);
 
                     if let Some(cwd) = this.restore_cwd.take() {
@@ -714,15 +718,10 @@ impl TerminalSessionView {
     }
 
     fn write_bytes(&self, bytes: Vec<u8>, cx: &App) {
-        let Some(id) = self.shell_id else {
+        let Some(queue) = self.pty_write_queue.as_ref().map(Arc::clone) else {
             return;
         };
-        let core = Arc::clone(&CoreGlobal::read(cx).core);
-        cx.background_executor()
-            .spawn(async move {
-                diag::best_effort("write terminal", core.write_terminal(id, &bytes));
-            })
-            .detach();
+        queue.enqueue(bytes, Arc::clone(&CoreGlobal::read(cx).core), cx);
     }
 
     /// The block list shows its end, so new output should keep it there.
@@ -2106,6 +2105,58 @@ fn translate_pty_key(event: &KeyDownEvent, app_cursor: bool) -> Option<Vec<u8>> 
     }
 }
 
+/// Preserves strict FIFO keystroke order when dispatching PTY writes to the background executor.
+struct PtyWriteQueue {
+    id: u32,
+    pending: std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>,
+    draining: std::sync::atomic::AtomicBool,
+}
+
+impl PtyWriteQueue {
+    fn new(id: u32) -> Self {
+        Self {
+            id,
+            pending: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            draining: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn enqueue(self: &Arc<Self>, bytes: Vec<u8>, core: Arc<oxide_core::Core>, cx: &App) {
+        if bytes.is_empty() {
+            return;
+        }
+        oxide_core::LockExt::lock_recover(&self.pending).push_back(bytes);
+        if self
+            .draining
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let queue = Arc::clone(self);
+        cx.background_executor()
+            .spawn(async move {
+                loop {
+                    let next = oxide_core::LockExt::lock_recover(&queue.pending).pop_front();
+                    if let Some(chunk) = next {
+                        diag::best_effort("write terminal", core.write_terminal(queue.id, &chunk));
+                        continue;
+                    }
+                    queue
+                        .draining
+                        .store(false, std::sync::atomic::Ordering::Release);
+                    if oxide_core::LockExt::lock_recover(&queue.pending).is_empty()
+                        || queue
+                            .draining
+                            .swap(true, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+    }
+}
+
 fn format_block_duration(ms: i64) -> String {
     if ms < 1000 {
         format!("{ms} ms")
@@ -2255,12 +2306,16 @@ impl Render for TerminalSessionView {
                 this.on_tab(true, window, cx);
             }))
             .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, window, cx| {
+                // Prevent `track_focus` on this container from re-focusing `self.focus_handle`
+                // after `focus_composer` transfers focus to the command line.
+                window.prevent_default();
                 view_focus_click.update(cx, |this, cx| {
                     if is_running_or_alt {
                         this.focus_handle.focus(window, cx);
                     } else {
                         this.focus_composer(window, cx);
                     }
+                    cx.notify();
                 });
             })
             .drag_over::<DraggedFilePath>(|style, _, _, cx| {
@@ -3364,5 +3419,56 @@ mod tests {
             v.process_pty_bytes(b"\x1b]633;Oxide;tok-next;start\x07\x1b[6n", cx);
             assert_eq!(v.fullscreen_parser.screen().cursor_position(), (0, 0));
         });
+    }
+
+    #[gpui_kit::test]
+    async fn clicking_empty_terminal_area_focuses_composer(cx: &mut gpui_kit::TestAppContext) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let storage = UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::init_app(&core, storage, cx);
+        });
+
+        let (view, window) = cx.add_window_view(|window, cx| {
+            TerminalSessionView::new(
+                103,
+                None,
+                None,
+                None,
+                false,
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                window,
+                cx,
+            )
+        });
+        window.run_until_parked();
+
+        // Click in the empty scroll area above the composer.
+        window.simulate_mouse_down(
+            gpui_kit::point(px(100.), px(100.)),
+            MouseButton::Left,
+            gpui_kit::Modifiers::none(),
+        );
+        window.simulate_mouse_up(
+            gpui_kit::point(px(100.), px(100.)),
+            MouseButton::Left,
+            gpui_kit::Modifiers::none(),
+        );
+        window.run_until_parked();
+
+        let focused = window.update(|window, cx| {
+            view.read(cx)
+                .composer
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        });
+        assert!(
+            focused,
+            "clicking an empty area of an idle terminal should focus the composer"
+        );
     }
 }

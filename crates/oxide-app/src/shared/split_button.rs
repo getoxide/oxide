@@ -75,6 +75,7 @@ pub fn render_split_button(props: SplitButtonProps, cx: &App) -> AnyElement {
 
     let main_btn = styled_btn("main")
         .w_full()
+        .rounded_l(theme.radius)
         .loading(props.loading)
         .disabled(props.disabled)
         .label(props.label)
@@ -84,6 +85,7 @@ pub fn render_split_button(props: SplitButtonProps, cx: &App) -> AnyElement {
 
     let toggle_btn = styled_btn("toggle")
         .w(px(30.0))
+        .rounded_r(theme.radius)
         .disabled(props.menu_disabled)
         .icon(IconName::ChevronDown);
 

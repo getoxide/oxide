@@ -2224,6 +2224,8 @@ impl PullRequestsSurface {
                                         .w_full()
                                         .min_h(px(36.0))
                                         .px_3()
+                                        .rounded_t(radius_lg)
+                                        .when(!self.description_open, |el| el.rounded_b(radius_lg))
                                         .justify_between()
                                         .items_center()
                                         .cursor_pointer()

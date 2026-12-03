@@ -15,6 +15,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
+use crate::assets::LucideIcon;
 use crate::shortcuts::{ShortcutActionId, ShortcutsGlobal};
 
 /// Trailing inset of the macOS titlebar buttons, matching the traffic lights' leading margin.
@@ -24,12 +25,14 @@ pub type TitlebarAction = Box<dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App) 
 
 pub struct TitlebarProps<'a> {
     pub sidebar_visible: bool,
+    pub settings_open: bool,
     pub dock_visible: bool,
     pub error_text: Option<&'a str>,
     pub update_available_version: Option<&'a str>,
     pub update_installing: bool,
     pub menu_bar: Option<Entity<AppMenuBar>>,
     pub on_toggle_sidebar: TitlebarAction,
+    pub on_toggle_settings: TitlebarAction,
     pub on_toggle_dock: TitlebarAction,
     pub on_click_update: TitlebarAction,
     pub on_dismiss_error: TitlebarAction,
@@ -41,10 +44,13 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
     let shortcuts = cx.global::<ShortcutsGlobal>();
     let show_sidebar_tip =
         shortcuts.title_with_shortcut("Show sidebar", ShortcutActionId::ToggleSidebar);
+    let open_settings_tip =
+        shortcuts.title_with_shortcut("Settings", ShortcutActionId::OpenSettings);
     let toggle_dock_tip =
         shortcuts.title_with_shortcut("Issues and Pull requests", ShortcutActionId::ToggleTools);
 
     let on_toggle_sidebar = Rc::new(props.on_toggle_sidebar);
+    let on_toggle_settings = Rc::new(props.on_toggle_settings);
     let on_toggle_dock = Rc::new(props.on_toggle_dock);
     let on_click_update = Rc::new(props.on_click_update);
     let on_dismiss_error = Rc::new(props.on_dismiss_error);
@@ -94,6 +100,19 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                                     on_toggle(window, cx);
                                 }),
                         )
+                    })
+                    .child({
+                        let on_settings = on_toggle_settings.clone();
+                        Button::new("titlebar-open-settings")
+                            .ghost()
+                            .small()
+                            .size(px(26.0))
+                            .selected(props.settings_open)
+                            .icon(Icon::new(LucideIcon::Settings).size(px(16.0)))
+                            .tooltip(open_settings_tip)
+                            .on_click(move |_, window, cx| {
+                                on_settings(window, cx);
+                            })
                     }),
             )
             .child(

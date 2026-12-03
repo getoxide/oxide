@@ -114,11 +114,10 @@ fn workspace_shell_vertical_slice_flows(cx: &mut TestAppContext) {
         });
         window.render_frame(cx);
 
-        // Settings opens from the app menu (Oxide > Settings…), not from a sidebar button.
+        // Settings opens from the titlebar settings button (and app menu), not from a sidebar button.
         assert!(window.try_find("sidebar-settings").is_none());
-        // Open Settings, verify sections & restore-session toggle, and toggle Oxide Light <-> Dark.
-        let model = shell.read(cx).model().clone();
-        model.update(cx, |m, cx| m.toggle_settings(cx));
+        // Open Settings via the titlebar button, verify sections & restore-session toggle, and toggle Oxide Light <-> Dark.
+        window.click("titlebar-open-settings", cx);
         window.render_frame(cx);
         assert!(window.try_find("workspace-settings-centre").is_some());
         assert!(window.try_find("settings-view").is_some());
