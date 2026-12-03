@@ -63,10 +63,12 @@ jobs:
           esac
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
         with:
           persist-credentials: false
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        timeout-minutes: 2
         with:
           node-version-file: .node-version
           package-manager-cache: false
@@ -83,6 +85,7 @@ jobs:
         run: node tools/ci/cli.mjs require-secrets --present OXIDE_UPDATE_SIGNING_KEY OXIDE_UPDATE_SIGNING_KEY_PASSWORD OXIDE_REPOSITORY_SIGNING_KEY OXIDE_REPOSITORY_SIGNING_KEY_PASSPHRASE
 
       - uses: ./.github/actions/setup-rust
+        timeout-minutes: 2
         with:
           cache-key: bundle-${{ inputs.platform }}
           # Main CI pushes restore and save; PRs restore main's cache read-only; releases use no cache.
@@ -153,7 +156,7 @@ jobs:
 
       - name: Package the Linux installers
         if: startsWith(inputs.platform, 'linux-')
-        timeout-minutes: 5
+        timeout-minutes: 2
         env:
           PLATFORM: ${{ inputs.platform }}
         run: |
@@ -162,6 +165,7 @@ jobs:
 
       - name: Package Windows installer (NSIS)
         if: inputs.platform == 'windows-x64' || inputs.platform == 'windows-aarch64'
+        timeout-minutes: 2
         env:
           PLATFORM: ${{ inputs.platform }}
         run: |
@@ -198,8 +202,8 @@ jobs:
           node tools/ci/startup-check.mjs --os "$PLATFORM" --binary "${install_dir}/oxide-app.exe"
           rm -rf "$install_dir"
 
-      - name: Sign and verify CI macOS updater package
-        if: ${{ !inputs.release && inputs.platform == 'macos-aarch64' }}
+      - name: Sign and verify CI updater package
+        if: ${{ !inputs.release }}
         env:
           PLATFORM: ${{ inputs.platform }}
         run: |
@@ -207,34 +211,20 @@ jobs:
           keygen_json=$(node tools/ci/cli.mjs keygen)
           secret_key=$(node -p "JSON.parse(process.argv[1]).secretKey" "$keygen_json")
           public_key=$(node -p "JSON.parse(process.argv[1]).publicKey" "$keygen_json")
-          OXIDE_UPDATE_SIGNING_KEY="$secret_key" node tools/ci/cli.mjs sign-updater target/release/bundle/macos/Oxide.app.tar.gz "$version"
-          node tools/ci/cli.mjs stage "$PLATFORM" "$version" target/release/bundle staged --pubkey "$public_key"
-
-      - name: Sign and verify CI Linux updater package
-        if: ${{ !inputs.release && startsWith(inputs.platform, 'linux-') }}
-        env:
-          PLATFORM: ${{ inputs.platform }}
-        run: |
-          version=$(node -p "require('fs').readFileSync('Cargo.toml','utf8').match(/^version\s*=\s*\"([^\"]+)\"/m)[1]")
-          keygen_json=$(node tools/ci/cli.mjs keygen)
-          secret_key=$(node -p "JSON.parse(process.argv[1]).secretKey" "$keygen_json")
-          public_key=$(node -p "JSON.parse(process.argv[1]).publicKey" "$keygen_json")
-          for appimage in target/release/bundle/appimage/*.AppImage; do
-            OXIDE_UPDATE_SIGNING_KEY="$secret_key" node tools/ci/cli.mjs sign-updater "$appimage" "$version"
-          done
-          node tools/ci/cli.mjs stage "$PLATFORM" "$version" target/release/bundle staged --pubkey "$public_key"
-
-      - name: Sign and verify CI Windows updater package
-        if: ${{ !inputs.release && startsWith(inputs.platform, 'windows-') }}
-        env:
-          PLATFORM: ${{ inputs.platform }}
-        run: |
-          version=$(node -p "require('fs').readFileSync('Cargo.toml','utf8').match(/^version\s*=\s*\"([^\"]+)\"/m)[1]")
-          keygen_json=$(node tools/ci/cli.mjs keygen)
-          secret_key=$(node -p "JSON.parse(process.argv[1]).secretKey" "$keygen_json")
-          public_key=$(node -p "JSON.parse(process.argv[1]).publicKey" "$keygen_json")
-          arch=$([ "$PLATFORM" = "windows-x64" ] && echo x64 || echo arm64)
-          OXIDE_UPDATE_SIGNING_KEY="$secret_key" node tools/ci/cli.mjs sign-updater "target/release/bundle/nsis/Oxide_${version}_${arch}-setup.exe" "$version"
+          case "$PLATFORM" in
+            macos-aarch64)
+              OXIDE_UPDATE_SIGNING_KEY="$secret_key" node tools/ci/cli.mjs sign-updater target/release/bundle/macos/Oxide.app.tar.gz "$version"
+              ;;
+            linux-x64|linux-aarch64)
+              for appimage in target/release/bundle/appimage/*.AppImage; do
+                OXIDE_UPDATE_SIGNING_KEY="$secret_key" node tools/ci/cli.mjs sign-updater "$appimage" "$version"
+              done
+              ;;
+            windows-x64|windows-aarch64)
+              arch=$([ "$PLATFORM" = "windows-x64" ] && echo x64 || echo arm64)
+              OXIDE_UPDATE_SIGNING_KEY="$secret_key" node tools/ci/cli.mjs sign-updater "target/release/bundle/nsis/Oxide_${version}_${arch}-setup.exe" "$version"
+              ;;
+          esac
           node tools/ci/cli.mjs stage "$PLATFORM" "$version" target/release/bundle staged --pubkey "$public_key"
 
       - name: Name the artifact
@@ -293,6 +283,7 @@ jobs:
 
       - name: Upload the release deliverables
         if: inputs.release
+        timeout-minutes: 2
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.name.outputs.artifact }}
@@ -302,6 +293,7 @@ jobs:
 
       - name: Upload the CI bundles
         if: ${{ !inputs.release }}
+        timeout-minutes: 2
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.name.outputs.artifact }}

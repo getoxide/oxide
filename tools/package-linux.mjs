@@ -7,6 +7,7 @@ import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, w
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
+import { downloadVerified } from "./ci/download.mjs";
 import {
   ICON_FILES,
   LICENSE_FILES,
@@ -14,7 +15,6 @@ import {
   desktopEntry,
   linuxBundlePlan,
   nfpmConfig,
-  verifyToolChecksum,
 } from "./ci/linux-packaging.mjs";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
@@ -36,16 +36,6 @@ function parseArgs(argv) {
   };
 }
 
-async function downloadVerified(toolName, { url, sha256 }, destPath) {
-  const response = await fetch(url, { signal: AbortSignal.timeout(120_000) });
-  if (!response.ok) {
-    throw new Error(`Failed to download ${toolName} from ${url}: HTTP ${response.status}`);
-  }
-  const bytes = Buffer.from(await response.arrayBuffer());
-  verifyToolChecksum(toolName, bytes, sha256);
-  writeFileSync(destPath, bytes);
-}
-
 async function prepareTools(workDir, platform) {
   const nfpmSpec = LINUX_PACKAGING_TOOLS.nfpm.artifacts[platform];
   const appimageSpec = LINUX_PACKAGING_TOOLS.appimagetool.artifacts[platform];
@@ -58,9 +48,9 @@ async function prepareTools(workDir, platform) {
   const runtimeBin = join(workDir, "runtime");
 
   await Promise.all([
-    downloadVerified("nfpm", nfpmSpec, nfpmArchive),
-    downloadVerified("appimagetool", appimageSpec, appimagetoolBin),
-    downloadVerified("appimageRuntime", runtimeSpec, runtimeBin),
+    downloadVerified(nfpmSpec.url, nfpmSpec.sha256, nfpmArchive, "nfpm"),
+    downloadVerified(appimageSpec.url, appimageSpec.sha256, appimagetoolBin, "appimagetool"),
+    downloadVerified(runtimeSpec.url, runtimeSpec.sha256, runtimeBin, "appimageRuntime"),
   ]);
 
   execFileSync("tar", ["-xzf", nfpmArchive, "-C", workDir, "nfpm"], { stdio: "inherit" });

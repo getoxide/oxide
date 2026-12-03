@@ -346,6 +346,7 @@ Only a Release Manager does this. Hotfixes on `release/x.y` branches follow the 
 | wrangler (exact version) | `verify-release.yml`, `deploy-site` job | by hand |
 | check-jsonschema | `ci.yml`, `automation` job | by hand |
 | dmgbuild (version and SHA-256) | `tools/packaging/macos-requirements.txt` | by hand |
+| nsis `3.11` (SHA-256 `c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1`), nsis_tauri_utils `0.6.1` (SHA-256 `83aede92017ac290a7f2bd606b01950cab2c0e88093d5f2dc9d2ae83bd94db96`) | `tools/ci/package-windows.mjs` | by hand |
 | nfpm, appimagetool, type2-runtime (version and SHA-256) | `tools/ci/linux-packaging.mjs` | by hand |
 | Runner images (`ubuntu-24.04`, `ubuntu-22.04`, `ubuntu-22.04-arm`, `macos-15`, `windows-2025`, `windows-11-arm`) | workflow `runs-on` | by hand, when GitHub announces a deprecation |
 
