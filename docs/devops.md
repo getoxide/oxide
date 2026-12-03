@@ -111,7 +111,7 @@ disk usage" for cache maintenance and output locations. CI keeps its existing
 
 - **What:** actionlint, offline `zizmor` (`--offline`, making no GitHub API call), JSON-schema checks of the issue forms and `dependabot.yml`, and `node --test "tools/**/*.test.mjs"` (the tooling suite). Tool downloads (`zizmor`, `actionlint`) and `pip install check-jsonschema` have 2-minute step timeouts and name the failing service (`GitHub Releases`, `PyPI`). Online `zizmor` audits run daily in [`advisories.yml`](../.github/workflows/advisories.yml).
 - **Why:** broken automation must fail a PR instead of silently stopping, while GitHub API outages must not fail `gate` on PRs or `main`. A typo in `dependabot.yml` otherwise disables updates; an expression injection or over-broad permission otherwise ships.
-- **When / where:** `automation` lane (`.github/`, `tools/`), Linux.
+- **When / where:** `automation` lane (`.github/`, `tools/`, `docs/adr/`), Linux.
 - **Local:** `node --test "tools/**/*.test.mjs"` (in `check.mjs`). actionlint, zizmor and check-jsonschema run only in CI; the versions are in [Pinned versions](#pinned-versions-dependabot-cant-bump).
 
 ### `pr-title`
@@ -151,9 +151,9 @@ disk usage" for cache maintenance and output locations. CI keeps its existing
 | `rust` | crates, Cargo manifests or lock, the toolchain file, Cargo config, the nextest config, `clippy.toml`, the shared Rust setup action |
 | `bundle` | selective by platform on PRs: shared inputs (Cargo manifests and lockfiles, `rust-toolchain.toml`, `setup-rust`, `build.yml`, `crates/oxide-app/assets/` and `icons-dev/`) run all five platforms; macOS (`dmg/`, `icon.icns`, `tools/packaging/`), Windows (`windows/`, `icon.ico`, `build.rs`, `package-windows.mjs`), and Linux (`linux/`, PNG icons, `package-linux.mjs`, `linux-packaging.mjs`) inputs run only that OS (`docs/licenses/` runs macOS and Linux). All five platforms run on `main` and `release/**` |
 | `supplyChain` | any Cargo manifest or lockfile, `deny.toml` |
-| `automation` | `.github/`, `tools/` |
+| `automation` | `.github/`, `tools/`, `docs/adr/` (the tooling tests include the ADR-number check) |
 
-Docs and the assets folder (icon masters and palette) match no lane, so a docs-only PR runs `changes`, `pr-title` and `gate` only. The exception is `docs/licenses/`, which is bundled as app resources and turns on `bundle`.
+Docs and the assets folder (icon masters and palette) match no lane, so a docs-only PR runs `changes`, `pr-title` and `gate` only. The exceptions are `docs/licenses/`, which is bundled as app resources and turns on `bundle`, and `docs/adr/`, which turns on `automation` so the ADR-number test runs.
 
 ## Test layers
 

@@ -43,6 +43,7 @@ export const PATH_RULES = [
   [new RegExp(`^${escapeRegExp(BUILD_WORKFLOW)}$`), { bundle: ["all"] }],
   [/^deny\.toml$/, { lanes: ["supplyChain"] }],
   [/^(\.github|tools)\//, { lanes: ["automation"] }],
+  [/^docs\/adr\//, { lanes: ["automation"] }], // tools/checks/adr-numbers.test.mjs runs on the repository's own docs/adr/
   [/^(docs|assets)\//, {}],
   [/^[^/]+\.md$/, {}],
   [/^(LICENSE|llms\.txt|\.gitignore|\.gitattributes)$/, {}],

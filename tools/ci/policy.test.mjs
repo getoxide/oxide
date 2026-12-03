@@ -25,6 +25,10 @@ describe("lanesFor", () => {
     assert.deepEqual(lanesFor(["docs/workbench.md", "README.md", "assets/README.md", "GLOSSARY.md"], "pull_request"), ALL_OFF);
   });
 
+  test("a change under docs/adr/ runs automation, whose tooling tests check that ADR numbers are unique", () => {
+    assert.deepEqual(lanesFor(["docs/adr/0026-files-follow-the-terminal-in-a-split-sidebar.md"], "pull_request"), { ...ALL_OFF, automation: true });
+  });
+
   test("repository metadata files turn every lane off", () => {
     assert.deepEqual(lanesFor([".gitattributes", "llms.txt"], "pull_request"), ALL_OFF);
   });
