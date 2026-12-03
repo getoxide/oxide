@@ -1269,7 +1269,9 @@ impl Element for TerminalGridElement {
                     let visual_row =
                         ((event.position.y - origin.y) / line_h).floor().max(0.0) as u32;
                     let row = visual_row.saturating_add(start_row).min(max_logical_row);
-                    on_sel_move(Some((start, (row, col))), cx);
+                    if (row, col) != start {
+                        on_sel_move(Some((start, (row, col))), cx);
+                    }
                 }
             });
 
