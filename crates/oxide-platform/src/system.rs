@@ -22,9 +22,23 @@ pub fn detected_bundle_kind() -> Option<DetectedBundle> {
 ///
 /// - macOS: unpacks `.app.tar.gz`, atomically replaces the current `.app` bundle, and relaunches if requested.
 /// - Linux: atomically replaces `$APPIMAGE` and relaunches if requested.
-/// - Windows: writes the verified NSIS installer to a private temp file and launches it with `/S`.
+/// - Windows: writes the verified NSIS installer to a private temp file and launches it with `/P /UPDATE` (and `/R` when `relaunch` is true).
 pub fn install_update_package(payload: &[u8], relaunch: bool) -> std::io::Result<()> {
     imp::install_update_package(payload, relaunch)
+}
+
+/// Returns the NSIS installer flags for the Windows updater contract (`/P /UPDATE`, plus `/R`
+/// only when restarting on "Restart now"; `/NR` is never passed).
+#[cfg_attr(
+    not(windows),
+    allow(dead_code, reason = "used by the Windows implementation")
+)]
+pub(crate) fn windows_update_args(relaunch: bool) -> &'static [&'static str] {
+    if relaunch {
+        &["/P", "/UPDATE", "/R"]
+    } else {
+        &["/P", "/UPDATE"]
+    }
 }
 
 /// Spawns a fresh instance of the currently running application.
@@ -75,4 +89,15 @@ pub fn configure_hybrid_window() {
 /// promises).
 pub fn subscribe_dropped_files() -> crossbeam_channel::Receiver<Vec<std::path::PathBuf>> {
     imp::subscribe_dropped_files()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::windows_update_args;
+
+    #[test]
+    fn windows_update_args_use_passive_update_and_restart_only_when_requested() {
+        assert_eq!(windows_update_args(false), &["/P", "/UPDATE"]);
+        assert_eq!(windows_update_args(true), &["/P", "/UPDATE", "/R"]);
+    }
 }

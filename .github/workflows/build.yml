@@ -130,6 +130,14 @@ jobs:
       - name: Build the native GPUI app
         run: cargo build --release --locked -p oxide-app
 
+      - name: Package Windows installer (NSIS)
+        if: inputs.platform == 'windows-x64' || inputs.platform == 'windows-aarch64'
+        env:
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          version=$(node -p "require('fs').readFileSync('Cargo.toml','utf8').match(/^version\s*=\s*\"([^\"]+)\"/m)[1]")
+          node tools/ci/package-windows.mjs "$PLATFORM" "$version" target/release/oxide-app.exe target/release/bundle
+
       - name: Name the artifact
         id: name
         env:
@@ -143,10 +151,18 @@ jobs:
           PLATFORM: ${{ inputs.platform }}
           SIGNED: ${{ steps.apple.outputs.signed }}
           NOTARIZED: ${{ steps.apple.outputs.notarized }}
+          OXIDE_UPDATE_SIGNING_KEY: ${{ secrets.OXIDE_UPDATE_SIGNING_KEY }}
+          OXIDE_UPDATE_SIGNING_KEY_PASSWORD: ${{ secrets.OXIDE_UPDATE_SIGNING_KEY_PASSWORD }}
         # Stages deliverables and verifies the updater signature against the compiled-in public key
         # using RELEASE_MANIFEST in tools/ci/policy.mjs.
         run: |
           version=$(node -p "require('fs').readFileSync('Cargo.toml','utf8').match(/^version\s*=\s*\"([^\"]+)\"/m)[1]")
+          case "$PLATFORM" in
+            windows-x64|windows-aarch64)
+              arch=$([ "$PLATFORM" = "windows-x64" ] && echo x64 || echo arm64)
+              node tools/ci/cli.mjs sign-updater "target/release/bundle/nsis/Oxide_${version}_${arch}-setup.exe" "$version"
+              ;;
+          esac
           node tools/ci/cli.mjs stage "$PLATFORM" "$version" target/release/bundle staged
           case "$PLATFORM" in
             macos-aarch64)
