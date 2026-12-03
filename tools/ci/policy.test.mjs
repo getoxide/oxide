@@ -1397,7 +1397,8 @@ describe("startup check policy", () => {
 
   test("build.yml runs startup-check on the packaged macOS, Linux, and Windows apps", () => {
     const build = repoFile(".github/workflows/build.yml");
-    assert.match(build, /tools\/ci\/startup-check\.mjs --os "\$\{\{ inputs\.platform \}\}" --binary "target\/release\/bundle\/macos\/Oxide\.app\/Contents\/MacOS\/oxide-app"/);
+    assert.match(build, /tar -xzf target\/release\/bundle\/macos\/Oxide\.app\.tar\.gz/);
+    assert.match(build, /tools\/ci\/startup-check\.mjs --os "\$\{\{ inputs\.platform \}\}" --binary "\$\{app_dir\}\/Oxide\.app\/Contents\/MacOS\/oxide-app"/);
     assert.match(build, /APPIMAGE_EXTRACT_AND_RUN: "1"/);
     assert.match(build, /tools\/ci\/startup-check\.mjs --os "\$\{\{ inputs\.platform \}\}" --binary "\$appimage"/);
     assert.match(build, /tools\/ci\/startup-check\.mjs --os "\$PLATFORM" --binary "\$\{install_dir\}\/oxide-app\.exe"/);

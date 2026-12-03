@@ -7,6 +7,11 @@ fn main() {
         return;
     }
 
+    // `gpui-pre-windows` passes `/MANIFESTDEPENDENCY:...`, which causes `link.exe`
+    // to emit a generated `1 24` manifest that collides (CVT1100) with
+    // `oxide.rc`'s `1 24 "oxide.manifest"` unless `/MANIFEST:NO` is set.
+    println!("cargo:rustc-link-arg=/MANIFEST:NO");
+
     let major = std::env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_else(|_| "0".to_string());
     let minor = std::env::var("CARGO_PKG_VERSION_MINOR").unwrap_or_else(|_| "0".to_string());
     let patch = std::env::var("CARGO_PKG_VERSION_PATCH").unwrap_or_else(|_| "0".to_string());
