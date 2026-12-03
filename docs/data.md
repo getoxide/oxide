@@ -87,7 +87,7 @@ Owner: `oxide-app` (`crates/oxide-app/src/storage.rs`, `UiStorage`). One JSON ob
 | `oxide:terminal-history:global:v1` | List of `CommandHistory` (`command`, `at`, `exitCode`), newest last, at most 300 | Live: one history shared by all Terminals | When a command starts and again when its exit code is known |
 | `oxide:terminal-history:<context>` | List of `CommandHistory` | Leftover: the per-context history of an older version. `keys::terminal_history` has no caller; the legacy keys are only read, merged into the global history when it is absent | Not written by current code |
 | `oxide:split-layouts:v1` | Map of Project id to `{divider, maximized}`; `maximized` is `terminal` or `code` | Live | When the user moves a divider or maximises a half |
-| `oxide.layout.<panel>` | f32 width in pixels; `<panel>` is `sidebar` or `tools` | Live | When the user resizes the panel; removed when it returns to the default |
+| `oxide.layout.<panel>` | f32; `<panel>` is `sidebar` or `tools` (width in pixels) or `sidebar-files` (the Files view's share of the sidebar's height, a fraction; read back clamped to 0.15 to 0.85, written rounded to 3 decimals, default 0.5, [ADR-0026](adr/0026-files-follow-the-terminal-in-a-split-sidebar.md)) | Live | When the user resizes the panel or drags the sidebar divider; removed when it returns to the default |
 | `oxide:code-tabs:<context>` | List of file paths open in the code editor; `<context>` is a Project id | Written, not read: no code in `oxide-app` reads it back | When the open tabs of a Project change |
 | `oxide:language-dismissed:<language>` | bool; `<language>` is `python`, `cpp`, `typescript` or `rust` | Live | When the user dismisses the first-use language support offer ([docs/workbench.md](workbench.md)) |
 

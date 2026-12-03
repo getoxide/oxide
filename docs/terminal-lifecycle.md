@@ -194,7 +194,7 @@ stateDiagram-v2
 | Add as Project on a Terminal that is in no Project but in a repository | Registers the repository root and the Terminal joins it at once, in any state that has a shell. It fails for a Terminal in a Project or in no repository. | `Core::add_terminal_project` |
 | The folder of a known Project is missing | It groups no Terminal until the Projects are read again, even when the folder is back. | `known_projects` (ADR-0023 "Consequences") |
 
-A change of Project changes the sidebar and the tools that follow the Terminal (Files, Code, Issues, Pull request) and nothing else:
+A change of Project changes the sidebar grouping and the tools that follow the Terminal's Project (Code, Issues, Pull request) and nothing else; the Files view follows the shell's folder, not its Project (ADR-0026):
 the shell, its blocks and its id stay.
 
 ## What the code decides beyond the ADRs
