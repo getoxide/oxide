@@ -35,6 +35,10 @@ use crate::bridge::run_core;
 use crate::shared::avatar::render_avatar;
 use crate::shared::github_cache::GithubProjectCache;
 use crate::shared::images::GithubImageCache;
+use crate::shared::loading::{
+    GithubListSkeletonKind, render_compact_spinner, render_github_list_skeleton,
+    render_pr_detail_skeleton, render_title_skeleton,
+};
 use crate::shared::markdown::{
     MarkdownContext, format_opened_ago, format_relative_iso, render_markdown,
 };
@@ -108,6 +112,17 @@ fn render_check_icon(state: CheckState, cx: &gpui_kit::App) -> AnyElement {
         .into_any_element()
 }
 
+#[derive(Clone, Copy)]
+struct PrHeroProps<'a> {
+    pid: Option<u32>,
+    phase: PullRequestPhase,
+    author: &'a str,
+    created_at: &'a str,
+    head: &'a str,
+    base: &'a str,
+    diff_stats: Option<(u32, u32, u32)>,
+}
+
 /// Right-dock GitHub Pull Requests surface.
 type OpenIssueCallback = Arc<dyn Fn(u32, &mut gpui_kit::App) + Send + Sync>;
 
@@ -121,12 +136,18 @@ pub struct PullRequestsSurface {
     mine_filter: bool,
     search_input: Entity<InputState>,
     loading: bool,
+    awaiting_prefetch: bool,
+    list_request_id: u64,
+    _list_fetch_task: Option<Task<()>>,
     error: Option<String>,
     outcome: Option<(&'static str, u32)>,
     _outcome_task: Option<Task<()>>,
 
     detail: Option<PullRequestDetail>,
     detail_loading: bool,
+    detail_request_id: u64,
+    detail_scroll_generation: u64,
+    _detail_fetch_task: Option<Task<()>>,
     candidates: Option<PullRequestCandidates>,
     description_open: bool,
     checks_completed_open: bool,
@@ -310,11 +331,17 @@ impl PullRequestsSurface {
             mine_filter: false,
             search_input,
             loading: false,
+            awaiting_prefetch: false,
+            list_request_id: 0,
+            _list_fetch_task: None,
             error: None,
             outcome: None,
             _outcome_task: None,
             detail: None,
             detail_loading: false,
+            detail_request_id: 0,
+            detail_scroll_generation: 0,
+            _detail_fetch_task: None,
             candidates: None,
             description_open: false,
             checks_completed_open: false,
@@ -392,6 +419,10 @@ impl PullRequestsSurface {
         }
         if has_data && !prefetching {
             self.loading = false;
+            self.awaiting_prefetch = false;
+        } else if self.awaiting_prefetch && !prefetching {
+            self.awaiting_prefetch = false;
+            self.loading = false;
         }
         (has_data, fresh, prefetching)
     }
@@ -432,6 +463,10 @@ impl PullRequestsSurface {
     pub fn reset_to_list(&mut self, cx: &mut Context<Self>) {
         if !matches!(self.mode, PrMode::List) {
             self.mode = PrMode::List;
+            self.detail = None;
+            self.detail_loading = false;
+            self.detail_request_id = self.detail_request_id.wrapping_add(1);
+            self._detail_fetch_task = None;
             self.editing_comment = None;
             self.load_list(cx);
             cx.notify();
@@ -447,6 +482,13 @@ impl PullRequestsSurface {
         self.state = None;
         self.prs.clear();
         self.detail = None;
+        self.detail_loading = false;
+        self.detail_request_id = self.detail_request_id.wrapping_add(1);
+        self.detail_scroll_generation = self.detail_scroll_generation.wrapping_add(1);
+        self._detail_fetch_task = None;
+        self.list_request_id = self.list_request_id.wrapping_add(1);
+        self._list_fetch_task = None;
+        self.awaiting_prefetch = false;
         self.candidates = None;
         self.draft = None;
         self.outcome = None;
@@ -461,6 +503,7 @@ impl PullRequestsSurface {
                 }
             } else if prefetching {
                 self.loading = true;
+                self.awaiting_prefetch = true;
                 cx.notify();
             } else {
                 self.refresh(cx);
@@ -512,6 +555,7 @@ impl PullRequestsSurface {
                             }
                             if this.project_id == Some(pid) && this.mode == PrMode::Detail(number) {
                                 this.detail = Some(detail);
+                                this.detail_loading = false;
                                 cx.notify();
                             }
                         }
@@ -528,14 +572,17 @@ impl PullRequestsSurface {
             return;
         };
         self.loading = true;
+        self.awaiting_prefetch = false;
         self.error = None;
+        self.list_request_id = self.list_request_id.wrapping_add(1);
+        let req_id = self.list_request_id;
         cx.notify();
 
-        run_core(
+        self._list_fetch_task = Some(run_core(
             cx,
             move |core| core.issues_state(pid),
             move |this, result, cx| {
-                if this.project_id != Some(pid) {
+                if req_id != this.list_request_id || this.project_id != Some(pid) {
                     return;
                 }
                 match result {
@@ -558,8 +605,7 @@ impl PullRequestsSurface {
                 }
                 cx.notify();
             },
-        )
-        .detach();
+        ));
     }
 
     pub fn load_list(&mut self, cx: &mut Context<Self>) {
@@ -569,11 +615,16 @@ impl PullRequestsSurface {
         let mine = self.mine_filter;
         let search = self.search_input.read(cx).value().trim().to_string();
         let key = (mine, search.clone());
+        self.list_request_id = self.list_request_id.wrapping_add(1);
+        let req_id = self.list_request_id;
+        self._list_fetch_task = None;
+
         if let Some(cache) = GithubProjectCache::try_entity(cx)
             && let Some((cached, at)) = cache.read(cx).get_prs_list(pid, &key).cloned()
         {
             self.prs = cached;
             self.loading = false;
+            self.awaiting_prefetch = false;
             self.error = None;
             cx.notify();
             if GithubProjectCache::is_fresh(at) {
@@ -581,31 +632,31 @@ impl PullRequestsSurface {
             }
         } else {
             self.loading = true;
+            self.awaiting_prefetch = false;
             self.error = None;
             cx.notify();
         }
 
-        run_core(
+        self._list_fetch_task = Some(run_core(
             cx,
             move |core| core.list_pull_requests(pid, mine, &search),
             move |this, result, cx| {
-                if this.project_id != Some(pid) {
+                if let Ok(ref list) = result
+                    && let Some(cache) = GithubProjectCache::try_entity(cx)
+                {
+                    cache.update(cx, |c, _| c.put_prs_list(pid, key, list.clone()));
+                }
+                if req_id != this.list_request_id || this.project_id != Some(pid) {
                     return;
                 }
                 this.loading = false;
                 match result {
-                    Ok(list) => {
-                        if let Some(cache) = GithubProjectCache::try_entity(cx) {
-                            cache.update(cx, |c, _| c.put_prs_list(pid, key, list.clone()));
-                        }
-                        this.prs = list;
-                    }
+                    Ok(list) => this.prs = list,
                     Err(err) => this.error = Some(err.to_string()),
                 }
                 cx.notify();
             },
-        )
-        .detach();
+        ));
     }
 
     pub fn open_detail(&mut self, number: u32, cx: &mut Context<Self>) {
@@ -620,9 +671,22 @@ impl PullRequestsSurface {
         let Some(pid) = self.project_id else {
             return;
         };
+        let switching_pr = self.mode != PrMode::Detail(number);
         self.mode = PrMode::Detail(number);
+        if switching_pr {
+            self.detail_scroll_generation = self.detail_scroll_generation.wrapping_add(1);
+            self.description_open = false;
+            self.checks_completed_open = false;
+            self.auto_merge = false;
+            self.unknown_merge_polls = 0;
+            self.copied_link = false;
+            self._copy_reset_task = None;
+        }
         self.editing_comment = None;
         self.error = None;
+
+        self.detail_request_id = self.detail_request_id.wrapping_add(1);
+        let req_id = self.detail_request_id;
 
         let cached_detail = GithubProjectCache::try_entity(cx)
             .and_then(|c| c.read(cx).get_pr_detail(pid, number).cloned());
@@ -635,13 +699,19 @@ impl PullRequestsSurface {
             self.delete_branch_on_merge = detail.delete_branch_on_merge;
             self.detail = Some(detail);
             self.detail_loading = false;
-            cx.notify();
+        } else if self
+            .detail
+            .as_ref()
+            .is_some_and(|d| d.pull_request.number == number)
+        {
+            self.detail_loading = false;
         } else {
+            self.detail = None;
             self.detail_loading = true;
-            cx.notify();
         }
+        cx.notify();
 
-        run_core(
+        self._detail_fetch_task = Some(run_core(
             cx,
             move |core| {
                 let detail = core.pull_request_detail(pid, number)?;
@@ -649,41 +719,60 @@ impl PullRequestsSurface {
                 Ok::<_, oxide_core::Error>((detail, candidates))
             },
             move |this, result, cx| {
-                if this.project_id != Some(pid) || this.mode != PrMode::Detail(number) {
-                    return;
-                }
-                this.detail_loading = false;
-                match result {
-                    Ok((detail, candidates)) => {
-                        if let Some(cache) = GithubProjectCache::try_entity(cx) {
-                            cache.update(cx, |c, _| {
-                                c.put_pr_detail(pid, number, detail.clone());
-                                if let Some(ref cands) = candidates {
-                                    c.put_candidates(pid, cands.clone());
-                                }
-                            });
-                        }
-                        this.selected_merge_method = default_merge_method(
-                            &detail.merge_methods,
-                            this.selected_merge_method,
-                            detail.default_merge_method,
-                        );
-                        this.delete_branch_on_merge = detail.delete_branch_on_merge;
-                        this.detail = Some(detail);
-                        if candidates.is_some() {
-                            this.candidates = candidates;
-                        }
-                    }
-                    Err(err) => {
-                        if this.detail.is_none() {
-                            this.error = Some(err.to_string());
-                        }
-                    }
-                }
-                cx.notify();
+                this.apply_detail_result(req_id, pid, number, result, cx);
             },
-        )
-        .detach();
+        ));
+    }
+
+    fn apply_detail_result(
+        &mut self,
+        req_id: u64,
+        pid: u32,
+        number: u32,
+        result: oxide_core::Result<(PullRequestDetail, Option<PullRequestCandidates>)>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok((ref detail, ref candidates)) = result
+            && let Some(cache) = GithubProjectCache::try_entity(cx)
+        {
+            cache.update(cx, |c, _| {
+                c.put_pr_detail(pid, number, detail.clone());
+                if let Some(cands) = candidates {
+                    c.put_candidates(pid, cands.clone());
+                }
+            });
+        }
+        if req_id != self.detail_request_id
+            || self.project_id != Some(pid)
+            || self.mode != PrMode::Detail(number)
+        {
+            return;
+        }
+        self.detail_loading = false;
+        match result {
+            Ok((detail, candidates)) => {
+                self.selected_merge_method = default_merge_method(
+                    &detail.merge_methods,
+                    self.selected_merge_method,
+                    detail.default_merge_method,
+                );
+                self.delete_branch_on_merge = detail.delete_branch_on_merge;
+                self.detail = Some(detail);
+                if candidates.is_some() {
+                    self.candidates = candidates;
+                }
+            }
+            Err(err) => {
+                if self
+                    .detail
+                    .as_ref()
+                    .is_none_or(|d| d.pull_request.number != number)
+                {
+                    self.error = Some(err.to_string());
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn copy_link(&mut self, url: &str, cx: &mut Context<Self>) {
@@ -717,6 +806,9 @@ impl PullRequestsSurface {
             return;
         };
         self.mode = PrMode::Create;
+        self.detail_loading = false;
+        self.detail_request_id = self.detail_request_id.wrapping_add(1);
+        self._detail_fetch_task = None;
         self.error = None;
         self.draft = None;
         self.create_draft_flag = false;
@@ -1318,6 +1410,15 @@ impl Render for PullRequestsSurface {
                                             ),
                                     ),
                             )
+                            .when(self.loading && !self.prs.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .id("prs-list-refresh-spinner")
+                                        .test_support()
+                                        .flex_shrink_0()
+                                        .child(render_compact_spinner(cx)),
+                                )
+                            })
                             .child(
                                 Button::new("prs-filter-mine")
                                     .outline()
@@ -1372,13 +1473,11 @@ impl Render for PullRequestsSurface {
                                 )
                             })
                             .when(self.loading && self.prs.is_empty(), |col| {
-                                col.child(
-                                    div()
-                                        .p_3()
-                                        .text_xs()
-                                        .text_color(palette.text_muted)
-                                        .child("Loading pull requests…"),
-                                )
+                                col.child(render_github_list_skeleton(
+                                    "prs",
+                                    GithubListSkeletonKind::PullRequests,
+                                    cx,
+                                ))
                             })
                             .when(!self.loading && self.prs.is_empty(), |col| {
                                 col.child(
@@ -1436,6 +1535,7 @@ impl Render for PullRequestsSurface {
                                 };
                                 h_flex()
                                     .id(SharedString::from(format!("pr-row-{number}")))
+                                    .test_support()
                                     .w_full()
                                     .px_2p5()
                                     .py_2()
@@ -1727,13 +1827,158 @@ impl PullRequestsSurface {
             .into_any_element()
     }
 
-    fn render_detail(&self, number: u32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_pr_hero_metadata(
+        &self,
+        props: PrHeroProps<'_>,
+        cx: &mut gpui_kit::App,
+    ) -> AnyElement {
+        let PrHeroProps {
+            pid,
+            phase,
+            author,
+            created_at,
+            head,
+            base,
+            diff_stats,
+        } = props;
         let mono_font = cx.theme().mono_font_family.clone();
         let ui_font = cx.theme().font_family.clone();
+        let palette = OxideTheme::read(cx).palette;
+        let (pill_bg, pill_border, pill_fg, pill_icon) = match phase {
+            PullRequestPhase::Open => (
+                palette.tint(palette.success, 0.13),
+                palette.tint(palette.success, 0.32),
+                palette.green_on_tint(),
+                LucideIcon::GitPullRequest,
+            ),
+            PullRequestPhase::Draft => (
+                palette.element,
+                palette.element_border,
+                palette.text_muted,
+                LucideIcon::GitPullRequestDraft,
+            ),
+            PullRequestPhase::Merged => (
+                palette.tint(palette.hint, 0.13),
+                palette.tint(palette.hint, 0.32),
+                palette.purple_on_tint(),
+                LucideIcon::GitMerge,
+            ),
+            PullRequestPhase::Closed => (
+                palette.tint(palette.error, 0.13),
+                palette.tint(palette.error, 0.32),
+                palette.red_on_tint(),
+                LucideIcon::GitPullRequestClosed,
+            ),
+        };
+
+        v_flex()
+            .id("pr-detail-header-meta")
+            .test_support()
+            .gap_1p5()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .h(px(22.0))
+                            .px_2()
+                            .gap_1()
+                            .items_center()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(pill_border)
+                            .bg(pill_bg)
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(pill_fg)
+                            .child(Icon::new(pill_icon).size(px(13.0)))
+                            .child(phase_label(phase)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .child(render_avatar(author, 20.0, pid, cx))
+                            .child(
+                                div()
+                                    .font_semibold()
+                                    .text_color(palette.text_bright)
+                                    .child(author.to_string()),
+                            )
+                            .when(!created_at.is_empty(), |r| {
+                                r.child(format_opened_ago(created_at))
+                            }),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .items_center()
+                    .child(render_branch_pair(head, base, cx))
+                    .when_some(diff_stats, |row, (additions, deletions, changed_files)| {
+                        row.when(additions > 0 || deletions > 0, |row| {
+                            row.child(
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .font_family(mono_font.clone())
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .text_color(palette.success)
+                                            .child(format!("+{additions}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(palette.error)
+                                            .child(format!("−{deletions}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(ui_font.clone())
+                                            .text_color(palette.text_disabled)
+                                            .child(format!(
+                                                "in {changed_files} {}",
+                                                if changed_files == 1 { "file" } else { "files" }
+                                            )),
+                                    ),
+                            )
+                        })
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_detail(&self, number: u32, cx: &mut Context<Self>) -> AnyElement {
+        let mono_font = cx.theme().mono_font_family.clone();
         let radius_lg = cx.theme().radius_lg;
         let palette = OxideTheme::read(cx).palette;
         let pid = self.project_id;
-        let detail = self.detail.clone();
+        // Strictly gate detail rendering so a previous PR's detail can never render here.
+        let detail = self
+            .detail
+            .as_ref()
+            .filter(|d| d.pull_request.number == number)
+            .cloned();
+        let summary = if detail.is_none() {
+            self.prs.iter().find(|p| p.number == number).cloned()
+        } else {
+            None
+        };
+        let header_title = detail
+            .as_ref()
+            .map(|d| d.pull_request.title.as_str())
+            .or_else(|| summary.as_ref().map(|p| p.title.as_str()));
+        let header_url = detail
+            .as_ref()
+            .map(|d| d.pull_request.url.clone())
+            .or_else(|| summary.as_ref().map(|p| p.url.clone()))
+            .filter(|u| !u.is_empty());
 
         let nav = h_flex()
             .w_full()
@@ -1751,46 +1996,66 @@ impl PullRequestsSurface {
                     .icon(IconName::ArrowLeft)
                     .label("Pull requests")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.mode = PrMode::List;
-                        cx.notify();
+                        this.reset_to_list(cx);
                     })),
             )
-            .child(div().flex_1().min_w_0().child(if let Some(d) = &detail {
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_1()
-                    .items_baseline()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(palette.text_bright)
-                            .child(d.pull_request.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .font_family(mono_font.clone())
-                            .text_xs()
-                            .text_color(palette.text_disabled)
-                            .flex_shrink_0()
-                            .child(format!("#{number}")),
-                    )
-                    .into_any_element()
-            } else {
+            .child(
                 div()
-                    .font_family(mono_font.clone())
-                    .text_xs()
-                    .text_color(palette.text_muted)
-                    .child(format!("#{number}"))
-                    .into_any_element()
-            }))
-            .when_some(detail.as_ref(), |row, d| {
-                let url_copy = d.pull_request.url.clone();
-                let url_open = d.pull_request.url.clone();
+                    .flex_1()
+                    .min_w_0()
+                    .child(if let Some(title) = header_title {
+                        h_flex()
+                            .id("pr-detail-nav-title")
+                            .test_support()
+                            .w_full()
+                            .min_w_0()
+                            .gap_1()
+                            .items_baseline()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(palette.text_bright)
+                                    .child(title.to_string()),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono_font)
+                                    .text_xs()
+                                    .text_color(palette.text_disabled)
+                                    .flex_shrink_0()
+                                    .child(format!("#{number}")),
+                            )
+                            .into_any_element()
+                    } else {
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(render_title_skeleton("pr", cx)),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono_font)
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .flex_shrink_0()
+                                    .child(format!("#{number}")),
+                            )
+                            .into_any_element()
+                    }),
+            )
+            .when_some(header_url, |row, url| {
+                let url_copy = url.clone();
+                let url_open = url;
                 let wm = self.workspace_model.clone();
                 row.child(
                     h_flex()
@@ -1834,32 +2099,6 @@ impl PullRequestsSurface {
             let pr = &d.pull_request;
             let live = matches!(d.phase, PullRequestPhase::Open | PullRequestPhase::Draft);
             let is_draft = d.phase == PullRequestPhase::Draft;
-            let (pill_bg, pill_border, pill_fg, pill_icon) = match d.phase {
-                PullRequestPhase::Open => (
-                    palette.tint(palette.success, 0.13),
-                    palette.tint(palette.success, 0.32),
-                    palette.green_on_tint(),
-                    LucideIcon::GitPullRequest,
-                ),
-                PullRequestPhase::Draft => (
-                    palette.element,
-                    palette.element_border,
-                    palette.text_muted,
-                    LucideIcon::GitPullRequestDraft,
-                ),
-                PullRequestPhase::Merged => (
-                    palette.tint(palette.hint, 0.13),
-                    palette.tint(palette.hint, 0.32),
-                    palette.purple_on_tint(),
-                    LucideIcon::GitMerge,
-                ),
-                PullRequestPhase::Closed => (
-                    palette.tint(palette.error, 0.13),
-                    palette.tint(palette.error, 0.32),
-                    palette.red_on_tint(),
-                    LucideIcon::GitPullRequestClosed,
-                ),
-            };
 
             let reqs = if live {
                 merge_requirements(d.phase, &d.checks, d.merge_state, d.review_decision)
@@ -1933,97 +2172,28 @@ impl PullRequestsSurface {
             let entity_comment_submit = cx.entity();
             let has_comment_draft = !self.comment_input.read(cx).value().trim().is_empty();
 
+            let hero = self.render_pr_hero_metadata(
+                PrHeroProps {
+                    pid,
+                    phase: d.phase,
+                    author: &pr.author,
+                    created_at: &pr.created_at,
+                    head: &pr.head,
+                    base: &pr.base,
+                    diff_stats: Some((d.additions, d.deletions, d.changed_files)),
+                },
+                cx,
+            );
+
             let scroll_area = v_flex()
-                .id("pr-detail-scroll")
                 .flex_1()
                 .min_h_0()
                 .p_3()
                 .gap_3()
                 .overflow_y_scrollbar()
+                .id(("pr-detail-scroll", self.detail_scroll_generation))
                 // 1. Hero
-                .child(
-                    v_flex()
-                        .gap_1p5()
-                        .child(
-                            h_flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    h_flex()
-                                        .h(px(22.0))
-                                        .px_2()
-                                        .gap_1()
-                                        .items_center()
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(pill_border)
-                                        .bg(pill_bg)
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(pill_fg)
-                                        .child(Icon::new(pill_icon).size(px(13.0)))
-                                        .child(phase_label(d.phase)),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .items_center()
-                                        .text_xs()
-                                        .text_color(palette.text_muted)
-                                        .child(render_avatar(&pr.author, 20.0, pid, cx))
-                                        .child(
-                                            div()
-                                                .font_semibold()
-                                                .text_color(palette.text_bright)
-                                                .child(pr.author.clone()),
-                                        )
-                                        .when(!pr.created_at.is_empty(), |r| {
-                                            r.child(format_opened_ago(&pr.created_at))
-                                        }),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .items_center()
-                                .child(render_branch_pair(&pr.head, &pr.base, cx))
-                                .when(d.additions > 0 || d.deletions > 0, |row| {
-                                    row.child(
-                                        h_flex()
-                                            .gap_1()
-                                            .items_center()
-                                            .font_family(mono_font.clone())
-                                            .text_xs()
-                                            .child(
-                                                div()
-                                                    .text_color(palette.success)
-                                                    .child(format!("+{}", d.additions)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_color(palette.error)
-                                                    .child(format!("−{}", d.deletions)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .font_family(ui_font.clone())
-                                                    .text_color(palette.text_disabled)
-                                                    .child(format!(
-                                                        "in {} {}",
-                                                        d.changed_files,
-                                                        if d.changed_files == 1 {
-                                                            "file"
-                                                        } else {
-                                                            "files"
-                                                        }
-                                                    )),
-                                            ),
-                                    )
-                                }),
-                        ),
-                )
+                .child(hero)
                 // 2. Collapsible Description card (collapsed by default!)
                 .when(
                     !d.body.trim().is_empty() || !d.reactions.is_empty() || !d.node_id.is_empty(),
@@ -2501,6 +2671,8 @@ impl PullRequestsSurface {
             let footer = self.render_merge_footer(number, &d, verdict_tone, verdict_label, cx);
 
             v_flex()
+                .id("pr-detail-loaded")
+                .test_support()
                 .flex_1()
                 .min_h_0()
                 .w_full()
@@ -2508,11 +2680,35 @@ impl PullRequestsSurface {
                 .child(footer)
                 .into_any_element()
         } else if self.detail_loading {
-            div()
+            let summary_hero = summary.as_ref().map(|pr| {
+                let phase = if pr.draft {
+                    PullRequestPhase::Draft
+                } else {
+                    PullRequestPhase::Open
+                };
+                self.render_pr_hero_metadata(
+                    PrHeroProps {
+                        pid,
+                        phase,
+                        author: &pr.author,
+                        created_at: &pr.created_at,
+                        head: &pr.head,
+                        base: &pr.base,
+                        diff_stats: None,
+                    },
+                    cx,
+                )
+            });
+            let skeleton = render_pr_detail_skeleton("pr", summary_hero.is_none(), cx);
+            v_flex()
+                .flex_1()
+                .min_h_0()
                 .p_3()
-                .text_xs()
-                .text_color(palette.text_muted)
-                .child("Loading pull request…")
+                .gap_3()
+                .overflow_y_scrollbar()
+                .id(("pr-detail-scroll", self.detail_scroll_generation))
+                .when_some(summary_hero, |col, hero| col.child(hero))
+                .child(skeleton)
                 .into_any_element()
         } else {
             div().into_any_element()
@@ -2985,4 +3181,256 @@ fn render_branch_pair(head: &str, base: &str, cx: &gpui_kit::App) -> AnyElement 
                 .child(base.to_string()),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{Bounds, WindowBounds, WindowOptions, size};
+    use oxide_core::Core;
+
+    fn sample_pr(number: u32, title: &str) -> PullRequest {
+        PullRequest {
+            number,
+            title: title.to_string(),
+            url: format!("https://github.com/org/repo/pull/{number}"),
+            draft: false,
+            base: "main".to_string(),
+            head: format!("feat/{number}"),
+            cross_repository: false,
+            author: format!("author-{number}"),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        }
+    }
+
+    fn sample_pr_detail(number: u32, title: &str, body: &str) -> PullRequestDetail {
+        PullRequestDetail {
+            pull_request: sample_pr(number, title),
+            phase: PullRequestPhase::Open,
+            body: body.to_string(),
+            head_sha: format!("deadbeef{number}"),
+            checks: vec![],
+            merge_state: MergeState::Clean,
+            review_decision: None,
+            reviewers: vec![],
+            assignees: vec![],
+            labels: vec![],
+            additions: 10,
+            deletions: 2,
+            viewer: "me".to_string(),
+            merge_methods: vec![MergeMethod::Squash],
+            default_merge_method: Some(MergeMethod::Squash),
+            delete_branch_on_merge: false,
+            changed_files: 1,
+            node_id: format!("PR_node_{number}"),
+            participants: vec![],
+            timeline: vec![],
+            timeline_truncated: false,
+            reactions: vec![],
+            signed_images: vec![],
+        }
+    }
+
+    fn setup_surface(
+        cx: &mut gpui_kit::TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        gpui_kit::AnyWindowHandle,
+        Entity<PullRequestsSurface>,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(Core::open(temp.path()).expect("open core"));
+        let storage = crate::storage::UiStorage::in_memory();
+        let mut surface_slot: Option<Entity<PullRequestsSurface>> = None;
+        let (handle, _) = cx.update(|cx| {
+            crate::init_app(&core, storage, cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(480.), px(720.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    let model = cx.new(WorkspaceModel::new);
+                    let surface = cx.new(|cx| PullRequestsSurface::new(model, window, cx));
+                    surface_slot = Some(surface.clone());
+                    surface
+                },
+            )
+            .expect("open window")
+        });
+        (temp, handle, surface_slot.expect("surface created"))
+    }
+
+    #[gpui_kit::test]
+    fn switching_from_loaded_pr_to_uncached_clears_stale_detail_and_renders_summary_skeleton(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_temp, handle, surface) = setup_surface(cx);
+        let d1 = sample_pr_detail(10, "PR Ten", "Body ten");
+        let p1 = sample_pr(10, "PR Ten");
+        let p2 = sample_pr(11, "PR Eleven");
+
+        cx.update_window(handle, |_, window, cx| {
+            GithubProjectCache::try_entity(cx)
+                .expect("cache global")
+                .update(cx, |cache, _| {
+                    cache.put_state(
+                        1,
+                        IssuesState {
+                            availability: GithubAvailability::Ready,
+                            guidance: None,
+                        },
+                    );
+                    cache.put_prs_list(1, (false, String::new()), vec![p1, p2]);
+                    cache.put_pr_detail(1, 10, d1);
+                });
+
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+                s.open_detail(10, cx);
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("pr-detail-loaded").is_some());
+            assert!(window.try_find("pr-detail-skeleton").is_none());
+
+            let prev_scroll_gen = surface.read(cx).detail_scroll_generation;
+            surface.update(cx, |s, cx| {
+                s.open_detail(11, cx);
+            });
+            window.render_frame(cx);
+
+            let state = surface.read(cx);
+            assert_eq!(state.mode, PrMode::Detail(11));
+            assert!(state.detail.is_none());
+            assert!(state.detail_loading);
+            assert_eq!(state.detail_scroll_generation, prev_scroll_gen + 1);
+            assert!(window.try_find("pr-detail-loaded").is_none());
+            assert!(window.try_find("pr-detail-nav-title").is_some());
+            assert!(window.try_find("pr-detail-header-meta").is_some());
+            assert!(window.try_find("pr-detail-skeleton").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn late_out_of_order_response_for_previous_pr_does_not_overwrite_current_pr(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_temp, handle, surface) = setup_surface(cx);
+        let d1 = sample_pr_detail(10, "PR Ten", "Stale ten");
+        let d2 = sample_pr_detail(11, "PR Eleven", "Fresh eleven");
+
+        cx.update_window(handle, |_, window, cx| {
+            GithubProjectCache::try_entity(cx)
+                .expect("cache global")
+                .update(cx, |cache, _| {
+                    cache.put_state(
+                        1,
+                        IssuesState {
+                            availability: GithubAvailability::Ready,
+                            guidance: None,
+                        },
+                    );
+                    cache.put_prs_list(
+                        1,
+                        (false, String::new()),
+                        vec![sample_pr(10, "PR Ten"), sample_pr(11, "PR Eleven")],
+                    );
+                });
+
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+                s.open_detail(10, cx);
+            });
+            let req_1 = surface.read(cx).detail_request_id;
+
+            surface.update(cx, |s, cx| {
+                s.open_detail(11, cx);
+            });
+            let req_2 = surface.read(cx).detail_request_id;
+
+            surface.update(cx, |s, cx| {
+                s.apply_detail_result(req_1, 1, 10, Ok((d1, None)), cx);
+            });
+            window.render_frame(cx);
+
+            let state = surface.read(cx);
+            assert_eq!(state.mode, PrMode::Detail(11));
+            assert!(state.detail.is_none());
+            assert!(state.detail_loading);
+            assert!(window.try_find("pr-detail-loaded").is_none());
+
+            surface.update(cx, |s, cx| {
+                s.apply_detail_result(req_2, 1, 11, Ok((d2, None)), cx);
+            });
+            window.render_frame(cx);
+
+            let state = surface.read(cx);
+            assert_eq!(
+                state.detail.as_ref().map(|d| d.pull_request.number),
+                Some(11)
+            );
+            assert!(!state.detail_loading);
+            assert!(window.try_find("pr-detail-loaded").is_some());
+            assert!(window.try_find("pr-detail-skeleton").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn switching_to_cached_pr_renders_immediately_without_skeleton(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_temp, handle, surface) = setup_surface(cx);
+        let d1 = sample_pr_detail(10, "PR Ten", "Body ten");
+        let d3 = sample_pr_detail(12, "PR Twelve", "Body twelve");
+
+        cx.update_window(handle, |_, window, cx| {
+            GithubProjectCache::try_entity(cx)
+                .expect("cache global")
+                .update(cx, |cache, _| {
+                    cache.put_state(
+                        1,
+                        IssuesState {
+                            availability: GithubAvailability::Ready,
+                            guidance: None,
+                        },
+                    );
+                    cache.put_prs_list(
+                        1,
+                        (false, String::new()),
+                        vec![sample_pr(10, "PR Ten"), sample_pr(12, "PR Twelve")],
+                    );
+                    cache.put_pr_detail(1, 10, d1);
+                    cache.put_pr_detail(1, 12, d3);
+                });
+
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+                s.open_detail(10, cx);
+            });
+            window.render_frame(cx);
+
+            surface.update(cx, |s, cx| {
+                s.open_detail(12, cx);
+            });
+            window.render_frame(cx);
+
+            let state = surface.read(cx);
+            assert_eq!(state.mode, PrMode::Detail(12));
+            assert_eq!(
+                state.detail.as_ref().map(|d| d.pull_request.number),
+                Some(12)
+            );
+            assert!(!state.detail_loading);
+            assert!(window.try_find("pr-detail-skeleton").is_none());
+            assert!(window.try_find("pr-detail-loaded").is_some());
+        })
+        .unwrap();
+    }
 }
