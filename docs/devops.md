@@ -70,7 +70,7 @@ The workflow is [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). Trigg
 
 In the tables, **Blocking** means a red job turns `gate` red. Every job below blocks.
 
-The local runner is `node tools/check.mjs` (everything the PR lanes run on this OS) or `node tools/check.mjs fast` (rustfmt, platform-layer, process-builders, maintainer-scripts). Where a job has no individual command, the entry says so.
+The local runner is `node tools/check.mjs` (everything the PR lanes run on this OS) or `node tools/check.mjs fast` (rustfmt, platform-layer, process-builders, adr-numbers, maintainer-scripts). Where a job has no individual command, the entry says so.
 
 Local compilation reuses a persistent Cargo target across runs, with incremental
 development builds and no debug information. It warns above 12 GiB; an explicit
@@ -88,10 +88,10 @@ disk usage" for cache maintenance and output locations. CI keeps its existing
 
 ### `rust-fmt`
 
-- **What:** `cargo fmt --all --check`, then `node tools/checks/process-builders.mjs`, which fails on a `Command::new` of `git` or `gh` outside the hardened builders (`git_command.rs`, `github.rs`; integration tests under `tests/` are exempt). See [ADR-0016](adr/0016-security-boundaries.md). Then `node tools/checks/platform-layer.mjs`, which fails when OS-specific conditional compilation or an OS-only API appears outside `crates/oxide-platform` (and `tests/support/`), compared with the baseline in `tools/checks/platform-layer-baseline.json`, when the macOS, Linux and Windows implementations of the platform layer stop offering the same items or an implementation module has no contract module ([ADR-0022](adr/0022-platform-contract-and-implementations.md)), and when another crate depends on an OS binding crate. See [ADR-0019](adr/0019-platform-layer.md).
+- **What:** `cargo fmt --all --check`, then `node tools/checks/process-builders.mjs`, which fails on a `Command::new` of `git` or `gh` outside the hardened builders (`git_command.rs`, `github.rs`; integration tests under `tests/` are exempt). See [ADR-0016](adr/0016-security-boundaries.md). Then `node tools/checks/platform-layer.mjs`, which fails when OS-specific conditional compilation or an OS-only API appears outside `crates/oxide-platform` (and `tests/support/`), compared with the baseline in `tools/checks/platform-layer-baseline.json`, when the macOS, Linux and Windows implementations of the platform layer stop offering the same items or an implementation module has no contract module ([ADR-0022](adr/0022-platform-contract-and-implementations.md)), and when another crate depends on an OS binding crate. See [ADR-0019](adr/0019-platform-layer.md). Then `node tools/checks/adr-numbers.mjs`, which fails when two files under `docs/adr/` share a number ([docs/adr/README.md](adr/README.md)).
 - **Why:** both are mechanical and fail in seconds without waiting for a compile. The builder check keeps a repository's own configuration from running programs on Oxide's behalf.
 - **When / where:** `rust` lane, Linux.
-- **Local:** `cargo fmt --all --check`, `node tools/checks/process-builders.mjs` and `node tools/checks/platform-layer.mjs` (all also in `fast`). To check the Windows build from macOS or Linux, run `node tools/check.mjs windows` (needs `cargo install --locked cargo-xwin` and LLVM's `llvm-lib`, `brew install llvm`). The CI Windows lane stays the authority.
+- **Local:** `cargo fmt --all --check`, `node tools/checks/process-builders.mjs`, `node tools/checks/platform-layer.mjs` and `node tools/checks/adr-numbers.mjs` (all also in `fast`). To check the Windows build from macOS or Linux, run `node tools/check.mjs windows` (needs `cargo install --locked cargo-xwin` and LLVM's `llvm-lib`, `brew install llvm`). The CI Windows lane stays the authority.
 
 ### `rust (macos)`, `rust (windows)` and `rust (linux)`
 

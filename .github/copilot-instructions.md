@@ -20,7 +20,7 @@ Preferred CI-equivalent checks:
 
 ```sh
 node tools/check.mjs       # all PR-lane checks available on this OS
-node tools/check.mjs fast  # rustfmt, process-builders, and platform-layer checks
+node tools/check.mjs fast  # rustfmt, process-builders, platform-layer, and adr-numbers checks
 node tools/check.mjs windows # macOS/Linux: cross-compile clippy for Windows
 ```
 
@@ -36,6 +36,7 @@ Individual checks:
 cargo fmt --all --check
 node tools/checks/process-builders.mjs
 node tools/checks/platform-layer.mjs
+node tools/checks/adr-numbers.mjs
 node --test "tools/**/*.test.mjs"
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo nextest run --locked --workspace
