@@ -4,7 +4,7 @@
 //
 // Fails when two files under docs/adr/ start with the same four-digit number, as happens
 // when two branches each add "the next" ADR. Only files named `NNNN-*.md` count.
-import { readdirSync } from "node:fs";
+import { readdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -20,7 +20,17 @@ export function findDuplicateAdrNumbers(root) {
   return [...byNumber].filter(([, files]) => files.length > 1).map(([number, files]) => ({ number, files }));
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+// Compare real paths: run through a symlinked folder, argv[1] and the module URL differ, and a
+// plain comparison would skip the check and exit 0.
+const isMain = () => {
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+};
+
+if (isMain()) {
   const root = fileURLToPath(new URL("../../", import.meta.url));
   const duplicates = findDuplicateAdrNumbers(root);
   for (const { number, files } of duplicates) {
