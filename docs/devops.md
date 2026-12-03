@@ -66,7 +66,7 @@ Every decision the pipeline makes (which lanes a change needs, whether the gate 
 
 ## CI jobs
 
-The workflow is [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). Triggers: `pull_request`, `push` to `main` and `release/**`, and manual dispatch. The token is read-only by default and each job asks for more only if it needs it. Concurrency is per ref: a new push cancels the superseded PR run, but a `main` run always finishes. Every job has a timeout sized to its normal duration. Runners are pinned to `ubuntu-24.04`, `macos-15` (Apple Silicon) and `windows-2025`; the shared build also uses `windows-11-arm`, `ubuntu-22.04` and `ubuntu-22.04-arm` (the native Arm runners are free for public repositories).
+The workflow is [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). Triggers: `pull_request`, `push` to `main` and `release/**`, and manual dispatch. The token is read-only by default and each job asks for more only if it needs it. Concurrency is per ref: a new push cancels the superseded PR run, but a `main` run always finishes. Every job has a timeout sized to its normal duration, and every network-dependent step (GitHub API, tool downloads, package indexes, dependency review) has an explicit step timeout of at most 2 minutes and names the failing service on error. Runners are pinned to `ubuntu-24.04`, `macos-15` (Apple Silicon) and `windows-2025`; the shared build also uses `windows-11-arm`, `ubuntu-22.04` and `ubuntu-22.04-arm` (the native Arm runners are free for public repositories).
 
 In the tables, **Blocking** means a red job turns `gate` red. Every job below blocks.
 
@@ -80,10 +80,10 @@ disk usage" for cache maintenance and output locations. CI keeps its existing
 
 ### `changes`
 
-- **What:** lists the PR's changed files through the API and calls `lanesFor`, which decides which lanes run.
-- **Why:** a docs-only PR shouldn't wait for a Windows build.
+- **What:** lists the PR's changed files through the GitHub API (retrying briefly with a short per-attempt timeout inside a 2-minute step timeout) and calls `lanesFor`, which decides which lanes run.
+- **Why:** a docs-only PR shouldn't wait for a Windows build, and a GitHub API outage shouldn't fail `changes` or hang it until the job timeout.
 - **When / where:** every run, Linux.
-- **Blocking:** yes, indirectly. It fails open: if the list is missing, truncated or has a path no rule knows, every lane runs.
+- **Blocking:** yes, indirectly. It fails open: if the GitHub API call still fails after retries, it warns naming the GitHub API and leaves the list absent so every lane runs and `gate` decides normally.
 - **Local:** `node tools/ci/cli.mjs lanes <file-with-changed-paths>`.
 
 ### `rust-fmt`
@@ -102,15 +102,15 @@ disk usage" for cache maintenance and output locations. CI keeps its existing
 
 ### `supply-chain`
 
-- **What:** `cargo deny check bans licenses sources` against the macOS, Windows (x64, arm64) and Linux (x64, arm64) graphs, using [`deny.toml`](../deny.toml); on PRs, GitHub's dependency review (`fail-on-severity: high`, licence allowlist).
+- **What:** `cargo deny check bans licenses sources` against the macOS, Windows (x64, arm64) and Linux (x64, arm64) graphs, using [`deny.toml`](../deny.toml); on PRs, GitHub's dependency review (`fail-on-severity: high`, licence allowlist). Toolchain setup, `cargo-deny` download, `cargo-deny` index check, and dependency review each have a 2-minute step timeout and name the failing service (`Rustup`, `GitHub Releases`, `crates.io`, or `GitHub Dependency Review API`).
 - **Why:** it is policy over lockfiles and needs no build. It stops a licence we can't ship, a git source, a wildcard version, or a new dependency with a high advisory from reaching `main`.
 - **When / where:** `supplyChain` lane (any manifest, lockfile or `deny.toml`), Linux.
 - **Local:** `cargo deny check bans licenses sources` after `cargo install --locked cargo-deny`. Dependency review runs only in CI.
 
 ### `automation`
 
-- **What:** actionlint, zizmor, JSON-schema checks of the issue forms and `dependabot.yml`, and `node --test "tools/**/*.test.mjs"` (the tooling suite).
-- **Why:** broken automation must fail a PR instead of silently stopping. A typo in `dependabot.yml` otherwise disables updates; an expression injection or over-broad permission otherwise ships.
+- **What:** actionlint, offline `zizmor` (`--offline`, making no GitHub API call), JSON-schema checks of the issue forms and `dependabot.yml`, and `node --test "tools/**/*.test.mjs"` (the tooling suite). Tool downloads (`zizmor`, `actionlint`) and `pip install check-jsonschema` have 2-minute step timeouts and name the failing service (`GitHub Releases`, `PyPI`). Online `zizmor` audits run daily in [`advisories.yml`](../.github/workflows/advisories.yml).
+- **Why:** broken automation must fail a PR instead of silently stopping, while GitHub API outages must not fail `gate` on PRs or `main`. A typo in `dependabot.yml` otherwise disables updates; an expression injection or over-broad permission otherwise ships.
 - **When / where:** `automation` lane (`.github/`, `tools/`), Linux.
 - **Local:** `node --test "tools/**/*.test.mjs"` (in `check.mjs`). actionlint, zizmor and check-jsonschema run only in CI; the versions are in [Pinned versions](#pinned-versions-dependabot-cant-bump).
 
@@ -247,9 +247,9 @@ The update key is a minisign Ed25519 key pair. The public key is compiled into `
 
 ### `advisories.yml` (Advisories)
 
-- **What:** daily (and on manual dispatch) `cargo-deny` runs `cargo deny check advisories` over the whole Rust tree (yanked crates are denied; unmaintained crates are reported for direct dependencies only). On failure it opens, or comments on, its `needs-triage` tracking issue ("Security advisories found in Rust dependencies").
-- **Why not on PRs:** a new advisory against an untouched dependency would block unrelated work. *Why on top of Dependabot alerts:* RustSec also reports unmaintained and yanked crates. The scans are listed in `ADVISORY_SCANS` in `policy.mjs`, and a test requires both workflows to run them.
-- **Blocking:** not for PRs; it does block a release (`audit-rust` in `release.yml`). **Local:** `cargo deny --locked check advisories`.
+- **What:** daily (and on manual dispatch) two independent jobs run: `cargo-deny` runs `cargo deny check advisories` over the whole Rust tree (yanked crates are denied; unmaintained crates are reported for direct dependencies only), and `zizmor` runs the online workflow audit (`zizmor --format github .github` with `GH_TOKEN`). On failure each job opens, or comments on, its `needs-triage` tracking issue ("Security advisories found in Rust dependencies" or "Workflow audit findings from zizmor").
+- **Why not on PRs:** a new advisory against an untouched dependency or a transient GitHub API outage during online workflow audits would block unrelated PRs and `main`. *Why on top of Dependabot alerts:* RustSec also reports unmaintained and yanked crates. The advisory scans are listed in `ADVISORY_SCANS` in `policy.mjs`, and a test requires both `advisories.yml` and `release.yml` to run them.
+- **Blocking:** not for PRs; `cargo deny check advisories` does block a release (`audit-rust` in `release.yml`). **Local:** `cargo deny --locked check advisories`.
 
 ### `dependabot-auto-merge.yml` (Dependabot auto-merge)
 
@@ -330,7 +330,7 @@ Only a Release Manager does this. Hotfixes on `release/x.y` branches follow the 
 | Node (22) | `.node-version` | by hand |
 | cargo-nextest | `ci.yml` (`taiki-e/install-action` input) | by hand |
 | cargo-deny | `ci.yml` (`supply-chain`) and `advisories.yml` | by hand |
-| zizmor | `ci.yml` (`taiki-e/install-action` input) | by hand |
+| zizmor | `ci.yml` (`automation`) and `advisories.yml` (`zizmor`) (`taiki-e/install-action` input) | by hand |
 | actionlint (version and SHA-256) | `ci.yml`, `automation` job | by hand |
 | wrangler (exact version) | `verify-release.yml`, `deploy-site` job | by hand |
 | check-jsonschema | `ci.yml`, `automation` job | by hand |

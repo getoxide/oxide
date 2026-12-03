@@ -38,21 +38,34 @@ jobs:
       automation: ${{ steps.lanes.outputs.automation }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
         with:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        timeout-minutes: 2
         with:
           node-version-file: .node-version
           package-manager-cache: false
       - name: List the changed files
         if: github.event_name == 'pull_request'
+        timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-        # A rename lists both the new and the previous path.
+        # A rename lists both the new and the previous path. Retry briefly with a
+        # short timeout, then fail open so an outage runs every lane instead of
+        # failing `changes`.
         run: |
-          gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" \
-            --jq '.[] | .filename, (.previous_filename // empty)' > "${RUNNER_TEMP}/changed-files.txt"
+          for attempt in 1 2 3; do
+            if timeout 25s gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" \
+              --jq '.[] | .filename, (.previous_filename // empty)' > "${RUNNER_TEMP}/changed-files.txt"; then
+              exit 0
+            fi
+            [ "$attempt" -lt 3 ] && sleep 3
+          done
+          rm -f "${RUNNER_TEMP}/changed-files.txt"
+          echo "::warning::GitHub API failed to list changed files after 3 attempts; failing open so every lane runs."
+          exit 0
       - name: Decide the lanes
         id: lanes
         env:
@@ -68,12 +81,19 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
         with:
           persist-credentials: false
       - name: Install the pinned toolchain
-        run: rustup toolchain install --no-self-update
+        timeout-minutes: 2
+        run: |
+          rustup toolchain install --no-self-update || {
+            echo "::error::Rustup (static.rust-lang.org) failed to install the pinned Rust toolchain."
+            exit 1
+          }
       - run: cargo fmt --all --check
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        timeout-minutes: 2
         with:
           node-version-file: .node-version
           package-manager-cache: false
@@ -100,15 +120,24 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
         with:
           persist-credentials: false
       # Pure Rust workspace: no Node frontend build required.
-      - uses: ./.github/actions/setup-rust
+      - id: setup-rust
+        uses: ./.github/actions/setup-rust
+        timeout-minutes: 2
         with:
           save-cache: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      - if: failure() && steps.setup-rust.outcome == 'failure'
+        run: echo "::error::Rust setup failed (Rustup, GitHub Actions Cache, or OS package index)."
+      - id: install-nextest
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        timeout-minutes: 2
         with:
           tool: cargo-nextest@0.9.150
+      - if: failure() && steps.install-nextest.outcome == 'failure'
+        run: echo "::error::GitHub Releases failed to download cargo-nextest (taiki-e/install-action)."
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo nextest run --locked --workspace --profile ci
       - name: Flaky tests
@@ -122,6 +151,7 @@ jobs:
           fi
       - name: Upload JUnit
         if: always()
+        timeout-minutes: 2
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit-${{ matrix.label }}
@@ -137,23 +167,43 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
         with:
           persist-credentials: false
       - name: Install the pinned toolchain (rust-toolchain.toml)
-        run: rustup toolchain install --no-self-update
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        timeout-minutes: 2
+        run: |
+          rustup toolchain install --no-self-update || {
+            echo "::error::Rustup (static.rust-lang.org) failed to install the pinned Rust toolchain."
+            exit 1
+          }
+      - id: install-deny
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        timeout-minutes: 2
         with:
           tool: cargo-deny@0.20.2
+      - if: failure() && steps.install-deny.outcome == 'failure'
+        run: echo "::error::GitHub Releases failed to download cargo-deny (taiki-e/install-action)."
       # Advisories are not checked here: the daily Advisories workflow does.
-      - run: cargo deny --locked check bans licenses sources
-      - name: Dependency review
+      - name: Check bans, licenses and sources
+        timeout-minutes: 2
+        run: |
+          if ! cargo deny --locked check bans licenses sources; then
+            echo "::error::cargo-deny failed (crates.io index or policy check)."
+            exit 1
+          fi
+      - id: dependency-review
+        name: Dependency review
         if: github.event_name == 'pull_request'
+        timeout-minutes: 2
         uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: high
           allow-licenses: >-
             MIT, MIT-0, Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-2-Clause, BSD-3-Clause,
             ISC, Zlib, Unicode-3.0, CC0-1.0, 0BSD, BSL-1.0, MPL-2.0, Unlicense
+      - if: failure() && steps.dependency-review.outcome == 'failure'
+        run: echo "::error::GitHub Dependency Review API failed."
 
   automation:
     name: automation
@@ -163,30 +213,43 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
         with:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        timeout-minutes: 2
         with:
           node-version-file: .node-version
           package-manager-cache: false
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+      - id: install-zizmor
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        timeout-minutes: 2
         with:
           tool: zizmor@1.31.1
+      - if: failure() && steps.install-zizmor.outcome == 'failure'
+        run: echo "::error::GitHub Releases failed to download zizmor (taiki-e/install-action)."
       - name: Install actionlint 1.7.12
+        timeout-minutes: 2
         # Pinned release, verified against a checksum committed here.
         run: |
-          curl -fsSL -o "${RUNNER_TEMP}/actionlint.tar.gz" https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          curl --connect-timeout 15 --max-time 60 -fsSL -o "${RUNNER_TEMP}/actionlint.tar.gz" https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz || {
+            echo "::error::GitHub Releases failed to download actionlint."
+            exit 1
+          }
           echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  ${RUNNER_TEMP}/actionlint.tar.gz" | sha256sum --check
           tar -xzf "${RUNNER_TEMP}/actionlint.tar.gz" -C "${RUNNER_TEMP}" actionlint
       - name: actionlint
         run: '"${RUNNER_TEMP}/actionlint"'
       - name: zizmor
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: zizmor --format github .github
+        # Offline only in CI: online GitHub API audits run daily in advisories.yml.
+        run: zizmor --offline --format github .github
       - name: Schemas
+        timeout-minutes: 2
         run: |
-          python3 -m pip install --user check-jsonschema==0.39.0
+          python3 -m pip install --user check-jsonschema==0.39.0 || {
+            echo "::error::PyPI (pip) failed to install check-jsonschema."
+            exit 1
+          }
           check-jsonschema --builtin-schema vendor.github-issue-forms .github/ISSUE_TEMPLATE/bug_report.yml .github/ISSUE_TEMPLATE/feature_request.yml
           check-jsonschema --builtin-schema vendor.github-issue-config .github/ISSUE_TEMPLATE/config.yml
           if [ -f .github/dependabot.yml ]; then check-jsonschema --builtin-schema vendor.dependabot .github/dependabot.yml; fi
@@ -199,9 +262,11 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
         with:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        timeout-minutes: 2
         with:
           node-version-file: .node-version
           package-manager-cache: false
@@ -237,9 +302,11 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
         with:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        timeout-minutes: 2
         with:
           node-version-file: .node-version
           package-manager-cache: false
