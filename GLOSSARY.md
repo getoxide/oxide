@@ -17,7 +17,7 @@ A shell session in a folder, shown in the centre of the window and listed in the
 _Avoid_: Thread, session, console, tab, Agent terminal
 
 **New Terminal picker**:
-The overlay opened by New terminal (the sidebar's top button or ⌘N). It asks where to open a Terminal: Home first and highlighted, so ⌘N then Enter opens one in the home folder; then the known Projects from most to least recently used (a Project is used when one of its Terminals is opened or selected); then never-used Projects alphabetically. Typing filters it and Esc closes it. At its bottom it registers new Projects (an existing folder, a new folder with `git init`, a clone from a Git URL or of one of the user's GitHub repositories found through `gh`) and opens a Terminal in them. Project discovery does not depend on Settings: scan roots are built-in folders.
+The overlay opened by New terminal (the sidebar's top button or ⌘N). It asks where to open a Terminal: Home first; then the known Projects from most to least recently used (a Project is used when one of its Terminals is opened or selected); then never-used Projects alphabetically. It opens with the selected Terminal's Project highlighted (Home when that Terminal is in no Project), so ⌘N then Enter opens another Terminal where the user already is. Typing filters it and Esc closes it. At its bottom it registers new Projects (an existing folder, a new folder with `git init`, a clone from a Git URL or of one of the user's GitHub repositories found through `gh`) and opens a Terminal in them. Project discovery does not depend on Settings: scan roots are built-in folders.
 _Avoid_: Project palette, Project switcher, quick open
 
 **Command block**:

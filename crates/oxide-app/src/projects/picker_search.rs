@@ -110,6 +110,17 @@ pub fn picker_rows(projects: &[ProjectSummary], query: &str) -> Vec<PickerRow> {
     rows
 }
 
+/// The row highlighted when the picker opens: the Project of the selected Terminal, so a new
+/// Terminal there is one Enter away, else the first row (Home).
+pub fn initial_highlight(rows: &[PickerRow], current_project: Option<u32>) -> usize {
+    current_project
+        .and_then(|id| {
+            rows.iter()
+                .position(|row| matches!(row, PickerRow::Project(p) if p.id == id))
+        })
+        .unwrap_or(0)
+}
+
 pub fn match_actions(query: &str) -> Vec<PaletteAction> {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
@@ -158,6 +169,20 @@ mod tests {
         assert_eq!(rows[2], PickerRow::Project(projects[2].clone()));
         assert_eq!(rows[3], PickerRow::Project(projects[1].clone()));
         assert_eq!(rows[4], PickerRow::Project(projects[0].clone()));
+    }
+
+    #[test]
+    fn highlights_the_project_of_the_selected_terminal() {
+        let projects = vec![
+            project(1, "alpha", Some("2026-11-30T12:00:00Z")),
+            project(2, "oxide", Some("2026-11-30T10:00:00Z")),
+        ];
+        let rows = picker_rows(&projects, "");
+        // Home, then alpha (used last), then oxide.
+        assert_eq!(rows[2], PickerRow::Project(projects[1].clone()));
+        assert_eq!(initial_highlight(&rows, Some(2)), 2);
+        assert_eq!(initial_highlight(&rows, None), 0);
+        assert_eq!(initial_highlight(&rows, Some(99)), 0);
     }
 
     #[test]
