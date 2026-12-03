@@ -6,6 +6,10 @@ Closes #<!-- issue id -->
 
 <!-- Base branch: `main`. See CONTRIBUTING.md. -->
 
+## Details the docs did not answer
+
+<!-- Details the docs did not answer and I had to decide: … (write "none" when none). -->
+
 ## Checklist
 
 - [ ] The title is a Conventional Commit (`feat(scope): …`); squash makes it the `main` commit (checked by `pr-title`)
