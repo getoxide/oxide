@@ -228,7 +228,7 @@ Record the fingerprint where Release Managers can find it. Rotating the key mean
 - `.rpm` `%post` writes `/etc/yum.repos.d/oxide.repo` (the same content as the documented `oxide.repo`) unless it, or another repo file that names the repository, exists; `%preun` removes it on erase only (`$1` is 0, never on upgrade) while it is unchanged. rpm holds the keyring lock for the whole transaction, so a scriptlet can neither import nor delete a key: `dnf` imports the key from the repo file's `gpgkey` on first use (the prompt the documented setup has), and it stays in the rpm keyring after an erase (remove it by hand with `rpm -qa gpg-pubkey --qf '%{NAME}-%{VERSION}-%{RELEASE} %{SUMMARY}\n' | grep -i oxide`, then `sudo rpm -e <that name>`). The repo file sets `skip_if_unavailable=1` so an unreachable repository never breaks the user's `dnf`. Both scripts add nothing when the package's own version is a pre-release (`-` in the `.deb` version, `-`, `_` or `~` in the `.rpm` one), because pre-releases never enter the repositories.
 - The scripts touch nothing else: `tools/ci/maintainer-scripts.test.mjs` pins the paths, the lines against `tools/ci/policy.mjs` (`aptSourceFile`, `dnfRepoFile`) and the README commands, and runs shellcheck. A file the user edited is never overwritten or deleted.
 
-**Rehearsal before 1.0.0.** Publish two `-rc` drafts, download their assets into a directory laid out like the published repositories (APT files at the root, `rpm/` with the DNF metadata, each tag's assets under `download/<tag>/`), serve it over HTTP and point Debian, Ubuntu and Fedora containers (x64 and arm64, `--platform`) at it: follow the README steps with the local addresses, install from the first draft and upgrade to the second with signature checking on. `tools/ci/sign-repositories.sh` takes a fourth argument, the base URL of the packages, so the DNF metadata of a rehearsal can name the local server.
+**Local Linux repository rehearsal.** Publish two `-rc` drafts, download their assets into a directory laid out like the published repositories (APT files at the root, `rpm/` with the DNF metadata, each tag's assets under `download/<tag>/`), serve it over HTTP and point Debian, Ubuntu and Fedora containers (x64 and arm64, `--platform`) at it: follow the README steps with the local addresses, install from the first draft and upgrade to the second with signature checking on. `tools/ci/sign-repositories.sh` takes a fourth argument, the base URL of the packages, so the DNF metadata of a rehearsal can name the local server.
 
 ### The update feeds
 
@@ -284,7 +284,7 @@ Only a Release Manager does this. Hotfixes on `release/x.y` branches follow the 
 7. **Watch** the *Verify release* run. If it opens an issue, roll forward. Its first step refuses a release whose *pre-release* box disagrees with the tag (a `-rc` tag must be ticked, a stable tag must not): GitHub's "latest" link, the stable feed and the repositories skip a flagged release. Nothing is written in that case; a published release is immutable, so fix it forward.
    The `deploy update site`, `update feeds` and `linux repositories` jobs are gated by `needs:`: when an earlier job fails, the later jobs are skipped. After fixing the cause, re-run them by hand: open the failed run → *Re-run failed jobs*, or from the CLI `gh run rerun <run-id> --failed --repo getoxide/oxide`. Because `dnf-site.tar.gz` is attached to each release, the update site can be rebuilt from any published stable release at any time.
 
-**Domain and update site setup (done once before `-rc.1`).**
+**Domain and update site setup (done once).**
 1. Ensure auto-renewal is enabled on `getoxide.dev` at the registrar and point its nameservers at Cloudflare (Free plan).
 2. In Cloudflare Workers & Pages, create a Worker with Static Assets named `oxide-updates` (Upload your static files).
 3. Under **Settings → Domains & Routes → Add → Custom domain**, bind `updates.getoxide.dev` (Cloudflare provisions DNS and HTTPS automatically).
@@ -294,15 +294,17 @@ Only a Release Manager does this. Hotfixes on `release/x.y` branches follow the 
 
 **Moving `updates.getoxide.dev` to another host later.** Serve the same paths over HTTPS on the new server: `/latest.json` (or 302 to `latest.json`), `/apt/*` (or 302 to the APT flat repository assets), and `/rpm/` (the DNF `repodata/`, `oxide-repository.asc`, `oxide.repo`), then switch the DNS record for `updates.getoxide.dev`. Existing installs and Linux systems need no change.
 
-**Rehearsal to 1.0.1.**
-1. Bump to `1.0.0-rc.1`, merge, tag `v1.0.0-rc.1`, approve `release`, and publish it as a **pre-release**. Repeat for `1.0.0-rc.2`.
-2. Install `-rc.1` on each platform, update to `-rc.2`, and record the result for every platform on the tracker:
-   - **macOS (Apple Silicon):** open from `.dmg` first (verify the move-to-Applications notice), move to `/Applications`, update to `-rc.2`, restart, verify Session restore, and record whether Gatekeeper or privacy permissions (Files and Folders, Full Disk Access) ask again.
-   - **Windows x64 & arm64:** update once with *Restart now* and once with *Later* followed by quitting; record that both install with no wizard pages and start `-rc.2`.
-   - **Linux AppImage x64 & arm64:** verify and record that the launched AppImage file is replaced by `-rc.2`.
+**Rehearsal and first stable GPUI release.**
+1. Bump to `X.Y.Z-rc.1` (for example `1.0.3-rc.1`), merge, tag `vX.Y.Z-rc.1`, approve `release`, and publish it as a **pre-release**. Repeat for `X.Y.Z-rc.2`.
+2. Install `-rc.1` from its assets on each platform, update to `-rc.2` via the *Update* button, and record the result for every platform on the tracker:
+   - **macOS (Apple Silicon):** open from `.dmg` first (verify the drag-to-Applications layout and move-to-Applications notice), move to `/Applications`, update to `-rc.2`, restart, verify Session restore and that **exactly one** Oxide is installed reporting `-rc.2`, and record whether Gatekeeper or privacy permissions (Files and Folders, Full Disk Access) ask again.
+   - **Windows x64 & arm64:** update once with *Restart now* and once with *Later* followed by quitting; verify and record that both install with no wizard pages, start `-rc.2`, and leave **exactly one** Oxide entry in Apps & features.
+   - **Linux AppImage x64 & arm64:** verify and record that the launched AppImage file is replaced by `-rc.2` and reports the new version.
    - **Debian, Ubuntu, Fedora (x64 & arm64):** download the `-rc` drafts into a local HTTP directory (re-signing DNF with `sign-repositories.sh` pointing at the local URL) and record that install, upgrade, and purge/erase succeed both from the downloaded package and from the documented setup, with no signature warning.
-3. Publish `1.0.0` as a **stable** release (untick *Set as a pre-release*). `-rc` installs update to it automatically; maintainers on older pre-updater versions must install `1.0.0` by hand once.
-4. Publish `1.0.1` as a **stable** release and verify live upgrades on `1.0.0`: `sudo apt update && sudo apt upgrade` (Debian/Ubuntu), `sudo dnf upgrade` (Fedora), and the *Update* button on macOS, Windows, and AppImage.
+3. Publish `X.Y.Z` as a **stable** release (untick *Set as a pre-release*). `-rc` installs update to it automatically.
+4. **Verify 1.0.x → GPUI upgrade on real 1.0.x installs** at the first stable GPUI release (a stable 1.0.x install never reads the pre-release feed, so it cannot be offered an `-rc`):
+   - **macOS, Windows (x64 & arm64), Linux AppImage (x64 & arm64):** launch an official 1.0.x install, confirm it is offered `X.Y.Z` from `https://updates.getoxide.dev/latest.json` and verifies its minisign signature (`692A8984428B953D`), click *Update*, and after restart confirm **exactly one** Oxide is installed, reporting `X.Y.Z`, with Projects and settings preserved.
+   - **Debian, Ubuntu, Fedora (x64 & arm64):** on a 1.0.x package install, run `sudo apt update && sudo apt upgrade` (Debian/Ubuntu) or `sudo dnf upgrade` (Fedora), confirm the package upgrades cleanly with no signature warning, and confirm the launcher starts the GPUI app at `X.Y.Z`.
 
 **Rollback is rolling forward.** Published releases are immutable and users only move forward. Never try to edit one under pressure: publish `vX.Y.Z+1`. While Oxide is pre-1.0, a minor bump may break and a patch bump only fixes.
 
