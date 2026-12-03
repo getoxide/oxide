@@ -130,6 +130,15 @@ jobs:
       - name: Build the native GPUI app
         run: cargo build --release --locked -p oxide-app
 
+      - name: Package the Linux installers
+        if: startsWith(inputs.platform, 'linux-')
+        timeout-minutes: 5
+        env:
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          version=$(node -p "require('fs').readFileSync('Cargo.toml','utf8').match(/^version\s*=\s*\"([^\"]+)\"/m)[1]")
+          node tools/package-linux.mjs "$PLATFORM" "$version"
+
       - name: Name the artifact
         id: name
         env:
@@ -143,10 +152,19 @@ jobs:
           PLATFORM: ${{ inputs.platform }}
           SIGNED: ${{ steps.apple.outputs.signed }}
           NOTARIZED: ${{ steps.apple.outputs.notarized }}
+          OXIDE_UPDATE_SIGNING_KEY: ${{ secrets.OXIDE_UPDATE_SIGNING_KEY }}
+          OXIDE_UPDATE_SIGNING_KEY_PASSWORD: ${{ secrets.OXIDE_UPDATE_SIGNING_KEY_PASSWORD }}
         # Stages deliverables and verifies the updater signature against the compiled-in public key
         # using RELEASE_MANIFEST in tools/ci/policy.mjs.
         run: |
           version=$(node -p "require('fs').readFileSync('Cargo.toml','utf8').match(/^version\s*=\s*\"([^\"]+)\"/m)[1]")
+          case "$PLATFORM" in
+            linux-x64|linux-aarch64)
+              for appimage in target/release/bundle/appimage/*.AppImage; do
+                node tools/ci/cli.mjs sign-updater "$appimage" "$version"
+              done
+              ;;
+          esac
           node tools/ci/cli.mjs stage "$PLATFORM" "$version" target/release/bundle staged
           case "$PLATFORM" in
             macos-aarch64)
