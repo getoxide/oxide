@@ -597,6 +597,29 @@ mod tests {
     }
 
     #[test]
+    fn a_project_added_while_a_block_runs_regroups_the_terminal_at_once() {
+        use crate::place::KnownProject;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_string_lossy().into_owned();
+        let projects = KnownProjects::default();
+        let state = OutputState {
+            place: Arc::new(PlaceTracker::new(&folder, Arc::clone(&projects))),
+            ..state(Some("mine"))
+        };
+        assert_eq!(state.place.current().project_id, None);
+
+        // The shell has not moved and its block still runs, but the new Project holds its folder.
+        *projects.lock_recover() = Arc::new(vec![KnownProject {
+            id: 7,
+            root: dir.path().canonicalize().unwrap(),
+        }]);
+        state.place.refresh();
+
+        assert_eq!(state.place.current().project_id, Some(7));
+        assert_eq!(state.block_token.lock_recover().as_deref(), Some("mine"));
+    }
+
+    #[test]
     fn a_pty_child_without_a_pid_fails_the_start() {
         assert!(matches!(require_pid(None), Err(Error::Terminal(_))));
         assert!(matches!(require_pid(Some(0)), Err(Error::Terminal(_))));
