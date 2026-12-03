@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -5,14 +6,18 @@ import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { generateMinisignKeypair, signUpdaterPackage } from "./minisign.mjs";
 import {
-  bumpVersion, checkPrTitle, checkPrerelease, checkReleaseVersion, commandLine, dependabotDecision, evaluateGate, lanesFor,
+  bumpVersion, checkPrTitle, checkPrerelease, checkReleaseVersion, commandLine, dependabotDecision, evaluateGate, lanesFor, PATH_RULES,
   ADVISORY_SCANS, downloadsSection, localPlan, previousReleaseTag, releaseNotes,
   INSTALLERS, RELEASE_MANIFEST, UPDATER_PLATFORMS, UPDATE_SECRETS, buildMatrix, buildUpdateFeed, checkPublishedFeeds, checkUpdaterSignature, extractUpdatePublicKey, feedUrls, isUpdaterOnlyAsset, missingSecrets, prereleaseFeedUrl, releaseChecksums, stagePlan, verifyUpdaterPackages,
   APT_REPOSITORY_FILES, REPOSITORY_KEY_FILES, REPOSITORY_SECRETS, aptReleaseFile, checkAptRepository, checkDnfRepository, dnfRepoFile, aptSourceFile, APT_KEYRING_PATH, APT_SOURCE_PATH, DNF_REPO_PATH, isRepositoryAsset, missingPresent, repositoryPlan,
 } from "./policy.mjs";
 
-const ALL_ON = { rust: true, bundle: true, supplyChain: true, automation: true };
-const ALL_OFF = { rust: false, bundle: false, supplyChain: false, automation: false };
+const ALL_PLATFORMS = RELEASE_MANIFEST.map((entry) => entry.platform);
+const MACOS_PLATFORMS = ["macos-aarch64"];
+const WINDOWS_PLATFORMS = ["windows-x64", "windows-aarch64"];
+const LINUX_PLATFORMS = ["linux-x64", "linux-aarch64"];
+const ALL_ON = { rust: true, bundle: true, bundlePlatforms: ALL_PLATFORMS, supplyChain: true, automation: true };
+const ALL_OFF = { rust: false, bundle: false, bundlePlatforms: [], supplyChain: false, automation: false };
 
 describe("lanesFor", () => {
   test("a docs-only change turns every lane off", () => {
@@ -20,46 +25,66 @@ describe("lanesFor", () => {
   });
 
   test("repository metadata files turn every lane off", () => {
-    assert.deepEqual(lanesFor(["CITATION.cff", "llms.txt"], "pull_request"), ALL_OFF);
+    assert.deepEqual(lanesFor([".gitattributes", "llms.txt"], "pull_request"), ALL_OFF);
   });
 
-  test("a bundled app asset or icon change turns on bundle and rust", () => {
-    assert.deepEqual(lanesFor(["crates/oxide-app/assets/icons/oxide-app-icon.svg"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true });
-    assert.deepEqual(lanesFor(["crates/oxide-app/icons-dev/icon.png"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true });
-    assert.deepEqual(lanesFor(["crates/oxide-app/dmg/README.md"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true });
-  });
-
-  test("the Linux maintainer scripts and the shipped repository key run the bundle and their tests", () => {
-    for (const path of ["crates/oxide-app/linux/deb/postinst", "crates/oxide-app/linux/rpm/preun.sh", "crates/oxide-app/linux/repository/oxide-repository.gpg"]) {
-      assert.deepEqual(lanesFor([path], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, automation: true }, path);
+  test("a Rust-only source change runs rust only with no release build", () => {
+    for (const path of ["crates/oxide-app/src/lib.rs", "crates/oxide-core/src/lib.rs", "crates/oxide-platform/src/lib.rs"]) {
+      assert.deepEqual(lanesFor([path], "pull_request"), { ...ALL_OFF, rust: true }, path);
     }
   });
 
-  test("the Linux packaging script and config module turn on bundle and automation", () => {
+  test("a Node tooling script change runs automation only with no release build", () => {
+    for (const path of ["tools/check.mjs", "tools/build.mjs", "tools/checks/platform-layer.mjs", "tools/ci/policy.mjs", "tools/ci/cli.mjs"]) {
+      assert.deepEqual(lanesFor([path], "pull_request"), { ...ALL_OFF, automation: true }, path);
+    }
+  });
+
+  test("a bundled app asset or dev icon change turns on rust and all bundle platforms", () => {
+    assert.deepEqual(lanesFor(["crates/oxide-app/assets/icons/oxide-app-icon.svg"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, bundlePlatforms: ALL_PLATFORMS });
+    assert.deepEqual(lanesFor(["crates/oxide-app/icons-dev/icon.png"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, bundlePlatforms: ALL_PLATFORMS });
+  });
+
+  test("macOS packaging inputs run only macos-aarch64 packaging", () => {
+    assert.deepEqual(lanesFor(["crates/oxide-app/dmg/README.md"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, bundlePlatforms: MACOS_PLATFORMS });
+    assert.deepEqual(lanesFor(["crates/oxide-app/icons/icon.icns"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, bundlePlatforms: MACOS_PLATFORMS });
+    assert.deepEqual(lanesFor(["tools/packaging/macos.mjs"], "pull_request"), { ...ALL_OFF, bundle: true, bundlePlatforms: MACOS_PLATFORMS, automation: true });
+  });
+
+  test("Windows packaging inputs run only Windows packaging", () => {
+    for (const path of ["crates/oxide-app/windows/installer.nsi", "crates/oxide-app/windows/oxide.rc", "crates/oxide-app/icons/icon.ico", "crates/oxide-app/build.rs"]) {
+      assert.deepEqual(lanesFor([path], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, bundlePlatforms: WINDOWS_PLATFORMS }, path);
+    }
+    assert.deepEqual(lanesFor(["tools/ci/package-windows.mjs"], "pull_request"), { ...ALL_OFF, bundle: true, bundlePlatforms: WINDOWS_PLATFORMS, automation: true });
+  });
+
+  test("Linux packaging inputs, maintainer scripts, and repository key run only Linux packaging", () => {
+    for (const path of ["crates/oxide-app/linux/deb/postinst", "crates/oxide-app/linux/rpm/preun.sh", "crates/oxide-app/linux/repository/oxide-repository.gpg", "crates/oxide-app/icons/128x128.png"]) {
+      assert.deepEqual(lanesFor([path], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, bundlePlatforms: LINUX_PLATFORMS, ...(path.includes("/linux/") ? { automation: true } : {}) }, path);
+    }
     for (const path of ["tools/package-linux.mjs", "tools/ci/linux-packaging.mjs"]) {
-      assert.deepEqual(lanesFor([path], "pull_request"), { ...ALL_OFF, bundle: true, automation: true }, path);
+      assert.deepEqual(lanesFor([path], "pull_request"), { ...ALL_OFF, bundle: true, bundlePlatforms: LINUX_PLATFORMS, automation: true }, path);
     }
   });
 
-  test("a bundled licence file under docs turns on bundle", () => {
-    assert.deepEqual(lanesFor(["docs/licenses/inter.txt"], "pull_request"), { ...ALL_OFF, bundle: true });
+  test("a bundled licence file under docs turns on macOS and Linux bundle platforms", () => {
+    assert.deepEqual(lanesFor(["docs/licenses/inter.txt"], "pull_request"), { ...ALL_OFF, bundle: true, bundlePlatforms: [...MACOS_PLATFORMS, ...LINUX_PLATFORMS] });
   });
 
-  test("a lockfile change turns on supplyChain and bundle", () => {
-    assert.deepEqual(lanesFor(["Cargo.lock"], "pull_request"), { ...ALL_OFF, rust: true, supplyChain: true, bundle: true });
+  test("a lockfile, manifest, or toolchain change turns on supplyChain/rust and all bundle platforms", () => {
+    assert.deepEqual(lanesFor(["Cargo.lock"], "pull_request"), { ...ALL_OFF, rust: true, supplyChain: true, bundle: true, bundlePlatforms: ALL_PLATFORMS });
+    assert.deepEqual(lanesFor(["Cargo.toml"], "pull_request"), { ...ALL_OFF, rust: true, supplyChain: true, bundle: true, bundlePlatforms: ALL_PLATFORMS });
+    assert.deepEqual(lanesFor(["crates/oxide-app/Cargo.toml"], "pull_request"), { ...ALL_OFF, rust: true, supplyChain: true, bundle: true, bundlePlatforms: ALL_PLATFORMS });
+    assert.deepEqual(lanesFor(["rust-toolchain.toml"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, bundlePlatforms: ALL_PLATFORMS });
   });
 
-  test("a change to the shared Rust setup turns on rust and automation", () => {
-    assert.deepEqual(lanesFor([".github/actions/setup-rust/action.yml"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, automation: true });
+  test("a change to the shared Rust setup turns on rust, all bundle platforms, and automation", () => {
+    assert.deepEqual(lanesFor([".github/actions/setup-rust/action.yml"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, bundlePlatforms: ALL_PLATFORMS, automation: true });
   });
 
-  test("a workflow change turns on automation, and bundle if it is the build workflow", () => {
+  test("a workflow change turns on automation, and all bundle platforms if it is the build workflow", () => {
     assert.deepEqual(lanesFor([".github/workflows/ci.yml"], "pull_request"), { ...ALL_OFF, automation: true });
-    assert.deepEqual(lanesFor([".github/workflows/build.yml"], "pull_request"), { ...ALL_OFF, automation: true, bundle: true });
-  });
-
-  test("a packaging script change turns on bundle and automation", () => {
-    assert.deepEqual(lanesFor(["tools/packaging/macos.mjs"], "pull_request"), { ...ALL_OFF, bundle: true, automation: true });
+    assert.deepEqual(lanesFor([".github/workflows/build.yml"], "pull_request"), { ...ALL_OFF, automation: true, bundle: true, bundlePlatforms: ALL_PLATFORMS });
   });
 
   test("an unknown top-level path turns every lane on", () => {
@@ -72,9 +97,22 @@ describe("lanesFor", () => {
     assert.deepEqual(lanesFor(["docs/a.md"], "pull_request", { total: 4000 }), ALL_ON);
   });
 
-  test("push, schedule and dispatch events turn every lane on", () => {
+  test("push, schedule and dispatch events turn every lane and every shipped platform on", () => {
     for (const event of ["push", "schedule", "workflow_dispatch"]) {
       assert.deepEqual(lanesFor(["docs/workbench.md"], event), ALL_ON);
+    }
+  });
+
+  test("every PATH_RULES pattern matches a tracked file and every tracked file matches at least one rule", () => {
+    const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
+    const tracked = execFileSync("git", ["ls-files"], { cwd: repoRoot, encoding: "utf8" })
+      .split(/\r?\n/)
+      .filter(Boolean);
+    for (const [pattern] of PATH_RULES) {
+      assert.ok(tracked.some((file) => pattern.test(file)), `PATH_RULES pattern ${pattern} matches no tracked file`);
+    }
+    for (const file of tracked) {
+      assert.ok(PATH_RULES.some(([pattern]) => pattern.test(file)), `Tracked file ${file} matches no rule in PATH_RULES`);
     }
   });
 });
@@ -1178,8 +1216,10 @@ describe("RELEASE_MANIFEST", () => {
     const release = readWf("release.yml");
     const build = readWf("build.yml");
     const runners = JSON.parse(build.match(/fromJSON\('([^']+)'\)/)[1]);
-    for (const { platform, label, runner } of buildMatrix()) {
-      assert.ok(ci.includes(`{ label: ${label}, platform: ${platform} }`), `ci.yml missing ${platform}`);
+    assert.match(ci, /bundlePlatforms:\s*\$\{\{\s*steps\.lanes\.outputs\.bundlePlatforms\s*\}\}/);
+    assert.match(ci, /bundleMatrix:\s*\$\{\{\s*steps\.lanes\.outputs\.bundleMatrix\s*\}\}/);
+    assert.match(ci, /include:\s*\$\{\{\s*fromJSON\(needs\.changes\.outputs\.bundleMatrix\)\s*\}\}/);
+    for (const { platform, runner } of buildMatrix()) {
       assert.ok(release.includes(platform), `release.yml missing ${platform}`);
       assert.equal(runners[platform], runner, `build.yml runner mismatch for ${platform}`);
     }

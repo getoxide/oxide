@@ -3,59 +3,86 @@
 import { createHash, createPublicKey, verify } from "node:crypto";
 
 const LANES = ["rust", "bundle", "supplyChain", "automation"];
-const allLanes = (on) => Object.fromEntries(LANES.map((lane) => [lane, on]));
+const allLanes = (on) => ({
+  rust: on,
+  bundle: on,
+  bundlePlatforms: on ? RELEASE_MANIFEST.map((entry) => entry.platform) : [],
+  supplyChain: on,
+  automation: on,
+});
 const escapeRegExp = (text) => text.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
 
 // The shared build workflow, called by CI for bundles and by Release.
 const BUILD_WORKFLOW = ".github/workflows/build.yml";
 
-// Each rule names the lanes a path can affect. A path must match at least one
-// rule; `[]` marks paths that affect no lane (docs, notes).
-const PATH_RULES = [
-  [/^crates\//, ["rust"]],
-  [/^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.cargo\/.*|\.config\/nextest\.toml)$/, ["rust"]],
-  [/^\.github\/actions\/setup-rust\//, ["rust", "bundle"]], // the shared Rust setup: toolchain, cache, libclang, Linux libraries
-  [/^\.node-version$/, ["automation"]],
+// Each rule names the lanes a path can affect and which bundle platform groups
+// ("all", "macos", "windows", "linux") it requires. A path must match at least
+// one rule; `{}` marks paths that affect no lane (docs, notes).
+export const PATH_RULES = [
+  [/^crates\//, { lanes: ["rust"] }],
+  [/^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.cargo\/.*|\.config\/nextest\.toml|clippy\.toml)$/, { lanes: ["rust"] }],
+  [/^\.github\/actions\/setup-rust\//, { lanes: ["rust"], bundle: ["all"] }], // the shared Rust setup: toolchain, cache, libclang, Linux libraries
+  [/^\.node-version$/, { lanes: ["automation"] }],
   // Packaging inputs and bundled app assets.
-  [/^crates\/oxide-app\/(assets\/.*|icons(-dev)?\/.*|dmg\/.*)$/, ["bundle"]],
-  [/^docs\/licenses\//, ["bundle"]], // bundled as app resources
+  [/^crates\/oxide-app\/(assets\/.*|icons-dev\/.*)$/, { bundle: ["all"] }],
+  [/^crates\/oxide-app\/dmg\/.*$/, { bundle: ["macos"] }],
+  [/^crates\/oxide-app\/icons\/icon\.icns$/, { bundle: ["macos"] }],
+  [/^crates\/oxide-app\/windows\/.*$/, { bundle: ["windows"] }],
+  [/^crates\/oxide-app\/icons\/icon\.ico$/, { bundle: ["windows"] }],
+  [/^crates\/oxide-app\/build\.rs$/, { bundle: ["windows"] }],
+  [/^tools\/ci\/package-windows\.mjs$/, { bundle: ["windows"] }],
+  [/^crates\/oxide-app\/icons\/.*\.png$/, { bundle: ["linux"] }],
   // The .deb and .rpm maintainer scripts and the key they install: bundled by release packaging, tested by
   // tools/ci/maintainer-scripts.test.mjs (the automation lane).
-  [/^crates\/oxide-app\/linux\//, ["bundle", "automation"]],
-  [/^(Cargo\.toml|Cargo\.lock|crates\/[^/]+\/Cargo\.toml)$/, ["bundle", "supplyChain"]],
-  [/^(crates\/[^/]+\/build\.rs|tools\/(build|package-[^/]+)\.mjs|tools\/ci\/linux-packaging\.mjs|tools\/checks\/.*)$/, ["bundle"]],
-  [/^tools\/packaging\//, ["bundle"]],
-  [new RegExp(`^${escapeRegExp(BUILD_WORKFLOW)}$`), ["bundle"]],
-  [/^deny\.toml$/, ["supplyChain"]],
-  [/^(\.github|tools)\//, ["automation"]],
-  [/^(docs|assets|\.agents|\.impeccable)\//, []],
-  [/^[^/]+\.md$/, []],
-  [/^(LICENSE|CITATION\.cff|llms\.txt|\.gitignore|\.gitmodules)$/, []],
+  [/^crates\/oxide-app\/linux\//, { lanes: ["automation"], bundle: ["linux"] }],
+  [/^(tools\/package-linux\.mjs|tools\/ci\/linux-packaging\.mjs)$/, { bundle: ["linux"] }],
+  [/^docs\/licenses\//, { bundle: ["macos", "linux"] }], // bundled as app resources on macOS and Linux
+  [/^(Cargo\.toml|Cargo\.lock|crates\/[^/]+\/Cargo\.toml)$/, { lanes: ["supplyChain"], bundle: ["all"] }],
+  [/^rust-toolchain\.toml$/, { bundle: ["all"] }],
+  [/^tools\/packaging\//, { bundle: ["macos"] }],
+  [new RegExp(`^${escapeRegExp(BUILD_WORKFLOW)}$`), { bundle: ["all"] }],
+  [/^deny\.toml$/, { lanes: ["supplyChain"] }],
+  [/^(\.github|tools)\//, { lanes: ["automation"] }],
+  [/^(docs|assets)\//, {}],
+  [/^[^/]+\.md$/, {}],
+  [/^(LICENSE|llms\.txt|\.gitignore|\.gitattributes)$/, {}],
 ];
 
-function lanesForPath(path) {
-  const matched = PATH_RULES.filter(([pattern]) => pattern.test(path));
-  return matched.length === 0 ? undefined : matched.flatMap(([, on]) => on);
+function expandBundleGroups(groups) {
+  const selected = new Set();
+  for (const group of groups) {
+    for (const { platform } of RELEASE_MANIFEST) {
+      if (group === "all" || platform.startsWith(`${group}-`)) selected.add(platform);
+    }
+  }
+  return RELEASE_MANIFEST.map((entry) => entry.platform).filter((platform) => selected.has(platform));
 }
 
 // The pull request files API lists at most this many files.
 const MAX_LISTED_FILES = 3000;
 
 /**
- * Which CI lanes a change can affect. Fails open: every lane runs unless the
- * event is a pull request with a complete list of paths that every rule knows.
- * `total` is the PR's changed-file count; a shorter list was truncated (a
- * longer one is fine: renames list both paths).
+ * Which CI lanes (and which bundle platforms) a change can affect. Fails open:
+ * every lane and every shipped platform runs unless the event is a pull request
+ * with a complete list of paths that every rule knows. `total` is the PR's
+ * changed-file count; a shorter list was truncated (a longer one is fine:
+ * renames list both paths).
  */
 export function lanesFor(changedFiles, event, { total } = {}) {
   if (event !== "pull_request" || !Array.isArray(changedFiles) || changedFiles.length === 0) return allLanes(true);
   if (changedFiles.length >= MAX_LISTED_FILES || total > changedFiles.length) return allLanes(true);
   const result = allLanes(false);
+  const bundleGroups = new Set();
   for (const path of changedFiles) {
-    const on = lanesForPath(path);
-    if (!on) return allLanes(true);
-    for (const lane of on) result[lane] = true;
+    const matched = PATH_RULES.filter(([pattern]) => pattern.test(path));
+    if (matched.length === 0) return allLanes(true);
+    for (const [, rule] of matched) {
+      for (const lane of rule.lanes ?? []) result[lane] = true;
+      for (const group of rule.bundle ?? []) bundleGroups.add(group);
+    }
   }
+  result.bundlePlatforms = expandBundleGroups(bundleGroups);
+  result.bundle = result.bundlePlatforms.length > 0;
   return result;
 }
 
