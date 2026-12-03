@@ -10,5 +10,6 @@ pub mod markdown_editor;
 pub mod menu;
 pub mod people;
 pub mod reactions;
+pub mod resize_handle;
 pub mod split_button;
 pub mod timeline;
