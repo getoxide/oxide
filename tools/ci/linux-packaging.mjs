@@ -1,5 +1,5 @@
-// Pure configuration and verification helpers for Linux native packaging (AppImage, .deb, .rpm).
-import { createHash } from "node:crypto";
+// Pure configuration and verification helpers for Linux native packaging (AppImage, .deb, and .rpm).
+import { verifySha256 } from "./download.mjs";
 
 /**
  * Pinned Linux packaging tools downloaded on CI runners and verified by SHA-256 (ADR-0025).
@@ -49,10 +49,7 @@ export const LINUX_PACKAGING_TOOLS = {
 
 /** Verifies downloaded tool bytes against a committed SHA-256 hex digest. */
 export function verifyToolChecksum(toolName, bytes, expectedSha256) {
-  const actual = createHash("sha256").update(bytes).digest("hex");
-  if (actual !== expectedSha256.toLowerCase()) {
-    throw new Error(`${toolName} checksum mismatch: expected ${expectedSha256}, got ${actual}.`);
-  }
+  verifySha256(bytes, expectedSha256, toolName);
 }
 
 const ARCH_BY_PLATFORM = {

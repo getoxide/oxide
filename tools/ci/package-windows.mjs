@@ -1,12 +1,14 @@
 // Packages the Windows NSIS installer from the built `oxide-app.exe` using pinned, hash-checked
 // NSIS and `nsis_tauri_utils` archives.
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { downloadVerified, verifySha256 } from "./download.mjs";
 import { RELEASE_MANIFEST } from "./policy.mjs";
+
+export { verifySha256 };
 
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 
@@ -23,14 +25,6 @@ export const WINDOWS_PACKAGING_TOOLS = {
   },
 };
 
-export function verifySha256(buffer, expectedSha256, label) {
-  const actual = createHash("sha256").update(buffer).digest("hex");
-  if (actual !== expectedSha256.toLowerCase()) {
-    throw new Error(`SHA-256 mismatch for ${label}: expected ${expectedSha256}, got ${actual}.`);
-  }
-  return actual;
-}
-
 export function viVersion(version) {
   const core = String(version).split("-", 1)[0];
   const parts = core.split(".").slice(0, 3);
@@ -44,17 +38,6 @@ export function windowsBundleOutPath({ platform, version, bundleDir }) {
   const nsis = entry.deliverables.find((d) => d.kind === "nsis");
   if (!nsis) throw new Error(`Platform "${platform}" has no NSIS deliverable.`);
   return join(bundleDir, nsis.bundlePath(version));
-}
-
-async function downloadAndVerify(tool, zipPath, label) {
-  const response = await fetch(tool.url);
-  if (!response.ok) {
-    throw new Error(`Failed to download ${label} from ${tool.url}: HTTP ${response.status}`);
-  }
-  const buffer = Buffer.from(await response.arrayBuffer());
-  verifySha256(buffer, tool.sha256, label);
-  mkdirSync(dirname(zipPath), { recursive: true });
-  writeFileSync(zipPath, buffer);
 }
 
 function extractZip(zipPath, destDir) {
@@ -103,9 +86,15 @@ async function main() {
   const utilsZip = join(workDir, `nsis_tauri_utils-${WINDOWS_PACKAGING_TOOLS.nsisTauriUtils.version}.zip`);
   const nsisExtract = join(workDir, "nsis");
 
-  await downloadAndVerify(WINDOWS_PACKAGING_TOOLS.nsis, nsisZip, `nsis-${WINDOWS_PACKAGING_TOOLS.nsis.version}.zip`);
-  await downloadAndVerify(
-    WINDOWS_PACKAGING_TOOLS.nsisTauriUtils,
+  await downloadVerified(
+    WINDOWS_PACKAGING_TOOLS.nsis.url,
+    WINDOWS_PACKAGING_TOOLS.nsis.sha256,
+    nsisZip,
+    `nsis-${WINDOWS_PACKAGING_TOOLS.nsis.version}.zip`,
+  );
+  await downloadVerified(
+    WINDOWS_PACKAGING_TOOLS.nsisTauriUtils.url,
+    WINDOWS_PACKAGING_TOOLS.nsisTauriUtils.sha256,
     utilsZip,
     `nsis_tauri_utils-${WINDOWS_PACKAGING_TOOLS.nsisTauriUtils.version}.zip`,
   );

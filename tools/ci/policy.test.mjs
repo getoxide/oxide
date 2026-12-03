@@ -1173,6 +1173,40 @@ describe("CI network resilience", () => {
       assert.ok(ci.includes(service), `ci.yml failure messages must name ${service}`);
     }
   });
+
+  test("every network-dependent step in build.yml has a step timeout of at most 2 minutes", () => {
+    const build = read("build.yml");
+    const isNetworkStep = (step) =>
+      /^\s*uses:/m.test(step) ||
+      /\b(pip install|package-linux\.mjs|package-windows\.mjs)\b/.test(step);
+
+    const steps = build
+      .split(/\n {2}(?=[a-z][\w-]*:$)/m)
+      .flatMap((job) => job.split(/\n {6}- /).slice(1));
+    const networkSteps = steps.filter(isNetworkStep);
+    assert.ok(networkSteps.length >= 7, `expected at least 7 network steps in build.yml, found ${networkSteps.length}`);
+
+    for (const step of networkSteps) {
+      const label = step.split("\n")[0].trim();
+      const timeout = Number(step.match(/^\s*timeout-minutes:\s*(\d+)/m)?.[1]);
+      assert.ok(timeout > 0 && timeout <= 2, `build.yml network step "${label}" must set timeout-minutes <= 2 (got ${timeout})`);
+    }
+  });
+
+  test("build.yml uses a single deduplicated Sign and verify CI updater package step", () => {
+    const build = read("build.yml");
+    const matches = build.match(/name:\s*Sign and verify CI.*updater package/g) ?? [];
+    assert.deepEqual(matches, ["name: Sign and verify CI updater package"]);
+  });
+
+  test("docs/devops.md lists nsis and nsis_tauri_utils with versions and SHA-256 hashes", () => {
+    const devops = readFileSync(fileURLToPath(new URL("../../docs/devops.md", import.meta.url)), "utf8");
+    const pinnedSection = devops.split("## Pinned versions Dependabot can't bump")[1]?.split("\n## ")[0] ?? "";
+    assert.match(pinnedSection, /\bnsis\b.*3\.11/);
+    assert.match(pinnedSection, /c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1/);
+    assert.match(pinnedSection, /\bnsis_tauri_utils\b.*0\.6\.1/);
+    assert.match(pinnedSection, /83aede92017ac290a7f2bd606b01950cab2c0e88093d5f2dc9d2ae83bd94db96/);
+  });
 });
 
 describe("RELEASE_MANIFEST", () => {
