@@ -7,7 +7,9 @@ plan). The guide is IoT-flavoured but not IoT-specific. It was written for small
 review is about: where the documents are silent, "the model fills the gaps with plausible guesses".
 
 It is an assessment only. It changes no code and no existing document. Each recommendation the maintainers might act on
-has its own follow-up issue, labelled `needs-triage`, so adopting it is a separate decision. The report was written for
+was opened as its own follow-up issue, labelled `needs-triage`, so adopting it is a separate decision. The maintainers
+have since triaged them: [#678](https://github.com/getoxide/oxide/issues/678) groups the approved ones, and #677 awaits
+a decision. The report was written for
 [#665](https://github.com/getoxide/oxide/issues/665), against `main` as of December 2026.
 
 **How to read it.** Every item of the guide gets a verdict:
@@ -30,9 +32,10 @@ it current would cost.
 4. [Consistency rules](#consistency-rules)
 5. [Checklist](#checklist)
 6. [The guide's agent loop and Oxide's workflow](#the-guides-agent-loop-and-oxides-workflow)
-7. [IoT-specific items](#iot-specific-items)
-8. [Boundaries: written contract or defined by the code](#boundaries-written-contract-or-defined-by-the-code)
-9. [Ranked recommendations](#ranked-recommendations)
+7. [Other sections of the guide](#other-sections-of-the-guide)
+8. [IoT-specific items](#iot-specific-items)
+9. [Boundaries: written contract or defined by the code](#boundaries-written-contract-or-defined-by-the-code)
+10. [Ranked recommendations](#ranked-recommendations)
 
 ## What Oxide already has
 
@@ -56,11 +59,12 @@ Several of the guide's documents exist in Oxide under another name. They are evi
 
 **Verdict: covered.**
 
-**Evidence.** [PRODUCT.md](../PRODUCT.md) starts from who Oxide is for and what it must let them do, not from the
-stack. Issue specs open with `## Problem` and close with `## Out of scope` (#635, #665). ADRs open with a Background
-section that states the problem ([ADR-0018](adr/0018-projects-and-plain-terminals.md),
-[ADR-0023](adr/0023-terminals-follow-their-folder-into-projects.md)). Exclusions are explicit: "Oxide does not know about
-agents" (glossary), the list of removed concepts in ADR-0018, and the "Out of scope" line of ADR-0023's Consequences.
+**Evidence.** [PRODUCT.md](../PRODUCT.md) starts from who Oxide is for and what it must let them do, not from the stack.
+Issue specs open with `## Problem` and close with `## Out of scope` (#635, #665). ADRs open with a Background section
+that states the problem ([ADR-0018](adr/0018-projects-and-plain-terminals.md),
+[ADR-0023](adr/0023-terminals-follow-their-folder-into-projects.md)). Exclusions are explicit: "Oxide does not know
+about agents" (glossary), the list of removed concepts in ADR-0018, and the "Out of scope" line of ADR-0023's
+Consequences.
 
 ### P2 – Make expectations verifiable
 
@@ -91,9 +95,8 @@ one short ADR, nothing to maintain afterwards.
 **Evidence.** The code is split by responsibility, and the split is written down. `oxide-platform` holds OS-specific
 code, `oxide-core` holds Projects, storage, Terminals, files, Git, GitHub and language servers with no UI dependency,
 and `oxide-app` is the GPUI app (AGENTS.md "Layout", README "How it works", [ADR-0016](adr/0016-security-boundaries.md),
-[ADR-0022](adr/0022-platform-contract-and-implementations.md), [ADR-0024](adr/0024-native-gpui-frontend.md)). The guide's
-third part, a data model that names each datum's type and owner, is missing (see
-[Data model](#4-data-model)).
+[ADR-0022](adr/0022-platform-contract-and-implementations.md), [ADR-0024](adr/0024-native-gpui-frontend.md)). The
+guide's third part, a data model that names each datum's type and owner, is missing (see [Data model](#4-data-model)).
 
 **Recommendation.** [R2](#r2-a-data-dictionary-for-what-oxide-stores).
 
@@ -126,7 +129,8 @@ ADR-0009 to ADR-0012, ADR-0014, ADR-0017). The format's limits are under
 **Evidence.** Trunk-based development with short-lived topic branches and a required CI `gate` on every pull request
 ([docs/agents/git-workflow.md](agents/git-workflow.md), [docs/devops.md](devops.md)). Every `main` commit is kept
 releasable ([ADR-0008](adr/0008-continuous-delivery-with-human-published-releases.md)). Large changes are cut into
-slices that each merge on their own (native packaging went in per platform: #654 for macOS, #656 for Linux), and each slice is checked end to end by the Core and UI integration tests (`crates/oxide-core/tests/`,
+slices that each merge on their own (native packaging went in per platform: issues #654 for macOS and #656 for Linux),
+and each slice is checked end to end by the Core and UI integration tests (`crates/oxide-core/tests/`,
 `crates/oxide-app/tests/ui_integration.rs`).
 
 ### P7 – Keep documents and code consistent, with just enough documentation
@@ -134,20 +138,23 @@ slices that each merge on their own (native packaging went in per platform: #654
 **Verdict: partial.**
 
 **Evidence.** Oxide keeps few documents and updates them with the code. Behaviour changes carry their glossary,
-docs/workbench.md and ADR edits in the same pull request (#640 changed GLOSSARY.md together with Core and the app). Some docs are tied to the code by tests:
-`tools/ci/maintainer-scripts.test.mjs` checks that the README's APT and DNF instructions match the packaging scripts,
-and `tools/ci/policy.test.mjs` checks README text. The review still found drift that nothing catches:
+docs/workbench.md and ADR edits in the same pull request (#640 changed GLOSSARY.md together with Core and the app). Some
+docs are tied to the code by tests: `tools/ci/maintainer-scripts.test.mjs` checks that the README's APT and DNF
+instructions match the packaging scripts, and `tools/ci/policy.test.mjs` checks README text. The review still found
+drift that nothing catches:
 
-- [CONTRIBUTING.md](../CONTRIBUTING.md) "Coding agents" says "the skills agents use are in `.agents/skills/`". That folder
-  was removed (`a76bb54`, #141).
+- [CONTRIBUTING.md](../CONTRIBUTING.md) "Coding agents" says "the skills agents use are in `.agents/skills/`". That
+  folder was removed (`a76bb54`, #141).
 - In `crates/oxide-core/src/db.rs`, the baseline schema documents `hidden` as "Hidden from the Project palette", a name
-  the glossary lists under _Avoid_ for the New Terminal picker. The `opened_at` column is kept but no longer read
-  (ADR-0023 says so; nothing in the schema does).
+  the glossary lists under _Avoid_ for the New Terminal picker. The `opened_at` column is no longer read. ADR-0023 and
+  the comment on the second migration say so, but the column's declaration in the baseline still describes it as live
+  ("When the user opened it into the sidebar").
 - ADR-0023 still speaks of "the webview" and "IPC". [ADR-0024](adr/0024-native-gpui-frontend.md) amends ADR-0023 for
   exactly this, but ADR-0023 has no line pointing to ADR-0024 (see [ADRs](#2-architecture-decision-records)).
 
-**Recommendation.** [R7](#r7-fix-the-drift-this-review-found) fixes these once. [R1](#r1-an-architecture-overview-and-communication-matrix)–[R5](#r5-contracts-for-the-other-external-boundaries)
-each say what keeps them current.
+**Recommendation.** [R7](#r7-fix-the-drift-this-review-found) fixes these once.
+[R1](#r1-an-architecture-overview-and-communication-matrix)–[R5](#r5-contracts-for-the-other-external-boundaries) each
+say what keeps them current.
 
 ## The eight document types
 
@@ -180,14 +187,17 @@ less clear, for three reasons:
 
 - **Old ADRs are edited in place.** ADR-0018 carries inline "*Amended:*" bullets, ADR-0020 two "Amendment" sections and
   ADR-0009 one. The guide says to write a new ADR instead and leave the old one untouched.
-- **Some amendments are noted on one side only.** ADR-0024 amends ADR-0020 and ADR-0023, and
-  [ADR-0025](adr/0025-native-packaging-without-bundler.md) amends ADR-0021 and ADR-0024. None of those four has a line
-  pointing to the newer ADR. A reader of ADR-0023 alone meets "the webview" with no hint that it is gone.
+- **Some amendments are noted on one side only.** ADR-0024 amends ADR-0020 and ADR-0023, but neither of them points to
+  ADR-0024. [ADR-0025](adr/0025-native-packaging-without-bundler.md) amends ADR-0021 and ADR-0024, but neither of them
+  points to ADR-0025 (ADR-0021 does point to ADR-0024). A reader of ADR-0023 alone meets "the webview" with no hint
+  that it is gone.
 - **ADR numbers can collide.** `main` has `0025-native-packaging-without-bundler.md`, and the open branch
   `feat/sidebar-files-follow-terminal` adds `0025-files-follow-the-terminal-in-a-split-sidebar.md`. #665 itself cites
-  "ADR-0025" for the second one. Nothing fails until both are on `main`.
+  "ADR-0025" for the second one. Nothing fails until both are on `main`. The branch was unmerged when this report was
+  written. Once it merges, R6's check catches the collision.
 
-**Recommendation.** [R6](#r6-adr-status-back-links-and-unique-numbers). No ADR defines the ADR format, so this contradicts none. It does not
+**Recommendation.** [R6](#r6-adr-status-back-links-and-unique-numbers). No ADR defines the ADR format
+(docs/agents/domain.md gives only the file layout), so this contradicts none. It does not
 touch existing ADRs: it asks for a Status and Date line on new ones, a back-link whenever an ADR amends another, and a
 check that numbers are unique.
 
@@ -212,8 +222,8 @@ Its external systems are GitHub (through `gh`), the update feeds (`updates.getox
 `crates/oxide-core/src/updates.rs`), the download sources for language support (GitHub releases, nodejs.org, the npm
 registry; `language_pins.rs`, `language_install.rs`), and the APT and DNF repositories for package installs
 ([ADR-0021](adr/0021-update-channels-per-platform.md)), and the website, which copies parts of the README (see the
-[boundary table](#boundaries-written-contract-or-defined-by-the-code)). None of this is drawn in one place. A reader collects it from
-ADR-0016, ADR-0021, docs/workbench.md and docs/devops.md.
+[boundary table](#boundaries-written-contract-or-defined-by-the-code)). None of this is drawn in one place. A reader
+collects it from ADR-0016, ADR-0021, docs/workbench.md and docs/devops.md.
 
 **Recommendation.** [R1](#r1-an-architecture-overview-and-communication-matrix).
 
@@ -232,17 +242,17 @@ ADR-0016, ADR-0021, docs/workbench.md and docs/devops.md.
 | `tools/` in the application home | `oxide-core` | Installed language support |
 
 Settings are split across two stores: the Terminal section lives in `oxide.db` (`terminal_settings`), the rest in
-`ui-state.json`. The first pass of #665 expected tables from removed features. The analysis does not confirm that. The
-migration history was reset to a baseline, and `adopt_legacy` drops every older table when it upgrades a database
-written before the baseline. What is left over is one column, `opened_at`, which is kept and no longer read (ADR-0023),
-and the "Project palette" comment noted under [P7](#p7--keep-documents-and-code-consistent-with-just-enough-documentation).
-An agent reading `ui-state.json` or the schema today cannot tell which fields are live without reading every caller.
+`ui-state.json`. No tables from removed features remain. The migration history was reset to a baseline, and
+`adopt_legacy` drops every older table when it upgrades a database written before the baseline. What is left over is one
+column, `opened_at`, which is kept and no longer read (ADR-0023), and the "Project palette" comment noted under
+[P7](#p7--keep-documents-and-code-consistent-with-just-enough-documentation). An agent reading `ui-state.json` or the
+schema today cannot tell which fields are live without reading every caller.
 
 **Recommendation.** [R2](#r2-a-data-dictionary-for-what-oxide-stores).
 
 ### 5. UML class diagrams
 
-**Verdict: not applicable** in the guide's form, with a counterpart that is **covered**.
+**Verdict: not applicable.**
 
 **Evidence.** Oxide is Rust with no class hierarchy, and its static structure changes often. The guide's goal for this
 document, names that match the code and fit new code into the design, is met by the module list in AGENTS.md "Layout"
@@ -259,16 +269,17 @@ for them.
 **Evidence.** The repository has no sequence or state diagram. Two entities have states that change Oxide's behaviour,
 and both are described in prose only:
 
-- **A Terminal.** It starts (in a Project by id, or in the home folder), sits at a prompt, runs a Command block, may have
-  its shell exit ("A shell that exits offers Start a new shell", docs/workbench.md), and ends when closed or when Oxide
-  quits. With Session restore on, it comes back in a new shell (glossary "Terminal", "Session restore").
+- **A Terminal.** It starts (in a Project by id, or in the home folder), sits at a prompt, runs a Command block, may
+  have its shell exit ("A shell that exits offers Start a new shell", docs/workbench.md), and ends when closed or when
+  Oxide quits. With Session restore on, it comes back in a new shell (glossary "Terminal", "Session restore").
 - **Its Project membership.** It changes only at a prompt or at the end of the running block, never while a command
   runs, and it is worked out again when a Project is added (ADR-0023 "Place").
 
 The guide asks for a transition table beside each state diagram, so every (state, event) pair is decided. Two pairs are
 decided only in the code: what a marker from a finished block does, and what a Project added while a command runs
-changes. The main interactions (running a Command block, Ctrl+C, an in-app update, a language install) have their failure flows in tests (`crates/oxide-core/tests/project_terminals.rs`,
-`crates/oxide-core/tests/workbench.rs`, `crates/oxide-core/src/updates.rs`) and nowhere else.
+changes. The main interactions (running a Command block, Ctrl+C, an in-app update, a language install) have their
+failure flows in tests (`crates/oxide-core/tests/project_terminals.rs`, `crates/oxide-core/tests/workbench.rs`,
+`crates/oxide-core/src/updates.rs`) and nowhere else.
 
 **Recommendation.** [R4](#r4-a-terminal-state-diagram-with-its-transition-table) for the Terminal. Sequence diagrams:
 [R10](#r10-sequence-diagrams-only-where-a-contract-needs-one), not now.
@@ -375,8 +386,8 @@ update feeds, download sources, package repositories and the website's README sy
 
 ### The data model has a data dictionary with types, units, constraints and owner
 
-**Verdict: gap.** See [document type 4](#4-data-model). Relationships are few (a Terminal's place names a Project by id), so
-an ER diagram is not needed. **Recommendation:** [R2](#r2-a-data-dictionary-for-what-oxide-stores).
+**Verdict: gap.** See [document type 4](#4-data-model). Relationships are few (a Terminal's place names a Project by
+id), so an ER diagram is not needed. **Recommendation:** [R2](#r2-a-data-dictionary-for-what-oxide-stores).
 
 ### Class diagrams use the same names as the code
 
@@ -387,17 +398,20 @@ an ER diagram is not needed. **Recommendation:** [R2](#r2-a-data-dictionary-for-
 
 **Verdict: gap.** No sequence diagrams. Failure flows exist as tests: a block stopped by Ctrl+C, `gh` logged out (the
 fake `gh` in `crates/oxide-core/fixtures/gh/gh.py`), an unreadable releases response (`updates.rs`). **Recommendation:**
-[R4](#r4-a-terminal-state-diagram-with-its-transition-table) first; [R10](#r10-sequence-diagrams-only-where-a-contract-needs-one).
+[R4](#r4-a-terminal-state-diagram-with-its-transition-table) first;
+[R10](#r10-sequence-diagrams-only-where-a-contract-needs-one).
 
 ### The protocol specifications state the delivery guarantees (e.g., QoS, retained) of each message, with the reason
 
 **Verdict: partial**, translated. Oxide has no broker, so QoS and retained messages do not apply. The question behind
 them still does: what happens when a message is lost, split, repeated or forged. Oxide answers it in code and partly in
-ADRs. A marker split across two PTY reads is joined, and an unterminated one longer than 8 KiB is dropped (`ShellMarkers`).
-A Terminal's place travels on its own channel, never as a PTY marker, because a program could print a fake one
-(ADR-0023 "Place"). Core sends a `closed` marker when a shell's output ends (`crates/oxide-core/src/terminal.rs`). When
-`updates.getoxide.dev` is unreachable, the stable check falls back to GitHub's releases (`crates/oxide-core/src/updates.rs`). None of this is written as a guarantee with its reason in one place.
-**Recommendation:** [R3](#r3-a-contract-for-the-shell-integration-markers), [R5](#r5-contracts-for-the-other-external-boundaries).
+ADRs. A marker split across two PTY reads is joined, and an unterminated one longer than 8 KiB is dropped
+(`ShellMarkers`). A Terminal's place travels on its own channel, never as a PTY marker, because a program could print a
+fake one (ADR-0023 "Place"). Core sends a `closed` marker when a shell's output ends
+(`crates/oxide-core/src/terminal.rs`). When `updates.getoxide.dev` is unreachable, the stable check falls back to
+GitHub's releases (`crates/oxide-core/src/updates.rs`). None of this is written as a guarantee with its reason in one
+place. **Recommendation:** [R3](#r3-a-contract-for-the-shell-integration-markers),
+[R5](#r5-contracts-for-the-other-external-boundaries).
 
 ### Every topic/endpoint used in the code is described in the contracts, with an example and validation rules
 
@@ -408,10 +422,11 @@ the download sources and checksum rules are in docs/workbench.md and `language_p
 
 ### Each message has a DTO shared by its producer and its consumers
 
-**Verdict: partial.** In-process messages share one Rust type. The shell-integration markers have three producers
-(zsh and bash hooks in `crates/oxide-platform/src/imp/posix/terminal.rs`, PowerShell in
+**Verdict: partial.** In-process messages share one Rust type. The shell-integration markers have three producers (zsh
+and bash hooks in `crates/oxide-platform/src/imp/posix/terminal.rs`, PowerShell in
 `crates/oxide-platform/src/imp/windows/terminal.rs`) and two consumers (Core's `ShellMarkers`, the app's
-`block_parser.rs`), with no definition they share. **Recommendation:** [R3](#r3-a-contract-for-the-shell-integration-markers).
+`block_parser.rs`), with no definition they share. **Recommendation:**
+[R3](#r3-a-contract-for-the-shell-integration-markers).
 
 ### At least two ADRs describe real choices, with alternatives and consequences
 
@@ -449,6 +464,20 @@ The last row is where this report's recommendations matter most. R1–R5 give an
 questions it guesses today: which system it talks to, which datum is live, which marker means what, which state comes
 next. For the partial row itself, see [R8](#r8-a-guessed-detail-line-in-the-agent-workflow).
 
+## Other sections of the guide
+
+The acceptance criteria of #665 cover the principles, document types, consistency rules and checklist. The guide's
+other sections are covered here briefly, so none is skipped silently:
+
+| Guide section | Verdict | Evidence |
+| --- | --- | --- |
+| §2 From an idea to working software (iterative workflow) | covered | Spec → slices → one pull request each, design revised when implementation shows new evidence (ADR amendments, for example ADR-0020's two) |
+| §4 Complementary views | partial | The decision view (ADRs), the requirements view (specs) and the process view (issues) exist. The structural, information, behavioural and interface views are R1, R2, R4 and R3/R5. |
+| §5 Traceability | partial | See the [first consistency rule](#requirements-have-stable-identifiers-referenced-by-the-design-implementation-increments-and-checks) and [R9](#r9-record-that-issue-specs-are-oxides-requirements) |
+| §6 Living documentation | partial | See [P7](#p7--keep-documents-and-code-consistent-with-just-enough-documentation). Documents live in the repository next to the code, as the guide asks. |
+| §7 Working as a team | covered | Specs and acceptance criteria are the shared objective, issues assign the work, ADRs avoid re-discussion (docs/agents/) |
+| §8 Common pitfalls | partial | Avoided: starting from the technology (P1), vague requirements (specs have criteria), late ADRs (P5), late integration (P6), "works on my machine" (README, CI on three OSes). Present: payloads "defined by the code" (R3, R5), happy path only in docs (R4), "the agent will write it" where docs are silent (R8). |
+
 ## IoT-specific items
 
 | Guide item | For Oxide |
@@ -480,6 +509,8 @@ For a coding agent, this table answers where it would be guessing:
 | README content sync | README.md → the website's content sync (getoxide/website) | **Partly**: a comment asks not to remove or rename the `site:` markers (`site:definition`, `site:features`, `site:install`, `site:quick-start`, `site:faq`); what the website does with each lives in the website's repository | README.md, the comment under the title |
 
 ## Ranked recommendations
+
+The approved follow-ups are grouped under the spec [#678](https://github.com/getoxide/oxide/issues/678).
 
 Ranked by value for Oxide: how many guesses a recommendation removes, against what it costs to keep current. "Act"
 means the report advises acting on it now, and it has a follow-up issue.
@@ -536,7 +567,8 @@ existing, and why a Terminal's place never travels as a marker (ADR-0023). It be
 (`crates/oxide-core/tests/project_terminals.rs`, `workbench.rs`).
 
 - **Helps**: coding agents changing any of the five places that print or parse markers; maintainers reviewing them.
-- **Upkeep**: low. The protocol changes rarely, and a change touches three shells at once, which is when the doc is read.
+- **Upkeep**: low. The protocol changes rarely, and a change touches three shells at once, which is when the doc is
+  read.
 - **ADRs**: extends ADR-0022's practice to a second boundary. It contradicts none.
 
 ### R4 A Terminal state diagram with its transition table
@@ -576,16 +608,17 @@ and a fast check (`tools/check.mjs fast`) that fails when two files under `docs/
 
 - **Helps**: maintainers (the collision found above), coding agents opening one ADR.
 - **Upkeep**: low. One line per new ADR; the check is automatic.
-- **ADRs**: no ADR defines the ADR format, so this contradicts none. Back-links on existing ADRs would amend them, which
+- **ADRs**: no ADR defines the ADR format (docs/agents/domain.md gives only the file layout), so this
+  contradicts none. Back-links on existing ADRs would amend them, which
   is outside #665's scope. The follow-up decides whether to add them.
 
 ### R7 Fix the drift this review found
 
 Follow-up: [#675](https://github.com/getoxide/oxide/issues/675).
 
-A one-off cleanup: the `.agents/skills/` line in CONTRIBUTING.md, the "Project palette" comment and the undocumented
-unread `opened_at` in `crates/oxide-core/src/db.rs`, and the missing pointers from ADR-0020, ADR-0021, ADR-0023 and
-ADR-0024 to the ADRs that amend them.
+A one-off cleanup: the `.agents/skills/` line in CONTRIBUTING.md, the "Project palette" comment and the baseline
+declaration of `opened_at` in `crates/oxide-core/src/db.rs`, and the missing pointers: from ADR-0020 and ADR-0023 to
+ADR-0024, and from ADR-0021 and ADR-0024 to ADR-0025.
 
 - **Helps**: contributors and coding agents reading those files.
 - **Upkeep**: none.
