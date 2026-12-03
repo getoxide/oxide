@@ -233,22 +233,153 @@ export function releaseNotes(commits, { repository, previousTag, tag }) {
 }
 
 /**
- * Every installer a release ships, under the name users download, and what it is for in plain words.
- * The names carry no version, so `releases/latest/download/<name>` always serves the newest stable
- * release (the website links there); the version is in the release, the app and the packages' metadata.
- * `build.yml` stages the platform bundles under exactly these names.
+ * The one release manifest for every shipped platform: runner, Rust target, how to launch the built app,
+ * each deliverable (release name, kind, bundle source), and the updater package + feed key.
+ * The staging step, Downloads table, `latest.json`, signature checks, and build matrix all derive from this.
  */
-export const INSTALLERS = [
-  { name: "Oxide.dmg", platform: "macOS (Apple Silicon)", kind: "Disk image" },
-  { name: "Oxide-x64.exe", platform: "Windows (Intel/AMD, 64-bit)", kind: "Installer" },
-  { name: "Oxide-arm64.exe", platform: "Windows (Arm)", kind: "Installer" },
-  { name: "Oxide-x64.AppImage", platform: "Linux (Intel/AMD, 64-bit)", kind: "AppImage, runs on any distribution" },
-  { name: "Oxide-arm64.AppImage", platform: "Linux (Arm)", kind: "AppImage, runs on any distribution" },
-  { name: "Oxide-x64.deb", platform: "Linux (Intel/AMD, 64-bit): Debian, Ubuntu", kind: ".deb package" },
-  { name: "Oxide-arm64.deb", platform: "Linux (Arm): Debian, Ubuntu", kind: ".deb package" },
-  { name: "Oxide-x64.rpm", platform: "Linux (Intel/AMD, 64-bit): Fedora, RHEL, openSUSE", kind: ".rpm package" },
-  { name: "Oxide-arm64.rpm", platform: "Linux (Arm): Fedora, RHEL, openSUSE", kind: ".rpm package" },
+export const RELEASE_MANIFEST = [
+  {
+    platform: "macos-aarch64",
+    label: "macos",
+    runner: "macos-15",
+    target: "aarch64-apple-darwin",
+    launch: { executable: "Oxide.app/Contents/MacOS/oxide-app", binary: "oxide-app" },
+    updater: { key: "darwin-aarch64", asset: "Oxide.app.tar.gz" },
+    deliverables: [
+      {
+        name: "Oxide.dmg",
+        kind: "dmg",
+        platform: "macOS (Apple Silicon)",
+        format: "Disk image",
+        bundlePath: (version) => `dmg/Oxide_${version}_aarch64.dmg`,
+      },
+      {
+        name: "Oxide.app.tar.gz",
+        kind: "app-archive",
+        updaterOnly: true,
+        bundlePath: () => "macos/Oxide.app.tar.gz",
+      },
+    ],
+  },
+  {
+    platform: "windows-x64",
+    label: "windows",
+    runner: "windows-2025",
+    target: "x86_64-pc-windows-msvc",
+    launch: { executable: "oxide-app.exe", binary: "oxide-app.exe" },
+    updater: { key: "windows-x86_64", asset: "Oxide-x64.exe" },
+    deliverables: [
+      {
+        name: "Oxide-x64.exe",
+        kind: "nsis",
+        platform: "Windows (Intel/AMD, 64-bit)",
+        format: "Installer",
+        bundlePath: (version) => `nsis/Oxide_${version}_x64-setup.exe`,
+      },
+    ],
+  },
+  {
+    platform: "windows-aarch64",
+    label: "windows-arm64",
+    runner: "windows-11-arm",
+    target: "aarch64-pc-windows-msvc",
+    launch: { executable: "oxide-app.exe", binary: "oxide-app.exe" },
+    updater: { key: "windows-aarch64", asset: "Oxide-arm64.exe" },
+    deliverables: [
+      {
+        name: "Oxide-arm64.exe",
+        kind: "nsis",
+        platform: "Windows (Arm)",
+        format: "Installer",
+        bundlePath: (version) => `nsis/Oxide_${version}_arm64-setup.exe`,
+      },
+    ],
+  },
+  {
+    platform: "linux-x64",
+    label: "linux",
+    runner: "ubuntu-22.04",
+    target: "x86_64-unknown-linux-gnu",
+    launch: { executable: "oxide-app", binary: "oxide-app" },
+    updater: { key: "linux-x86_64", asset: "Oxide-x64.AppImage" },
+    deliverables: [
+      {
+        name: "Oxide-x64.AppImage",
+        kind: "appimage",
+        platform: "Linux (Intel/AMD, 64-bit)",
+        format: "AppImage, runs on any distribution",
+        bundleDir: "appimage",
+        bundleExt: ".AppImage",
+      },
+      {
+        name: "Oxide-x64.deb",
+        kind: "deb",
+        platform: "Linux (Intel/AMD, 64-bit): Debian, Ubuntu",
+        format: ".deb package",
+        bundleDir: "deb",
+        bundleExt: ".deb",
+      },
+      {
+        name: "Oxide-x64.rpm",
+        kind: "rpm",
+        platform: "Linux (Intel/AMD, 64-bit): Fedora, RHEL, openSUSE",
+        format: ".rpm package",
+        bundleDir: "rpm",
+        bundleExt: ".rpm",
+      },
+    ],
+  },
+  {
+    platform: "linux-aarch64",
+    label: "linux-arm64",
+    runner: "ubuntu-22.04-arm",
+    target: "aarch64-unknown-linux-gnu",
+    launch: { executable: "oxide-app", binary: "oxide-app" },
+    updater: { key: "linux-aarch64", asset: "Oxide-arm64.AppImage" },
+    deliverables: [
+      {
+        name: "Oxide-arm64.AppImage",
+        kind: "appimage",
+        platform: "Linux (Arm)",
+        format: "AppImage, runs on any distribution",
+        bundleDir: "appimage",
+        bundleExt: ".AppImage",
+      },
+      {
+        name: "Oxide-arm64.deb",
+        kind: "deb",
+        platform: "Linux (Arm): Debian, Ubuntu",
+        format: ".deb package",
+        bundleDir: "deb",
+        bundleExt: ".deb",
+      },
+      {
+        name: "Oxide-arm64.rpm",
+        kind: "rpm",
+        platform: "Linux (Arm): Fedora, RHEL, openSUSE",
+        format: ".rpm package",
+        bundleDir: "rpm",
+        bundleExt: ".rpm",
+      },
+    ],
+  },
 ];
+
+export const UPDATE_SECRETS = ["OXIDE_UPDATE_SIGNING_KEY", "OXIDE_UPDATE_SIGNING_KEY_PASSWORD"];
+
+const INSTALLER_KIND_ORDER = ["dmg", "nsis", "appimage", "deb", "rpm"];
+
+/**
+ * Every installer a release ships, under the name users download, and what it is for in plain words.
+ * Derived from `RELEASE_MANIFEST` in kind order so the Downloads table groups formats cleanly.
+ */
+export const INSTALLERS = INSTALLER_KIND_ORDER.flatMap((kind) =>
+  RELEASE_MANIFEST.flatMap((entry) =>
+    entry.deliverables
+      .filter((d) => !d.updaterOnly && d.kind === kind)
+      .map(({ name, platform, format }) => ({ name, platform, kind: format })),
+  ),
+);
 
 /** A "Downloads" section that tells which file is for which platform. Unknown files are left out. */
 export function downloadsSection(artifactNames) {
@@ -259,17 +390,56 @@ export function downloadsSection(artifactNames) {
 }
 
 /**
- * The in-app update packages (ADR-0021). Windows and Linux update from the installer
- * they already ship (the NSIS installer, the AppImage); macOS needs the `.app` archive.
- * `key` is the platform name of the updater feed; `asset` names the package in every release.
+ * The in-app update packages (ADR-0021), derived from `RELEASE_MANIFEST`.
  */
-export const UPDATER_PLATFORMS = [
-  { key: "darwin-aarch64", asset: "Oxide.app.tar.gz" },
-  { key: "windows-x86_64", asset: "Oxide-x64.exe" },
-  { key: "windows-aarch64", asset: "Oxide-arm64.exe" },
-  { key: "linux-x86_64", asset: "Oxide-x64.AppImage" },
-  { key: "linux-aarch64", asset: "Oxide-arm64.AppImage" },
-];
+export const UPDATER_PLATFORMS = RELEASE_MANIFEST.map((entry) => entry.updater);
+
+const UPDATER_ONLY_DELIVERABLES = new Set(
+  RELEASE_MANIFEST.flatMap((entry) => entry.deliverables.filter((d) => d.updaterOnly).map((d) => d.name)),
+);
+
+/** The build matrix entries derived from `RELEASE_MANIFEST`. */
+export function buildMatrix() {
+  return RELEASE_MANIFEST.map(({ platform, label, runner, target }) => ({ platform, label, runner, target }));
+}
+
+/**
+ * Resolves the bundle files of one platform into the exact `{ from, to }` copies for staging,
+ * including the `.sig` file of the platform's updater package.
+ */
+export function stagePlan({ platform, version, bundleFiles }) {
+  const entry = RELEASE_MANIFEST.find((candidate) => candidate.platform === platform);
+  if (!entry) throw new Error(`Unknown platform "${platform}".`);
+  const files = bundleFiles.map((file) => file.replace(/\\/g, "/"));
+  const resolveSource = (deliverable) => {
+    if (deliverable.bundlePath) {
+      const expected = deliverable.bundlePath(version);
+      if (!files.includes(expected)) throw new Error(`Expected ${expected} in bundle output for ${platform}.`);
+      return expected;
+    }
+    const prefix = `${deliverable.bundleDir}/`;
+    const matches = files.filter((f) => f.startsWith(prefix) && f.endsWith(deliverable.bundleExt));
+    if (matches.length !== 1) {
+      throw new Error(`Expected exactly one ${prefix}*${deliverable.bundleExt} for ${platform}, found: ${matches.join(", ") || "none"}.`);
+    }
+    return matches[0];
+  };
+
+  const copies = [];
+  let updaterPackage;
+  for (const deliverable of entry.deliverables) {
+    const from = resolveSource(deliverable);
+    copies.push({ from, to: deliverable.name });
+    if (deliverable.name === entry.updater.asset) {
+      const sigFrom = `${from}.sig`;
+      if (!files.includes(sigFrom)) throw new Error(`Expected ${sigFrom} next to ${from} for ${platform}.`);
+      const sigTo = `${deliverable.name}.sig`;
+      copies.push({ from: sigFrom, to: sigTo });
+      updaterPackage = { from, name: deliverable.name, sigFrom, sigTo };
+    }
+  }
+  return { copies, updaterPackage };
+}
 
 /** Where a release's assets are served; the update feed points here and the check accepts nothing else. */
 function releaseAssetBase(repository, tag) {
@@ -290,6 +460,36 @@ export function buildUpdateFeed({ tag, repository, signatures, pubDate }) {
     platforms[key] = { url: `${releaseAssetBase(repository, tag)}${name}`, signature };
   }
   return { version, notes: `https://github.com/${repository}/releases/tag/${tag}`, pub_date: pubDate, platforms };
+}
+
+/**
+ * Extracts `UPDATE_PUBKEY_LINE` from `crates/oxide-app/src/updates.rs`, wraps it in the base64
+ * minisign public-key format, and computes its uppercase 16-hex key ID.
+ */
+export function extractUpdatePublicKey(updatesRs) {
+  const pubkeyLine = String(updatesRs ?? "").match(/const UPDATE_PUBKEY_LINE:\s*&str\s*=\s*"([^"]+)"/)?.[1];
+  if (!pubkeyLine) throw new Error("Cannot find UPDATE_PUBKEY_LINE in crates/oxide-app/src/updates.rs.");
+  const keyBytes = Buffer.from(pubkeyLine, "base64");
+  if (keyBytes.length !== 42 || keyBytes.subarray(0, 2).toString("latin1") !== "Ed") {
+    throw new Error("UPDATE_PUBKEY_LINE in crates/oxide-app/src/updates.rs is not a valid minisign Ed25519 public key.");
+  }
+  const keyId = Buffer.from(keyBytes.subarray(2, 10)).reverse().toString("hex").toUpperCase();
+  const pubkey = Buffer.from(`untrusted comment: minisign public key: ${keyId}\n${pubkeyLine}\n`, "utf8").toString("base64");
+  return { pubkey, pubkeyLine, keyId };
+}
+
+/**
+ * Verifies every updater package `{ name, data, signature }` against `pubkey`.
+ * Fails naming every package whose signature does not verify.
+ */
+export function verifyUpdaterPackages({ pubkey, packages }) {
+  const failures = [];
+  for (const { name, data, signature } of packages) {
+    const check = checkUpdaterSignature({ pubkey, signature, data, name });
+    if (!check.ok) failures.push(check.message);
+  }
+  if (failures.length > 0) return { ok: false, message: failures.join("\n") };
+  return { ok: true, message: `Verified ${packages.length} updater package(s).` };
 }
 
 /**
@@ -325,7 +525,7 @@ export function checkUpdaterSignature({ pubkey, signature, data, name }) {
 
 /** Whether a release asset exists only for the updater, so notes and the Downloads table leave it out. */
 export function isUpdaterOnlyAsset(name) {
-  return /\.sig$/.test(name) || /\.app\.tar\.gz$/.test(name) || name === "latest.json";
+  return /\.sig$/.test(name) || UPDATER_ONLY_DELIVERABLES.has(name) || name === "latest.json";
 }
 
 /** The `sha256sum` listing of a release without the updater-only assets, for the notes. */

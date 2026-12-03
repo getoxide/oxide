@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import {
   bumpVersion, checkPrTitle, checkPrerelease, checkReleaseVersion, commandLine, dependabotDecision, evaluateGate, lanesFor,
   ADVISORY_SCANS, downloadsSection, localPlan, previousReleaseTag, releaseNotes,
-  INSTALLERS, UPDATER_PLATFORMS, buildUpdateFeed, checkPublishedFeeds, checkUpdaterSignature, feedUrls, isUpdaterOnlyAsset, missingSecrets, prereleaseFeedUrl, releaseChecksums,
+  INSTALLERS, RELEASE_MANIFEST, UPDATER_PLATFORMS, UPDATE_SECRETS, buildMatrix, buildUpdateFeed, checkPublishedFeeds, checkUpdaterSignature, extractUpdatePublicKey, feedUrls, isUpdaterOnlyAsset, missingSecrets, prereleaseFeedUrl, releaseChecksums, stagePlan, verifyUpdaterPackages,
   APT_REPOSITORY_FILES, REPOSITORY_KEY_FILES, REPOSITORY_SECRETS, aptReleaseFile, checkAptRepository, checkDnfRepository, dnfRepoFile, aptSourceFile, APT_KEYRING_PATH, APT_SOURCE_PATH, DNF_REPO_PATH, isRepositoryAsset, missingPresent, repositoryPlan,
 } from "./policy.mjs";
 
@@ -487,7 +487,7 @@ const REPO = "getoxide/oxide";
 const signaturesFor = () => Object.fromEntries(UPDATER_PLATFORMS.map(({ asset }) => [asset, `SIG ${asset}`]));
 
 describe("checkUpdaterSignature", () => {
-  // Made once with `tauri signer generate` and `tauri signer sign` on DATA, with a throwaway key.
+  // Fixture generated once with minisign on DATA using a throwaway key.
   const DATA = Buffer.from("oxide updater fixture\n");
   const PUBKEY = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDA1NTU0NkM0QTM5MTRBOUUKUldTZVNwR2p4RVpWQmFaanNhTmw3emNWcDJlVkZyalpuK1R3clUzZXVadDFMb3dmM0xEcHNqTXIK";
   const SIGNATURE = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTZVNwR2p4RVpWQlNGcnVVZElxNDk5aitOakZ5TllmZGk3TTVIU1ZKZkRkclZtdmx1VE5JeEJGK3NheHJ6SVBqVlBEV3VYSkQybE9yTUx3SloxaGhXb0N3YTIreDVVYmc0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1Njk0MzUxCWZpbGU6ZGF0YS5iaW4KeTF1T282aXFVZWZyeWlpb2JDZ3hUSm9JMU42bnA1bEoydzJhSUdyb2NhZ3prRjRQS0VPUkoweXRpMm5lVjlZZ1c3SHh4akU3b3hGeFc2ZTY5bDJjQVE9PQo=";
@@ -788,7 +788,7 @@ describe("the repository pipeline", () => {
       assert.match(step, new RegExp(`require-secrets --present .*${secret}`));
     }
     // The check never puts a key's value into the environment of the build jobs.
-    for (const secret of [...REPOSITORY_SECRETS, "TAURI_SIGNING_PRIVATE_KEY", "TAURI_SIGNING_PRIVATE_KEY_PASSWORD"]) {
+    for (const secret of [...REPOSITORY_SECRETS, ...UPDATE_SECRETS]) {
       assert.ok(!step.includes(`\${{ secrets.${secret} }}`), `${secret}'s value is exported by the check`);
     }
     for (const marker of ["./.github/actions/setup-rust", "cargo build --release --locked -p oxide-app"]) assert.ok(build.indexOf(marker) > build.indexOf("require-secrets"), marker);
@@ -851,18 +851,41 @@ describe("missingSecrets", () => {
 
 describe("the update pipeline", () => {
   const read = (name) => readFileSync(fileURLToPath(new URL(`../../.github/workflows/${name}`, import.meta.url)), "utf8");
-  const SECRETS = ["TAURI_SIGNING_PRIVATE_KEY", "TAURI_SIGNING_PRIVATE_KEY_PASSWORD"];
+  const SECRETS = UPDATE_SECRETS;
 
   test("a release build checks the update signing secrets before it builds anything", () => {
     const build = read("build.yml");
     const check = build.indexOf("require-secrets");
     assert.ok(check > 0, "build.yml never checks the secrets");
-    assert.match(build.slice(check, check + 200), /TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD/);
+    assert.match(build.slice(check, check + 200), /OXIDE_UPDATE_SIGNING_KEY OXIDE_UPDATE_SIGNING_KEY_PASSWORD/);
     for (const marker of ["./.github/actions/setup-rust", "cargo build --release --locked -p oxide-app"]) {
       assert.ok(build.indexOf(marker) > check, `${marker} runs before the secrets are checked`);
     }
     // Only a release has secrets to check; CI builds stay unsigned.
     assert.match(build.split(/\n {6}- /).find((step) => step.includes("require-secrets")), /if: inputs\.release/);
+  });
+
+  test("no secret or step name in any workflow refers to Tauri", () => {
+    for (const name of ["ci.yml", "build.yml", "release.yml", "verify-release.yml"]) {
+      assert.doesNotMatch(read(name), /tauri/i, `${name} still mentions Tauri`);
+    }
+  });
+
+  test("the compiled-in update public key is pinned to key id 692A8984428B953D", () => {
+    const updatesRs = readFileSync(fileURLToPath(new URL("../../crates/oxide-app/src/updates.rs", import.meta.url)), "utf8");
+    const extracted = extractUpdatePublicKey(updatesRs);
+    assert.equal(extracted.keyId, "692A8984428B953D");
+  });
+
+  test("verifyUpdaterPackages fails and names any package that does not verify", () => {
+    const updatesRs = readFileSync(fileURLToPath(new URL("../../crates/oxide-app/src/updates.rs", import.meta.url)), "utf8");
+    const { pubkey } = extractUpdatePublicKey(updatesRs);
+    const result = verifyUpdaterPackages({
+      pubkey,
+      packages: [{ name: "Oxide-x64.exe", data: Buffer.from("payload"), signature: "not-a-valid-sig" }],
+    });
+    assert.equal(result.ok, false);
+    assert.match(result.message, /Oxide-x64\.exe/);
   });
 
   test("only release builds make updater packages, and only build steps see the key", () => {
@@ -874,9 +897,9 @@ describe("the update pipeline", () => {
     }
   });
 
-  test("the build stages a signature next to every updater package", () => {
+  test("the build stages deliverables and verifies updater signatures from the release manifest", () => {
     const build = read("build.yml");
-    for (const marker of [".app.tar.gz", "Oxide-${arch}", ".sig"]) assert.ok(build.includes(marker), marker);
+    assert.match(build, /cli\.mjs stage /);
   });
 
   test("the release publishes latest.json made from the signatures and keeps updater assets out of the notes", () => {
@@ -1026,5 +1049,90 @@ describe("CI network resilience", () => {
     for (const service of ["GitHub API", "Rustup", "GitHub Releases", "crates.io", "PyPI", "Dependency Review API"]) {
       assert.ok(ci.includes(service), `ci.yml failure messages must name ${service}`);
     }
+  });
+});
+
+describe("RELEASE_MANIFEST", () => {
+  test("every shipped platform has runner, target, launch, updater, and deliverables", () => {
+    assert.deepEqual(
+      RELEASE_MANIFEST.map((entry) => entry.platform),
+      ["macos-aarch64", "windows-x64", "windows-aarch64", "linux-x64", "linux-aarch64"],
+    );
+    for (const entry of RELEASE_MANIFEST) {
+      assert.ok(entry.runner, `${entry.platform} missing runner`);
+      assert.ok(entry.target, `${entry.platform} missing target`);
+      assert.ok(entry.launch?.executable, `${entry.platform} missing launch.executable`);
+      assert.ok(entry.updater?.key && entry.updater?.asset, `${entry.platform} missing updater`);
+      assert.ok(entry.deliverables.length > 0, `${entry.platform} has no deliverables`);
+      assert.ok(
+        entry.deliverables.some((d) => d.name === entry.updater.asset),
+        `${entry.platform} updater asset ${entry.updater.asset} is not in deliverables`,
+      );
+    }
+  });
+
+  test("INSTALLERS and UPDATER_PLATFORMS derive from RELEASE_MANIFEST", () => {
+    const manifestInstallers = RELEASE_MANIFEST.flatMap((p) => p.deliverables.filter((d) => !d.updaterOnly).map((d) => d.name));
+    assert.deepEqual(new Set(INSTALLERS.map((i) => i.name)), new Set(manifestInstallers));
+    assert.deepEqual(UPDATER_PLATFORMS, RELEASE_MANIFEST.map((p) => p.updater));
+  });
+
+  test("buildMatrix derives runners and targets from RELEASE_MANIFEST", () => {
+    const matrix = buildMatrix();
+    assert.equal(matrix.length, RELEASE_MANIFEST.length);
+    assert.deepEqual(matrix[0], {
+      platform: "macos-aarch64",
+      label: "macos",
+      runner: "macos-15",
+      target: "aarch64-apple-darwin",
+    });
+  });
+
+  test("ci.yml, release.yml, and build.yml matrices and runners match RELEASE_MANIFEST", () => {
+    const readWf = (name) => readFileSync(fileURLToPath(new URL(`../../.github/workflows/${name}`, import.meta.url)), "utf8");
+    const ci = readWf("ci.yml");
+    const release = readWf("release.yml");
+    const build = readWf("build.yml");
+    const runners = JSON.parse(build.match(/fromJSON\('([^']+)'\)/)[1]);
+    for (const { platform, label, runner } of buildMatrix()) {
+      assert.ok(ci.includes(`{ label: ${label}, platform: ${platform} }`), `ci.yml missing ${platform}`);
+      assert.ok(release.includes(platform), `release.yml missing ${platform}`);
+      assert.equal(runners[platform], runner, `build.yml runner mismatch for ${platform}`);
+    }
+  });
+
+  test("stagePlan maps bundle outputs to staged release names and signatures", () => {
+    const mac = stagePlan({
+      platform: "macos-aarch64",
+      version: "1.0.2",
+      bundleFiles: ["dmg/Oxide_1.0.2_aarch64.dmg", "macos/Oxide.app.tar.gz", "macos/Oxide.app.tar.gz.sig"],
+    });
+    assert.deepEqual(mac.copies, [
+      { from: "dmg/Oxide_1.0.2_aarch64.dmg", to: "Oxide.dmg" },
+      { from: "macos/Oxide.app.tar.gz", to: "Oxide.app.tar.gz" },
+      { from: "macos/Oxide.app.tar.gz.sig", to: "Oxide.app.tar.gz.sig" },
+    ]);
+
+    const linux = stagePlan({
+      platform: "linux-x64",
+      version: "1.0.2",
+      bundleFiles: [
+        "appimage/Oxide_1.0.2_amd64.AppImage",
+        "appimage/Oxide_1.0.2_amd64.AppImage.sig",
+        "deb/Oxide_1.0.2_amd64.deb",
+        "rpm/Oxide-1.0.2-1.x86_64.rpm",
+      ],
+    });
+    assert.deepEqual(linux.copies, [
+      { from: "appimage/Oxide_1.0.2_amd64.AppImage", to: "Oxide-x64.AppImage" },
+      { from: "appimage/Oxide_1.0.2_amd64.AppImage.sig", to: "Oxide-x64.AppImage.sig" },
+      { from: "deb/Oxide_1.0.2_amd64.deb", to: "Oxide-x64.deb" },
+      { from: "rpm/Oxide-1.0.2-1.x86_64.rpm", to: "Oxide-x64.rpm" },
+    ]);
+
+    assert.throws(
+      () => stagePlan({ platform: "windows-x64", version: "1.0.2", bundleFiles: [] }),
+      /Oxide_1\.0\.2_x64-setup\.exe/,
+    );
   });
 });
