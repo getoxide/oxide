@@ -94,25 +94,13 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                                 .ghost()
                                 .small()
                                 .size(px(26.0))
+                                .occlude()
                                 .icon(Icon::new(IconName::PanelLeftOpen).size(px(16.0)))
                                 .tooltip(show_sidebar_tip)
                                 .on_click(move |_, window, cx| {
                                     on_toggle(window, cx);
                                 }),
                         )
-                    })
-                    .child({
-                        let on_settings = on_toggle_settings.clone();
-                        Button::new("titlebar-open-settings")
-                            .ghost()
-                            .small()
-                            .size(px(26.0))
-                            .selected(props.settings_open)
-                            .icon(Icon::new(LucideIcon::Settings).size(px(16.0)))
-                            .tooltip(open_settings_tip)
-                            .on_click(move |_, window, cx| {
-                                on_settings(window, cx);
-                            })
                     }),
             )
             .child(
@@ -125,6 +113,7 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                         row.child(
                             h_flex()
                                 .id("titlebar-error")
+                                .occlude()
                                 .items_center()
                                 .gap_1()
                                 .px_2()
@@ -166,6 +155,7 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                                     Button::new("titlebar-update")
                                         .primary()
                                         .xsmall()
+                                        .occlude()
                                         .label(format!("Update {version}")),
                                 )
                                 .content(move |_, _, cx| {
@@ -210,11 +200,26 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                         )
                     })
                     .child({
+                        let on_settings = on_toggle_settings.clone();
+                        Button::new("titlebar-open-settings")
+                            .ghost()
+                            .small()
+                            .size(px(26.0))
+                            .occlude()
+                            .selected(props.settings_open)
+                            .icon(Icon::new(LucideIcon::Settings).size(px(16.0)))
+                            .tooltip(open_settings_tip)
+                            .on_click(move |_, window, cx| {
+                                on_settings(window, cx);
+                            })
+                    })
+                    .child({
                         let on_dock = on_toggle_dock.clone();
                         Button::new("titlebar-toggle-dock")
                             .ghost()
                             .small()
                             .size(px(26.0))
+                            .occlude()
                             .selected(props.dock_visible)
                             .icon(
                                 Icon::new(if props.dock_visible {

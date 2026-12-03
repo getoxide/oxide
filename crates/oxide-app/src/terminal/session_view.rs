@@ -2486,11 +2486,20 @@ impl Render for TerminalSessionView {
                                 let finished = block.ended || (blocks_closed && block.started);
                                 // Ended without a zero exit status, or the shell went away before it reported one.
                                 // Leaving an agent CLI (Claude Code, Codex, …) or anything else with Ctrl+C is
-                                // how one ends it, not a failure.
-                                let quiet_exit =
-                                    block.exit_code == Some(130) || block.agent.is_some();
+                                // how one ends it, not a failure. If an agent command failed without ever
+                                // entering the alternate screen (e.g. command not found), show the error.
+                                const WINDOWS_CTRL_C_EXIT: i32 = -1073741510; // 0xC000013A
+                                let ctrl_c_exit = matches!(
+                                    block.exit_code,
+                                    Some(130) | Some(WINDOWS_CTRL_C_EXIT)
+                                );
+                                let agent_ran = block.agent.is_some()
+                                    && (block.exit_code == Some(0)
+                                        || ctrl_c_exit
+                                        || block.used_alt_screen);
+                                let quiet_exit = ctrl_c_exit || agent_ran;
                                 // A finished agent session shows one line, not its whole interface.
-                                let ended_agent = block.agent.filter(|_| finished);
+                                let ended_agent = block.agent.filter(|_| finished && agent_ran);
                                 let failed = finished && block.exit_code != Some(0) && !quiet_exit;
                                 let screen = block.screen_cache.clone().unwrap_or_else(|| {
                                     let guard = oxide_core::LockExt::lock_recover(&*block.parser);
