@@ -1,17 +1,24 @@
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { generateMinisignKeypair, signUpdaterPackage } from "./minisign.mjs";
 import {
-  bumpVersion, checkPrTitle, checkPrerelease, checkReleaseVersion, commandLine, dependabotDecision, evaluateGate, lanesFor,
+  bumpVersion, checkPrTitle, checkPrerelease, checkReleaseVersion, commandLine, dependabotDecision, evaluateGate, lanesFor, PATH_RULES,
   ADVISORY_SCANS, downloadsSection, localPlan, previousReleaseTag, releaseNotes,
-  INSTALLERS, UPDATER_PLATFORMS, buildUpdateFeed, checkPublishedFeeds, checkUpdaterSignature, feedUrls, isUpdaterOnlyAsset, missingSecrets, prereleaseFeedUrl, releaseChecksums,
+  INSTALLERS, RELEASE_MANIFEST, UPDATER_PLATFORMS, UPDATE_SECRETS, buildMatrix, buildUpdateFeed, checkPublishedFeeds, checkUpdaterSignature, extractUpdatePublicKey, feedUrls, isUpdaterOnlyAsset, missingSecrets, prereleaseFeedUrl, releaseChecksums, stagePlan, verifyUpdaterPackages,
   APT_REPOSITORY_FILES, REPOSITORY_KEY_FILES, REPOSITORY_SECRETS, aptReleaseFile, checkAptRepository, checkDnfRepository, dnfRepoFile, aptSourceFile, APT_KEYRING_PATH, APT_SOURCE_PATH, DNF_REPO_PATH, isRepositoryAsset, missingPresent, repositoryPlan,
+  RUST_CACHE_SLOTS, cachePrunePlan,
 } from "./policy.mjs";
 
-const ALL_ON = { rust: true, bundle: true, supplyChain: true, automation: true };
-const ALL_OFF = { rust: false, bundle: false, supplyChain: false, automation: false };
+const ALL_PLATFORMS = RELEASE_MANIFEST.map((entry) => entry.platform);
+const MACOS_PLATFORMS = ["macos-aarch64"];
+const WINDOWS_PLATFORMS = ["windows-x64", "windows-aarch64"];
+const LINUX_PLATFORMS = ["linux-x64", "linux-aarch64"];
+const ALL_ON = { rust: true, bundle: true, bundlePlatforms: ALL_PLATFORMS, supplyChain: true, automation: true };
+const ALL_OFF = { rust: false, bundle: false, bundlePlatforms: [], supplyChain: false, automation: false };
 
 describe("lanesFor", () => {
   test("a docs-only change turns every lane off", () => {
@@ -19,36 +26,66 @@ describe("lanesFor", () => {
   });
 
   test("repository metadata files turn every lane off", () => {
-    assert.deepEqual(lanesFor(["CITATION.cff", "llms.txt"], "pull_request"), ALL_OFF);
+    assert.deepEqual(lanesFor([".gitattributes", "llms.txt"], "pull_request"), ALL_OFF);
   });
 
-  test("a bundled app asset or icon change turns on bundle and rust", () => {
-    assert.deepEqual(lanesFor(["crates/oxide-app/assets/icons/oxide-app-icon.svg"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true });
-    assert.deepEqual(lanesFor(["crates/oxide-app/icons-dev/icon.png"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true });
-    assert.deepEqual(lanesFor(["crates/oxide-app/dmg/README.md"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true });
-  });
-
-  test("the Linux maintainer scripts and the shipped repository key run the bundle and their tests", () => {
-    for (const path of ["crates/oxide-app/linux/deb/postinst", "crates/oxide-app/linux/rpm/preun.sh", "crates/oxide-app/linux/repository/oxide-repository.gpg"]) {
-      assert.deepEqual(lanesFor([path], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, automation: true }, path);
+  test("a Rust-only source change runs rust only with no release build", () => {
+    for (const path of ["crates/oxide-app/src/lib.rs", "crates/oxide-core/src/lib.rs", "crates/oxide-platform/src/lib.rs"]) {
+      assert.deepEqual(lanesFor([path], "pull_request"), { ...ALL_OFF, rust: true }, path);
     }
   });
 
-  test("a bundled licence file under docs turns on bundle", () => {
-    assert.deepEqual(lanesFor(["docs/licenses/inter.txt"], "pull_request"), { ...ALL_OFF, bundle: true });
+  test("a Node tooling script change runs automation only with no release build", () => {
+    for (const path of ["tools/check.mjs", "tools/build.mjs", "tools/checks/platform-layer.mjs", "tools/ci/policy.mjs", "tools/ci/cli.mjs"]) {
+      assert.deepEqual(lanesFor([path], "pull_request"), { ...ALL_OFF, automation: true }, path);
+    }
   });
 
-  test("a lockfile change turns on supplyChain and bundle", () => {
-    assert.deepEqual(lanesFor(["Cargo.lock"], "pull_request"), { ...ALL_OFF, rust: true, supplyChain: true, bundle: true });
+  test("a bundled app asset or dev icon change turns on rust and all bundle platforms", () => {
+    assert.deepEqual(lanesFor(["crates/oxide-app/assets/icons/oxide-app-icon.svg"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, bundlePlatforms: ALL_PLATFORMS });
+    assert.deepEqual(lanesFor(["crates/oxide-app/icons-dev/icon.png"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, bundlePlatforms: ALL_PLATFORMS });
   });
 
-  test("a change to the shared Rust setup turns on rust and automation", () => {
-    assert.deepEqual(lanesFor([".github/actions/setup-rust/action.yml"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, automation: true });
+  test("macOS packaging inputs run only macos-aarch64 packaging", () => {
+    assert.deepEqual(lanesFor(["crates/oxide-app/dmg/README.md"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, bundlePlatforms: MACOS_PLATFORMS });
+    assert.deepEqual(lanesFor(["crates/oxide-app/icons/icon.icns"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, bundlePlatforms: MACOS_PLATFORMS });
+    assert.deepEqual(lanesFor(["tools/packaging/macos.mjs"], "pull_request"), { ...ALL_OFF, bundle: true, bundlePlatforms: MACOS_PLATFORMS, automation: true });
   });
 
-  test("a workflow change turns on automation, and bundle if it is the build workflow", () => {
+  test("Windows packaging inputs run only Windows packaging", () => {
+    for (const path of ["crates/oxide-app/windows/installer.nsi", "crates/oxide-app/windows/oxide.rc", "crates/oxide-app/icons/icon.ico", "crates/oxide-app/build.rs"]) {
+      assert.deepEqual(lanesFor([path], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, bundlePlatforms: WINDOWS_PLATFORMS }, path);
+    }
+    assert.deepEqual(lanesFor(["tools/ci/package-windows.mjs"], "pull_request"), { ...ALL_OFF, bundle: true, bundlePlatforms: WINDOWS_PLATFORMS, automation: true });
+  });
+
+  test("Linux packaging inputs, maintainer scripts, and repository key run only Linux packaging", () => {
+    for (const path of ["crates/oxide-app/linux/deb/postinst", "crates/oxide-app/linux/rpm/preun.sh", "crates/oxide-app/linux/repository/oxide-repository.gpg", "crates/oxide-app/icons/128x128.png"]) {
+      assert.deepEqual(lanesFor([path], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, bundlePlatforms: LINUX_PLATFORMS, ...(path.includes("/linux/") ? { automation: true } : {}) }, path);
+    }
+    for (const path of ["tools/package-linux.mjs", "tools/ci/linux-packaging.mjs"]) {
+      assert.deepEqual(lanesFor([path], "pull_request"), { ...ALL_OFF, bundle: true, bundlePlatforms: LINUX_PLATFORMS, automation: true }, path);
+    }
+  });
+
+  test("a bundled licence file under docs turns on macOS and Linux bundle platforms", () => {
+    assert.deepEqual(lanesFor(["docs/licenses/inter.txt"], "pull_request"), { ...ALL_OFF, bundle: true, bundlePlatforms: [...MACOS_PLATFORMS, ...LINUX_PLATFORMS] });
+  });
+
+  test("a lockfile, manifest, or toolchain change turns on supplyChain/rust and all bundle platforms", () => {
+    assert.deepEqual(lanesFor(["Cargo.lock"], "pull_request"), { ...ALL_OFF, rust: true, supplyChain: true, bundle: true, bundlePlatforms: ALL_PLATFORMS });
+    assert.deepEqual(lanesFor(["Cargo.toml"], "pull_request"), { ...ALL_OFF, rust: true, supplyChain: true, bundle: true, bundlePlatforms: ALL_PLATFORMS });
+    assert.deepEqual(lanesFor(["crates/oxide-app/Cargo.toml"], "pull_request"), { ...ALL_OFF, rust: true, supplyChain: true, bundle: true, bundlePlatforms: ALL_PLATFORMS });
+    assert.deepEqual(lanesFor(["rust-toolchain.toml"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, bundlePlatforms: ALL_PLATFORMS });
+  });
+
+  test("a change to the shared Rust setup turns on rust, all bundle platforms, and automation", () => {
+    assert.deepEqual(lanesFor([".github/actions/setup-rust/action.yml"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, bundlePlatforms: ALL_PLATFORMS, automation: true });
+  });
+
+  test("a workflow change turns on automation, and all bundle platforms if it is the build workflow", () => {
     assert.deepEqual(lanesFor([".github/workflows/ci.yml"], "pull_request"), { ...ALL_OFF, automation: true });
-    assert.deepEqual(lanesFor([".github/workflows/build.yml"], "pull_request"), { ...ALL_OFF, automation: true, bundle: true });
+    assert.deepEqual(lanesFor([".github/workflows/build.yml"], "pull_request"), { ...ALL_OFF, automation: true, bundle: true, bundlePlatforms: ALL_PLATFORMS });
   });
 
   test("an unknown top-level path turns every lane on", () => {
@@ -61,9 +98,22 @@ describe("lanesFor", () => {
     assert.deepEqual(lanesFor(["docs/a.md"], "pull_request", { total: 4000 }), ALL_ON);
   });
 
-  test("push, schedule and dispatch events turn every lane on", () => {
+  test("push, schedule and dispatch events turn every lane and every shipped platform on", () => {
     for (const event of ["push", "schedule", "workflow_dispatch"]) {
       assert.deepEqual(lanesFor(["docs/workbench.md"], event), ALL_ON);
+    }
+  });
+
+  test("every PATH_RULES pattern matches a tracked file and every tracked file matches at least one rule", () => {
+    const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
+    const tracked = execFileSync("git", ["ls-files"], { cwd: repoRoot, encoding: "utf8" })
+      .split(/\r?\n/)
+      .filter(Boolean);
+    for (const [pattern] of PATH_RULES) {
+      assert.ok(tracked.some((file) => pattern.test(file)), `PATH_RULES pattern ${pattern} matches no tracked file`);
+    }
+    for (const file of tracked) {
+      assert.ok(PATH_RULES.some(([pattern]) => pattern.test(file)), `Tracked file ${file} matches no rule in PATH_RULES`);
     }
   });
 });
@@ -364,11 +414,23 @@ describe("localPlan", () => {
     for (const { reason } of plan.skipped) assert.ok(reason.length > 0);
   });
 
-  test("fast has rustfmt and the two text checks on every platform", () => {
+  test("fast has rustfmt, process-builders, platform-layer and maintainer-scripts on every platform", () => {
     for (const platform of ["darwin", "win32", "linux"]) {
       assert.deepEqual(lines(localPlan(platform, "fast")), [
-        "cargo fmt --all --check", "node tools/checks/process-builders.mjs", "node tools/checks/platform-layer.mjs",
+        "cargo fmt --all --check",
+        "node tools/checks/process-builders.mjs",
+        "node tools/checks/platform-layer.mjs",
+        "node --test tools/ci/maintainer-scripts.test.mjs",
       ]);
+    }
+    const fastIds = localPlan("linux", "fast").run.map(({ id }) => id);
+    const docsRoot = fileURLToPath(new URL("../../", import.meta.url));
+    for (const doc of ["AGENTS.md", "docs/devops.md"]) {
+      const text = readFileSync(join(docsRoot, doc), "utf8");
+      for (const id of fastIds) {
+        const name = id === "rust-fmt" ? "rustfmt" : id;
+        assert.ok(text.includes(name), `${doc} should list ${name} for fast`);
+      }
     }
   });
 
@@ -376,11 +438,10 @@ describe("localPlan", () => {
     for (const platform of ["darwin", "win32", "linux"]) assert.ok(lines(localPlan(platform)).includes("node tools/checks/platform-layer.mjs"), platform);
   });
 
-  test("the windows tier cross-compiles and lints for Windows on macOS and Linux only", () => {
+  test("the windows tier cross-compiles and lints the full workspace for Windows on macOS and Linux only", () => {
     for (const platform of ["darwin", "linux"]) {
       const [line] = lines(localPlan(platform, "windows"));
-      assert.match(line, /^cargo xwin clippy --locked --target x86_64-pc-windows-msvc --workspace /);
-      assert.match(line, /--all-targets -- -D warnings$/);
+      assert.equal(line, "cargo xwin clippy --locked --target x86_64-pc-windows-msvc --workspace --all-targets -- -D warnings");
     }
     const onWindows = localPlan("win32", "windows");
     assert.deepEqual(onWindows.run, []);
@@ -476,7 +537,7 @@ const REPO = "getoxide/oxide";
 const signaturesFor = () => Object.fromEntries(UPDATER_PLATFORMS.map(({ asset }) => [asset, `SIG ${asset}`]));
 
 describe("checkUpdaterSignature", () => {
-  // Made once with `tauri signer generate` and `tauri signer sign` on DATA, with a throwaway key.
+  // Fixture generated once with minisign on DATA using a throwaway key.
   const DATA = Buffer.from("oxide updater fixture\n");
   const PUBKEY = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDA1NTU0NkM0QTM5MTRBOUUKUldTZVNwR2p4RVpWQmFaanNhTmw3emNWcDJlVkZyalpuK1R3clUzZXVadDFMb3dmM0xEcHNqTXIK";
   const SIGNATURE = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTZVNwR2p4RVpWQlNGcnVVZElxNDk5aitOakZ5TllmZGk3TTVIU1ZKZkRkclZtdmx1VE5JeEJGK3NheHJ6SVBqVlBEV3VYSkQybE9yTUx3SloxaGhXb0N3YTIreDVVYmc0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk1Njk0MzUxCWZpbGU6ZGF0YS5iaW4KeTF1T282aXFVZWZyeWlpb2JDZ3hUSm9JMU42bnA1bEoydzJhSUdyb2NhZ3prRjRQS0VPUkoweXRpMm5lVjlZZ1c3SHh4akU3b3hGeFc2ZTY5bDJjQVE9PQo=";
@@ -777,7 +838,7 @@ describe("the repository pipeline", () => {
       assert.match(step, new RegExp(`require-secrets --present .*${secret}`));
     }
     // The check never puts a key's value into the environment of the build jobs.
-    for (const secret of [...REPOSITORY_SECRETS, "TAURI_SIGNING_PRIVATE_KEY", "TAURI_SIGNING_PRIVATE_KEY_PASSWORD"]) {
+    for (const secret of [...REPOSITORY_SECRETS, ...UPDATE_SECRETS]) {
       assert.ok(!step.includes(`\${{ secrets.${secret} }}`), `${secret}'s value is exported by the check`);
     }
     for (const marker of ["./.github/actions/setup-rust", "cargo build --release --locked -p oxide-app"]) assert.ok(build.indexOf(marker) > build.indexOf("require-secrets"), marker);
@@ -840,18 +901,41 @@ describe("missingSecrets", () => {
 
 describe("the update pipeline", () => {
   const read = (name) => readFileSync(fileURLToPath(new URL(`../../.github/workflows/${name}`, import.meta.url)), "utf8");
-  const SECRETS = ["TAURI_SIGNING_PRIVATE_KEY", "TAURI_SIGNING_PRIVATE_KEY_PASSWORD"];
+  const SECRETS = UPDATE_SECRETS;
 
   test("a release build checks the update signing secrets before it builds anything", () => {
     const build = read("build.yml");
     const check = build.indexOf("require-secrets");
     assert.ok(check > 0, "build.yml never checks the secrets");
-    assert.match(build.slice(check, check + 200), /TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD/);
+    assert.match(build.slice(check, check + 200), /OXIDE_UPDATE_SIGNING_KEY OXIDE_UPDATE_SIGNING_KEY_PASSWORD/);
     for (const marker of ["./.github/actions/setup-rust", "cargo build --release --locked -p oxide-app"]) {
       assert.ok(build.indexOf(marker) > check, `${marker} runs before the secrets are checked`);
     }
     // Only a release has secrets to check; CI builds stay unsigned.
     assert.match(build.split(/\n {6}- /).find((step) => step.includes("require-secrets")), /if: inputs\.release/);
+  });
+
+  test("no secret or step name in any workflow refers to Tauri", () => {
+    for (const name of ["ci.yml", "build.yml", "release.yml", "verify-release.yml"]) {
+      assert.doesNotMatch(read(name), /tauri/i, `${name} still mentions Tauri`);
+    }
+  });
+
+  test("the compiled-in update public key is pinned to key id 692A8984428B953D", () => {
+    const updatesRs = readFileSync(fileURLToPath(new URL("../../crates/oxide-app/src/updates.rs", import.meta.url)), "utf8");
+    const extracted = extractUpdatePublicKey(updatesRs);
+    assert.equal(extracted.keyId, "692A8984428B953D");
+  });
+
+  test("verifyUpdaterPackages fails and names any package that does not verify", () => {
+    const updatesRs = readFileSync(fileURLToPath(new URL("../../crates/oxide-app/src/updates.rs", import.meta.url)), "utf8");
+    const { pubkey } = extractUpdatePublicKey(updatesRs);
+    const result = verifyUpdaterPackages({
+      pubkey,
+      packages: [{ name: "Oxide-x64.exe", data: Buffer.from("payload"), signature: "not-a-valid-sig" }],
+    });
+    assert.equal(result.ok, false);
+    assert.match(result.message, /Oxide-x64\.exe/);
   });
 
   test("only release builds make updater packages, and only build steps see the key", () => {
@@ -863,9 +947,17 @@ describe("the update pipeline", () => {
     }
   });
 
-  test("the build stages a signature next to every updater package", () => {
+  test("the build stages deliverables and verifies updater signatures from the release manifest", () => {
     const build = read("build.yml");
-    for (const marker of [".app.tar.gz", "Oxide-${arch}", ".sig"]) assert.ok(build.includes(marker), marker);
+    assert.match(build, /cli\.mjs stage /);
+  });
+
+  test("the Linux build packages AppImage, .deb, and .rpm and signs the updater package on release", () => {
+    const build = read("build.yml");
+    assert.match(build, /node tools\/package-linux\.mjs/);
+    assert.match(build, /cli\.mjs sign-updater/);
+    assert.ok(build.indexOf("tools/package-linux.mjs") < build.indexOf("cli.mjs stage"));
+    assert.ok(build.indexOf("cli.mjs sign-updater") < build.indexOf("cli.mjs stage"));
   });
 
   test("the release publishes latest.json made from the signatures and keeps updater assets out of the notes", () => {
@@ -915,5 +1007,464 @@ describe("the update pipeline", () => {
       assert.ok(core.includes(url), url);
       assert.ok(verify.includes(url), url);
     }
+  });
+
+  test("release.yml assembles every promised asset, signs and attests them, and has no stale audit-js reference", () => {
+    const release = read("release.yml");
+    assert.doesNotMatch(release, /audit-js/i, "release.yml still mentions audit-js");
+    const assemble = release.slice(release.indexOf("Assemble the deliverables"), release.indexOf("Upload release metadata"));
+    for (const pattern of ["*.dmg", "*.exe", "*.AppImage", "*.deb", "*.rpm", "*.app.tar.gz", "*.sig"]) {
+      assert.ok(assemble.includes(pattern), `Assemble step missing ${pattern}`);
+    }
+    assert.match(assemble, /staged-repository\/\*/);
+    assert.match(assemble, /updater-feed "\$TAG" release > release\/latest\.json/);
+    assert.ok(release.indexOf("sha256sum") < release.indexOf("attest-build-provenance"), "checksums before attestation");
+    assert.ok(release.indexOf("attest-build-provenance") < release.indexOf("gh release create"), "attestation before draft creation");
+    assert.match(release, /case "\$TAG" in \*-\*\) flags\+=\(--prerelease\) ;; esac/);
+  });
+
+  test("verify-release.yml chains verify -> deploy-site -> update-feeds -> linux-repositories and reports failures", () => {
+    const verify = read("verify-release.yml");
+    const jobBlock = (name) => {
+      const start = verify.indexOf(`\n  ${name}:`);
+      assert.ok(start >= 0, `verify-release.yml missing job ${name}`);
+      const next = verify.slice(start + 1).search(/\n  [a-z][\w-]*:/);
+      return next >= 0 ? verify.slice(start, start + 1 + next) : verify.slice(start);
+    };
+    assert.match(jobBlock("verify"), /sha256sum --check/);
+    assert.match(jobBlock("verify"), /gh attestation verify/);
+    assert.match(jobBlock("deploy-site"), /needs: verify/);
+    assert.match(jobBlock("update-feeds"), /needs: deploy-site/);
+    assert.match(jobBlock("linux-repositories"), /needs: update-feeds/);
+    for (const name of ["verify", "deploy-site", "update-feeds", "linux-repositories"]) {
+      const block = jobBlock(name);
+      assert.match(block, /if: failure\(\)/, `${name} missing failure handler`);
+      assert.match(block, /--label needs-triage/, `${name} failure handler missing needs-triage label`);
+    }
+  });
+
+  test("an -rc tag signs all 5 updater packages, builds latest.json, verifies every signature, and passes checkPublishedFeeds", () => {
+    const tag = "v1.0.3-rc.1";
+    const version = "1.0.3-rc.1";
+    const { publicKey, secretKey } = generateMinisignKeypair();
+    const payloads = new Map();
+    const signatures = {};
+    for (const { asset } of UPDATER_PLATFORMS) {
+      const data = Buffer.from(`payload-for-${asset}`);
+      payloads.set(asset, data);
+      signatures[asset] = signUpdaterPackage({ secretKey, data, fileName: asset, version });
+    }
+    const feed = buildUpdateFeed({ tag, repository: "getoxide/oxide", signatures, pubDate: "2026-12-03T00:00:00Z" });
+    assert.equal(feed.version, version);
+    assert.deepEqual(Object.keys(feed.platforms), UPDATER_PLATFORMS.map((p) => p.key));
+    const verified = verifyUpdaterPackages({
+      pubkey: publicKey,
+      packages: UPDATER_PLATFORMS.map(({ key, asset }) => ({
+        name: asset,
+        data: payloads.get(asset),
+        signature: feed.platforms[key].signature,
+      })),
+    });
+    assert.equal(verified.ok, true, verified.message);
+    const stableFeed = {
+      version: "1.0.2",
+      platforms: { "darwin-aarch64": { url: "https://github.com/getoxide/oxide/releases/download/v1.0.2/Oxide.app.tar.gz", signature: "sig" } },
+    };
+    assert.equal(checkPublishedFeeds({ tag, stable: stableFeed, prerelease: feed }).ok, true);
+    assert.equal(checkPublishedFeeds({ tag, stable: feed, prerelease: feed }).ok, false);
+  });
+});
+
+describe("supply-chain policy", () => {
+  const repoFile = (path) => readFileSync(fileURLToPath(new URL(`../../${path}`, import.meta.url)), "utf8");
+
+  test("dependency-review allow-licenses matches deny.toml allowlist", () => {
+    const deny = repoFile("deny.toml");
+    const allowBlock = deny.match(/\[licenses\][\s\S]*?allow\s*=\s*\[([\s\S]*?)\]/);
+    assert.ok(allowBlock, "deny.toml must define [licenses] allow");
+    const denyLicences = [...allowBlock[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]).sort();
+    assert.ok(denyLicences.length > 0);
+
+    const ci = repoFile(".github/workflows/ci.yml");
+    const reviewBlock = ci.match(/allow-licenses:\s*>-\s*\n((?:[ \t]{12,}[^\n]+\n?)+)/);
+    assert.ok(reviewBlock, "ci.yml must define dependency-review allow-licenses");
+    const ciLicences = reviewBlock[1].split(",").map((s) => s.trim()).filter(Boolean).sort();
+    assert.deepEqual(ciLicences, denyLicences);
+  });
+
+  test("every GPUI-stack crate in Cargo.lock is in the manual-review Dependabot group and never auto-merges", () => {
+    const lock = repoFile("Cargo.lock");
+    const gpuiCrates = [...new Set([...lock.matchAll(/^name = "(gpui-[^"]+)"$/gm)].map((m) => m[1]))].sort();
+    assert.ok(gpuiCrates.length > 0, "Cargo.lock must contain gpui-* crates");
+
+    const dependabot = repoFile(".github/dependabot.yml");
+    const groupMatch = dependabot.match(/\bgpui-kit:\s*\n\s+patterns:\s*\[([^\]]+)\]/);
+    assert.ok(groupMatch, "dependabot.yml must define the gpui-kit group patterns");
+    const patterns = [...groupMatch[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    const matchers = patterns.map((p) => new RegExp(`^${p.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*")}$`));
+
+    const uncovered = gpuiCrates.filter((crate) => !matchers.some((re) => re.test(crate)));
+    assert.deepEqual(uncovered, [], `GPUI crates missing from dependabot gpui-kit group: ${uncovered.join(", ")}`);
+
+    for (const crate of gpuiCrates) {
+      const decision = dependabotDecision([{
+        dependencyName: crate,
+        updateType: "version-update:semver-patch",
+        prevVersion: "1.0.0",
+        newVersion: "1.0.1",
+        dependencyGroup: "gpui-kit",
+      }]);
+      assert.equal(decision.decision, "manual", `${crate} in gpui-kit group must never auto-merge`);
+    }
+    assert.match(repoFile(".github/workflows/dependabot-auto-merge.yml"), /manual-review/);
+  });
+});
+
+describe("CI network resilience", () => {
+  const read = (name) => readFileSync(fileURLToPath(new URL(`../../.github/workflows/${name}`, import.meta.url)), "utf8");
+
+  test("zizmor runs offline in CI and online daily in advisories.yml with issue reporting", () => {
+    const ci = read("ci.yml");
+    const zizmorStep = ci.split(/\n {6}- /).find((step) => step.includes("name: zizmor"));
+    assert.ok(zizmorStep, "ci.yml has a zizmor step");
+    assert.match(zizmorStep, /zizmor --offline\b/);
+    assert.doesNotMatch(zizmorStep, /GH_TOKEN/);
+
+    const advisories = read("advisories.yml");
+    assert.match(advisories, /zizmor --format/);
+    assert.doesNotMatch(advisories, /zizmor --offline/);
+    assert.match(advisories, /gh issue (create|comment)/);
+  });
+
+  test("changes job retries changed-files listing with a short timeout and fails open", () => {
+    const ci = read("ci.yml");
+    const step = ci.split(/\n {6}- /).find((entry) => entry.includes("name: List the changed files"));
+    assert.ok(step, "ci.yml has a List the changed files step");
+    const timeout = Number(step.match(/timeout-minutes:\s*(\d+)/)?.[1]);
+    assert.ok(timeout > 0 && timeout <= 2, `expected timeout-minutes <= 2, got ${timeout}`);
+    assert.match(step, /\btimeout\s+\d+s?\s+gh api\b/);
+    assert.match(step, /\bfor\s+\w+\s+in\b/);
+    assert.match(step, /rm -f\s+"?\$\{RUNNER_TEMP\}\/changed-files\.txt"?/);
+    assert.match(step, /GitHub API/);
+    assert.match(step, /exit 0/);
+  });
+
+  test("every network-dependent step in ci.yml has a step timeout of at most 2 minutes and names the service on failure", () => {
+    const ci = read("ci.yml");
+    const isNetworkStep = (step) =>
+      /^\s*uses:/m.test(step) ||
+      /\b(gh api|rustup|curl|pip install|cargo deny|apt-get)\b/.test(step) ||
+      /https?:\/\//.test(step) ||
+      (/^\s*(?:run:\s*)?zizmor\b/m.test(step) && !/--offline\b/.test(step));
+
+    const steps = ci
+      .split(/\n {2}(?=[a-z][\w-]*:$)/m)
+      .flatMap((job) => job.split(/\n {6}- /).slice(1));
+    const networkSteps = steps.filter(isNetworkStep);
+    assert.ok(networkSteps.length >= 10, `expected at least 10 network steps, found ${networkSteps.length}`);
+
+    for (const step of networkSteps) {
+      const label = step.split("\n")[0].trim();
+      const timeout = Number(step.match(/^\s*timeout-minutes:\s*(\d+)/m)?.[1]);
+      assert.ok(timeout > 0 && timeout <= 2, `network step "${label}" must set timeout-minutes <= 2 (got ${timeout})`);
+    }
+
+    for (const service of ["GitHub API", "Rustup", "GitHub Releases", "crates.io", "PyPI", "Dependency Review API"]) {
+      assert.ok(ci.includes(service), `ci.yml failure messages must name ${service}`);
+    }
+  });
+
+  test("every network-dependent step in build.yml has a step timeout of at most 2 minutes", () => {
+    const build = read("build.yml");
+    const isNetworkStep = (step) =>
+      /^\s*uses:/m.test(step) ||
+      /\b(pip install|package-linux\.mjs|package-windows\.mjs)\b/.test(step);
+
+    const steps = build
+      .split(/\n {2}(?=[a-z][\w-]*:$)/m)
+      .flatMap((job) => job.split(/\n {6}- /).slice(1));
+    const networkSteps = steps.filter(isNetworkStep);
+    assert.ok(networkSteps.length >= 7, `expected at least 7 network steps in build.yml, found ${networkSteps.length}`);
+
+    for (const step of networkSteps) {
+      const label = step.split("\n")[0].trim();
+      const timeout = Number(step.match(/^\s*timeout-minutes:\s*(\d+)/m)?.[1]);
+      assert.ok(timeout > 0 && timeout <= 2, `build.yml network step "${label}" must set timeout-minutes <= 2 (got ${timeout})`);
+    }
+  });
+
+  test("build.yml uses a single deduplicated Sign and verify CI updater package step", () => {
+    const build = read("build.yml");
+    const matches = build.match(/name:\s*Sign and verify CI.*updater package/g) ?? [];
+    assert.deepEqual(matches, ["name: Sign and verify CI updater package"]);
+  });
+
+  test("docs/devops.md lists nsis and nsis_tauri_utils with versions and SHA-256 hashes", () => {
+    const devops = readFileSync(fileURLToPath(new URL("../../docs/devops.md", import.meta.url)), "utf8");
+    const pinnedSection = devops.split("## Pinned versions Dependabot can't bump")[1]?.split("\n## ")[0] ?? "";
+    assert.match(pinnedSection, /\bnsis\b.*3\.11/);
+    assert.match(pinnedSection, /c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1/);
+    assert.match(pinnedSection, /\bnsis_tauri_utils\b.*0\.6\.1/);
+    assert.match(pinnedSection, /83aede92017ac290a7f2bd606b01950cab2c0e88093d5f2dc9d2ae83bd94db96/);
+  });
+});
+
+describe("RELEASE_MANIFEST", () => {
+  test("every shipped platform has runner, target, launch, updater, and deliverables", () => {
+    assert.deepEqual(
+      RELEASE_MANIFEST.map((entry) => entry.platform),
+      ["macos-aarch64", "windows-x64", "windows-aarch64", "linux-x64", "linux-aarch64"],
+    );
+    for (const entry of RELEASE_MANIFEST) {
+      assert.ok(entry.runner, `${entry.platform} missing runner`);
+      assert.ok(entry.target, `${entry.platform} missing target`);
+      assert.ok(entry.launch?.executable, `${entry.platform} missing launch.executable`);
+      assert.ok(entry.updater?.key && entry.updater?.asset, `${entry.platform} missing updater`);
+      assert.ok(entry.deliverables.length > 0, `${entry.platform} has no deliverables`);
+      assert.ok(
+        entry.deliverables.some((d) => d.name === entry.updater.asset),
+        `${entry.platform} updater asset ${entry.updater.asset} is not in deliverables`,
+      );
+    }
+  });
+
+  test("INSTALLERS and UPDATER_PLATFORMS derive from RELEASE_MANIFEST", () => {
+    const manifestInstallers = RELEASE_MANIFEST.flatMap((p) => p.deliverables.filter((d) => !d.updaterOnly).map((d) => d.name));
+    assert.deepEqual(new Set(INSTALLERS.map((i) => i.name)), new Set(manifestInstallers));
+    assert.deepEqual(UPDATER_PLATFORMS, RELEASE_MANIFEST.map((p) => p.updater));
+  });
+
+  test("buildMatrix derives runners and targets from RELEASE_MANIFEST", () => {
+    const matrix = buildMatrix();
+    assert.equal(matrix.length, RELEASE_MANIFEST.length);
+    assert.deepEqual(matrix[0], {
+      platform: "macos-aarch64",
+      label: "macos",
+      runner: "macos-15",
+      target: "aarch64-apple-darwin",
+    });
+  });
+
+  test("ci.yml, release.yml, and build.yml matrices and runners match RELEASE_MANIFEST", () => {
+    const readWf = (name) => readFileSync(fileURLToPath(new URL(`../../.github/workflows/${name}`, import.meta.url)), "utf8");
+    const ci = readWf("ci.yml");
+    const release = readWf("release.yml");
+    const build = readWf("build.yml");
+    const runners = JSON.parse(build.match(/fromJSON\('([^']+)'\)/)[1]);
+    assert.match(ci, /bundlePlatforms:\s*\$\{\{\s*steps\.lanes\.outputs\.bundlePlatforms\s*\}\}/);
+    assert.match(ci, /bundleMatrix:\s*\$\{\{\s*steps\.lanes\.outputs\.bundleMatrix\s*\}\}/);
+    assert.match(ci, /include:\s*\$\{\{\s*fromJSON\(needs\.changes\.outputs\.bundleMatrix\)\s*\}\}/);
+    for (const { platform, runner } of buildMatrix()) {
+      assert.ok(release.includes(platform), `release.yml missing ${platform}`);
+      assert.equal(runners[platform], runner, `build.yml runner mismatch for ${platform}`);
+    }
+  });
+
+  test("stagePlan maps bundle outputs to staged release names and signatures", () => {
+    const mac = stagePlan({
+      platform: "macos-aarch64",
+      version: "1.0.2",
+      bundleFiles: ["dmg/Oxide_1.0.2_aarch64.dmg", "macos/Oxide.app.tar.gz", "macos/Oxide.app.tar.gz.sig"],
+    });
+    assert.deepEqual(mac.copies, [
+      { from: "dmg/Oxide_1.0.2_aarch64.dmg", to: "Oxide.dmg" },
+      { from: "macos/Oxide.app.tar.gz", to: "Oxide.app.tar.gz" },
+      { from: "macos/Oxide.app.tar.gz.sig", to: "Oxide.app.tar.gz.sig" },
+    ]);
+
+    const linux = stagePlan({
+      platform: "linux-x64",
+      version: "1.0.2",
+      bundleFiles: [
+        "appimage/Oxide_1.0.2_amd64.AppImage",
+        "appimage/Oxide_1.0.2_amd64.AppImage.sig",
+        "deb/Oxide_1.0.2_amd64.deb",
+        "rpm/Oxide-1.0.2-1.x86_64.rpm",
+      ],
+    });
+    assert.deepEqual(linux.copies, [
+      { from: "appimage/Oxide_1.0.2_amd64.AppImage", to: "Oxide-x64.AppImage" },
+      { from: "appimage/Oxide_1.0.2_amd64.AppImage.sig", to: "Oxide-x64.AppImage.sig" },
+      { from: "deb/Oxide_1.0.2_amd64.deb", to: "Oxide-x64.deb" },
+      { from: "rpm/Oxide-1.0.2-1.x86_64.rpm", to: "Oxide-x64.rpm" },
+    ]);
+
+    assert.throws(
+      () => stagePlan({ platform: "windows-x64", version: "1.0.2", bundleFiles: [] }),
+      /Oxide_1\.0\.2_x64-setup\.exe/,
+    );
+  });
+
+  test("build.yml packages macOS with hash-checked dmgbuild and verifies the updater signature in CI and release", () => {
+    const build = readFileSync(fileURLToPath(new URL("../../.github/workflows/build.yml", import.meta.url)), "utf8");
+    assert.match(build, /--require-hashes[\s\S]*macos-requirements\.txt/);
+    assert.match(build, /tools\/packaging\/macos\.mjs/);
+    assert.match(build, /tools\/ci\/cli\.mjs keygen/);
+    assert.match(build, /tools\/ci\/cli\.mjs sign-updater/);
+    assert.match(build, /tools\/ci\/cli\.mjs stage/);
+    assert.match(build, /staged\/\*/);
+  });
+});
+
+describe("CI Rust and packaging caches", () => {
+  const readRepo = (rel) => readFileSync(fileURLToPath(new URL(`../../${rel}`, import.meta.url)), "utf8");
+
+  test("setup-rust scopes caches per lane and OS/platform via shared-key", () => {
+    const action = readRepo(".github/actions/setup-rust/action.yml");
+    assert.match(action, /cache-key:/);
+    assert.match(action, /shared-key:\s*\$\{\{\s*inputs\.cache-key\s*\}\}/);
+    assert.match(action, /save-if:\s*\$\{\{\s*inputs\.save-cache\s*\}\}/);
+  });
+
+  test("ci.yml rust lane keys caches by matrix label and saves only on main", () => {
+    const ci = readRepo(".github/workflows/ci.yml");
+    const rustJob = ci.slice(ci.indexOf("\n  rust:"), ci.indexOf("\n  supply-chain:"));
+    assert.match(rustJob, /cache-key:\s*rust-\$\{\{\s*matrix\.label\s*\}\}/);
+    assert.match(rustJob, /save-cache:\s*\$\{\{\s*github\.ref == 'refs\/heads\/main'\s*\}\}/);
+  });
+
+  test("build.yml keys caches by platform, saves on main CI pushes only, and disables cache on release", () => {
+    const build = readRepo(".github/workflows/build.yml");
+    assert.match(build, /cache-key:\s*bundle-\$\{\{\s*inputs\.platform\s*\}\}/);
+    assert.match(build, /save-cache:\s*\$\{\{\s*!inputs\.release && github\.ref == 'refs\/heads\/main'\s*\}\}/);
+    assert.match(build, /use-cache:\s*\$\{\{\s*!inputs\.release\s*\}\}/);
+  });
+
+  test("cachePrunePlan keeps the newest cache per slot on main and deletes superseded or legacy Rust caches", () => {
+    assert.deepEqual(RUST_CACHE_SLOTS, [
+      "rust-macos",
+      "rust-windows",
+      "rust-linux",
+      "bundle-macos-aarch64",
+      "bundle-windows-x64",
+      "bundle-windows-aarch64",
+      "bundle-linux-x64",
+      "bundle-linux-aarch64",
+    ]);
+
+    const caches = [
+      { id: 1, key: "v0-rust-rust-linux-linux-abc", ref: "refs/heads/main", created_at: "2026-12-01T00:00:00Z", size_in_bytes: 1000 },
+      { id: 2, key: "v0-rust-rust-linux-linux-def", ref: "refs/heads/main", created_at: "2026-12-02T00:00:00Z", size_in_bytes: 1200 },
+      { id: 3, key: "v0-rust-bundle-linux-x64-linux-111", ref: "refs/heads/main", created_at: "2026-12-02T01:00:00Z", size_in_bytes: 900 },
+      { id: 4, key: "v0-rust-Linux-legacy-key", ref: "refs/heads/main", created_at: "2026-12-01T00:00:00Z", size_in_bytes: 1500 },
+      { id: 5, key: "v0-rust-rust-linux-linux-pr", ref: "refs/pull/42/merge", created_at: "2026-12-02T02:00:00Z", size_in_bytes: 1000 },
+      { id: 6, key: "node-modules-unrelated", ref: "refs/heads/main", created_at: "2026-12-01T00:00:00Z", size_in_bytes: 500 },
+    ];
+
+    const plan = cachePrunePlan(caches);
+    assert.deepEqual(plan.keep.map((c) => c.id), [2, 3]);
+    assert.deepEqual(plan.delete.map((c) => c.id), [1, 4]);
+    assert.equal(plan.totalKeptBytes, 2100);
+    assert.equal(plan.totalDeletedBytes, 2500);
+  });
+
+  test("ci.yml prunes superseded main caches after gate with minimal actions:write permission", () => {
+    const ci = readRepo(".github/workflows/ci.yml");
+    const prune = ci.slice(ci.indexOf("\n  prune-caches:"));
+    assert.ok(ci.includes("\n  prune-caches:"), "ci.yml defines prune-caches job");
+    assert.match(prune, /needs:\s*\[?gate\]?/);
+    assert.match(prune, /if:\s*always\(\)\s*&&\s*github\.ref == 'refs\/heads\/main'/);
+    assert.match(prune, /actions:\s*write/);
+    assert.match(prune, /cli\.mjs prune-caches/);
+    assert.match(prune, /gh api -X DELETE/);
+    // Only prune-caches holds actions: write in ci.yml.
+    const beforePrune = ci.slice(0, ci.indexOf("\n  prune-caches:"));
+    assert.doesNotMatch(beforePrune, /actions:\s*write/);
+  });
+
+  test("docs/devops.md documents the Rust and bundle caching strategy and 10 GB budget", () => {
+    const devops = readRepo("docs/devops.md");
+    assert.match(devops, /10\s*GB/);
+    assert.match(devops, /prune-caches/);
+    assert.match(devops, /actions:\s*write/);
+  });
+});
+
+describe("startup check policy", () => {
+  const repoFile = (rel) => readFileSync(fileURLToPath(new URL(`../../${rel}`, import.meta.url)), "utf8");
+
+  test("setup-rust installs xvfb and mesa-vulkan-drivers on Linux for headless startup checks", () => {
+    const action = repoFile(".github/actions/setup-rust/action.yml");
+    assert.match(action, /\bxvfb\b/);
+    assert.match(action, /\bmesa-vulkan-drivers\b/);
+  });
+
+  test("ci.yml runs startup-check on the debug binary across macOS, Windows, and Linux", () => {
+    const ci = repoFile(".github/workflows/ci.yml");
+    assert.match(ci, /cargo build --locked -p oxide-app/);
+    assert.match(ci, /tools\/ci\/startup-check\.mjs --os "\$\{\{ matrix\.label \}\}"/);
+  });
+
+  test("build.yml runs startup-check on the packaged macOS, Linux, and Windows apps", () => {
+    const build = repoFile(".github/workflows/build.yml");
+    assert.match(build, /tar -xzf target\/release\/bundle\/macos\/Oxide\.app\.tar\.gz/);
+    assert.match(build, /tools\/ci\/startup-check\.mjs --os "\$PLATFORM" --binary "\$\{app_dir\}\/Oxide\.app\/Contents\/MacOS\/oxide-app"/);
+    assert.match(build, /APPIMAGE_EXTRACT_AND_RUN: "1"/);
+    assert.match(build, /tools\/ci\/startup-check\.mjs --os "\$PLATFORM" --binary "\$appimage"/);
+    assert.match(build, /tools\/ci\/startup-check\.mjs --os "\$PLATFORM" --binary "\$\{install_dir\}\/oxide-app\.exe"/);
+  });
+
+  test("ADR-0016 records that OXIDE_STARTUP_CHECK=1 is honoured in release builds", () => {
+    const adr = repoFile("docs/adr/0016-security-boundaries.md");
+    assert.match(adr, /OXIDE_STARTUP_CHECK=1/);
+    assert.match(adr, /release builds/);
+  });
+});
+
+describe("pipeline docs and workflow vocabulary", () => {
+  const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
+  const readRepo = (rel) => readFileSync(join(repoRoot, rel), "utf8");
+  const FORBIDDEN_PIPELINE_TERMS = [
+    /\btauri\b/i,
+    /\bwebview\b/i,
+    /\breact\b/i,
+    /\bpnpm\b/i,
+    /\bjs audit\b/i,
+    /\baudit-js\b/i,
+    /\bstill required\b/i,
+    /\bstill to come\b/i,
+  ];
+  const findForbiddenTerms = (text) =>
+    FORBIDDEN_PIPELINE_TERMS.filter((pattern) => pattern.test(text)).map((pattern) => pattern.source);
+
+  test("forbidden-term detector catches each legacy pipeline term", () => {
+    for (const sample of [
+      "Built with Tauri",
+      "uses a webview",
+      "React frontend",
+      "run pnpm install",
+      "JS audit job",
+      "audit-js step",
+      "packaging is still required",
+      "signing is still to come",
+    ]) {
+      assert.ok(findForbiddenTerms(sample).length > 0, `expected detector to catch: ${sample}`);
+    }
+    assert.deepEqual(findForbiddenTerms("Pure-Rust GPUI pipeline with cargo-deny and startup-check"), []);
+  });
+
+  test("pipeline docs and workflows contain no Tauri, webview, React, pnpm, JS audit, or still-required packaging terms", () => {
+    const workflowFiles = readdirSync(join(repoRoot, ".github/workflows"))
+      .filter((name) => name.endsWith(".yml") || name.endsWith(".yaml"))
+      .sort()
+      .map((name) => `.github/workflows/${name}`);
+    const scopedFiles = [
+      "docs/devops.md",
+      "CONTRIBUTING.md",
+      ".github/pull_request_template.md",
+      ".github/copilot-instructions.md",
+      ...workflowFiles,
+    ];
+
+    for (const rel of scopedFiles) {
+      const hits = findForbiddenTerms(readRepo(rel));
+      assert.deepEqual(hits, [], `${rel} contains forbidden legacy vocabulary: ${hits.join(", ")}`);
+    }
+  });
+
+  test("docs/devops.md documents startup-check in ci.yml and build.yml", () => {
+    const devops = readRepo("docs/devops.md");
+    assert.match(devops, /startup-check\.mjs/);
+    assert.match(devops, /OXIDE_STARTUP_CHECK/);
   });
 });

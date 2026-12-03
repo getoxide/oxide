@@ -59,6 +59,10 @@ _Avoid_: Workspace restore, persistence
 How Oxide updates on macOS, Windows and the Linux AppImage: the **Update** button (in the titlebar, left of the Tools panel toggle, only while a newer release exists) or the Updates section downloads, verifies, installs and restarts Oxide. See ADR-0021.
 _Avoid_: Auto-update, self-update
 
+**Updater package**:
+The file an **In-app update** downloads and verifies for one platform: the `.app` archive on macOS, the installer on Windows, the AppImage on Linux. Every release signs it with the update key and lists it in `latest.json`.
+_Avoid_: update bundle, updater artifact
+
 **Package install**:
 Oxide installed from its `.deb` or `.rpm`, through APT or DNF. It never updates itself: the Update button and the Updates section show the package-manager command instead.
 _Avoid_: System install, distro install
