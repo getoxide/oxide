@@ -7,7 +7,7 @@ const repoFile = (path) => readFileSync(fileURLToPath(new URL(`../../${path}`, i
 const repoExists = (path) => existsSync(fileURLToPath(new URL(`../../${path}`, import.meta.url)));
 
 describe("Windows exe identity", () => {
-  test("oxide-app embeds icon, version info (Oxide + release version), and app manifest on Windows", () => {
+  test("oxide-app embeds icon and version info (Oxide + release version) on Windows without colliding with gpui-pre manifest", () => {
     const cargoToml = repoFile("crates/oxide-app/Cargo.toml");
     assert.match(cargoToml, /\[build-dependencies\][\s\S]*embed-resource\s*=/);
 
@@ -15,26 +15,19 @@ describe("Windows exe identity", () => {
     const buildRs = repoFile("crates/oxide-app/build.rs");
     assert.match(buildRs, /CARGO_CFG_TARGET_OS/);
     assert.match(buildRs, /embed_resource::compile/);
+    assert.match(buildRs, /\/MANIFEST:NO/);
     assert.doesNotMatch(buildRs, /#\[cfg\(/, "build.rs must not use #[cfg(...)] so platform-layer check passes");
 
     assert.ok(repoExists("crates/oxide-app/windows/oxide.rc"), "crates/oxide-app/windows/oxide.rc must exist");
     const rc = repoFile("crates/oxide-app/windows/oxide.rc");
     assert.match(rc, /1\s+ICON\s+"[^"]*icon\.ico"/);
-    assert.match(rc, /1\s+24\s+"oxide\.manifest"/);
+    assert.doesNotMatch(rc, /1\s+24\s+/, "gpui-pre already embeds RT_MANIFEST (1 24); a second one causes CVT1100");
     assert.match(rc, /VERSIONINFO/);
     assert.match(rc, /"ProductName",\s*"Oxide"/);
     assert.match(rc, /"FileDescription",\s*"Oxide"/);
     assert.match(rc, /"OriginalFilename",\s*"oxide-app\.exe"/);
     assert.match(rc, /"ProductVersion"/);
     assert.match(rc, /"FileVersion"/);
-
-    assert.ok(repoExists("crates/oxide-app/windows/oxide.manifest"), "crates/oxide-app/windows/oxide.manifest must exist");
-    const manifest = repoFile("crates/oxide-app/windows/oxide.manifest");
-    assert.match(manifest, /Microsoft\.Windows\.Common-Controls/);
-    assert.match(manifest, /6\.0\.0\.0/);
-    assert.match(manifest, /PerMonitorV2/);
-    assert.match(manifest, /dpiAware/);
-    assert.match(manifest, /asInvoker/);
   });
 });
 

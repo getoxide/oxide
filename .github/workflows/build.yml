@@ -175,22 +175,25 @@ jobs:
       - name: Startup check (packaged macOS app)
         if: inputs.platform == 'macos-aarch64'
         timeout-minutes: 2
+        env:
+          PLATFORM: ${{ inputs.platform }}
         run: |
           app_dir="${RUNNER_TEMP}/oxide-startup-app"
           rm -rf "$app_dir"
           mkdir -p "$app_dir"
           tar -xzf target/release/bundle/macos/Oxide.app.tar.gz -C "$app_dir"
-          node tools/ci/startup-check.mjs --os "${{ inputs.platform }}" --binary "${app_dir}/Oxide.app/Contents/MacOS/oxide-app"
+          node tools/ci/startup-check.mjs --os "$PLATFORM" --binary "${app_dir}/Oxide.app/Contents/MacOS/oxide-app"
           rm -rf "$app_dir"
 
       - name: Startup check (packaged Linux AppImage)
         if: startsWith(inputs.platform, 'linux-')
         timeout-minutes: 2
         env:
+          PLATFORM: ${{ inputs.platform }}
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
           appimage=$(find target/release/bundle/appimage -maxdepth 1 -name '*.AppImage' -print -quit)
-          node tools/ci/startup-check.mjs --os "${{ inputs.platform }}" --binary "$appimage"
+          node tools/ci/startup-check.mjs --os "$PLATFORM" --binary "$appimage"
 
       - name: Startup check (packaged Windows app)
         if: inputs.platform == 'windows-x64' || inputs.platform == 'windows-aarch64'

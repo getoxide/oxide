@@ -1,15 +1,15 @@
 fn main() {
     println!("cargo:rerun-if-changed=windows/oxide.rc");
-    println!("cargo:rerun-if-changed=windows/oxide.manifest");
     println!("cargo:rerun-if-changed=icons/icon.ico");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
 
-    // `gpui-pre-windows` passes `/MANIFESTDEPENDENCY:...`, which causes `link.exe`
-    // to emit a generated `1 24` manifest that collides (CVT1100) with
-    // `oxide.rc`'s `1 24 "oxide.manifest"` unless `/MANIFEST:NO` is set.
+    // `gpui-pre` already embeds a `1 24` manifest (`windows-manifest` feature),
+    // and `gpui-pre-windows` passes `/MANIFESTDEPENDENCY:...`, which would cause
+    // `link.exe` to generate a second `1 24` manifest and collide (CVT1100)
+    // unless `/MANIFEST:NO` is set.
     println!("cargo:rustc-link-arg=/MANIFEST:NO");
 
     let major = std::env::var("CARGO_PKG_VERSION_MAJOR").unwrap_or_else(|_| "0".to_string());

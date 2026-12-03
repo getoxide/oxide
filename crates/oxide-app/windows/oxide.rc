@@ -1,7 +1,6 @@
 #pragma code_page(65001)
 
 1 ICON "../icons/icon.ico"
-1 24 "oxide.manifest"
 
 #ifndef OXIDE_VER_MAJOR
 #define OXIDE_VER_MAJOR 0
