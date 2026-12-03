@@ -2665,7 +2665,7 @@ impl IssuesSurface {
                     .w_full()
                     .min_w_0()
                     .gap_1()
-                    .items_baseline()
+                    .items_center()
                     .child(
                         div()
                             .id("issue-detail-title")
