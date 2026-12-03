@@ -51,6 +51,10 @@ describe("lanesFor", () => {
     assert.deepEqual(lanesFor([".github/workflows/build.yml"], "pull_request"), { ...ALL_OFF, automation: true, bundle: true });
   });
 
+  test("a packaging script change turns on bundle and automation", () => {
+    assert.deepEqual(lanesFor(["tools/packaging/macos.mjs"], "pull_request"), { ...ALL_OFF, bundle: true, automation: true });
+  });
+
   test("an unknown top-level path turns every lane on", () => {
     assert.deepEqual(lanesFor(["docs/workbench.md", "Makefile"], "pull_request"), ALL_ON);
   });
@@ -1134,5 +1138,15 @@ describe("RELEASE_MANIFEST", () => {
       () => stagePlan({ platform: "windows-x64", version: "1.0.2", bundleFiles: [] }),
       /Oxide_1\.0\.2_x64-setup\.exe/,
     );
+  });
+
+  test("build.yml packages macOS with hash-checked dmgbuild and verifies the updater signature in CI and release", () => {
+    const build = readFileSync(fileURLToPath(new URL("../../.github/workflows/build.yml", import.meta.url)), "utf8");
+    assert.match(build, /--require-hashes[\s\S]*macos-requirements\.txt/);
+    assert.match(build, /tools\/packaging\/macos\.mjs/);
+    assert.match(build, /tools\/ci\/cli\.mjs keygen/);
+    assert.match(build, /tools\/ci\/cli\.mjs sign-updater/);
+    assert.match(build, /tools\/ci\/cli\.mjs stage/);
+    assert.match(build, /staged\/\*/);
   });
 });

@@ -336,6 +336,7 @@ Only a Release Manager does this. Hotfixes on `release/x.y` branches follow the 
 | actionlint (version and SHA-256) | `ci.yml`, `automation` job | by hand |
 | wrangler (exact version) | `verify-release.yml`, `deploy-site` job | by hand |
 | check-jsonschema | `ci.yml`, `automation` job | by hand |
+| dmgbuild (version and SHA-256) | `tools/packaging/macos-requirements.txt` | by hand |
 | Runner images (`ubuntu-24.04`, `ubuntu-22.04`, `ubuntu-22.04-arm`, `macos-15`, `windows-2025`, `windows-11-arm`) | workflow `runs-on` | by hand, when GitHub announces a deprecation |
 
 When bumping a tool by hand, change it everywhere it appears (`grep` for the version) and keep the local install instructions in CONTRIBUTING in step.
