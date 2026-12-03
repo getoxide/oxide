@@ -15,10 +15,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
+    Animation, AnimationExt as _, AnyElement, AppContext as _, ClipboardItem, Context, Entity,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
-    div, px,
+    bounce, div, ease_in_out, px,
 };
 use oxide_core::{
     CheckState, GithubAvailability, IssuesState, MergeMethod, MergeState, PullRequest,
@@ -96,7 +96,7 @@ fn check_state_word(state: CheckState) -> &'static str {
     }
 }
 
-fn render_check_icon(state: CheckState, cx: &gpui_kit::App) -> AnyElement {
+fn render_check_icon(id: &str, state: CheckState, cx: &gpui_kit::App) -> AnyElement {
     let palette = OxideTheme::read(cx).palette;
     let (icon, color) = match state {
         CheckState::Success => (LucideIcon::CircleCheck, palette.success),
@@ -105,11 +105,28 @@ fn render_check_icon(state: CheckState, cx: &gpui_kit::App) -> AnyElement {
         CheckState::Neutral => (LucideIcon::Square, palette.text_muted),
         CheckState::Skipped => (LucideIcon::CircleSlash, palette.text_disabled),
     };
-    Icon::new(icon)
+    let icon_el = Icon::new(icon)
         .size(px(14.0))
         .text_color(color)
-        .flex_shrink_0()
-        .into_any_element()
+        .flex_shrink_0();
+    if state == CheckState::Pending {
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon_el)
+            .with_animation(
+                SharedString::from(format!("{id}-pulse")),
+                Animation::new(Duration::from_millis(1800))
+                    .repeat()
+                    .with_easing(bounce(ease_in_out)),
+                |el, delta| el.opacity(0.35 + 0.65 * delta),
+            )
+            .into_any_element()
+    } else {
+        icon_el.into_any_element()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2785,7 +2802,7 @@ impl PullRequestsSurface {
                         wm.update(cx, |m, cx| m.open_external_link(&u, window, cx));
                     })
             })
-            .child(render_check_icon(chk.state, cx))
+            .child(render_check_icon(id, chk.state, cx))
             .child(
                 div()
                     .flex_1()
