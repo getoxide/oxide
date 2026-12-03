@@ -4,8 +4,9 @@ What a Terminal does from its start to its end, and what each event does in each
 [docs/workbench.md](workbench.md) "Terminal" and the glossary ("Terminal", "Session restore"). The decisions drawn here are
 [ADR-0018](adr/0018-projects-and-plain-terminals.md) (Projects and plain Terminals) and
 [ADR-0023](adr/0023-terminals-follow-their-folder-into-projects.md) (a Terminal belongs to the Project its folder is in).
-Markers are named, not defined: their format is in the shell-marker contract (#671), and the code is
-`crates/oxide-core/src/terminal.rs` (`ShellMarkers`) and `crates/oxide-app/src/terminal/block_parser.rs` (`BlockParser`).
+Markers are named, not defined: their format is the contract in the module docs of
+[`crates/oxide-platform/src/terminal.rs`](../crates/oxide-platform/src/terminal.rs). Core reads them in `ShellMarkers`
+(`crates/oxide-core/src/terminal.rs`) and the view in `BlockParser` (`crates/oxide-app/src/terminal/block_parser.rs`).
 
 A Terminal has two halves with different lifetimes. The **view** (`TerminalSessionView`, `crates/oxide-app/src/terminal/session_view.rs`)
 is the Terminal's identity: its tab id, name, Command blocks and saved session. The **shell** is a Core
