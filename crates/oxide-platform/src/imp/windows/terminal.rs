@@ -126,7 +126,7 @@ fn let_children_receive_ctrl_c() {
 pub fn block_script(token: &str, command: &str) -> io::Result<String> {
     let encoded = base64::engine::general_purpose::STANDARD.encode(command);
     Ok(format!(
-        "; {BLOCK_PROMPT_COMMAND}; [Console]::Clear(); $global:oxideCommandToken='{token}'; $global:oxideExitCode=$null; $global:LASTEXITCODE=0; $oxideOk=$true; [Console]::Write(([char]27)+']633;Oxide;{token};start'+[char]7); try {{ . ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))); $oxideOk=$? }} catch {{ Write-Error $_; $oxideOk=$false }} finally {{ $global:oxideExitCode=if($oxideOk){{$global:LASTEXITCODE}}else{{if($global:LASTEXITCODE){{$global:LASTEXITCODE}}else{{1}}}} }}; if ($null -ne $global:oxideCommandToken) {{ oxideEnd $global:oxideExitCode }}; {BLOCK_PROMPT_COMMAND}\r"
+        "; {BLOCK_PROMPT_COMMAND}; [Console]::Clear(); $global:oxideCommandToken='{token}'; $global:oxideExitCode=$null; $global:LASTEXITCODE=0; $oxideOk=$true; [Console]::Write(([char]27)+']633;Oxide;{token};start'+[char]7); try {{ . ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}')))); $oxideOk=$? }} catch {{ if ($_.Exception.InnerException -is [System.Management.Automation.ParseException]) {{ $host.UI.WriteErrorLine($_.Exception.InnerException.Message) }} else {{ $host.UI.WriteErrorLine(($_ | Out-String).TrimEnd()) }}; $oxideOk=$false }} finally {{ $global:oxideExitCode=if($oxideOk){{$global:LASTEXITCODE}}else{{if($global:LASTEXITCODE){{$global:LASTEXITCODE}}else{{1}}}} }}; if ($null -ne $global:oxideCommandToken) {{ oxideEnd $global:oxideExitCode }}; {BLOCK_PROMPT_COMMAND}\r"
     ))
 }
 
@@ -221,6 +221,13 @@ mod tests {
         let before = script[..end].find("function global:prompt");
         let after = script[end..].find("function global:prompt");
         assert!(before.is_some() && after.is_some(), "{script}");
+    }
+
+    #[test]
+    fn the_block_wrapper_formats_errors_without_write_error_wrapper() {
+        let script = block_script("tok", "fds").expect("script");
+        assert!(!script.contains("Write-Error"), "{script}");
+        assert!(script.contains("$host.UI.WriteErrorLine"), "{script}");
     }
 
     #[test]
