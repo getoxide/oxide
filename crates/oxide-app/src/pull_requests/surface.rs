@@ -151,6 +151,7 @@ pub struct PullRequestsSurface {
     candidates: Option<PullRequestCandidates>,
     description_open: bool,
     checks_completed_open: bool,
+    title_expanded: bool,
     copied_link: bool,
     _copy_reset_task: Option<Task<()>>,
 
@@ -345,6 +346,7 @@ impl PullRequestsSurface {
             candidates: None,
             description_open: false,
             checks_completed_open: false,
+            title_expanded: false,
             copied_link: false,
             _copy_reset_task: None,
             selected_merge_method: None,
@@ -463,6 +465,7 @@ impl PullRequestsSurface {
     pub fn reset_to_list(&mut self, cx: &mut Context<Self>) {
         if !matches!(self.mode, PrMode::List) {
             self.mode = PrMode::List;
+            self.title_expanded = false;
             self.detail = None;
             self.detail_loading = false;
             self.detail_request_id = self.detail_request_id.wrapping_add(1);
@@ -662,6 +665,7 @@ impl PullRequestsSurface {
     pub fn open_detail(&mut self, number: u32, cx: &mut Context<Self>) {
         self.description_open = false;
         self.checks_completed_open = false;
+        self.title_expanded = false;
         self.auto_merge = false;
         self.unknown_merge_polls = 0;
         self.fetch_detail(number, cx);
@@ -675,6 +679,7 @@ impl PullRequestsSurface {
         self.mode = PrMode::Detail(number);
         if switching_pr {
             self.detail_scroll_generation = self.detail_scroll_generation.wrapping_add(1);
+            self.title_expanded = false;
             self.description_open = false;
             self.checks_completed_open = false;
             self.auto_merge = false;
@@ -1282,7 +1287,6 @@ impl PullRequestsSurface {
 impl Render for PullRequestsSurface {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let radius = cx.theme().radius;
-        let transparent = cx.theme().transparent;
         let mono_font = cx.theme().mono_font_family.clone();
         let theme_state = OxideTheme::read(cx);
         let palette = theme_state.palette;
@@ -1460,7 +1464,7 @@ impl Render for PullRequestsSurface {
                             .flex_1()
                             .min_h_0()
                             .p_2p5()
-                            .gap_1()
+                            .gap_2()
                             .overflow_y_scrollbar()
                             .when_some(self.outcome, |col, (kind, num)| {
                                 col.child(
@@ -1537,13 +1541,14 @@ impl Render for PullRequestsSurface {
                                     .id(SharedString::from(format!("pr-row-{number}")))
                                     .test_support()
                                     .w_full()
-                                    .px_2p5()
-                                    .py_2()
+                                    .px_3()
+                                    .py_2p5()
                                     .gap_2p5()
                                     .items_start()
                                     .rounded(radius)
                                     .border_1()
-                                    .border_color(transparent)
+                                    .border_color(palette.border)
+                                    .bg(palette.surface)
                                     .cursor_pointer()
                                     .hover(|el| {
                                         el.bg(palette.elevated)
@@ -2010,12 +2015,18 @@ impl PullRequestsSurface {
                             .w_full()
                             .min_w_0()
                             .gap_1()
-                            .items_baseline()
+                            .items_center()
                             .child(
                                 div()
+                                    .id("pr-detail-title")
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
+                                    .when(!self.title_expanded, |d| d.truncate())
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.title_expanded = !this.title_expanded;
+                                        cx.notify();
+                                    }))
                                     .text_sm()
                                     .font_semibold()
                                     .text_color(palette.text_bright)

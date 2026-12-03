@@ -124,6 +124,8 @@ Use the issue forms ([bug report](https://github.com/getoxide/oxide/issues/new?t
 
 Oxide is developed with coding agents. [AGENTS.md](AGENTS.md) is the single source of instructions for them (Claude Code, Codex, Antigravity). `CLAUDE.md` and `GEMINI.md` just point to it. The agent docs live in [docs/agents/](docs/agents/), and the skills agents use are in `.agents/skills/`. Human contributors follow the same branch model and checks.
 
+[docs/design-guide-assessment.md](docs/design-guide-assessment.md) compares Oxide's design docs with the [Software Project Design guide](https://github.com/Marco-Picone-Teaching/iot-software-project-design) and lists, boundary by boundary, where the docs are silent and an agent would be guessing.
+
 
 ## Releasing Oxide
 

@@ -112,13 +112,14 @@ pub fn render_github_list_skeleton(
 
                 h_flex()
                     .w_full()
-                    .px_2p5()
-                    .py_2()
+                    .px_3()
+                    .py_2p5()
                     .gap_2p5()
                     .items_start()
                     .rounded(radius)
                     .border_1()
-                    .border_color(cx.theme().transparent)
+                    .border_color(palette.border)
+                    .bg(palette.surface)
                     .child(div().pt(px(2.0)).child(skeleton_circle(16.0, skel)))
                     .child(
                         v_flex()
@@ -163,10 +164,10 @@ pub fn render_github_list_skeleton(
         .id(SharedString::from(format!("{id_prefix}-list-skeleton")))
         .test_support()
         .w_full()
-        .gap_1()
+        .gap_2()
         .child(wrap_pulse(
             SharedString::from(format!("{id_prefix}-list-skeleton-pulse")),
-            v_flex().w_full().gap_1().children(rows),
+            v_flex().w_full().gap_2().children(rows),
         ))
         .into_any_element()
 }

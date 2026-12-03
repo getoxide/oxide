@@ -31,11 +31,11 @@ One of the two tools in the right dock: Issues or Pull request. They are plain G
 _Avoid_: Tab, pane, widget
 
 **Terminals view**:
-The sidebar's default state: the Terminals, in the order they were created. A Project shows up only through its Terminals: with one, as the first line of that Terminal's two-line row; with two or more, as a foldable group headed by its name, placed where its oldest Terminal is. A folded group shows its Terminal count and unfolds when one of its Terminals is selected. The selected Terminal's Project is marked with the accent. A group header offers New terminal here, Open Files, Reveal, Copy path and Close all terminals.
+The top of the sidebar, above the **Files view**: the Terminals, in the order they were created. A Project shows up only through its Terminals: with one, as the first line of that Terminal's two-line row; with two or more, as a foldable group headed by its name, placed where its oldest Terminal is. A folded group shows its Terminal count and unfolds when one of its Terminals is selected. The selected Terminal's Project is marked with the accent. A group header offers New terminal here, Reveal, Copy path and Close all terminals.
 _Avoid_: Terminals tab, Projects view
 
 **Files view**:
-The sidebar's other state: the file tree of one Project. Open Files on a Project's group or row menu (or its shortcut), for the selected Terminal's Project, opens it; its header, "← Project name · Terminals", returns to the **Terminals view**. A click selects a file and a double click (or Enter/Space) opens it in the **Code workspace**.
+The bottom of the sidebar, below the **Terminals view** and split from it by a divider that is dragged up and down (a double click restores half and half): the file tree of the folder the selected Terminal's shell is in, inside or outside a Project. It follows the shell and the disk: a `cd` shows the new folder, and the end of each command or a change on disk reloads it. A click selects a file and previews it, and a double click (or Enter/Space) opens it, in the **Code workspace** of the Project holding it; outside every Project a file can be dragged, copied as a path or revealed, not opened. Its shortcut focuses it (ADR-0025).
 _Avoid_: Files panel, Files Surface, explorer, navigator
 
 **Code workspace**:

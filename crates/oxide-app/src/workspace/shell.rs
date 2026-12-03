@@ -18,7 +18,7 @@ use gpui_kit::{
     AppContext as _, Axis, ClipboardItem, Context, Empty, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
-    img, px,
+    img, px, relative,
 };
 
 use super::model::{RightTool, TerminalTab, WorkspaceModel};
@@ -64,6 +64,19 @@ impl Render for DragTools {
         Empty
     }
 }
+
+/// Drag payload of the divider between the sidebar's Terminals and Files views.
+#[derive(Clone)]
+struct DragSidebarFiles;
+
+impl Render for DragSidebarFiles {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+/// Neither sidebar pane shrinks below this, however small the window gets.
+const SIDEBAR_PANE_MIN_HEIGHT: f32 = 96.0;
 
 #[derive(Clone)]
 struct DragCentreSplit;
@@ -119,18 +132,11 @@ impl WorkspaceShell {
         let update_model = UpdatesGlobal::read(cx).model.clone();
 
         let shell_weak = cx.entity().downgrade();
-        let model_for_back = model.clone();
         let files_view = cx.new(|cx| {
             FilesView::new(
-                None,
-                String::new(),
-                None,
-                Rc::new(move |_, cx| {
-                    model_for_back.update(cx, |m, cx| m.show_terminals_view(cx));
-                }),
-                Rc::new(move |path, pin, window, cx| {
+                Rc::new(move |project_id, path, pin, window, cx| {
                     let _updated = shell_weak.update(cx, |shell, cx| {
-                        shell.open_file_in_active_project(path, pin, window, cx);
+                        shell.open_file_in_project(project_id, path, pin, window, cx);
                     });
                 }),
                 cx,
@@ -272,14 +278,22 @@ impl WorkspaceShell {
         &self.files_view
     }
 
-    fn open_file_in_active_project(
+    fn open_file_in_project(
         &mut self,
+        project_id: u32,
         path: String,
         pin: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(project) = self.model.read(cx).selected_project().cloned() else {
+        let Some(project) = self
+            .model
+            .read(cx)
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .cloned()
+        else {
             return;
         };
         let code = self.ensure_code_view(project.id, project.path, cx);
@@ -366,7 +380,25 @@ impl WorkspaceShell {
         entity
     }
 
+    /// Points the Files view at the selected Terminal's folder. Cheap when nothing changed, so it
+    /// runs on every model change: a command ending is what reloads the listing.
+    fn sync_files_view(&mut self, cx: &mut Context<Self>) {
+        let (terminal_id, folder, in_project, busy) = match self.model.read(cx).selected_tab() {
+            Some(tab) => (
+                tab.shell_id,
+                tab.shell_id.and(tab.folder.clone()),
+                tab.project_id.is_some(),
+                tab.running.is_some(),
+            ),
+            None => (None, None, false, false),
+        };
+        self.files_view.update(cx, |fv, cx| {
+            fv.set_terminal(terminal_id, folder, in_project, busy, cx);
+        });
+    }
+
     fn sync_children(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_files_view(cx);
         let (
             tab_ids,
             selected_tab,
@@ -428,19 +460,13 @@ impl WorkspaceShell {
         }
         if let Some(project) = selected_project {
             let pid = project.id;
-            let cv = self.ensure_code_view(pid, project.path.clone(), cx);
+            let cv = self.ensure_code_view(pid, project.path, cx);
             cv.update(cx, |v, cx| v.set_maximized_code(is_max_code, cx));
-            self.files_view.update(cx, |fv, cx| {
-                fv.set_project(Some(pid), project.name, Some(project.path), cx);
-            });
             self.issues_view
                 .update(cx, |iv, cx| iv.set_project(Some(pid), cx));
             self.prs_view
                 .update(cx, |pv, cx| pv.set_project(Some(pid), cx));
         } else {
-            self.files_view.update(cx, |fv, cx| {
-                fv.set_project(None, String::new(), None, cx);
-            });
             self.issues_view
                 .update(cx, |iv, cx| iv.set_project(None, cx));
             self.prs_view.update(cx, |pv, cx| pv.set_project(None, cx));
@@ -562,8 +588,10 @@ impl WorkspaceShell {
             .update(cx, |m, cx| m.step_terminal_in_order(&order, 1, cx));
     }
 
-    fn on_open_files(&mut self, _: &OpenFiles, _: &mut Window, cx: &mut Context<Self>) {
-        self.model.update(cx, |m, cx| m.open_files_view(cx));
+    fn on_open_files(&mut self, _: &OpenFiles, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, cx| m.show_sidebar(cx));
+        let files_view = self.files_view.clone();
+        files_view.update(cx, |fv, cx| fv.focus(window, cx));
     }
 
     fn on_open_issues(&mut self, _: &OpenIssues, _: &mut Window, cx: &mut Context<Self>) {
@@ -653,7 +681,6 @@ impl WorkspaceShell {
         let model_select = self.model.clone();
         let model_close = self.model.clone();
         let model_ctx_new = self.model.clone();
-        let model_ctx_files = self.model.clone();
         let model_ctx_add = self.model.clone();
         let model_ctx_close = self.model.clone();
         let folder_ctx = tab.folder.clone();
@@ -689,7 +716,6 @@ impl WorkspaceShell {
             .context_menu(move |menu, _, _| {
                 let weak_rename = shell_weak.clone();
                 let m_new = model_ctx_new.clone();
-                let m_files = model_ctx_files.clone();
                 let m_add = model_ctx_add.clone();
                 let m_close = model_ctx_close.clone();
                 let f_copy = folder_ctx.clone();
@@ -716,21 +742,6 @@ impl WorkspaceShell {
                             });
                         },
                     ))
-                    .when(project_id.is_some(), |m2| {
-                        let m_files = m_files.clone();
-                        m2.item(context_menu_item(
-                            ("ctx-term-files", tab_id),
-                            "Open Files",
-                            Some(IconName::FolderOpen),
-                            true,
-                            move |_, _, cx| {
-                                m_files.update(cx, |model, cx| {
-                                    model.select_terminal(tab_id, cx);
-                                    model.open_files_view(cx);
-                                });
-                            },
-                        ))
-                    })
                     .when(can_add_project, |m2| {
                         let m_add = m_add.clone();
                         m2.item(context_menu_item(
@@ -914,11 +925,10 @@ impl WorkspaceShell {
     }
 
     fn render_sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        let (files_open, show_settings, folded_projects, entries, active_project_id) = {
+        let (files_fraction, folded_projects, entries, active_project_id) = {
             let m = self.model.read(cx);
             (
-                m.files_open,
-                m.show_settings,
+                m.files_fraction(),
                 m.folded_projects.clone(),
                 sidebar_entries(&m.tabs, &m.projects),
                 m.selected_project().map(|p| p.id),
@@ -928,15 +938,11 @@ impl WorkspaceShell {
         let shortcuts = cx.global::<ShortcutsGlobal>();
         let new_tip =
             shortcuts.title_with_shortcut("New terminal", ShortcutActionId::NewTerminalPicker);
-        let settings_tip =
-            shortcuts.title_with_shortcut("Settings", ShortcutActionId::OpenSettings);
-
-        let model_for_settings = self.model.clone();
         let model_for_reset = self.model.clone();
+        let model_for_files_reset = self.model.clone();
+        let model_for_files_drag = self.model.clone();
 
-        let sidebar_items: Vec<gpui_kit::AnyElement> = if files_open {
-            Vec::new()
-        } else {
+        let sidebar_items: Vec<gpui_kit::AnyElement> = {
             entries
                 .into_iter()
                 .map(|entry| match entry {
@@ -958,7 +964,6 @@ impl WorkspaceShell {
                         let model_fold = self.model.clone();
                         let model_new = self.model.clone();
                         let model_ctx_new = self.model.clone();
-                        let model_ctx_files = self.model.clone();
                         let model_ctx_close_all = self.model.clone();
                         let proj_path = project.path.clone();
                         let proj_missing = project.missing;
@@ -1004,7 +1009,6 @@ impl WorkspaceShell {
                                     })
                                     .context_menu(move |menu, _, _| {
                                         let m_new = model_ctx_new.clone();
-                                        let m_files = model_ctx_files.clone();
                                         let m_close = model_ctx_close_all.clone();
                                         let p_copy = proj_path.clone();
                                         menu.item(context_menu_item(
@@ -1015,25 +1019,6 @@ impl WorkspaceShell {
                                             move |_, _, cx| {
                                                 m_new.update(cx, |m, cx| {
                                                     m.open_terminal_for_project(pid, cx);
-                                                });
-                                            },
-                                        ))
-                                        .item(context_menu_item(
-                                            ("ctx-proj-files", pid),
-                                            "Open Files",
-                                            Some(IconName::FolderOpen),
-                                            true,
-                                            move |_, _, cx| {
-                                                m_files.update(cx, |m, cx| {
-                                                    if let Some(first) = m
-                                                        .tabs
-                                                        .iter()
-                                                        .find(|t| t.project_id == Some(pid))
-                                                        .map(|t| t.id)
-                                                    {
-                                                        m.select_terminal(first, cx);
-                                                    }
-                                                    m.open_files_view(cx);
                                                 });
                                             },
                                         ))
@@ -1201,107 +1186,105 @@ impl WorkspaceShell {
             .flex_shrink_0()
             .bg(cx.theme().sidebar)
             .text_color(cx.theme().sidebar_foreground)
-            .when(!files_open, |this| {
-                this.child(
-                    div()
-                        .id("sidebar-new-terminal")
-                        .test_support()
-                        .w_full()
-                        .p_3()
-                        .child(
-                            Button::new("sidebar-new-terminal-btn")
-                                .outline()
-                                .w_full()
-                                .h(px(32.0))
-                                .text_size(px(14.0))
-                                .font_medium()
-                                .icon(IconName::Plus)
-                                .label("New terminal")
-                                .tooltip(new_tip)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_new_terminal_picker(window, cx);
-                                })),
-                        ),
-                )
-            })
-            .child(if files_open {
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(self.files_view.clone())
-                    .into_any_element()
-            } else if sidebar_items.is_empty() {
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .px_5()
-                    .py_6()
-                    .gap_2()
-                    .items_start()
-                    .child(
-                        Icon::new(IconName::SquareTerminal)
-                            .size_5()
-                            .text_color(palette.text_disabled),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(cx.theme().foreground)
-                            .child("No terminals"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Open one with New terminal."),
-                    )
-                    .into_any_element()
-            } else {
-                v_flex()
-                    .id("sidebar-terminals-list")
-                    .flex_1()
-                    .min_h_0()
-                    .px_2()
-                    .pb_2()
-                    .gap_0p5()
-                    .overflow_y_scrollbar()
-                    .children(sidebar_items)
-                    .into_any_element()
+            .on_drag_move::<DragSidebarFiles>(move |ev, _, cx| {
+                let top: f32 = ev.bounds.top().into();
+                let height: f32 = ev.bounds.size.height.into();
+                if height <= 0.0 {
+                    return;
+                }
+                let y: f32 = ev.event.position.y.into();
+                let fraction = (top + height - y) / height;
+                model_for_files_drag.update(cx, |m, cx| m.set_files_fraction(Some(fraction), cx));
             })
             .child(
-                h_flex()
-                    .id("sidebar-settings")
+                v_flex()
+                    .id("sidebar-terminals")
                     .test_support()
                     .w_full()
-                    .h(px(super::WORKSPACE_FOOTER_HEIGHT))
+                    .flex_1()
+                    .min_h(px(SIDEBAR_PANE_MIN_HEIGHT))
+                    .child(
+                        div()
+                            .id("sidebar-new-terminal")
+                            .test_support()
+                            .w_full()
+                            .p_3()
+                            .child(
+                                Button::new("sidebar-new-terminal-btn")
+                                    .outline()
+                                    .w_full()
+                                    .h(px(32.0))
+                                    .text_size(px(14.0))
+                                    .font_medium()
+                                    .icon(IconName::Plus)
+                                    .label("New terminal")
+                                    .tooltip(new_tip)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_new_terminal_picker(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(if sidebar_items.is_empty() {
+                        v_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .px_5()
+                            .py_6()
+                            .gap_2()
+                            .items_start()
+                            .child(
+                                Icon::new(IconName::SquareTerminal)
+                                    .size_5()
+                                    .text_color(palette.text_disabled),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(cx.theme().foreground)
+                                    .child("No terminals"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Open one with New terminal."),
+                            )
+                            .into_any_element()
+                    } else {
+                        v_flex()
+                            .id("sidebar-terminals-list")
+                            .flex_1()
+                            .min_h_0()
+                            .px_2()
+                            .pb_2()
+                            .gap_0p5()
+                            .overflow_y_scrollbar()
+                            .children(sidebar_items)
+                            .into_any_element()
+                    }),
+            )
+            .child(
+                div()
+                    .id("sidebar-files")
+                    .test_support()
+                    .relative()
+                    .w_full()
                     .flex_shrink_0()
-                    .px_3()
-                    .gap(px(8.0))
+                    .h(relative(files_fraction))
+                    .min_h(px(SIDEBAR_PANE_MIN_HEIGHT))
                     .border_t_1()
                     .border_color(palette.border)
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .text_sm()
-                    .text_color(if show_settings {
-                        palette.text_bright
-                    } else {
-                        palette.text_disabled
-                    })
-                    .when(show_settings, |row| row.bg(palette.elevated))
-                    .hover(|s| s.bg(palette.element_hover).text_color(palette.text))
-                    .active(|s| s.bg(palette.element_active))
-                    .tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(settings_tip.clone())
-                            .build(window, cx)
-                    })
-                    .on_click(move |_, _, cx| {
-                        model_for_settings.update(cx, |m, cx| m.toggle_settings(cx));
-                    })
-                    .child(Icon::new(IconName::Settings).size(px(16.0)))
-                    .child("Settings"),
+                    .child(self.files_view.clone())
+                    .child(
+                        resize_handle("sidebar-files-resize-handle", Axis::Vertical)
+                            .inside(HandleEdge::Leading)
+                            .on_drag(DragSidebarFiles, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                            .on_double_click(move |_, _, cx| {
+                                model_for_files_reset
+                                    .update(cx, |m, cx| m.set_files_fraction(None, cx));
+                            }),
+                    ),
             )
             .child(
                 resize_handle("sidebar-resize-handle", Axis::Horizontal)

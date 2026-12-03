@@ -1,4 +1,4 @@
-//! Embedded Oxide assets (app icons, agent icons, and bundled Inter / JetBrains Mono fonts).
+//! Embedded Oxide assets (app icons, agent icons, Material file icons, and bundled Inter / JetBrains Mono fonts).
 
 use std::borrow::Cow;
 
@@ -183,6 +183,9 @@ impl AssetSource for OxideAssets {
         if path == "icons/oxide-app-icon-dev.svg" {
             return Ok(Some(Cow::Borrowed(APP_ICON_DEV_SVG)));
         }
+        if let Some(bytes) = crate::editor::file_icons::load_svg(path) {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
         if let Some((_, bytes)) = AGENT_ICONS.iter().find(|(key, _)| *key == path) {
             return Ok(Some(Cow::Borrowed(*bytes)));
         }
@@ -200,6 +203,9 @@ impl AssetSource for OxideAssets {
         if path.is_empty() || path == "icons" {
             items.push("icons/oxide-app-icon.svg".into());
             items.push("icons/oxide-app-icon-dev.svg".into());
+        }
+        if path.is_empty() || path == "file-icons" {
+            items.extend(crate::editor::file_icons::asset_paths());
         }
         if path.is_empty() || path == "agent-icons" {
             for (key, _) in AGENT_ICONS {
