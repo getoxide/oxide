@@ -20,12 +20,12 @@ use gpui_kit::component::{
     scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp,
-    ClipboardEntry, ClipboardItem, Context, Div, Entity, ExternalPaths, FocusHandle,
-    Focusable as _, Hsla, Image, ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, ParentElement as _, Render, Rgba, ScrollHandle, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
-    bounce, div, ease_in_out, img, prelude::FluentBuilder as _, px,
+    AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp, ClipboardEntry, ClipboardItem,
+    Context, Div, Entity, ExternalPaths, FocusHandle, Focusable as _, Hsla, Image, ImageFormat,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement as _, Render, Rgba, ScrollHandle, Stateful, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, TestSupportExt as _, Window, div, img,
+    prelude::FluentBuilder as _, px,
 };
 use oxide_core::{BranchChoice, TerminalBranch, TerminalPlace, diag};
 
@@ -2774,74 +2774,6 @@ impl Render for TerminalSessionView {
                                 .label("Start a new shell")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.start_shell(cx);
-                                })),
-                        ),
-                )
-            })
-            // While a command runs, the command line's place says what runs and how to stop it.
-            .when(!self.closed && !alt_screen && self.show_running, |col| {
-                col.child(
-                    h_flex()
-                        .w_full()
-                        .flex_none()
-                        .h(px(crate::workspace::WORKSPACE_FOOTER_HEIGHT))
-                        .pl(px(14.))
-                        .pr(px(20.))
-                        .gap(px(8.))
-                        .items_center()
-                        .border_t_1()
-                        .border_color(palette.border)
-                        .text_size(px(12.))
-                        .text_color(palette.text_muted)
-                        .child(
-                            div()
-                                .flex_none()
-                                .w(px(12.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    div()
-                                        .size(px(7.))
-                                        .rounded_full()
-                                        .bg(palette.text_accent)
-                                        .with_animation(
-                                            ("terminal-running-pulse", self.tab_id),
-                                            Animation::new(Duration::from_millis(1800))
-                                                .repeat()
-                                                .with_easing(bounce(ease_in_out)),
-                                            |el, delta| el.opacity(0.35 + 0.65 * delta),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .font_medium()
-                                .text_color(palette.text_accent)
-                                .child("Running"),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(mono_font.clone())
-                                .text_size(px(13.))
-                                .text_color(palette.text)
-                                .child(self.running_command.clone()),
-                        )
-                        .child(
-                            Button::new(("terminal-interrupt", self.tab_id))
-                                .outline()
-                                .small()
-                                .h(px(24.))
-                                .px(px(8.))
-                                .icon(IconName::Square)
-                                .label("Interrupt")
-                                .tooltip("Force stop the running command")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.interrupt(cx);
                                 })),
                         ),
                 )
