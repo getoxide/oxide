@@ -167,6 +167,36 @@ jobs:
           version=$(node -p "require('fs').readFileSync('Cargo.toml','utf8').match(/^version\s*=\s*\"([^\"]+)\"/m)[1]")
           node tools/ci/package-windows.mjs "$PLATFORM" "$version" target/release/oxide-app.exe target/release/bundle
 
+      - name: Startup check (packaged macOS app)
+        if: inputs.platform == 'macos-aarch64'
+        timeout-minutes: 2
+        run: node tools/ci/startup-check.mjs --os "${{ inputs.platform }}" --binary "target/release/bundle/macos/Oxide.app/Contents/MacOS/oxide-app"
+
+      - name: Startup check (packaged Linux AppImage)
+        if: startsWith(inputs.platform, 'linux-')
+        timeout-minutes: 2
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          appimage=$(ls target/release/bundle/appimage/*.AppImage | head -n1)
+          node tools/ci/startup-check.mjs --os "${{ inputs.platform }}" --binary "$appimage"
+
+      - name: Startup check (packaged Windows app)
+        if: inputs.platform == 'windows-x64' || inputs.platform == 'windows-aarch64'
+        timeout-minutes: 2
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          MSYS_NO_PATHCONV: "1"
+        run: |
+          version=$(node -p "require('fs').readFileSync('Cargo.toml','utf8').match(/^version\s*=\s*\"([^\"]+)\"/m)[1]")
+          arch=$([ "$PLATFORM" = "windows-x64" ] && echo x64 || echo arm64)
+          install_dir="${RUNNER_TEMP}/oxide-startup-install"
+          rm -rf "$install_dir"
+          install_dir_win=$(cygpath -w "$install_dir")
+          "target/release/bundle/nsis/Oxide_${version}_${arch}-setup.exe" /S "/D=${install_dir_win}"
+          node tools/ci/startup-check.mjs --os "$PLATFORM" --binary "${install_dir}/oxide-app.exe"
+          rm -rf "$install_dir"
+
       - name: Sign and verify CI macOS updater package
         if: ${{ !inputs.release && inputs.platform == 'macos-aarch64' }}
         env:

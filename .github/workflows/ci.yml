@@ -140,6 +140,19 @@ jobs:
         run: echo "::error::GitHub Releases failed to download cargo-nextest (taiki-e/install-action)."
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo nextest run --locked --workspace --profile ci
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        timeout-minutes: 2
+        with:
+          node-version-file: .node-version
+          package-manager-cache: false
+      - name: Build debug app for startup check
+        run: cargo build --locked -p oxide-app
+      - name: Startup check (${{ matrix.label }} debug)
+        timeout-minutes: 2
+        run: |
+          ext=""
+          if [ "${{ matrix.label }}" = "windows" ]; then ext=".exe"; fi
+          node tools/ci/startup-check.mjs --os "${{ matrix.label }}" --binary "target/debug/oxide-app${ext}"
       - name: Flaky tests
         if: always()
         run: |

@@ -47,6 +47,34 @@ const INSTALLED_HOME: &str = ".oxide";
 /// The folder a development build keeps its data in, so it never touches the installed Oxide's.
 const DEVELOPMENT_HOME: &str = ".oxide-dev";
 
+/// Ready line printed to stdout when `OXIDE_STARTUP_CHECK=1` opens the first window.
+pub const STARTUP_READY_LINE: &str = "OXIDE_STARTUP_READY";
+
+/// Returns whether an `OXIDE_STARTUP_CHECK` value enables startup-check mode.
+///
+/// Honoured in both debug and release builds (ADR-0016) because its only effect is to quit
+/// through the normal quit path after opening the first window.
+fn is_startup_check_value(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
+fn startup_check_enabled() -> bool {
+    is_startup_check_value(std::env::var_os("OXIDE_STARTUP_CHECK").as_deref())
+}
+
+/// Schedules the startup-check ready callback and normal quit on the GPUI event loop.
+///
+/// When `enabled` is `false`, does nothing and leaves normal app behavior untouched.
+pub fn schedule_startup_check(enabled: bool, cx: &mut App, on_ready: impl FnOnce() + 'static) {
+    if !enabled {
+        return;
+    }
+    cx.defer(move |cx| {
+        on_ready();
+        cx.quit();
+    });
+}
+
 /// Debug builds only: `OXIDE_HOME` names the data folder for one run. This module does not exist
 /// in a release build, and `tests/home_override_is_debug_only.rs` keeps it that way (ADR-0016).
 #[cfg(debug_assertions)]
@@ -188,11 +216,15 @@ pub fn run() {
     // Inherit the login shell's PATH on macOS before spawning any worker threads (ADR-0022).
     oxide_platform::env::inherit_login_shell_path();
 
+    let startup_check = startup_check_enabled();
     let home = oxide_home_dir();
     let core = match Core::open(&home) {
         Ok(core) => Arc::new(core),
         Err(err) => {
             diag::best_effort("open oxide core", Err::<(), _>(err));
+            if startup_check {
+                std::process::exit(1);
+            }
             return;
         }
     };
@@ -219,13 +251,31 @@ pub fn run() {
             })
             .detach();
 
-            diag::best_effort(
-                "open main window",
-                gpui_kit::open_window(main_window_options(), cx, |window, cx| {
-                    cx.new(|cx| WorkspaceShell::new(window, cx))
-                }),
-            );
+            let window_result = gpui_kit::open_window(main_window_options(), cx, |window, cx| {
+                cx.new(|cx| WorkspaceShell::new(window, cx))
+            });
             oxide_platform::system::configure_hybrid_window();
+
+            if startup_check {
+                match window_result {
+                    Ok(_) => {
+                        schedule_startup_check(true, cx, || {
+                            use std::io::Write as _;
+                            println!("{STARTUP_READY_LINE}");
+                            diag::best_effort(
+                                "flush startup ready line",
+                                std::io::stdout().flush(),
+                            );
+                        });
+                    }
+                    Err(err) => {
+                        eprintln!("oxide startup check failed to open main window: {err:#}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                diag::best_effort("open main window", window_result);
+            }
         });
 }
 
@@ -302,5 +352,15 @@ mod tests {
             assert_eq!(tb.traffic_light_position, None);
             assert_eq!(opts.window_decorations, Some(WindowDecorations::Client));
         }
+    }
+
+    #[test]
+    fn startup_check_switch_requires_exact_one() {
+        use std::ffi::OsStr;
+        assert!(!is_startup_check_value(None));
+        assert!(!is_startup_check_value(Some(OsStr::new(""))));
+        assert!(!is_startup_check_value(Some(OsStr::new("0"))));
+        assert!(!is_startup_check_value(Some(OsStr::new("true"))));
+        assert!(is_startup_check_value(Some(OsStr::new("1"))));
     }
 }
