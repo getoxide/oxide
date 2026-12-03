@@ -474,7 +474,9 @@ impl WorkspaceShell {
     }
 
     fn open_new_terminal_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let projects = self.model.read(cx).projects.clone();
+        let model = self.model.read(cx);
+        let projects = model.projects.clone();
+        let current_project = model.selected_project().map(|p| p.id);
         let model_home = self.model.clone();
         let model_proj = self.model.clone();
         let callbacks = PickerCallbacks {
@@ -485,7 +487,8 @@ impl WorkspaceShell {
                 model_proj.update(cx, |m, cx| m.open_terminal_for_project(project.id, cx));
             }),
         };
-        let picker = cx.new(|cx| NewTerminalPicker::new(projects, callbacks, window, cx));
+        let picker =
+            cx.new(|cx| NewTerminalPicker::new(projects, current_project, callbacks, window, cx));
         window.open_dialog(cx, move |dialog, _, _| {
             dialog
                 .title("New Terminal")

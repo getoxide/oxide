@@ -19,7 +19,7 @@ use gpui_kit::{
 use oxide_core::{GithubRepository, ProjectSummary};
 
 use super::picker_search::{
-    PaletteActionId, PickerRow, match_actions, move_highlight, picker_rows,
+    PaletteActionId, PickerRow, initial_highlight, match_actions, move_highlight, picker_rows,
 };
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core};
@@ -63,8 +63,10 @@ pub struct NewTerminalPicker {
 }
 
 impl NewTerminalPicker {
+    /// `current_project` is the Project of the selected Terminal: its row starts highlighted.
     pub fn new(
         projects: Vec<ProjectSummary>,
+        current_project: Option<u32>,
         callbacks: PickerCallbacks,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -134,11 +136,12 @@ impl NewTerminalPicker {
             ),
         ];
 
+        let highlight_ix = initial_highlight(&picker_rows(&projects, ""), current_project);
         Self {
             projects,
             callbacks,
             step: PickerStep::Browse,
-            highlight_ix: 0,
+            highlight_ix,
             busy: false,
             error: None,
             parent_dir: default_parent,
