@@ -1375,3 +1375,61 @@ describe("startup check policy", () => {
     assert.match(adr, /release builds/);
   });
 });
+
+describe("pipeline docs and workflow vocabulary", () => {
+  const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
+  const readRepo = (rel) => readFileSync(join(repoRoot, rel), "utf8");
+  const FORBIDDEN_PIPELINE_TERMS = [
+    /\btauri\b/i,
+    /\bwebview\b/i,
+    /\breact\b/i,
+    /\bpnpm\b/i,
+    /\bjs audit\b/i,
+    /\baudit-js\b/i,
+    /\bstill required\b/i,
+    /\bstill to come\b/i,
+  ];
+  const findForbiddenTerms = (text) =>
+    FORBIDDEN_PIPELINE_TERMS.filter((pattern) => pattern.test(text)).map((pattern) => pattern.source);
+
+  test("forbidden-term detector catches each legacy pipeline term", () => {
+    for (const sample of [
+      "Built with Tauri",
+      "uses a webview",
+      "React frontend",
+      "run pnpm install",
+      "JS audit job",
+      "audit-js step",
+      "packaging is still required",
+      "signing is still to come",
+    ]) {
+      assert.ok(findForbiddenTerms(sample).length > 0, `expected detector to catch: ${sample}`);
+    }
+    assert.deepEqual(findForbiddenTerms("Pure-Rust GPUI pipeline with cargo-deny and startup-check"), []);
+  });
+
+  test("pipeline docs and workflows contain no Tauri, webview, React, pnpm, JS audit, or still-required packaging terms", () => {
+    const workflowFiles = readdirSync(join(repoRoot, ".github/workflows"))
+      .filter((name) => name.endsWith(".yml") || name.endsWith(".yaml"))
+      .sort()
+      .map((name) => `.github/workflows/${name}`);
+    const scopedFiles = [
+      "docs/devops.md",
+      "CONTRIBUTING.md",
+      ".github/pull_request_template.md",
+      ".github/copilot-instructions.md",
+      ...workflowFiles,
+    ];
+
+    for (const rel of scopedFiles) {
+      const hits = findForbiddenTerms(readRepo(rel));
+      assert.deepEqual(hits, [], `${rel} contains forbidden legacy vocabulary: ${hits.join(", ")}`);
+    }
+  });
+
+  test("docs/devops.md documents startup-check in ci.yml and build.yml", () => {
+    const devops = readRepo("docs/devops.md");
+    assert.match(devops, /startup-check\.mjs/);
+    assert.match(devops, /OXIDE_STARTUP_CHECK/);
+  });
+});
