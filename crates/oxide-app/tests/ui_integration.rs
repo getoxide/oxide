@@ -345,3 +345,336 @@ fn startup_check_runs_on_ready_and_leaves_normal_mode_alone(cx: &mut TestAppCont
     cx.run_until_parked();
     assert!(ready_called.get(), "enabled startup check must print ready");
 }
+
+#[gpui_kit::test]
+fn github_issues_and_prs_loading_stale_flash_and_scroll_reset(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, ScrollEvent, point};
+    use std::path::Path;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    let bin_dir = temp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+    let gh_fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../oxide-core/fixtures/gh");
+    for launcher in ["gh", "gh.cmd"] {
+        std::fs::copy(gh_fixtures.join(launcher), bin_dir.join(launcher))
+            .expect("copy fake gh launcher");
+    }
+
+    let barrier_issue_2 = bin_dir.join("barrier_issue_2");
+    std::fs::write(&barrier_issue_2, "hold").expect("write barrier");
+
+    let fake_gh_py = r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+import time
+
+here = os.path.dirname(os.path.abspath(__file__))
+args = sys.argv[1:]
+
+long_body = "\n\n".join(
+    f"Paragraph {i}: detailed issue description line for scroll testing."
+    for i in range(1, 35)
+)
+
+issues = [
+    {
+        "number": 1,
+        "title": "First long issue",
+        "body": long_body,
+        "state": "OPEN",
+        "stateReason": "",
+        "author": {"login": "alice"},
+        "url": "https://github.com/fake/repo/issues/1",
+        "createdAt": "2026-01-01T00:00:00Z",
+        "comments": [{"id": "c1"}],
+        "assignees": [{"login": "alice"}],
+        "labels": [{"name": "bug", "color": "d73a4a"}],
+    },
+    {
+        "number": 2,
+        "title": "Second uncached issue",
+        "body": "Second issue body loaded after barrier.",
+        "state": "OPEN",
+        "stateReason": "",
+        "author": {"login": "bob"},
+        "url": "https://github.com/fake/repo/issues/2",
+        "createdAt": "2026-01-02T00:00:00Z",
+        "comments": [],
+        "assignees": [],
+        "labels": [{"name": "ux", "color": "0e8a16"}],
+    },
+]
+
+prs = [
+    {
+        "number": 10,
+        "title": "First PR",
+        "body": long_body,
+        "url": "https://github.com/fake/repo/pull/10",
+        "state": "OPEN",
+        "isDraft": False,
+        "baseRefName": "main",
+        "headRefName": "feat/first",
+        "headRefOid": "1111111",
+        "author": {"login": "alice"},
+        "createdAt": "2026-01-01T00:00:00Z",
+        "additions": 10,
+        "deletions": 2,
+        "changedFiles": 1,
+        "mergeStateStatus": "CLEAN",
+        "reviewDecision": None,
+        "statusCheckRollup": [],
+        "reviews": [],
+        "reviewRequests": [],
+        "assignees": [],
+        "labels": [],
+        "comments": [],
+    },
+    {
+        "number": 11,
+        "title": "Second uncached PR",
+        "body": "Second PR body.",
+        "url": "https://github.com/fake/repo/pull/11",
+        "state": "OPEN",
+        "isDraft": True,
+        "baseRefName": "main",
+        "headRefName": "feat/second",
+        "headRefOid": "2222222",
+        "author": {"login": "bob"},
+        "createdAt": "2026-01-02T00:00:00Z",
+        "additions": 4,
+        "deletions": 1,
+        "changedFiles": 1,
+        "mergeStateStatus": "CLEAN",
+        "reviewDecision": None,
+        "statusCheckRollup": [],
+        "reviews": [],
+        "reviewRequests": [],
+        "assignees": [],
+        "labels": [],
+        "comments": [],
+    },
+]
+
+if args[:2] == ["auth", "status"]:
+    print("Logged in to github.com account fake (keyring)")
+    sys.exit(0)
+if args[:2] == ["repo", "view"]:
+    print(json.dumps({
+        "mergeCommitAllowed": True,
+        "squashMergeAllowed": True,
+        "rebaseMergeAllowed": True,
+        "deleteBranchOnMerge": False,
+        "defaultBranchRef": {"name": "main"},
+    }))
+    sys.exit(0)
+if args[:2] == ["api", "user"]:
+    print("me")
+    sys.exit(0)
+if args[:2] == ["api", "graphql"]:
+    print(json.dumps({"data": {"repository": None}}))
+    sys.exit(0)
+if args[:2] == ["issue", "list"]:
+    print(json.dumps(issues))
+    sys.exit(0)
+if args[:2] == ["issue", "view"]:
+    num = int(args[2])
+    if num == 2:
+        barrier = os.path.join(here, "barrier_issue_2")
+        deadline = time.monotonic() + 3.0
+        while os.path.exists(barrier) and time.monotonic() < deadline:
+            time.sleep(0.01)
+    for item in issues:
+        if item["number"] == num:
+            print(json.dumps(item))
+            sys.exit(0)
+    sys.exit(1)
+if args[:2] == ["pr", "list"]:
+    print(json.dumps(prs))
+    sys.exit(0)
+if args[:2] == ["pr", "view"]:
+    num = int(args[2])
+    for item in prs:
+        if item["number"] == num:
+            print(json.dumps(item))
+            sys.exit(0)
+    sys.exit(1)
+sys.exit(0)
+"#;
+    std::fs::write(bin_dir.join("gh.py"), fake_gh_py).expect("write fake gh.py");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    core.set_gh_search_path(Some(vec![bin_dir]));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+
+    let mut shell_slot: Option<Entity<WorkspaceShell>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1280.), px(640.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |window, cx| {
+                let shell = cx.new(|cx| WorkspaceShell::new_without_pty(window, cx));
+                shell_slot = Some(shell.clone());
+                shell
+            },
+        )
+        .expect("open test window")
+    });
+    let shell = shell_slot.expect("shell created");
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.load_projects(cx);
+            m.open_terminal(Some(project.id), cx);
+        });
+        window.click("titlebar-toggle-dock", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.run_until_parked();
+
+    // Open Issue #1 and scroll it down.
+    let initial_header_y = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("issues-list-skeleton").is_none());
+            assert!(window.try_find("issue-row-1").is_some());
+            assert!(window.try_find("issue-row-2").is_some());
+            window.click("issue-row-1", cx);
+            window.render_frame(cx);
+            px(0.)
+        })
+        .unwrap();
+    let _ = initial_header_y;
+
+    cx.run_until_parked();
+
+    let top_y_issue_1 = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("issue-detail-loaded").is_some());
+            assert!(window.try_find("issue-detail-skeleton").is_none());
+            let header = window
+                .try_find("issue-detail-header-meta")
+                .expect("issue 1 header meta");
+            let top_y = header.bounds().top();
+            let scroll_pos = header.bounds().center();
+            window.dispatch_event(
+                gpui_kit::PlatformInput::Scroll(ScrollEvent {
+                    position: scroll_pos,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+            let scrolled_y = window
+                .try_find("issue-detail-header-meta")
+                .expect("issue 1 header meta after scroll")
+                .bounds()
+                .top();
+            assert!(
+                scrolled_y < top_y,
+                "expected issue 1 detail to scroll down (top {top_y:?} -> {scrolled_y:?})"
+            );
+
+            // Navigate back to list and click uncached Issue #2 (held by barrier).
+            window.click("issue-detail-back", cx);
+            window.render_frame(cx);
+            window.click("issue-row-2", cx);
+            window.render_frame(cx);
+
+            // Immediately while Issue #2 is loading:
+            // 1. Issue #1's description must NOT be displayed.
+            // 2. Animated skeleton + Issue #2's list header metadata must be displayed.
+            // 3. Scroll position must be reset to the top.
+            assert!(window.try_find("issue-detail-loaded").is_none());
+            assert!(window.try_find("issue-detail-description").is_none());
+            assert!(window.try_find("issue-detail-skeleton").is_some());
+            assert!(window.try_find("issue-detail-nav-title").is_some());
+            let loading_header_y = window
+                .try_find("issue-detail-header-meta")
+                .expect("issue 2 summary header meta")
+                .bounds()
+                .top();
+            assert_eq!(loading_header_y, top_y);
+            top_y
+        })
+        .unwrap();
+
+    // Release barrier so Issue #2 finishes loading.
+    std::fs::remove_file(&barrier_issue_2).expect("remove barrier");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("issue-detail-skeleton").is_none());
+        assert!(window.try_find("issue-detail-loaded").is_some());
+        assert_eq!(
+            window
+                .try_find("issue-detail-header-meta")
+                .expect("issue 2 loaded header")
+                .bounds()
+                .top(),
+            top_y_issue_1
+        );
+
+        // Return to list and click cached Issue #1: must render immediately without skeleton
+        // and with scroll reset to top.
+        window.click("issue-detail-back", cx);
+        window.render_frame(cx);
+        window.click("issue-row-1", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("issue-detail-skeleton").is_none());
+        assert!(window.try_find("issue-detail-loaded").is_some());
+        assert_eq!(
+            window
+                .try_find("issue-detail-header-meta")
+                .expect("cached issue 1 header")
+                .bounds()
+                .top(),
+            top_y_issue_1
+        );
+
+        // Switch to PRs tab and verify PR list & detail rendering without static text.
+        window.click("dock-tab-prs", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("prs-list-skeleton").is_none());
+        assert!(window.try_find("pr-row-10").is_some());
+        window.click("pr-row-10", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("pr-detail-loaded").is_some());
+        assert!(window.try_find("pr-detail-skeleton").is_none());
+    })
+    .unwrap();
+}
