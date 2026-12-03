@@ -192,12 +192,29 @@ mod tests {
     fn every_ui_state_key_is_listed_in_the_data_dictionary() {
         const DATA_DOC: &str =
             include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/data.md"));
-        const SOURCE: &str = include_str!("storage.rs");
-        let declaration = SOURCE
-            .split("pub mod keys {")
-            .nth(1)
-            .and_then(|rest| rest.split("\n}\n").next())
-            .expect("the keys module");
+        // Normalise line endings, then take the module body by matching braces, so neither a CRLF
+        // checkout nor the formatting after the module changes what is parsed.
+        let source = include_str!("storage.rs").replace("\r\n", "\n");
+        let declaration = {
+            let rest = source
+                .split("pub mod keys {")
+                .nth(1)
+                .expect("the keys module");
+            let mut depth = 1usize;
+            let end = rest
+                .char_indices()
+                .find(|&(_, c)| {
+                    match c {
+                        '{' => depth += 1,
+                        '}' => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                })
+                .map(|(i, _)| i)
+                .expect("the end of the keys module");
+            &rest[..end]
+        };
         // A constant is a whole key; a builder is a prefix, written `prefix<context>` in the doc.
         let mut names = Vec::new();
         for line in declaration.lines().map(str::trim) {

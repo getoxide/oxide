@@ -22,8 +22,18 @@ test("the contracts doc names every field buildUpdateFeed writes", () => {
 });
 
 test("the contracts doc names every field the app reads", () => {
-  const fields = (struct) =>
-    [...reader.match(new RegExp(`struct ${struct} \\{([^}]*)\\}`))[1].matchAll(/^\s*(?:pub )?(\w+):/gm)].map((m) => m[1]);
+  // The struct body, found by matching braces: a field attribute or a type with braces cannot cut it short.
+  const body = (struct) => {
+    const open = reader.indexOf("{", reader.search(new RegExp(`struct ${struct}\\b`)));
+    assert.ok(open > 0, `struct ${struct} not found in updates.rs`);
+    let depth = 0;
+    for (let i = open; i < reader.length; i++) {
+      if (reader[i] === "{") depth++;
+      else if (reader[i] === "}" && --depth === 0) return reader.slice(open + 1, i);
+    }
+    assert.fail(`struct ${struct} has no closing brace`);
+  };
+  const fields = (struct) => [...body(struct).matchAll(/^\s*(?:pub )?(\w+):/gm)].map((m) => m[1]);
   const read = [...fields("FeedManifest"), ...fields("FeedPlatform")];
   assert.ok(read.includes("version") && read.includes("signature"));
   assert.deepEqual(missing(read), []);

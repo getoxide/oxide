@@ -693,7 +693,7 @@ impl Gh {
 
     fn default_branch(&self, cwd: &Path) -> Result<String> {
         self.default_branches.get_or(&cwd.to_path_buf(), || {
-            let json = self.run(cwd, &["repo", "view", "--json", "defaultBranchRef"])?;
+            let json = self.run(cwd, &["repo", "view", "--json", REPO_DEFAULT_BRANCH_FIELDS])?;
             let value: serde_json::Value = parse(&json)?;
             value["defaultBranchRef"]["name"]
                 .as_str()
@@ -725,6 +725,9 @@ const REPO_PEOPLE_FIELDS: &str = "assignableUsers,labels";
 
 /// What the repository picker shows for each repository of the user.
 const REPO_LIST_FIELDS: &str = "nameWithOwner,description,isPrivate";
+
+/// `gh repo view --json` field for the default branch name.
+const REPO_DEFAULT_BRANCH_FIELDS: &str = "defaultBranchRef";
 
 /// Most pull requests the list shows.
 const MAX_LISTED: &str = "100";
@@ -1497,7 +1500,7 @@ mod tests {
             REPO_SETTINGS_FIELDS,
             REPO_PEOPLE_FIELDS,
             REPO_LIST_FIELDS,
-            "defaultBranchRef",
+            REPO_DEFAULT_BRANCH_FIELDS,
         ]
         .iter()
         .flat_map(|set| set.split(','))

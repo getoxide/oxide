@@ -254,11 +254,13 @@ mod tests {
         }
         assert_eq!(found, 6 + 5);
     }
+
     /// docs/contracts.md "Language support downloads" names the pins' constants and platforms.
     const CONTRACTS_DOC: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../docs/contracts.md"
     ));
+
     #[test]
     fn the_contracts_doc_names_every_pin_constant_and_platform() {
         let missing: Vec<String> = ["CLANGD_TAG", "RUST_ANALYZER_TAG", "NODE_VERSION"]
@@ -272,6 +274,7 @@ mod tests {
             "docs/contracts.md does not name {missing:?} under \"Language support downloads\""
         );
     }
+
     #[test]
     fn only_platforms_with_an_official_binary_are_pinned() {
         assert!(language_server("cpp", "linux-aarch64").is_none());
