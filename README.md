@@ -54,7 +54,7 @@ Oxide does not know about agents. A terminal is a plain shell that Oxide does no
 
 - **Issues.** List, read and create GitHub Issues for the Project, through the [GitHub CLI](https://cli.github.com).
 - **Pull requests.** List, read, create, review and merge pull requests, or turn on auto-merge while checks run.
-- **Files.** Browse the Project's folder with **Open Files** on the menu of its group or row in the sidebar and open a file in the Code workspace, the built-in editor that opens in a half beside the terminals: a native GPUI editor with tree-sitter syntax highlighting and language servers for Rust, TypeScript/JavaScript, Python and C/C++, installed on first use, only when you press Install.
+- **Files.** The lower part of the sidebar lists the folder the selected terminal is in and follows it as you `cd`; open a file of a Project in the Code workspace, the built-in editor that opens in a half beside the terminals: a native GPUI editor with tree-sitter syntax highlighting and language servers for Rust, TypeScript/JavaScript, Python and C/C++, installed on first use, only when you press Install.
 
 <!-- /site:features -->
 
@@ -150,7 +150,7 @@ Alternatively, remove the quarantine flag from the terminal: `xattr -dr com.appl
 1. Launch Oxide: a terminal opens in your home folder. For another, click **New terminal** (or press ⌘N): pick Home or a Project, or add a Project from a folder, create one with `git init`, or clone a repository (from a URL, or one of your GitHub repositories through `gh`).
 2. You get a shell in that folder. Run whatever you want, `claude` or `codex` included.
 3. Open as many terminals as you like and switch between them in the sidebar. It lists your terminals, each under the Project its folder is in, and follows them as you `cd` from one folder to another.
-4. The selected terminal's Project gives the rest of the window: **Open Files** on its sidebar row or group for its **Files**, and the right dock for **Issues** and **Pull request**.
+4. The selected terminal's Project gives the rest of the window: **Files** below the terminals in the sidebar, and the right dock for **Issues** and **Pull request**.
 
 <!-- /site:quick-start -->
 

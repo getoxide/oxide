@@ -1,0 +1,294 @@
+//! The sidebar's Files view shows the selected Terminal's folder: Core lists it, creates files in
+//! it and maps them to their Project, always inside the folder the shell is in now.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration tests: a failed unwrap or panic is a test failure"
+)]
+mod support;
+
+use crossbeam_channel::Receiver;
+use oxide_core::{Core, Error, ShellKind, TerminalSettings};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    core: Core,
+    home: PathBuf,
+}
+
+fn fixture() -> Fixture {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("user");
+    std::fs::create_dir_all(&home).unwrap();
+    let home = home.canonicalize().unwrap();
+    let core = Core::open_with_user_home(tmp.path().join("oxide"), &home).unwrap();
+    core.set_terminal_settings(TerminalSettings {
+        shell: if cfg!(windows) {
+            ShellKind::Default
+        } else {
+            ShellKind::Bash
+        },
+        load_user_config: false,
+    })
+    .unwrap();
+    Fixture {
+        _tmp: tmp,
+        core,
+        home,
+    }
+}
+
+impl Fixture {
+    /// A projectless Terminal on the home folder and its output.
+    fn terminal(&self) -> (u32, Receiver<Vec<u8>>) {
+        let terminal = self.core.start_block_terminal(None).unwrap();
+        let output = self.core.subscribe_terminal(terminal.id).unwrap();
+        (terminal.id, output)
+    }
+
+    fn run(&self, terminal: u32, output: &Receiver<Vec<u8>>, command: &str, token: &str) {
+        self.core
+            .run_terminal_block(terminal, command, token)
+            .unwrap();
+        wait_for(output, &format!("{token};end;"));
+    }
+
+    fn folder(&self, terminal: u32) -> String {
+        self.core.terminal_place(terminal).unwrap().folder
+    }
+}
+
+fn wait_for(output: &Receiver<Vec<u8>>, needle: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut seen = String::new();
+    while !seen.contains(needle) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match output.recv_timeout(left) {
+            Ok(chunk) => seen.push_str(&String::from_utf8_lossy(&chunk)),
+            Err(_) => panic!("never saw {needle:?} in {seen:?}"),
+        }
+    }
+}
+
+fn cd(folder: &Path) -> String {
+    format!("cd '{}'", folder.display())
+}
+
+fn names(core: &Core, terminal: u32, path: &str) -> Vec<String> {
+    core.list_terminal_dir(terminal, path)
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect()
+}
+
+#[test]
+fn the_listing_follows_the_terminal_into_each_folder_it_cds_to() {
+    if !support::unix_only("a POSIX shell") {
+        return;
+    }
+    let f = fixture();
+    std::fs::create_dir_all(f.home.join("one/nested")).unwrap();
+    std::fs::write(f.home.join("one/a.txt"), "").unwrap();
+    std::fs::create_dir_all(f.home.join("two")).unwrap();
+    std::fs::write(f.home.join("two/b.txt"), "").unwrap();
+    let (terminal, output) = f.terminal();
+
+    f.run(terminal, &output, &cd(&f.home.join("one")), "one");
+    let listing = f.core.list_terminal_dir(terminal, "").unwrap();
+    assert_eq!(listing.folder, f.folder(terminal));
+    assert_eq!(names(&f.core, terminal, ""), ["nested", "a.txt"]);
+
+    f.run(terminal, &output, "touch nested/c.txt", "touch");
+    assert_eq!(names(&f.core, terminal, "nested"), ["nested/c.txt"]);
+
+    f.run(terminal, &output, "cd ../two", "two");
+    assert_eq!(names(&f.core, terminal, ""), ["b.txt"]);
+    f.core.close_terminal(terminal).unwrap();
+}
+
+#[test]
+fn a_path_that_leaves_the_terminal_folder_is_refused() {
+    if !support::unix_only("a POSIX shell") {
+        return;
+    }
+    let f = fixture();
+    std::fs::create_dir_all(f.home.join("inside")).unwrap();
+    std::fs::write(f.home.join("secret.txt"), "").unwrap();
+    let (terminal, output) = f.terminal();
+    f.run(terminal, &output, &cd(&f.home.join("inside")), "in");
+    let folder = f.folder(terminal);
+    let outside = f.home.join("secret.txt").to_string_lossy().into_owned();
+
+    for path in ["..", "../secret.txt", outside.as_str()] {
+        assert!(
+            matches!(
+                f.core.list_terminal_dir(terminal, path),
+                Err(Error::InvalidPath(_))
+            ),
+            "listing {path:?}"
+        );
+        assert!(
+            f.core
+                .terminal_file_in_project(terminal, &folder, path)
+                .is_err(),
+            "mapping {path:?}"
+        );
+    }
+    for path in ["../escaped.txt", "/tmp/oxide-escaped.txt", ""] {
+        assert!(
+            f.core
+                .create_terminal_file(terminal, &folder, path)
+                .is_err(),
+            "creating {path:?}"
+        );
+    }
+    assert!(!f.home.join("escaped.txt").exists());
+    f.core.close_terminal(terminal).unwrap();
+}
+
+#[test]
+fn a_file_is_created_only_in_the_folder_the_caller_saw() {
+    if !support::unix_only("a POSIX shell") {
+        return;
+    }
+    let f = fixture();
+    std::fs::create_dir_all(f.home.join("seen/sub")).unwrap();
+    let (terminal, output) = f.terminal();
+    f.run(terminal, &output, &cd(&f.home.join("seen")), "seen");
+    let folder = f.folder(terminal);
+
+    f.core
+        .create_terminal_file(terminal, &folder, "sub/new.txt")
+        .unwrap();
+    assert!(f.home.join("seen/sub/new.txt").is_file());
+    assert!(
+        f.core
+            .create_terminal_file(terminal, &folder, "sub/new.txt")
+            .is_err(),
+        "an existing file is not replaced"
+    );
+
+    f.run(terminal, &output, "cd ..", "moved");
+    assert!(matches!(
+        f.core.create_terminal_file(terminal, &folder, "late.txt"),
+        Err(Error::InvalidPath(_))
+    ));
+    assert!(!f.home.join("late.txt").exists());
+    assert!(!f.home.join("seen/late.txt").exists());
+
+    assert!(f.core.create_terminal_file(9999, &folder, "x.txt").is_err());
+    assert!(f.core.reveal_terminal_folder(9999).is_err());
+    assert!(f.core.watch_terminal_folders(9999, &folder, &[]).is_err());
+    assert!(f.core.list_terminal_dir(9999, "").is_err());
+    f.core.close_terminal(terminal).unwrap();
+}
+
+#[test]
+fn the_watcher_sees_entries_change_in_watched_folders_only_while_the_shell_stays() {
+    if !support::unix_only("a POSIX shell") {
+        return;
+    }
+    let f = fixture();
+    std::fs::create_dir_all(f.home.join("watched/open/deep")).unwrap();
+    let (terminal, output) = f.terminal();
+    f.run(terminal, &output, &cd(&f.home.join("watched")), "watched");
+    let folder = f.folder(terminal);
+
+    let watcher = f
+        .core
+        .watch_terminal_folders(
+            terminal,
+            &folder,
+            &[
+                "open".to_string(),
+                "..".to_string(),
+                f.home.to_string_lossy().into_owned(),
+            ],
+        )
+        .unwrap()
+        .expect("the system watches the folder");
+    // A fresh watcher may report its own setup; start from a quiet state.
+    std::thread::sleep(Duration::from_millis(300));
+    watcher.take_changed();
+
+    // Folders outside the Terminal's folder are skipped, not watched.
+    std::fs::write(f.home.join("outside.txt"), "x").unwrap();
+    std::fs::write(f.home.join("watched/open/deep/nested.txt"), "x").unwrap();
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(
+        !watcher.take_changed(),
+        "a folder outside or below the watched ones is not reported"
+    );
+
+    std::fs::write(f.home.join("watched/open/new.txt"), "x").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !watcher.take_changed() {
+        assert!(
+            Instant::now() < deadline,
+            "a new file in a watched folder is never reported"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!watcher.take_changed(), "a change is reported once");
+
+    f.run(terminal, &output, "cd ..", "moved");
+    assert!(matches!(
+        f.core.watch_terminal_folders(terminal, &folder, &[]),
+        Err(Error::InvalidPath(_))
+    ));
+    f.core.close_terminal(terminal).unwrap();
+}
+
+#[test]
+fn a_file_maps_to_the_innermost_project_holding_it() {
+    if !support::unix_only("a POSIX shell") {
+        return;
+    }
+    let f = fixture();
+    let project_folder = f.home.join("project");
+    std::fs::create_dir_all(project_folder.join(".git")).unwrap();
+    std::fs::create_dir_all(project_folder.join("src")).unwrap();
+    std::fs::write(project_folder.join("src/main.rs"), "").unwrap();
+    std::fs::write(f.home.join("loose.txt"), "").unwrap();
+    let project = f
+        .core
+        .add_project(&project_folder.to_string_lossy())
+        .unwrap()
+        .id;
+    let (terminal, output) = f.terminal();
+
+    let home = f.folder(terminal);
+    assert_eq!(
+        f.core
+            .terminal_file_in_project(terminal, &home, "loose.txt")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        f.core
+            .terminal_file_in_project(terminal, &home, "project/src/main.rs")
+            .unwrap(),
+        Some((project, "src/main.rs".to_string()))
+    );
+
+    f.run(terminal, &output, &cd(&project_folder.join("src")), "src");
+    let src = f.folder(terminal);
+    assert_eq!(
+        f.core
+            .terminal_file_in_project(terminal, &src, "main.rs")
+            .unwrap(),
+        Some((project, "src/main.rs".to_string()))
+    );
+    assert!(
+        f.core
+            .terminal_file_in_project(terminal, &home, "main.rs")
+            .is_err(),
+        "a folder the shell left is refused"
+    );
+    f.core.close_terminal(terminal).unwrap();
+}

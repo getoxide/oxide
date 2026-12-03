@@ -1,5 +1,6 @@
 //! Files view, multi-tab Code workbench, editor settings, and native LSP integration.
 
+pub mod file_icons;
 pub mod files_view;
 pub mod languages;
 pub mod lsp;
