@@ -16,11 +16,11 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
+    IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
     UniformListScrollHandle, Window, div, px, uniform_list,
 };
-use oxide_core::FileEntry;
+use oxide_core::{FileEntry, FolderWatcher};
 
 use crate::bridge::run_core;
 use crate::shared::menu::context_menu_item;
@@ -31,6 +31,8 @@ use crate::theme::OxideTheme;
 struct FlattenedRow {
     entry: FileEntry,
     depth: usize,
+    /// The row where the name of a new file is typed; it exists on disk only once named.
+    pending: bool,
 }
 
 /// Drag payload emitted when dragging a file or folder row from [`FilesView`] into a terminal.
@@ -97,6 +99,11 @@ pub struct FilesView {
     new_file_parent: Option<String>,
     new_file_input: Option<Entity<InputState>>,
     _new_file_sub: Option<Subscription>,
+    /// Watches the folder and its open subfolders, so the list follows the disk on its own.
+    watcher: Option<FolderWatcher>,
+    /// Bumped on each new watch, so a watcher that arrives late does not replace a newer one.
+    watch_generation: u64,
+    _watch_poll: Task<()>,
     error: Option<String>,
     focus_handle: FocusHandle,
     on_open_file: OpenFileCallback,
@@ -120,6 +127,26 @@ impl FilesView {
             new_file_parent: None,
             new_file_input: None,
             _new_file_sub: None,
+            watcher: None,
+            watch_generation: 0,
+            _watch_poll: cx.spawn(async move |weak, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                    let Ok(()) = weak.update(cx, |this, cx| {
+                        if this
+                            .watcher
+                            .as_ref()
+                            .is_some_and(FolderWatcher::take_changed)
+                        {
+                            this.refresh(cx);
+                        }
+                    }) else {
+                        break;
+                    };
+                }
+            }),
             error: None,
             focus_handle: cx.focus_handle(),
             on_open_file,
@@ -159,6 +186,7 @@ impl FilesView {
             self.cancel_new_file(cx);
             self.error = None;
             self.load_dir(String::new(), cx);
+            self.rewatch(cx);
         } else if finished {
             self.refresh(cx);
         }
@@ -173,6 +201,31 @@ impl FilesView {
         for dir in dirs_to_reload {
             self.load_dir(dir, cx);
         }
+    }
+
+    /// Watches the folder and every open subfolder again, after the folder or the open
+    /// subfolders changed.
+    fn rewatch(&mut self, cx: &mut Context<Self>) {
+        self.watch_generation += 1;
+        self.watcher = None;
+        let (Some(terminal_id), Some(folder)) = (self.terminal_id, self.folder.clone()) else {
+            return;
+        };
+        let generation = self.watch_generation;
+        let mut dirs: Vec<String> = vec![String::new()];
+        dirs.extend(self.expanded.iter().cloned());
+        run_core(
+            cx,
+            move |core| core.watch_terminal_folders(terminal_id, &folder, &dirs),
+            move |this, result, _cx| {
+                if this.watch_generation == generation {
+                    // A folder that cannot be watched still lists; it just stops following
+                    // the disk until the shell moves or a command ends.
+                    this.watcher = result.ok().flatten();
+                }
+            },
+        )
+        .detach();
     }
 
     fn load_dir(&mut self, dir: String, cx: &mut Context<Self>) {
@@ -240,6 +293,7 @@ impl FilesView {
             }
         }
         self.rebuild_flattened_rows();
+        self.rewatch(cx);
         cx.notify();
     }
 
@@ -261,28 +315,45 @@ impl FilesView {
             return;
         }
         let parent = self.active_parent_dir();
-        if !parent.is_empty() {
-            self.expanded.insert(parent.clone());
-            self.rebuild_flattened_rows();
-        }
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("path/to/file.rs"));
-        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
-                this.commit_new_file(window, cx);
+        if !parent.is_empty() && self.expanded.insert(parent.clone()) {
+            if !self.entries.contains_key(&parent) {
+                self.load_dir(parent.clone(), cx);
             }
-        });
+            self.rewatch(cx);
+        }
+        // Like a code editor's explorer: an unnamed file row appears in the tree; Enter with a
+        // name creates the file, Enter without one does nothing, and leaving the row drops it.
+        let input = cx.new(|cx| InputState::new(window, cx));
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } => this.commit_new_file(window, cx),
+                InputEvent::Blur => this.cancel_new_file(cx),
+                _ => {}
+            },
+        );
         input.update(cx, |s, cx| s.focus(window, cx));
         self.new_file_parent = Some(parent);
         self.new_file_input = Some(input);
         self._new_file_sub = Some(sub);
         self.error = None;
+        self.rebuild_flattened_rows();
+        if let Some(ix) = self.cached_rows.iter().position(|row| row.pending) {
+            self.scroll_handle
+                .scroll_to_item(ix, ScrollStrategy::Nearest);
+        }
         cx.notify();
     }
 
     fn cancel_new_file(&mut self, cx: &mut Context<Self>) {
+        if self.new_file_input.is_none() {
+            return;
+        }
         self.new_file_parent = None;
         self.new_file_input = None;
         self._new_file_sub = None;
+        self.rebuild_flattened_rows();
         cx.notify();
     }
 
@@ -295,7 +366,6 @@ impl FilesView {
         };
         let raw = input.read(cx).value().trim().to_string();
         if raw.is_empty() {
-            self.cancel_new_file(cx);
             return;
         }
         let rel = match self.new_file_parent.as_deref() {
@@ -317,9 +387,9 @@ impl FilesView {
                         .map(|(p, _)| p.to_string())
                         .unwrap_or_default();
                     this.selected_path = Some(rel.clone());
-                    if !parent.is_empty() {
-                        this.expanded.insert(parent.clone());
+                    if !parent.is_empty() && this.expanded.insert(parent.clone()) {
                         this.rebuild_flattened_rows();
+                        this.rewatch(cx);
                     }
                     this.load_dir(parent, cx);
                     this.error = None;
@@ -417,6 +487,17 @@ impl FilesView {
     }
 
     fn collect_rows(&self, dir: &str, depth: usize, out: &mut Vec<FlattenedRow>) {
+        if self.new_file_input.is_some() && self.new_file_parent.as_deref() == Some(dir) {
+            out.push(FlattenedRow {
+                entry: FileEntry {
+                    name: String::new(),
+                    path: String::new(),
+                    is_dir: false,
+                },
+                depth,
+                pending: true,
+            });
+        }
         let Some(items) = self.entries.get(dir) else {
             return;
         };
@@ -426,6 +507,7 @@ impl FilesView {
             out.push(FlattenedRow {
                 entry: entry.clone(),
                 depth,
+                pending: false,
             });
             if is_dir && self.expanded.contains(&path) {
                 self.collect_rows(&path, depth + 1, out);
@@ -600,17 +682,6 @@ impl Render for FilesView {
                                     ),
                                 )
                                 .child(
-                                    Button::new("files-refresh")
-                                        .ghost()
-                                        .xsmall()
-                                        .loading(!self.loading_dirs.is_empty())
-                                        .icon(IconName::RefreshCw)
-                                        .tooltip("Refresh")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.refresh(cx);
-                                        })),
-                                )
-                                .child(
                                     Button::new("files-reveal-project")
                                         .ghost()
                                         .xsmall()
@@ -623,34 +694,6 @@ impl Render for FilesView {
                         )
                     }),
             )
-            .when_some(self.new_file_input.clone(), |this, input| {
-                this.child(
-                    h_flex()
-                        .w_full()
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .gap(px(4.0))
-                        .border_b_1()
-                        .border_color(theme.border)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .id("files-new-file-input")
-                                .test_support()
-                                .child(Input::new(&input).xsmall()),
-                        )
-                        .child(
-                            Button::new("files-new-file-create")
-                                .primary()
-                                .xsmall()
-                                .label("Add")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.commit_new_file(window, cx);
-                                })),
-                        ),
-                )
-            })
             .when_some(self.error.clone(), |this, err| {
                 this.child(
                     div()
@@ -711,6 +754,13 @@ impl Render for FilesView {
                                 range
                                     .filter_map(|ix| this.cached_rows.get(ix).cloned())
                                     .map(|row| {
+                                        if row.pending {
+                                            return new_file_row(
+                                                this.new_file_input.as_ref(),
+                                                row.depth,
+                                                theme,
+                                            );
+                                        }
                                         let path = row.entry.path.clone();
                                         let name = row.entry.name.clone();
                                         let is_dir = row.entry.is_dir;
@@ -903,6 +953,7 @@ impl Render for FilesView {
                                                         })),
                                                 )
                                             })
+                                            .into_any_element()
                                     })
                                     .collect()
                             }),
@@ -916,4 +967,41 @@ impl Render for FilesView {
                     .into_any_element()
             })
     }
+}
+
+/// The unnamed file row of the tree: an icon and the field where its name is typed.
+fn new_file_row(
+    input: Option<&Entity<InputState>>,
+    depth: usize,
+    theme: &gpui_kit::component::Theme,
+) -> gpui_kit::AnyElement {
+    h_flex()
+        .id("files-new-file-row")
+        .w_full()
+        .h_8()
+        .pl(px(8.0 + (depth as f32) * 14.0))
+        .pr_1p5()
+        .gap_1p5()
+        .items_center()
+        .child(div().w_3())
+        .child(
+            Icon::new(IconName::File)
+                .small()
+                .text_color(theme.muted_foreground),
+        )
+        .when_some(input, |row, input| {
+            row.child(
+                div()
+                    .id("files-new-file-input")
+                    .test_support()
+                    .flex_1()
+                    .min_w_0()
+                    .px_1()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(theme.ring)
+                    .child(Input::new(input).xsmall().appearance(false)),
+            )
+        })
+        .into_any_element()
 }

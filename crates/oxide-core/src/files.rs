@@ -4,6 +4,9 @@ use serde::Serialize;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc::{Receiver, channel};
+
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 
 /// Largest slice of a file Core hands to the editor; the rest is cut off.
 pub const MAX_FILE_BYTES: u64 = 1_048_576;
@@ -224,5 +227,50 @@ pub fn read_file(root: &Path, relative: &str) -> Result<FileContent> {
         size,
         truncated: size > MAX_FILE_BYTES,
         binary: false,
+    })
+}
+
+/// Watches some folders, each without its subfolders, so a listing of them can follow the disk.
+/// Dropping it stops the watching.
+pub struct FolderWatcher {
+    _watcher: RecommendedWatcher,
+    changes: Receiver<()>,
+}
+
+impl FolderWatcher {
+    /// Whether a watched folder gained, lost, renamed or changed an entry since the last call.
+    pub fn take_changed(&self) -> bool {
+        let mut changed = false;
+        while self.changes.try_recv().is_ok() {
+            changed = true;
+        }
+        changed
+    }
+}
+
+/// Watches `root` and the folders `relative_dirs` inside it (`""` is `root` itself); a
+/// folder that leaves `root` or is gone is skipped. `None` when the system refuses to watch.
+pub fn watch_folders(root: &Path, relative_dirs: &[String]) -> Option<FolderWatcher> {
+    let (sender, changes) = channel();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        if let Ok(event) = event
+            && !matches!(event.kind, EventKind::Access(_))
+        {
+            // The watcher's owner is gone when this fails; it is about to be dropped too.
+            let _gone = sender.send(());
+        }
+    })
+    .ok()?;
+    for dir in relative_dirs {
+        if let Ok(path) = resolve(root, dir)
+            && path.is_dir()
+        {
+            // A folder the system will not watch just stops following the disk.
+            let _unwatched = watcher.watch(&path, RecursiveMode::NonRecursive);
+        }
+    }
+    Some(FolderWatcher {
+        _watcher: watcher,
+        changes,
     })
 }

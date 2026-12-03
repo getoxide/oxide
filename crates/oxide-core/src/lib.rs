@@ -39,7 +39,7 @@ pub use branch::{BranchChoice, GitOperation, TerminalBranch};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use db::MIGRATIONS;
 pub use error::{Error, Result};
-pub use files::{FileContent, FileEntry, FolderListing};
+pub use files::{FileContent, FileEntry, FolderListing, FolderWatcher};
 pub use git::FETCH_INTERVAL;
 pub use github::{
     CheckState, GithubAccountStatus, GithubAvailability, GithubRepository, IssueCloseReason,
@@ -877,6 +877,19 @@ impl Core {
     ) -> Result<()> {
         let folder = self.terminal_folder(terminal_id, expected_folder)?;
         files::create_file(Path::new(&folder), path)
+    }
+
+    /// Watches the Terminal's folder and the given folders inside it (`""` is the folder
+    /// itself), each without its subfolders, so the Files list can follow the disk. A shell that
+    /// has moved away from `expected_folder` refuses, like `create_terminal_file`.
+    pub fn watch_terminal_folders(
+        &self,
+        terminal_id: u32,
+        expected_folder: &str,
+        dirs: &[String],
+    ) -> Result<Option<FolderWatcher>> {
+        let folder = self.terminal_folder(terminal_id, expected_folder)?;
+        Ok(files::watch_folders(Path::new(&folder), dirs))
     }
 
     /// The Project holding a file of the Terminal's folder and the file's path inside that

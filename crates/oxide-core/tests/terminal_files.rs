@@ -187,6 +187,45 @@ fn a_file_is_created_only_in_the_folder_the_caller_saw() {
 }
 
 #[test]
+fn the_watcher_sees_entries_change_in_watched_folders_only_while_the_shell_stays() {
+    if !support::unix_only("a POSIX shell") {
+        return;
+    }
+    let f = fixture();
+    std::fs::create_dir_all(f.home.join("watched/open/deep")).unwrap();
+    let (terminal, output) = f.terminal();
+    f.run(terminal, &output, &cd(&f.home.join("watched")), "watched");
+    let folder = f.folder(terminal);
+
+    let watcher = f
+        .core
+        .watch_terminal_folders(terminal, &folder, &["open".to_string()])
+        .unwrap()
+        .expect("the system watches the folder");
+    // A fresh watcher may report its own setup; start from a quiet state.
+    std::thread::sleep(Duration::from_millis(300));
+    watcher.take_changed();
+
+    std::fs::write(f.home.join("watched/open/new.txt"), "x").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !watcher.take_changed() {
+        assert!(
+            Instant::now() < deadline,
+            "a new file in a watched folder is never reported"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!watcher.take_changed(), "a change is reported once");
+
+    f.run(terminal, &output, "cd ..", "moved");
+    assert!(matches!(
+        f.core.watch_terminal_folders(terminal, &folder, &[]),
+        Err(Error::InvalidPath(_))
+    ));
+    f.core.close_terminal(terminal).unwrap();
+}
+
+#[test]
 fn a_file_maps_to_the_innermost_project_holding_it() {
     if !support::unix_only("a POSIX shell") {
         return;
