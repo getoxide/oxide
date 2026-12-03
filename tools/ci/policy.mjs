@@ -945,3 +945,46 @@ export function localPlan(platform, tier = "pr") {
 export function commandLine(command) {
   return command.map((part) => (/[\s*?]/.test(part) ? `"${part}"` : part)).join(" ");
 }
+
+/** Expected Rust cache slots (one per lane and OS/platform) on main. */
+export const RUST_CACHE_SLOTS = [
+  "rust-macos",
+  "rust-windows",
+  "rust-linux",
+  ...RELEASE_MANIFEST.map((entry) => `bundle-${entry.platform}`),
+];
+
+/**
+ * Plan which GitHub Actions caches on `refs/heads/main` to keep and which to
+ * delete so total repository cache usage stays within GitHub's 10 GB budget.
+ * Keeps the newest cache per `RUST_CACHE_SLOTS` entry and marks superseded or
+ * legacy `v0-rust-` caches on `main` for deletion.
+ */
+export function cachePrunePlan(caches) {
+  const bySlot = new Map(RUST_CACHE_SLOTS.map((slot) => [slot, []]));
+  const del = [];
+  for (const cache of caches ?? []) {
+    if (!cache || typeof cache.key !== "string" || !cache.key.startsWith("v0-rust-")) continue;
+    if (cache.ref && cache.ref !== "refs/heads/main") continue;
+    const slot = RUST_CACHE_SLOTS.find(
+      (candidate) => cache.key.startsWith(`v0-rust-${candidate}-`) || cache.key === `v0-rust-${candidate}`,
+    );
+    if (!slot) del.push(cache);
+    else bySlot.get(slot).push(cache);
+  }
+  const keep = [];
+  for (const entries of bySlot.values()) {
+    entries.sort((a, b) => String(b.created_at ?? "").localeCompare(String(a.created_at ?? "")) || (b.id ?? 0) - (a.id ?? 0));
+    if (entries.length > 0) keep.push(entries[0]);
+    del.push(...entries.slice(1));
+  }
+  keep.sort((a, b) => (a.id ?? 0) - (b.id ?? 0));
+  del.sort((a, b) => (a.id ?? 0) - (b.id ?? 0));
+  const sumBytes = (list) => list.reduce((total, item) => total + (Number(item.size_in_bytes) || 0), 0);
+  return {
+    keep,
+    delete: del,
+    totalKeptBytes: sumBytes(keep),
+    totalDeletedBytes: sumBytes(del),
+  };
+}
