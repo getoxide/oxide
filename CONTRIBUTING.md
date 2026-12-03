@@ -23,7 +23,7 @@ node tools/check.mjs fast   # rustfmt and the text/tooling checks, in seconds
 node tools/check.mjs windows # macOS or Linux: cross-compile for Windows and run Clippy
 ```
 
-The full tier runs formatting, the platform-layer and process-builder checks, the tooling tests, Clippy, the Rust tests, and this OS's release build. It prints what it can't run here and why (for example the macOS build on Windows, or cargo-deny, which CI installs), and lists every failed command at the end so you can rerun it directly.
+The full tier runs formatting, the platform-layer, process-builder and unique-ADR-number checks, the tooling tests, Clippy, the Rust tests, and this OS's release build. It prints what it can't run here and why (for example the macOS build on Windows, or cargo-deny, which CI installs), and lists every failed command at the end so you can rerun it directly.
 
 The Rust tests run with [cargo-nextest](https://nexte.st), as in CI. Install it once with `cargo install --locked cargo-nextest`.
 

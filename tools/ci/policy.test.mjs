@@ -414,12 +414,13 @@ describe("localPlan", () => {
     for (const { reason } of plan.skipped) assert.ok(reason.length > 0);
   });
 
-  test("fast has rustfmt, process-builders, platform-layer and maintainer-scripts on every platform", () => {
+  test("fast has rustfmt, process-builders, platform-layer, adr-numbers and maintainer-scripts on every platform", () => {
     for (const platform of ["darwin", "win32", "linux"]) {
       assert.deepEqual(lines(localPlan(platform, "fast")), [
         "cargo fmt --all --check",
         "node tools/checks/process-builders.mjs",
         "node tools/checks/platform-layer.mjs",
+        "node tools/checks/adr-numbers.mjs",
         "node --test tools/ci/maintainer-scripts.test.mjs",
       ]);
     }
