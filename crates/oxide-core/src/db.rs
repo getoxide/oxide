@@ -20,9 +20,10 @@ pub const MIGRATIONS: &[&str] = &[
         name TEXT NOT NULL,
         path TEXT NOT NULL UNIQUE,
         created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
-        -- Hidden from the Project palette by the user.
+        -- Hidden by the user: left out of the New Terminal picker and of Terminal grouping.
         hidden INTEGER NOT NULL DEFAULT 0,
-        -- When the user opened it into the sidebar; NULL for a Project a scan only found.
+        -- When the user opened it into the sidebar; NULL for a Project a scan only found. Kept but no
+        -- longer read since ADR-0023 (the second migration seeds `last_used_at` from it).
         opened_at TEXT,
         -- Whether the user has acted in it; Oxide fetches its remote in the background only then.
         acted_upon INTEGER NOT NULL DEFAULT 0
