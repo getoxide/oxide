@@ -2669,24 +2669,6 @@ impl Render for TerminalSessionView {
                                                 )
                                             })
                                             .when(
-                                                block.truncated
-                                                    && block.has_visible_output
-                                                    && ended_agent.is_none(),
-                                                |el| {
-                                                    el.child(
-                                                        div()
-                                                            .mt(px(6.))
-                                                            .ml(px(34.))
-                                                            .mr(px(20.))
-                                                            .text_size(px(11.))
-                                                            .text_color(palette.text_muted)
-                                                            .child(
-                                                                "Showing the last 256 KiB of output.",
-                                                            ),
-                                                    )
-                                                },
-                                            )
-                                            .when(
                                                 block.has_visible_output && ended_agent.is_none(),
                                                 |el| {
                                                     let mouse_active = is_running
