@@ -1639,6 +1639,17 @@ impl TerminalSessionView {
             return;
         }
 
+        // Let Cmd/Ctrl-+/-/0 reach GPUI's keybinding dispatcher instead of `translate_pty_key`
+        // (on Windows/Linux Ctrl+- would otherwise be swallowed as 0x1f).
+        let is_zoom_mod = if cfg!(target_os = "macos") {
+            m.platform && !m.control && !m.alt
+        } else {
+            m.control && !m.platform && !m.alt
+        };
+        if is_zoom_mod && (matches!(key, "+" | "=") || (!m.shift && matches!(key, "-" | "0"))) {
+            return;
+        }
+
         if (self.running || alt_screen)
             && let Some(bytes) =
                 translate_pty_key(event, self.fullscreen_parser.screen().application_cursor())
@@ -2230,6 +2241,13 @@ impl Render for TerminalSessionView {
         let terminal_failed_bg = palette.terminal_failed_bg;
         let suggestion = self.inline_suggestion(cx);
         let mono_font = cx.theme().mono_font_family.clone();
+        let term_font_size = f32::from(
+            OxideTheme::read(cx)
+                .appearance
+                .font_style(crate::theme::FontRole::Terminal)
+                .size,
+        );
+        let term_line_height = (term_font_size * (20.0 / 13.0)).round();
         let is_running_or_alt = self.running || alt_screen;
         let view_focus_click = view_entity.clone();
         let view_ctx_bg = view_entity.clone();
@@ -2699,7 +2717,7 @@ impl Render for TerminalSessionView {
                                                     .pr(px(20.))
                                                     .py(px(8.))
                                                     .font_family(mono_font.clone())
-                                                    .text_size(px(13.))
+                                                    .text_size(px(term_font_size))
                                                     .child(
                                                         div()
                                                             .flex_none()
@@ -2892,15 +2910,9 @@ impl Render for TerminalSessionView {
                     Vec::new()
                 };
                 let cursor_col = self.composer.read(cx).cursor_position().character;
-                let term_font_size = f32::from(
-                    OxideTheme::read(cx)
-                        .appearance
-                        .font_style(crate::theme::FontRole::Terminal)
-                        .size,
-                );
                 let pane_width = 54.0 + f32::from(self.pty_cols) * (term_font_size * 0.6);
                 let (history_left, history_width) =
-                    history_popup_layout(pane_width, cursor_col, 13.0 * 0.6);
+                    history_popup_layout(pane_width, cursor_col, term_font_size * 0.6);
                 col.child(
                     v_flex()
                         .relative()
@@ -2920,8 +2932,8 @@ impl Render for TerminalSessionView {
                                 .gap(px(8.))
                                 .items_start()
                                 .font_family(mono_font.clone())
-                                .text_size(px(13.))
-                                .line_height(px(20.))
+                                .text_size(px(term_font_size))
+                                .line_height(px(term_line_height))
                                 .child(
                                     div()
                                         .flex_none()
@@ -2974,8 +2986,8 @@ impl Render for TerminalSessionView {
                                                     .bordered(false)
                                                     .small()
                                                     .font_family(mono_font.clone())
-                                                    .text_size(px(13.))
-                                                    .line_height(px(20.)),
+                                                    .text_size(px(term_font_size))
+                                                    .line_height(px(term_line_height)),
                                             ),
                                         ),
                                 ),
@@ -2995,7 +3007,7 @@ impl Render for TerminalSessionView {
                                     .rounded(px(6.))
                                     .shadow_lg()
                                     .font_family(mono_font.clone())
-                                    .text_size(px(13.))
+                                    .text_size(px(term_font_size))
                                     .child(
                                         v_flex()
                                             .max_h(px(264.))

@@ -8,6 +8,9 @@ use crate::storage::{UiStorage, keys};
 
 pub const DEFAULT_UI_FONT: &str = "Inter";
 pub const DEFAULT_MONO_FONT: &str = "JetBrains Mono";
+pub const DEFAULT_TERMINAL_FONT_SIZE: u16 = 13;
+pub const MIN_FONT_SIZE: u16 = 10;
+pub const MAX_FONT_SIZE: u16 = 32;
 pub const THEME_OXIDE_DARK: &str = "Oxide Dark";
 pub const THEME_OXIDE_LIGHT: &str = "Oxide Light";
 /// Follows the operating system: Oxide Dark or Oxide Light, whichever the system is using.
@@ -89,7 +92,7 @@ impl Default for Appearance {
                     weight: 400,
                 },
                 terminal: FontTypography {
-                    size: 13,
+                    size: DEFAULT_TERMINAL_FONT_SIZE,
                     weight: 400,
                 },
                 surfaces: None,
@@ -107,7 +110,9 @@ impl Appearance {
             self.typography.terminal,
         ];
         for t in checks.into_iter().chain(self.typography.surfaces) {
-            if !(10..=32).contains(&t.size) || !matches!(t.weight, 400 | 500 | 600 | 700) {
+            if !(MIN_FONT_SIZE..=MAX_FONT_SIZE).contains(&t.size)
+                || !matches!(t.weight, 400 | 500 | 600 | 700)
+            {
                 return Err(
                     "Font sizes must be 10–32 px and weights must be Regular, Medium, Semibold or Bold.",
                 );
@@ -571,6 +576,27 @@ pub fn apply_theme(appearance: Appearance, cx: &mut App) {
     });
 
     cx.set_global(state);
+}
+
+/// Adjusts the terminal font size by `delta` (or resets to default when `None`),
+/// persisting the change and refreshing the active theme.
+pub fn zoom_terminal_font(delta: Option<i16>, cx: &mut App) {
+    let mut next = OxideTheme::read(cx).appearance.clone();
+    let current = next.typography.terminal.size;
+    let target = match delta {
+        Some(step) => current
+            .saturating_add_signed(step)
+            .clamp(MIN_FONT_SIZE, MAX_FONT_SIZE),
+        None => DEFAULT_TERMINAL_FONT_SIZE,
+    };
+    if target == current {
+        return;
+    }
+    next.typography.terminal.size = target;
+    let storage = crate::bridge::CoreGlobal::read(cx).storage.clone();
+    if next.save(&storage).is_ok() {
+        apply_theme(next, cx);
+    }
 }
 
 fn hex(value: u32) -> Hsla {
