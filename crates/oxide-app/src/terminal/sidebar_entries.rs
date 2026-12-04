@@ -116,6 +116,7 @@ mod tests {
             name: format!("Terminal {id}"),
             custom_name: false,
             running: None,
+            agent: None,
         }
     }
 

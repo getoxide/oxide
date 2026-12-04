@@ -15,6 +15,8 @@ use super::split_layout::{Half, ProjectLayouts};
 use crate::bridge::{CoreGlobal, run_core};
 use crate::shared::github_cache::GithubProjectCache;
 use crate::storage::{UiStorage, keys};
+use crate::terminal::agent_icons::CliAgent;
+use crate::terminal::session_view::RunningProgram;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightTool {
@@ -41,6 +43,8 @@ pub struct TerminalTab {
     pub name: String,
     pub custom_name: bool,
     pub running: Option<String>,
+    /// The agent CLI the running command is, for the row icon.
+    pub agent: Option<CliAgent>,
 }
 
 /// The storage name of the Files view's share of the sidebar.
@@ -92,6 +96,7 @@ impl WorkspaceModel {
                         name: t.name,
                         custom_name: t.custom_name,
                         running: None,
+                        agent: None,
                     })
                     .collect();
                 (
@@ -111,6 +116,7 @@ impl WorkspaceModel {
                     name: "Terminal 1".to_string(),
                     custom_name: false,
                     running: None,
+                    agent: None,
                 };
                 (
                     vec![default_tab],
@@ -315,6 +321,7 @@ impl WorkspaceModel {
             name: format!("Terminal {id}"),
             custom_name: false,
             running: None,
+            agent: None,
         };
         self.tabs.push(tab);
         self.selected_tab_id = Some(id);
@@ -479,13 +486,18 @@ impl WorkspaceModel {
     pub fn set_terminal_running(
         &mut self,
         tab_id: u32,
-        running: Option<String>,
+        running: Option<RunningProgram>,
         cx: &mut Context<Self>,
     ) {
+        let (command, agent) = match running {
+            Some(program) => (Some(program.command), program.agent),
+            None => (None, None),
+        };
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
-            && tab.running != running
+            && (tab.running != command || tab.agent != agent)
         {
-            tab.running = running;
+            tab.running = command;
+            tab.agent = agent;
             cx.notify();
         }
     }

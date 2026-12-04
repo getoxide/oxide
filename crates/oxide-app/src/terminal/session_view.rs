@@ -67,7 +67,16 @@ const REMOTE_CHECK_INTERVAL: Duration = Duration::from_secs(300);
 const RUNNING_INDICATOR_DELAY: Duration = Duration::from_millis(250);
 
 type PlaceChangeCallback = Arc<dyn Fn(TerminalPlace, &mut App)>;
-type RunningChangeCallback = Arc<dyn Fn(Option<String>, &mut App)>;
+type RunningChangeCallback = Arc<dyn Fn(Option<RunningProgram>, &mut App)>;
+
+/// The command a Terminal runs, as its sidebar row shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningProgram {
+    /// The command line as typed, an alias included.
+    pub command: String,
+    /// The agent CLI it is, from the command or from what it printed so far.
+    pub agent: Option<CliAgent>,
+}
 type ShellStartCallback = Arc<dyn Fn(u32, &mut App)>;
 
 #[derive(Clone)]
@@ -1113,6 +1122,33 @@ impl TerminalSessionView {
     }
 
     fn process_pty_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        let agent_before = self.active_block_agent();
+        self.feed_pty_bytes(bytes, cx);
+        // A command started through an alias, a function or a script is only recognised as an
+        // agent CLI once it prints its window title or interface, so the row learns it then.
+        if self.show_running
+            && let Some(agent) = self.active_block_agent()
+            && agent_before != Some(agent)
+        {
+            (self.on_running_change)(self.running_program(), cx);
+        }
+    }
+
+    /// The agent CLI the running Command block was recognised as, if any.
+    fn active_block_agent(&self) -> Option<CliAgent> {
+        let token = self.active_token.as_deref()?;
+        self.blocks.iter().find(|b| b.token == token)?.agent
+    }
+
+    /// What the sidebar row shows while a command runs.
+    fn running_program(&self) -> Option<RunningProgram> {
+        self.running.then(|| RunningProgram {
+            command: self.running_command.clone(),
+            agent: self.active_block_agent(),
+        })
+    }
+
+    fn feed_pty_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         let follow = self.follows_output();
         let palette = OxideTheme::read(cx).palette;
         let mut force_notify = false;
@@ -1299,7 +1335,6 @@ impl TerminalSessionView {
             return;
         }
         self.history_modal = None;
-        let cmd_for_cb = self.running_command.clone();
         self._indicator_task = Some(cx.spawn(async move |this, cx: &mut AsyncApp| {
             cx.background_executor()
                 .timer(RUNNING_INDICATOR_DELAY)
@@ -1307,7 +1342,7 @@ impl TerminalSessionView {
             let _updated = this.update(cx, |this, cx| {
                 if this.running {
                     this.show_running = true;
-                    (this.on_running_change)(Some(cmd_for_cb), cx);
+                    (this.on_running_change)(this.running_program(), cx);
                     cx.notify();
                 }
             });
@@ -3418,6 +3453,99 @@ fn encode_pty_paste(text: &str, bracketed: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use oxide_core::LockExt as _;
+
+    /// A view whose sidebar callback records the last running program it was told about.
+    fn view_reporting_running(
+        cx: &mut gpui_kit::TestAppContext,
+    ) -> (
+        Entity<TerminalSessionView>,
+        &mut gpui_kit::VisualTestContext,
+        Arc<std::sync::Mutex<Option<RunningProgram>>>,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        cx.update(|cx| crate::init_app(&core, UiStorage::in_memory(), cx));
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let record = Arc::clone(&seen);
+        let (view, window) = cx.add_window_view(move |window, cx| {
+            TerminalSessionView::new(
+                104,
+                None,
+                None,
+                None,
+                false,
+                Arc::new(|_, _| {}),
+                Arc::new(move |running, _| *record.lock_recover() = running),
+                Arc::new(|_, _| {}),
+                window,
+                cx,
+            )
+        });
+        (view, window, seen)
+    }
+
+    fn start_block(
+        v: &mut TerminalSessionView,
+        command: &str,
+        cx: &mut Context<TerminalSessionView>,
+    ) {
+        let token = format!("blk-{command}");
+        let mut block = CommandBlock::new(token.clone(), command.into(), 24, 80);
+        block.started = true;
+        v.blocks.push(block);
+        v.active_token = Some(token);
+        v.set_running(true, command.into(), cx);
+    }
+
+    const CLAUDE_TITLE: &[u8] = "\x1b]0;\u{2733} Claude Code\x07\x1b[?25l".as_bytes();
+
+    /// An agent started through an alias (`cc` for `claude`) is only recognised once it prints
+    /// its window title; the sidebar row must learn it then, not only from the typed command.
+    #[gpui_kit::test]
+    async fn the_sidebar_learns_an_aliased_agent_from_its_output(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, seen) = view_reporting_running(cx);
+
+        // The title arrives after the row already shows the command.
+        view.update(window, |v, cx| start_block(v, "cc", cx));
+        window.executor().advance_clock(RUNNING_INDICATOR_DELAY * 2);
+        window.run_until_parked();
+        assert_eq!(
+            seen.lock_recover().as_ref().map(|p| p.command.as_str()),
+            Some("cc")
+        );
+        view.update(window, |v, cx| v.process_pty_bytes(CLAUDE_TITLE, cx));
+        window.run_until_parked();
+        assert_eq!(
+            seen.lock_recover()
+                .as_ref()
+                .and_then(|p| p.agent)
+                .map(|a| a.id),
+            Some("claude"),
+            "the row should show the agent once its output names it"
+        );
+
+        view.update(window, |v, cx| v.set_running(false, String::new(), cx));
+        assert_eq!(*seen.lock_recover(), None);
+
+        // The title arrives before the row shows the command.
+        view.update(window, |v, cx| {
+            start_block(v, "cc2", cx);
+            v.process_pty_bytes(CLAUDE_TITLE, cx);
+        });
+        window.executor().advance_clock(RUNNING_INDICATOR_DELAY * 2);
+        window.run_until_parked();
+        assert_eq!(
+            seen.lock_recover()
+                .as_ref()
+                .and_then(|p| p.agent)
+                .map(|a| a.id),
+            Some("claude"),
+            "the row should show an agent recognised before it appeared"
+        );
+    }
 
     #[gpui_kit::test]
     async fn only_an_ended_output_shows_the_shell_exited(cx: &mut gpui_kit::TestAppContext) {
