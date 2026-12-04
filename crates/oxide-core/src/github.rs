@@ -874,14 +874,19 @@ fn check_from(v: &serde_json::Value) -> PullRequestCheck {
             Some("PENDING" | "EXPECTED") => CheckState::Pending,
             _ => CheckState::Failure,
         }
-    } else if v["status"].as_str() != Some("COMPLETED") {
-        CheckState::Pending
     } else {
-        match v["conclusion"].as_str() {
-            Some("SUCCESS") => CheckState::Success,
-            Some("NEUTRAL") => CheckState::Neutral,
-            Some("SKIPPED") => CheckState::Skipped,
-            _ => CheckState::Failure,
+        let conclusion = v["conclusion"].as_str().filter(|s| !s.is_empty());
+        // GitHub's statusCheckRollup can report `status: "IN_PROGRESS"` alongside a populated
+        // `conclusion` (e.g. "SUCCESS") when a check finishes; trust the conclusion if present.
+        if v["status"].as_str() != Some("COMPLETED") && conclusion.is_none() {
+            CheckState::Pending
+        } else {
+            match conclusion {
+                Some("SUCCESS") => CheckState::Success,
+                Some("NEUTRAL") => CheckState::Neutral,
+                Some("SKIPPED") => CheckState::Skipped,
+                _ => CheckState::Failure,
+            }
         }
     };
     PullRequestCheck {
@@ -2565,5 +2570,28 @@ mod auth_status_tests {
         );
 
         assert_eq!(parse_auth_status_output("not logged in"), (None, None));
+    }
+
+    #[test]
+    fn check_from_uses_conclusion_even_when_status_lags_as_in_progress() {
+        let finished_with_lagging_status = serde_json::json!({
+            "__typename": "CheckRun",
+            "name": "changes",
+            "status": "IN_PROGRESS",
+            "conclusion": "SUCCESS",
+            "detailsUrl": "https://github.com/getoxide/oxide/actions/runs/1/job/2"
+        });
+        assert_eq!(
+            check_from(&finished_with_lagging_status).state,
+            CheckState::Success
+        );
+
+        let actually_running = serde_json::json!({
+            "__typename": "CheckRun",
+            "name": "rust (macos)",
+            "status": "IN_PROGRESS",
+            "conclusion": null,
+        });
+        assert_eq!(check_from(&actually_running).state, CheckState::Pending);
     }
 }
