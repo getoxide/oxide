@@ -373,6 +373,10 @@ impl CodeWorkbenchView {
         self.active_tab().map(|t| &t.editor_state)
     }
 
+    pub fn language_server_status(&self, language: &str) -> LanguageServerStatus {
+        self.lsp.state_for(language).status
+    }
+
     pub fn is_active_dirty(&self) -> bool {
         self.active_tab().is_some_and(|t| t.dirty)
     }

@@ -925,6 +925,7 @@ fn opening_rs_and_tsx_files_in_trusted_project_does_not_crash(cx: &mut TestAppCo
         "export const A = () => <div />;\n",
     )
     .expect("write app.tsx");
+    std::fs::write(repo_dir.join("tool.py"), "print('hi')\n").expect("write tool.py");
 
     let project = core
         .add_project(repo_dir.to_str().expect("utf8 path"))
@@ -937,7 +938,8 @@ fn opening_rs_and_tsx_files_in_trusted_project_does_not_crash(cx: &mut TestAppCo
         temp.path().join("language-servers.json"),
         r#"{
             "rust": {"command": "oxide-test-missing-ls", "args": [], "interpreter": null},
-            "typescript": {"command": "oxide-test-missing-ls", "args": [], "interpreter": null}
+            "typescript": {"command": "oxide-test-missing-ls", "args": [], "interpreter": null},
+            "python": {"command": "oxide-test-missing-ls", "args": [], "interpreter": null}
         }"#,
     )
     .expect("write language-servers.json");
@@ -967,7 +969,7 @@ fn opening_rs_and_tsx_files_in_trusted_project_does_not_crash(cx: &mut TestAppCo
     });
     let wb = workbench_slot.expect("workbench created");
 
-    for path in ["main.rs", "app.tsx"] {
+    for path in ["main.rs", "app.tsx", "tool.py"] {
         cx.update_window(handle, |_, window, cx| {
             wb.update(cx, |view, cx| {
                 view.open_file(path.to_string(), true, window, cx);
@@ -989,4 +991,15 @@ fn opening_rs_and_tsx_files_in_trusted_project_does_not_crash(cx: &mut TestAppCo
         })
         .unwrap();
     }
+    // The deferred LSP update ran: every server left Connecting for NotInstalled (stub command).
+    cx.update_window(handle, |_, _, cx| {
+        for language in ["rust", "typescript", "python"] {
+            assert_eq!(
+                wb.read(cx).language_server_status(language),
+                oxide_app_lib::editor::lsp::LanguageServerStatus::NotInstalled,
+                "{language} server state"
+            );
+        }
+    })
+    .unwrap();
 }
