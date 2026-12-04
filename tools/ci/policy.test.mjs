@@ -8,7 +8,7 @@ import { generateMinisignKeypair, signUpdaterPackage } from "./minisign.mjs";
 import {
   bumpVersion, checkPrTitle, checkPrerelease, checkReleaseVersion, commandLine, dependabotDecision, evaluateGate, lanesFor, PATH_RULES,
   ADVISORY_SCANS, downloadsSection, localPlan, previousReleaseTag, releaseNotes,
-  INSTALLERS, RELEASE_MANIFEST, UPDATER_PLATFORMS, UPDATE_SECRETS, buildMatrix, buildUpdateFeed, checkPublishedFeeds, checkUpdaterSignature, extractUpdatePublicKey, feedUrls, isUpdaterOnlyAsset, missingSecrets, prereleaseFeedUrl, releaseChecksums, stagePlan, verifyUpdaterPackages,
+  INSTALLERS, RELEASE_MANIFEST, UPDATER_PLATFORMS, UPDATE_SECRETS, R2_SECRETS, buildMatrix, buildUpdateFeed, buildWebsiteManifest, checkPublishedFeeds, checkUpdaterSignature, extractUpdatePublicKey, feedUrls, isUpdaterOnlyAsset, missingSecrets, prereleaseFeedUrl, r2Deliverables, r2StaleReleaseKeys, releaseChecksums, stagePlan, verifyUpdaterPackages,
   APT_REPOSITORY_FILES, REPOSITORY_KEY_FILES, REPOSITORY_SECRETS, aptReleaseFile, checkAptRepository, checkDnfRepository, dnfRepoFile, aptSourceFile, APT_KEYRING_PATH, APT_SOURCE_PATH, DNF_REPO_PATH, isRepositoryAsset, missingPresent, repositoryPlan,
   RUST_CACHE_SLOTS, cachePrunePlan,
 } from "./policy.mjs";
@@ -598,11 +598,11 @@ describe("buildUpdateFeed", () => {
     assert.equal(feed.pub_date, "2026-12-01T10:00:00Z");
     assert.deepEqual(Object.keys(feed.platforms).sort(), ["darwin-aarch64", "linux-aarch64", "linux-x86_64", "windows-aarch64", "windows-x86_64"]);
     assert.deepEqual(feed.platforms["darwin-aarch64"], {
-      url: "https://github.com/getoxide/oxide/releases/download/v0.1.0/Oxide.app.tar.gz",
+      url: "https://dl.getoxide.dev/releases/v0.1.0/Oxide.app.tar.gz",
       signature: "SIG Oxide.app.tar.gz",
     });
-    assert.equal(feed.platforms["windows-x86_64"].url, "https://github.com/getoxide/oxide/releases/download/v0.1.0/Oxide-x64.exe");
-    assert.equal(feed.platforms["linux-aarch64"].url, "https://github.com/getoxide/oxide/releases/download/v0.1.0/Oxide-arm64.AppImage");
+    assert.equal(feed.platforms["windows-x86_64"].url, "https://dl.getoxide.dev/releases/v0.1.0/Oxide_0.1.0_x64-setup.exe");
+    assert.equal(feed.platforms["linux-aarch64"].url, "https://dl.getoxide.dev/releases/v0.1.0/Oxide_0.1.0_aarch64.AppImage");
   });
 
   test("points the notes at the release page", () => {
@@ -658,7 +658,8 @@ describe("checkPublishedFeeds", () => {
     assert.equal(checkPublishedFeeds({ tag: "v0.1.0", stable: feed("0.1.0"), prerelease: feed("0.0.9") }).ok, false);
   });
 
-  test("a pre-release is named by the pre-release feed and never by the stable one", () => {
+  test("a pre-release is never named by the stable feed", () => {
+    assert.equal(checkPublishedFeeds({ tag: "v0.2.0-rc.1", stable: feed("0.1.0") }).ok, true);
     assert.equal(checkPublishedFeeds({ tag: "v0.2.0-rc.1", stable: feed("0.1.0"), prerelease: feed("0.2.0-rc.1") }).ok, true);
     const leaked = checkPublishedFeeds({ tag: "v0.2.0-rc.1", stable: feed("0.2.0-rc.1"), prerelease: feed("0.2.0-rc.1") });
     assert.equal(leaked.ok, false);
@@ -683,41 +684,100 @@ describe("checkPublishedFeeds", () => {
   });
 });
 
+describe("R2 release manifest and cleanup", () => {
+  test("r2Deliverables lists the 9 website installers plus Oxide.app.tar.gz with exact R2 names", () => {
+    const items = r2Deliverables("v1.2.3");
+    const installerNames = items.filter((i) => !i.updaterOnly).map((i) => i.r2Name);
+    assert.deepEqual(installerNames, [
+      "Oxide_1.2.3_aarch64.dmg",
+      "Oxide_1.2.3_x64-setup.exe",
+      "Oxide_1.2.3_arm64-setup.exe",
+      "Oxide_1.2.3_amd64.AppImage",
+      "Oxide_1.2.3_amd64.deb",
+      "Oxide-1.2.3-1.x86_64.rpm",
+      "Oxide_1.2.3_aarch64.AppImage",
+      "Oxide_1.2.3_arm64.deb",
+      "Oxide-1.2.3-1.aarch64.rpm",
+    ]);
+    assert.ok(items.some((i) => i.updaterOnly && i.r2Name === "Oxide.app.tar.gz"));
+  });
+
+  test("buildWebsiteManifest produces the exact releases/latest.json schema for stable releases", () => {
+    const installers = r2Deliverables("v1.2.3").filter((i) => !i.updaterOnly).map((i) => i.r2Name);
+    const sizes = Object.fromEntries(installers.map((name, idx) => [name, 1000 + idx]));
+    const manifest = buildWebsiteManifest({ tag: "v1.2.3", sizes });
+    assert.equal(manifest.tag, "v1.2.3");
+    assert.deepEqual(Object.keys(manifest.assets), installers);
+    assert.deepEqual(manifest.assets["Oxide_1.2.3_aarch64.dmg"], {
+      url: "https://dl.getoxide.dev/releases/v1.2.3/Oxide_1.2.3_aarch64.dmg",
+      size: 1000,
+    });
+  });
+
+  test("buildWebsiteManifest rejects pre-releases and missing sizes", () => {
+    assert.throws(() => buildWebsiteManifest({ tag: "v1.2.3-rc.1", sizes: {} }), /pre-release/);
+    assert.throws(() => buildWebsiteManifest({ tag: "v1.2.3", sizes: {} }), /Missing or invalid byte size/);
+  });
+
+  test("r2StaleReleaseKeys returns only older releases/v*/ keys and preserves latest.json and current tag", () => {
+    const keys = [
+      "releases/latest.json",
+      "releases/v1.2.2/Oxide_1.2.2_aarch64.dmg",
+      "releases/v1.2.3/Oxide_1.2.3_aarch64.dmg",
+      "releases/v1.2.3/Oxide.app.tar.gz",
+      "releases/v1.1.0/Oxide_1.1.0_amd64.deb",
+      "other/file.txt",
+    ];
+    assert.deepEqual(r2StaleReleaseKeys({ tag: "v1.2.3", keys }), [
+      "releases/v1.2.2/Oxide_1.2.2_aarch64.dmg",
+      "releases/v1.1.0/Oxide_1.1.0_amd64.deb",
+    ]);
+    assert.throws(() => r2StaleReleaseKeys({ tag: "v1.2.3-rc.1", keys }), /pre-release/);
+  });
+
+  test("R2_SECRETS lists all required R2 secrets", () => {
+    assert.deepEqual(R2_SECRETS, ["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT", "R2_BUCKET"]);
+  });
+});
+
 describe("repositoryPlan", () => {
   const REPO_ASSETS = [
-    `Oxide-x64.deb`, `Oxide-arm64.deb`, `Oxide-x64.rpm`, `Oxide-arm64.rpm`,
-    `Oxide-x64.AppImage`, `Oxide.dmg`, `Oxide-x64.exe`, "latest.json",
+    "Oxide_1.2.3_amd64.deb", "Oxide_1.2.3_arm64.deb", "Oxide-1.2.3-1.x86_64.rpm", "Oxide-1.2.3-1.aarch64.rpm",
+    "Oxide_1.2.3_amd64.AppImage", "Oxide_1.2.3_aarch64.dmg", "Oxide_1.2.3_x64-setup.exe", "latest.json",
+  ];
+  const RC_ASSETS = [
+    "Oxide_1.3.0-rc.1_amd64.deb", "Oxide_1.3.0-rc.1_arm64.deb", "Oxide-1.3.0~rc.1-1.x86_64.rpm", "Oxide-1.3.0~rc.1-1.aarch64.rpm",
   ];
 
   test("the packages of a repository are the one .deb and one .rpm of each architecture, and nothing else", () => {
     const plan = repositoryPlan({ tag: "v1.2.3", repository: "getoxide/oxide", assetNames: REPO_ASSETS });
     assert.deepEqual(plan.debs, [
-      { name: "Oxide-x64.deb", arch: "amd64" },
-      { name: "Oxide-arm64.deb", arch: "arm64" },
+      { name: "Oxide_1.2.3_amd64.deb", arch: "amd64" },
+      { name: "Oxide_1.2.3_arm64.deb", arch: "arm64" },
     ]);
     assert.deepEqual(plan.rpms, [
-      { name: "Oxide-x64.rpm", arch: "x86_64" },
-      { name: "Oxide-arm64.rpm", arch: "aarch64" },
+      { name: "Oxide-1.2.3-1.x86_64.rpm", arch: "x86_64" },
+      { name: "Oxide-1.2.3-1.aarch64.rpm", arch: "aarch64" },
     ]);
   });
 
   test("a missing package is an error", () => {
-    const without = REPO_ASSETS.filter((name) => name !== "Oxide-arm64.rpm");
-    assert.throws(() => repositoryPlan({ tag: "v1.2.3", repository: "getoxide/oxide", assetNames: without }), /Oxide-arm64\.rpm/);
+    const without = REPO_ASSETS.filter((name) => name !== "Oxide-1.2.3-1.aarch64.rpm");
+    assert.throws(() => repositoryPlan({ tag: "v1.2.3", repository: "getoxide/oxide", assetNames: without }), /Oxide-1\.2\.3-1\.aarch64\.rpm/);
     assert.throws(() => repositoryPlan({ tag: "main", repository: "getoxide/oxide", assetNames: [] }), /not a release tag/);
   });
 
-  test("a stable release writes the DNF metadata, whose packages are the release's own assets", () => {
+  test("a stable release writes the DNF metadata, whose packages are on dl.getoxide.dev", () => {
     const { dnf, stable } = repositoryPlan({ tag: "v1.2.3", repository: "getoxide/oxide", assetNames: REPO_ASSETS });
     assert.equal(stable, true);
-    assert.deepEqual(dnf, { publish: true, baseUrl: "https://github.com/getoxide/oxide/releases/download/v1.2.3/", sitePath: "rpm" });
+    assert.deepEqual(dnf, { publish: true, baseUrl: "https://dl.getoxide.dev/releases/v1.2.3/", sitePath: "rpm" });
   });
 
   test("a pre-release is signed for rehearsal but never enters the DNF repository", () => {
-    const { dnf, stable } = repositoryPlan({ tag: "v1.3.0-rc.1", repository: "getoxide/oxide", assetNames: REPO_ASSETS });
+    const { dnf, stable } = repositoryPlan({ tag: "v1.3.0-rc.1", repository: "getoxide/oxide", assetNames: RC_ASSETS });
     assert.equal(stable, false);
     assert.equal(dnf.publish, false);
-    assert.equal(dnf.baseUrl, "https://github.com/getoxide/oxide/releases/download/v1.3.0-rc.1/");
+    assert.equal(dnf.baseUrl, "https://dl.getoxide.dev/releases/v1.3.0-rc.1/");
   });
 
   test("the APT repository is these release assets, next to the public key", () => {
@@ -782,13 +842,13 @@ describe("repository index files", () => {
 });
 
 describe("published repositories", () => {
-  const assetNames = ["x64", "arm64"].flatMap((arch) => ["deb", "rpm"].map((ext) => `Oxide-${arch}.${ext}`));
+  const assetNames = ["Oxide_1.2.3_amd64.deb", "Oxide_1.2.3_arm64.deb", "Oxide-1.2.3-1.x86_64.rpm", "Oxide-1.2.3-1.aarch64.rpm"];
   const plan = repositoryPlan({ tag: "v1.2.3", repository: REPO, assetNames });
   const hashes = {
-    "Oxide-x64.deb": "a1", "Oxide-arm64.deb": "a2", "Oxide-x64.rpm": "b1", "Oxide-arm64.rpm": "b2",
+    "Oxide_1.2.3_amd64.deb": "a1", "Oxide_1.2.3_arm64.deb": "a2", "Oxide-1.2.3-1.x86_64.rpm": "b1", "Oxide-1.2.3-1.aarch64.rpm": "b2",
   };
   const stanza = (name, arch, sha) => `Package: oxide\nVersion: 1.2.3\nArchitecture: ${arch}\nFilename: ./${name}\nSize: 10\nSHA256: ${sha}\n`;
-  const packagesText = [stanza("Oxide-x64.deb", "amd64", "a1"), stanza("Oxide-arm64.deb", "arm64", "a2")].join("\n");
+  const packagesText = [stanza("Oxide_1.2.3_amd64.deb", "amd64", "a1"), stanza("Oxide_1.2.3_arm64.deb", "arm64", "a2")].join("\n");
   const releaseText = aptReleaseFile({ packagesText, date: "d" });
 
   test("APT: an index that pins Packages and lists both architectures with the published hashes passes", () => {
@@ -802,17 +862,17 @@ describe("published repositories", () => {
   });
 
   test("APT: a missing architecture, a wrong hash or a foreign package name fails", () => {
-    const one = stanza("Oxide-x64.deb", "amd64", "a1");
+    const one = stanza("Oxide_1.2.3_amd64.deb", "amd64", "a1");
     assert.match(checkAptRepository({ plan, releaseText: aptReleaseFile({ packagesText: one, date: "d" }), packagesText: one, hashes }).message, /arm64/);
     const wrong = packagesText.replace("a2", "ff");
-    assert.match(checkAptRepository({ plan, releaseText: aptReleaseFile({ packagesText: wrong, date: "d" }), packagesText: wrong, hashes }).message, /Oxide-arm64\.deb/);
+    assert.match(checkAptRepository({ plan, releaseText: aptReleaseFile({ packagesText: wrong, date: "d" }), packagesText: wrong, hashes }).message, /Oxide_1\.2\.3_arm64\.deb/);
     const foreign = packagesText.replace("Package: oxide", "Package: other");
     assert.equal(checkAptRepository({ plan, releaseText: aptReleaseFile({ packagesText: foreign, date: "d" }), packagesText: foreign, hashes }).ok, false);
   });
 
-  const BASE = "https://github.com/getoxide/oxide/releases/download/v1.2.3/";
+  const BASE = "https://dl.getoxide.dev/releases/v1.2.3/";
   const rpmEntry = (name, arch, sha, base = BASE) => `<package type="rpm"><name>oxide</name><arch>${arch}</arch><checksum type="sha256" pkgid="YES">${sha}</checksum><location xml:base="${base}" href="${name}"/></package>`;
-  const primaryXml = `<metadata packages="2">${rpmEntry("Oxide-x64.rpm", "x86_64", "b1")}${rpmEntry("Oxide-arm64.rpm", "aarch64", "b2")}</metadata>`;
+  const primaryXml = `<metadata packages="2">${rpmEntry("Oxide-1.2.3-1.x86_64.rpm", "x86_64", "b1")}${rpmEntry("Oxide-1.2.3-1.aarch64.rpm", "aarch64", "b2")}</metadata>`;
   const repomd = `<repomd><data type="filelists"><checksum type="sha256">zz</checksum><location href="repodata/f.xml.gz"/></data><data type="primary"><checksum type="sha256">p1</checksum><open-checksum type="sha256">p0</open-checksum><location href="repodata/p1-primary.xml.gz"/></data></repomd>`;
 
   test("DNF: metadata whose primary hash matches and whose packages are the release's assets passes", () => {
@@ -826,8 +886,8 @@ describe("published repositories", () => {
   });
 
   test("DNF: a wrong package hash, a missing arch or a foreign location fails", () => {
-    assert.match(checkDnfRepository({ plan, repomd, primaryXml: primaryXml.replace("b2", "ff"), primarySha256: "p1", hashes }).message, /arm64\.rpm/);
-    assert.equal(checkDnfRepository({ plan, repomd, primaryXml: `<metadata>${rpmEntry("Oxide-x64.rpm", "x86_64", "b1")}</metadata>`, primarySha256: "p1", hashes }).ok, false);
+    assert.match(checkDnfRepository({ plan, repomd, primaryXml: primaryXml.replace("b2", "ff"), primarySha256: "p1", hashes }).message, /aarch64\.rpm/);
+    assert.equal(checkDnfRepository({ plan, repomd, primaryXml: `<metadata>${rpmEntry("Oxide-1.2.3-1.x86_64.rpm", "x86_64", "b1")}</metadata>`, primarySha256: "p1", hashes }).ok, false);
     assert.equal(checkDnfRepository({ plan, repomd, primaryXml: primaryXml.replaceAll(BASE, "https://example.com/"), primarySha256: "p1", hashes }).ok, false);
   });
 });
@@ -982,15 +1042,16 @@ describe("the update pipeline", () => {
     assert.ok(release.indexOf("updater-feed") < release.indexOf("sha256sum"), "the feed is written before the checksums and attestations cover it");
   });
 
-  test("publishing deploys the update site without a branch and checks both feeds", () => {
+  test("publishing deploys the update site, uploads stable installers to R2, and checks both feeds", () => {
     const verify = read("verify-release.yml");
     assert.match(verify, /wrangler@4\.168\.0/);
     assert.match(verify, /_redirects/);
-    assert.match(verify, /cli\.mjs prerelease-feed-url/);
+    assert.match(verify, /cli\.mjs website-manifest/);
+    assert.match(verify, /cli\.mjs r2-stale-keys/);
     assert.match(verify, /cli\.mjs check-feeds/);
     assert.match(verify, /cli\.mjs feed-urls/);
     assert.match(verify, /https:\/\/updates\.getoxide\.dev\/latest\.json/);
-    assert.match(verify, /https:\/\/api\.github\.com\/repos\/getoxide\/oxide\/releases\?per_page=10/);
+    assert.match(verify, /https:\/\/dl\.getoxide\.dev\/releases\/latest\.json/);
     // The workflow that verifies and deploys the site holds no signing key.
     for (const secret of SECRETS) assert.ok(!verify.includes(secret), `${secret} reaches verify-release.yml`);
   });
@@ -1015,16 +1076,14 @@ describe("the update pipeline", () => {
     }
   });
 
-  test("the pipeline's feed addresses are the ones compiled into the app", () => {
+  test("the pipeline's feed address is the one compiled into the app", () => {
     const core = readFileSync(fileURLToPath(new URL("../../crates/oxide-core/src/updates.rs", import.meta.url)), "utf8");
     const verify = read("verify-release.yml");
-    for (const url of ["https://updates.getoxide.dev/latest.json", "https://api.github.com/repos/getoxide/oxide/releases?per_page=10"]) {
-      assert.ok(core.includes(url), url);
-      assert.ok(verify.includes(url), url);
-    }
+    assert.ok(core.includes("https://updates.getoxide.dev/latest.json"));
+    assert.ok(verify.includes("https://updates.getoxide.dev/latest.json"));
   });
 
-  test("release.yml assembles every promised asset, signs and attests them, and has no stale audit-js reference", () => {
+  test("release.yml assembles every promised asset, signs and attests them, and attaches only lightweight verification files", () => {
     const release = read("release.yml");
     assert.doesNotMatch(release, /audit-js/i, "release.yml still mentions audit-js");
     const assemble = release.slice(release.indexOf("Assemble the deliverables"), release.indexOf("Upload release metadata"));
@@ -1032,9 +1091,11 @@ describe("the update pipeline", () => {
       assert.ok(assemble.includes(pattern), `Assemble step missing ${pattern}`);
     }
     assert.match(assemble, /staged-repository\/\*/);
-    assert.match(assemble, /updater-feed "\$TAG" release > release\/latest\.json/);
+    assert.match(assemble, /updater-feed "\$TAG" release > deliverables\/latest\.json/);
+    assert.match(assemble, /r2-stage "\$TAG" release deliverables/);
     assert.ok(release.indexOf("sha256sum") < release.indexOf("attest-build-provenance"), "checksums before attestation");
     assert.ok(release.indexOf("attest-build-provenance") < release.indexOf("gh release create"), "attestation before draft creation");
+    assert.match(release, /gh release create "\$TAG" metadata\/SHA256SUMS\.txt/);
     assert.match(release, /case "\$TAG" in \*-\*\) flags\+=\(--prerelease\) ;; esac/);
   });
 
