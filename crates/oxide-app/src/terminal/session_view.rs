@@ -46,7 +46,7 @@ use super::grid_element::{
 use super::history_modal::{TerminalHistoryModal, deduplicate_history};
 use super::sidebar_entries::readable_path;
 use crate::assets::LucideIcon;
-use crate::bridge::{CoreGlobal, bridge_channel, run_core};
+use crate::bridge::{CoreGlobal, bridge_channel, bridge_channel_until_end, run_core};
 use crate::editor::files_view::DraggedFilePath;
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{TERMINAL_CONTEXT, TerminalTab, TerminalTabPrev};
@@ -677,8 +677,7 @@ impl TerminalSessionView {
     }
 
     pub fn start_shell(&mut self, cx: &mut Context<Self>) {
-        if let Some(old_id) = self.shell_id.take() {
-            self.pty_write_queue = None;
+        if let Some(old_id) = self.forget_shell() {
             let core = Arc::clone(&CoreGlobal::read(cx).core);
             cx.background_executor()
                 .spawn(async move {
@@ -686,16 +685,6 @@ impl TerminalSessionView {
                 })
                 .detach();
         }
-        self._bridge_tasks.clear();
-        self.closed = false;
-        self.error = None;
-        self.running = false;
-        self.show_running = false;
-        self.active_token = None;
-        self.history_modal = None;
-        self.alt_screen_filter.reset();
-        self.sync_output = false;
-        self._sync_flush_task = None;
 
         let project_id = self.project_id;
         run_core(
@@ -718,13 +707,18 @@ impl TerminalSessionView {
                         this.write_bytes(line.into_bytes(), cx);
                     }
 
-                    let out_task = bridge_channel(out_rx, cx, |this, batches, cx| {
-                        let mut combined = Vec::new();
-                        for b in batches {
-                            combined.extend_from_slice(&b);
-                        }
-                        this.process_pty_bytes(&combined, cx);
-                    });
+                    let out_task = bridge_channel_until_end(
+                        out_rx,
+                        cx,
+                        |this, batches, cx| {
+                            let mut combined = Vec::new();
+                            for b in batches {
+                                combined.extend_from_slice(&b);
+                            }
+                            this.process_pty_bytes(&combined, cx);
+                        },
+                        |this, cx| this.shell_exited(cx),
+                    );
                     let place_task = bridge_channel(place_rx, cx, |this, places, cx| {
                         if let Some(place) = places.into_iter().last() {
                             this.cwd = readable_path(&place.folder);
@@ -749,6 +743,27 @@ impl TerminalSessionView {
             },
         )
         .detach();
+    }
+
+    /// Lets go of the current shell before a new one starts, and returns its id so it can be closed.
+    /// The new shell goes back to the folder the old one was in, by the `cd` a restored one gets.
+    fn forget_shell(&mut self) -> Option<u32> {
+        let old_id = self.shell_id.take();
+        if old_id.is_some() {
+            self.restore_cwd = self.shell_cwd.clone();
+            self.pty_write_queue = None;
+        }
+        self._bridge_tasks.clear();
+        self.closed = false;
+        self.error = None;
+        self.running = false;
+        self.show_running = false;
+        self.active_token = None;
+        self.history_modal = None;
+        self.alt_screen_filter.reset();
+        self.sync_output = false;
+        self._sync_flush_task = None;
+        old_id
     }
 
     fn write_bytes(&self, bytes: Vec<u8>, cx: &App) {
@@ -894,6 +909,25 @@ impl TerminalSessionView {
         self.sync_output = sync_output;
     }
 
+    /// The shell's output ended, which only Core's channel can say: the shell is gone.
+    fn shell_exited(&mut self, cx: &mut Context<Self>) {
+        self.closed = true;
+        self.active_token = None;
+        self.history_modal = None;
+        self.alt_screen_filter.reset();
+        self.sync_output = false;
+        self._sync_flush_task = None;
+        self.leave_fullscreen();
+        self.set_running(false, String::new(), cx);
+        for b in &mut self.blocks {
+            if !b.ended {
+                b.ended = true;
+                b.completed_at_ms = now_ms();
+            }
+        }
+        cx.notify();
+    }
+
     fn process_pty_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         let follow = self.follows_output();
         let palette = OxideTheme::read(cx).palette;
@@ -985,22 +1019,6 @@ impl TerminalSessionView {
                         self.leave_fullscreen();
                         self.set_running(false, String::new(), cx);
                         self.persist_terminal_state(cx);
-                    }
-                }
-                BlockEvent::Closed => {
-                    self.closed = true;
-                    self.active_token = None;
-                    self.history_modal = None;
-                    self.alt_screen_filter.reset();
-                    self.sync_output = false;
-                    self._sync_flush_task = None;
-                    self.leave_fullscreen();
-                    self.set_running(false, String::new(), cx);
-                    for b in &mut self.blocks {
-                        if !b.ended {
-                            b.ended = true;
-                            b.completed_at_ms = now_ms();
-                        }
                     }
                 }
             }
@@ -3079,6 +3097,44 @@ fn merge_composer_dropped_text(current: &str, dropped_text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui_kit::test]
+    async fn a_new_shell_goes_back_to_the_folder_the_old_shell_was_in(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        cx.update(|cx| crate::init_app(&core, UiStorage::in_memory(), cx));
+        let (view, window) = cx.add_window_view(|window, cx| {
+            TerminalSessionView::new(
+                103,
+                None,
+                None,
+                None,
+                false,
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                window,
+                cx,
+            )
+        });
+
+        // The old shell exited in /work/app; "Start a new shell" lets go of it first. (Starting
+        // the real one would wake the view from Core's threads, which the test scheduler refuses.)
+        view.update_in(window, |v, _, _| {
+            v.shell_id = Some(41);
+            v.shell_cwd = Some("/work/app".into());
+            v.closed = true;
+            assert_eq!(v.forget_shell(), Some(41));
+        });
+
+        // The new shell is sent there by the same `cd` a restored Terminal gets.
+        view.read_with(window, |v, _| {
+            assert_eq!(v.restore_cwd.as_deref(), Some("/work/app"));
+            assert!(!v.closed);
+        });
+    }
 
     #[test]
     fn formats_dropped_paths_with_shell_quoting_and_trailing_space() {

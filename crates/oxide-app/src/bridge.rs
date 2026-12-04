@@ -153,11 +153,28 @@ fn spawn_bridge_reader<T: Send + 'static>(
 
 /// Drains a synchronous `crossbeam_channel::Receiver<T>` in event-driven batches with zero
 /// idle wakeups and no background-executor starvation, stopping when disconnected or dropped.
-pub fn bridge_channel<V, T, F>(rx: Receiver<T>, cx: &mut Context<V>, mut on_batch: F) -> Task<()>
+pub fn bridge_channel<V, T, F>(rx: Receiver<T>, cx: &mut Context<V>, on_batch: F) -> Task<()>
 where
     V: 'static,
     T: Send + 'static,
     F: FnMut(&mut V, Vec<T>, &mut Context<V>) + 'static,
+{
+    bridge_channel_until_end(rx, cx, on_batch, |_, _| {})
+}
+
+/// [`bridge_channel`], then `on_end` once the sender side is gone and every item was delivered.
+/// Not called when the task is dropped first.
+pub fn bridge_channel_until_end<V, T, F, E>(
+    rx: Receiver<T>,
+    cx: &mut Context<V>,
+    on_batch: F,
+    on_end: E,
+) -> Task<()>
+where
+    V: 'static,
+    T: Send + 'static,
+    F: FnMut(&mut V, Vec<T>, &mut Context<V>) + 'static,
+    E: FnOnce(&mut V, &mut Context<V>) + 'static,
 {
     let state = Arc::new(Mutex::new(BatchQueueState {
         items: VecDeque::new(),
@@ -167,7 +184,23 @@ where
     }));
     let reader_state = Arc::clone(&state);
     diag::best_effort("spawn bridge reader", spawn_bridge_reader(rx, reader_state));
+    deliver_batches(state, cx, on_batch, on_end)
+}
 
+/// The view side of a bridge: hands each batch the reader queued to the view, then calls
+/// `on_end` once the reader found the channel ended.
+fn deliver_batches<V, T, F, E>(
+    state: Arc<Mutex<BatchQueueState<T>>>,
+    cx: &mut Context<V>,
+    mut on_batch: F,
+    on_end: E,
+) -> Task<()>
+where
+    V: 'static,
+    T: Send + 'static,
+    F: FnMut(&mut V, Vec<T>, &mut Context<V>) + 'static,
+    E: FnOnce(&mut V, &mut Context<V>) + 'static,
+{
     cx.spawn(async move |this, cx: &mut AsyncApp| {
         let _cancel = CancelOnDrop {
             state: Arc::clone(&state),
@@ -188,6 +221,7 @@ where
                 break;
             }
             if disconnected {
+                let _ended = this.update(cx, |view, cx| on_end(view, cx));
                 break;
             }
         }
@@ -197,6 +231,41 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use gpui_kit::AppContext as _;
+
+    #[derive(Default)]
+    struct Probe {
+        batches: Vec<Vec<u32>>,
+        ends: u32,
+    }
+
+    #[gpui_kit::test]
+    async fn an_ended_channel_delivers_what_is_left_then_its_end_once(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let state = Arc::new(Mutex::new(BatchQueueState {
+            items: VecDeque::from([1, 2]),
+            closed: true,
+            cancelled: false,
+            waker: None,
+        }));
+        let probe = cx.new(|_| Probe::default());
+        probe.update(cx, |_, cx| {
+            deliver_batches(
+                state,
+                cx,
+                |probe: &mut Probe, batch, _| probe.batches.push(batch),
+                |probe, _| probe.ends += 1,
+            )
+            .detach();
+        });
+        cx.run_until_parked();
+        probe.read_with(cx, |probe, _| {
+            assert_eq!(probe.batches, vec![vec![1, 2]]);
+            assert_eq!(probe.ends, 1);
+        });
+    }
 
     #[test]
     fn bridge_reader_delivers_batches_and_stops_on_disconnect_or_cancel() {

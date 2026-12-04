@@ -18,7 +18,6 @@ pub enum BlockEvent {
         exit_code: i32,
         cwd: String,
     },
-    Closed,
 }
 
 /// Incremental parser for Oxide's OSC 633 shell markers, resilient to chunk splits. See the marker
@@ -69,9 +68,7 @@ impl BlockParser {
             self.pending = self.pending[end + 1..].to_string();
 
             let parts: Vec<&str> = payload.split(';').collect();
-            if parts.first() == Some(&"closed") {
-                events.push(BlockEvent::Closed);
-            } else if parts.get(1) == Some(&"start")
+            if parts.get(1) == Some(&"start")
                 && let Some(token) = parts.first()
             {
                 events.push(BlockEvent::Start {
@@ -287,15 +284,16 @@ mod tests {
     }
 
     #[test]
-    fn reads_closed_and_ignores_the_markers_the_app_has_no_use_for() {
+    fn ignores_the_markers_the_app_has_no_use_for_and_a_printed_closed_one() {
         let mut parser = BlockParser::default();
+        // The shell's end is the end of Core's channel, so a `closed` marker is only something a
+        // program printed: it is consumed, and the view stays as it is.
         assert_eq!(
             parser.push("a\x1b]633;Oxide;prompt;/tmp\x07b\x1b]633;Oxide;complete;7;e30=\x07c\x1b]633;Oxide;closed\x07"),
             vec![
                 BlockEvent::Output("a".to_string()),
                 BlockEvent::Output("b".to_string()),
                 BlockEvent::Output("c".to_string()),
-                BlockEvent::Closed,
             ]
         );
         // An end whose exit code is not a number is dropped, not guessed.
