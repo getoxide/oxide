@@ -456,10 +456,12 @@ const VIEW_BUFFER: usize = 1024;
 /// render, so it is dropped instead: its receiver ends and its reader stops.
 fn deliver(subscribers: &Mutex<Subscribers>, chunk: &[u8]) {
     let mut subscribers = subscribers.lock_recover();
-    subscribers.senders.retain(|sender| match sender.try_send(chunk.to_vec()) {
-        Ok(()) => true,
-        Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
-    });
+    subscribers
+        .senders
+        .retain(|sender| match sender.try_send(chunk.to_vec()) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
+        });
 }
 
 /// What the output thread shares with the session.
@@ -938,10 +940,7 @@ mod tests {
 
         // What the shell printed arrives unchanged, a fake marker included, and nothing after it.
         assert_eq!(early.recv().unwrap(), output);
-        assert!(matches!(
-            early.recv(),
-            Err(crossbeam_channel::RecvError)
-        ));
+        assert!(matches!(early.recv(), Err(crossbeam_channel::RecvError)));
         // A view that subscribes once the output has ended sees its end at once.
         let late = state.subscribers.lock_recover().subscribe();
         assert!(late.recv().is_err());
