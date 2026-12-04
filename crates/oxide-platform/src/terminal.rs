@@ -17,7 +17,6 @@
 //! | end | `<token>;end;<exit>;<folder>` | the block wrapper after the command, or the shell's prompt hook when the wrapper could not finish (Ctrl+C): zsh `precmd`, bash `PROMPT_COMMAND`, PowerShell `prompt` | Core `ShellMarkers` (token and folder; ignores `<exit>`); app `BlockParser` (`End`, `<exit>` must be an integer, else the marker is dropped) |
 //! | prompt | `prompt;<folder>` | the same prompt hooks, only outside a block | Core `ShellMarkers` (folder; with `end`, it also tells Core's `InputGate` to type a block's next line); the app ignores it (it is consumed, not shown) |
 //! | complete | `complete;<id>;<base64 JSON>` | [`completion_script`], PowerShell only: `<id>` is a number Core chose for the request, the JSON holds `replacementIndex`, `replacementLength` and `matches` | `terminal_completion::complete` in Core, which scans the raw stream for its own `<id>`; `ShellMarkers` and the app ignore it |
-//! | closed | `closed` | Core itself, to the subscribers of a Terminal's output, once the shell's output ends; never the shell | app `BlockParser` (`Closed`); `ShellMarkers` never sees it |
 //!
 //! **Fields.** `<token>` is the Command block's token: ASCII letters, digits and `-`, chosen by the
 //! app per block and checked by [`block_script`] (the shell code embeds it, ADR-0016). `<exit>` is
@@ -37,6 +36,10 @@
 //! an existing directory. Anything else moves nothing. The token only tells the
 //! running block's own end from one a program printed.
 //!
+//! **The end of the output is not a marker.** When the shell's output ends, Core ends every
+//! subscriber's channel; the view shows the shell exited when its channel ends. Neither parser
+//! reads a `closed` payload, so a program that prints one changes nothing.
+//!
 //! **A Terminal's place is not a marker.** Which Project a Terminal belongs to is worked out by
 //! Core from the folder and sent on a channel of its own, because a program could print a fake
 //! marker (ADR-0023). Markers carry only the folder.
@@ -45,7 +48,7 @@
 //! `only_end_and_prompt_markers_are_read_and_an_unfinished_one_is_dropped_past_8_kib`,
 //! `only_the_running_block_or_a_prompt_outside_one_moves_the_folder`);
 //! `crates/oxide-app/src/terminal/block_parser.rs` (`parses_split_osc_633_markers_across_chunks`,
-//! `reads_closed_and_ignores_the_markers_the_app_has_no_use_for`,
+//! `ignores_the_markers_the_app_has_no_use_for_and_a_printed_closed_one`,
 //! `an_unfinished_marker_past_8_kib_is_shown_as_output`); this file
 //! (`the_block_wrapper_refuses_a_token_that_could_break_out_of_it`);
 //! `crates/oxide-platform/src/imp/posix/terminal.rs` (`the_block_wrapper_is_one_line_that_runs_the_command_unchanged`);

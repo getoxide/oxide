@@ -3,7 +3,8 @@
 What a Terminal does from its start to its end, and what each event does in each state. Behaviour in prose:
 [docs/workbench.md](workbench.md) "Terminal" and the glossary ("Terminal", "Session restore"). The decisions drawn here are
 [ADR-0018](adr/0018-projects-and-plain-terminals.md) (Projects and plain Terminals) and
-[ADR-0023](adr/0023-terminals-follow-their-folder-into-projects.md) (a Terminal belongs to the Project its folder is in).
+[ADR-0023](adr/0023-terminals-follow-their-folder-into-projects.md) (a Terminal belongs to the Project its folder is in), amended by
+[ADR-0027](adr/0027-adding-a-project-regroups-a-running-terminal.md) (adding a Project regroups a running Terminal at once).
 Markers are named, not defined: their format is the contract in the module docs of
 [`crates/oxide-platform/src/terminal.rs`](../crates/oxide-platform/src/terminal.rs). Core reads them in `ShellMarkers`
 (`crates/oxide-core/src/terminal.rs`) and the view in `BlockParser` (`crates/oxide-app/src/terminal/block_parser.rs`).
@@ -47,7 +48,7 @@ stateDiagram-v2
 | Starting | The shell is spawned and its startup files run. No `prompt` marker has arrived. The folder is the one it was started in: the Project's, or home. | `Core::start_block_terminal`, `TerminalSession::spawn` |
 | At a prompt | The shell is alive and no block runs (`block_token` is empty). Its first `prompt` marker means the startup files ran and the line editor reads input. | `TerminalSession::runs_block` is false |
 | Running a Command block | `run_block` set the block's token and no `end` marker with it has arrived. | `TerminalSession::run_block`, `follow` |
-| Shell exited | The PTY output ended, so the view got the `closed` marker and shows "Shell exited." with "Start a new shell". Core still holds the shell's record, its last folder and its place. | `read_output`, `BlockEvent::Closed` in `process_pty_bytes` |
+| Shell exited | The PTY output ended, so Core ended every view's output channel and the view shows "Shell exited." with "Start a new shell". The end is the channel's, never a marker: a program cannot print it. Core still holds the shell's record, its last folder and its place. | `read_output` (`Subscribers::end`), `bridge_channel_until_end` and `shell_exited` in the view |
 | Closed | Core removed the shell (`close_terminal`, which kills its process group) and the view removed the Terminal with its saved session. Final. | `Core::close_terminal`, `WorkspaceModel::close_terminal` |
 | Restored | After a launch with Session restore on, the view exists with its name, saved folder, Project and last ten blocks above a "Restored session" line, and has no shell yet. Programs that were running are not restarted. | `TerminalSessionView::new`, `restore_session_enabled`, `CommandBlock::from_restored` |
 
@@ -64,7 +65,7 @@ Session restore off, nothing is saved and the next launch opens one Terminal in 
 | E4 | An `end` marker with the running block's token: the end of a block | `follow`, `process_pty_bytes` |
 | E5 | An `end` marker that does not match: another token, or the same token again after its block ended | `follow`, `process_pty_bytes` |
 | E6 | A `start` marker | `process_pty_bytes` (Core does not read it) |
-| E7 | The shell ends (PTY output ends) | `read_output` |
+| E7 | The shell ends (PTY output ends, and with it every view's output channel) | `read_output`, `shell_exited` |
 | E8 | A Project is added (or Projects are scanned again) | `Core::refresh_places`, `PlaceTracker::refresh` |
 | E9 | A shell is started: Start a new shell, or the view starts it at launch | `start_shell`, `Core::start_block_terminal` |
 | E10 | The user closes the Terminal | `Core::close_terminal` |
@@ -133,10 +134,10 @@ the error; no Core Terminal exists.
 | Event | Result |
 | --- | --- |
 | E1 | Nothing. `submit_command` returns when the view is closed. |
-| E2, E3, E4, E5, E6 | Cannot arrive. The output thread ended, and `closed` was its last delivery. |
+| E2, E3, E4, E5, E6 | Cannot arrive. The output thread ended and every output channel with it. |
 | E7 | Cannot happen again. |
 | E8 | Stays. Core keeps the shell's record, so its last folder is worked out again; the Terminal can join or leave a Project and the sidebar follows. |
-| E9 | **Starting.** `start_shell` closes the old shell in Core and starts a new one in the folder of the Project the view was built with, or the home folder: not in the folder the old shell was in. The old blocks stay above. |
+| E9 | **Starting.** `start_shell` closes the old shell in Core, starts a new one in the folder of the Project the view was built with (or the home folder), then types a `cd` to the folder the old shell was last in, as a restored Terminal does (`forget_shell`, `change_directory_line`); the next `prompt` marker is E2. If the folder is gone the `cd` fails silently. The old blocks stay above. |
 | E10 | **Closed.** |
 | E11 | Closed with Oxide, then **Restored**. |
 
@@ -197,15 +198,15 @@ stateDiagram-v2
 A change of Project changes the sidebar grouping and the tools that follow the Terminal's Project (Code, Issues, Pull request) and nothing else; the Files view follows the shell's folder, not its Project (ADR-0026):
 the shell, its blocks and its id stay.
 
-## What the code decides beyond the ADRs
+## Decided in #683
 
-Each case below waits on a decision: change the code or amend ADR-0023 ([#683](https://github.com/getoxide/oxide/issues/683)).
+[#683](https://github.com/getoxide/oxide/issues/683) settled the cases the code decided beyond ADR-0023:
 
-- ADR-0023 says membership never changes while a command runs. That holds for moves: the folder moves only at a prompt or at the end of a
-  block. A Project added while a command runs does regroup the Terminal at once (E8 in Running).
-- A `closed` marker is accepted by the view without a token. A program that prints it puts the view in Shell exited while the shell lives.
-  Core does not read `closed`.
-- "Start a new shell" does not return to the folder the old shell was in.
+- A Project added while a command runs regroups the Terminal at once (E8 in Running). ADR-0027 records it: the folder moves only at a
+  prompt or at the end of a block, but membership follows the known Projects at any time.
+- The end of a shell is the end of Core's output channel, not a `closed` marker. A program that prints the old marker shows nothing and
+  changes no state.
+- "Start a new shell" returns to the folder the old shell was in (E9 in Shell exited).
 
 ## What keeps this current
 
@@ -218,3 +219,6 @@ document:
 - `a_project_added_while_a_block_runs_regroups_the_terminal_at_once` (same file): E8 in Running.
 - `the_innermost_project_containing_the_folder_wins_and_a_sibling_prefix_does_not_count` (`crates/oxide-core/src/place.rs`): membership.
 - `markers_are_read_across_split_reads` (`terminal.rs`): how markers reach `follow`.
+- `the_output_ends_by_closing_every_view_channel_not_by_a_marker` (`terminal.rs`) and
+  `ignores_the_markers_the_app_has_no_use_for_and_a_printed_closed_one` (`crates/oxide-app/src/terminal/block_parser.rs`): E7.
+- `a_new_shell_goes_back_to_the_folder_the_old_shell_was_in` (`crates/oxide-app/src/terminal/session_view.rs`): E9 in Shell exited.
