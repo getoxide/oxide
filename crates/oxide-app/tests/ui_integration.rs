@@ -912,3 +912,49 @@ fn opening_terminal_and_activating_window_focuses_terminal_composer(cx: &mut Tes
         );
     });
 }
+
+#[gpui_kit::test]
+fn mod_w_bound_to_close_terminal_closes_the_terminal_not_the_window(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| {
+        init_app(&core, storage.clone(), cx);
+        let mut overrides = ShortcutsGlobal::load(&storage).overrides;
+        overrides.insert(ShortcutActionId::CloseTerminal, "Mod+W".to_string());
+        ShortcutsGlobal::save_and_apply(overrides, &storage, cx);
+    });
+
+    let (shell, window) = cx.add_window_view(WorkspaceShell::new_without_pty);
+    let tab_id = shell.update(window, |s, cx| {
+        s.model().update(cx, |m, cx| {
+            m.open_terminal(None, cx);
+            m.selected_tab_id.expect("active terminal tab")
+        })
+    });
+    window.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        window.click(("terminal-session", tab_id), cx);
+        window.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    window.simulate_keystrokes(&format!("{mod_key}-w"));
+    window.run_until_parked();
+
+    let open_windows = window.update(|_, cx| cx.windows().len());
+    assert_eq!(open_windows, 1, "Mod+W must not close the window");
+    window.read_entity(&shell, |s, cx| {
+        assert!(
+            s.model().read(cx).tabs.iter().all(|t| t.id != tab_id),
+            "Mod+W bound to Close terminal must close the selected terminal"
+        );
+    });
+}

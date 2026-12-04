@@ -36,7 +36,6 @@ actions!(
         Paste,
         SelectAll,
         Quit,
-        CloseWindow,
         TerminalTab,
         TerminalTabPrev,
         TerminalZoomIn,
@@ -669,19 +668,6 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
     }
 
     if let Ok(binding) = KeyBinding::load("secondary-q", Box::new(Quit), None, false, None, cx) {
-        bindings.push(binding);
-    }
-    let workspace_predicate = KeyBindingContextPredicate::parse(WORKSPACE_CONTEXT)
-        .ok()
-        .map(Rc::new);
-    if let Ok(binding) = KeyBinding::load(
-        "secondary-w",
-        Box::new(CloseWindow),
-        workspace_predicate,
-        false,
-        None,
-        cx,
-    ) {
         bindings.push(binding);
     }
 
