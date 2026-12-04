@@ -23,6 +23,7 @@ use gpui_kit::{
     px,
 };
 use lsp_types::DiagnosticSeverity as LspSeverity;
+use oxide_core::{ProjectTrustState, diag};
 
 use super::languages::{
     ALL_EDITOR_LANGUAGES, editor_language, language_display_label, server_language,
@@ -185,6 +186,8 @@ type MaximizeCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 pub struct CodeWorkbenchView {
     project_id: u32,
     root_path: String,
+    trust_state: ProjectTrustState,
+    trust_prompt_open: bool,
     lsp: LspManager,
     tabs: Vec<EditorTab>,
     active_path: Option<String>,
@@ -208,6 +211,10 @@ impl CodeWorkbenchView {
         cx: &mut Context<Self>,
     ) -> Self {
         let storage = CoreGlobal::read(cx).storage.clone();
+        let trust_state = CoreGlobal::read(cx)
+            .core
+            .project_trust_state(project_id)
+            .unwrap_or(ProjectTrustState::Undecided);
         let settings = CodeEditorSettings::load(&storage);
         let weak = cx.entity().downgrade();
         let lsp = LspManager::new(
@@ -224,6 +231,8 @@ impl CodeWorkbenchView {
         Self {
             project_id,
             root_path,
+            trust_state,
+            trust_prompt_open: false,
             lsp,
             tabs: Vec::new(),
             active_path: None,
@@ -409,15 +418,33 @@ impl CodeWorkbenchView {
                             });
                         });
                         if !fc.binary {
-                            this.lsp.did_open(
-                                &rel_path,
-                                &effective_lang,
-                                srv,
-                                fc.content,
-                                cx,
-                                |v| &mut v.lsp,
-                            );
-                            this.sync_lsp_to_tabs(cx);
+                            this.trust_state = CoreGlobal::read(cx)
+                                .core
+                                .project_trust_state(project_id)
+                                .unwrap_or(this.trust_state);
+                            if srv.is_some() {
+                                match this.trust_state {
+                                    ProjectTrustState::Trusted => {
+                                        this.lsp.did_open(
+                                            &rel_path,
+                                            &effective_lang,
+                                            srv,
+                                            fc.content,
+                                            cx,
+                                            |v| &mut v.lsp,
+                                        );
+                                        this.sync_lsp_to_tabs(cx);
+                                    }
+                                    ProjectTrustState::Undecided => {
+                                        let entity = cx.entity();
+                                        let _prompted =
+                                            window_handle.update(cx, |_, window, cx| {
+                                                this.prompt_project_trust(entity, window, cx);
+                                            });
+                                    }
+                                    ProjectTrustState::Restricted => {}
+                                }
+                            }
                         }
                     }
                     Err(err) => {
@@ -428,6 +455,124 @@ impl CodeWorkbenchView {
             },
         )
         .detach();
+    }
+
+    fn start_lsp_for_open_tabs(&mut self, cx: &mut Context<Self>) {
+        if self.trust_state != ProjectTrustState::Trusted {
+            return;
+        }
+        let open_docs: Vec<(String, String, &'static str, String)> = self
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                if tab.binary || tab.loading {
+                    return None;
+                }
+                let effective_lang = tab.effective_language();
+                let srv = server_language(&effective_lang)?;
+                let content = tab.editor_state.read(cx).value().to_string();
+                Some((tab.path.clone(), effective_lang, srv, content))
+            })
+            .collect();
+        for (path, effective_lang, srv, content) in open_docs {
+            self.lsp
+                .did_open(&path, &effective_lang, Some(srv), content, cx, |v| {
+                    &mut v.lsp
+                });
+        }
+        self.sync_lsp_to_tabs(cx);
+    }
+
+    pub fn trust_project(&mut self, cx: &mut Context<Self>) {
+        let res = CoreGlobal::read(cx)
+            .core
+            .set_project_trusted(self.project_id, true);
+        match res {
+            Ok(state) => {
+                self.trust_state = state;
+                self.trust_prompt_open = false;
+                self.start_lsp_for_open_tabs(cx);
+                cx.notify();
+            }
+            Err(err) => {
+                diag::best_effort("set_project_trusted", Err::<(), _>(err));
+            }
+        }
+    }
+
+    pub fn restrict_project(&mut self, cx: &mut Context<Self>) {
+        let res = CoreGlobal::read(cx)
+            .core
+            .set_project_trusted(self.project_id, false);
+        match res {
+            Ok(state) => {
+                self.trust_state = state;
+                self.trust_prompt_open = false;
+                cx.notify();
+            }
+            Err(err) => {
+                diag::best_effort("set_project_trusted", Err::<(), _>(err));
+            }
+        }
+    }
+
+    pub fn revoke_project_trust(&mut self, cx: &mut Context<Self>) {
+        let res = CoreGlobal::read(cx)
+            .core
+            .set_project_trusted(self.project_id, false);
+        match res {
+            Ok(state) => {
+                self.trust_state = state;
+                self.trust_prompt_open = false;
+                self.lsp.stop_all(cx);
+                self.sync_lsp_to_tabs(cx);
+                cx.notify();
+            }
+            Err(err) => {
+                diag::best_effort("set_project_trusted", Err::<(), _>(err));
+            }
+        }
+    }
+
+    fn on_trust_dialog_closed(&mut self, cx: &mut Context<Self>) {
+        self.trust_prompt_open = false;
+        if self.trust_state == ProjectTrustState::Undecided {
+            self.restrict_project(cx);
+        }
+    }
+
+    fn prompt_project_trust(&mut self, entity: Entity<Self>, window: &mut Window, cx: &mut App) {
+        if self.trust_prompt_open || self.trust_state != ProjectTrustState::Undecided {
+            return;
+        }
+        self.trust_prompt_open = true;
+        let entity_ok = entity.clone();
+        let entity_cancel = entity.clone();
+        let entity_close = entity;
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let entity_ok = entity_ok.clone();
+            let entity_cancel = entity_cancel.clone();
+            let entity_close = entity_close.clone();
+            alert
+                .title("Trust this Project?")
+                .description(
+                    "Trusting enables language servers, which may run build scripts, proc macros, and workspace plugins from this repository. Restricted Mode keeps plain syntax highlighting without running workspace code.",
+                )
+                .confirm()
+                .ok_text("Trust Project")
+                .cancel_text("Continue in Restricted Mode")
+                .on_ok(move |_, _, cx| {
+                    entity_ok.update(cx, |this, cx| this.trust_project(cx));
+                    true
+                })
+                .on_cancel(move |_, _, cx| {
+                    entity_cancel.update(cx, |this, cx| this.restrict_project(cx));
+                    true
+                })
+                .on_close(move |_, _, cx| {
+                    entity_close.update(cx, |this, cx| this.on_trust_dialog_closed(cx));
+                })
+        });
     }
 
     pub fn jump_to(
@@ -785,16 +930,17 @@ impl Render for CodeWorkbenchView {
             .filter(|d| d.diagnostic.severity == Some(LspSeverity::WARNING))
             .count();
 
-        let show_install_notice = active_server_lang.is_some_and(|srv| {
-            !self.dismissed_notices.contains(srv)
-                && !CoreGlobal::read(cx)
-                    .storage
-                    .read::<bool>(&keys::language_dismissed(srv))
-                    .unwrap_or(false)
-                && server_state
-                    .as_ref()
-                    .is_some_and(|st| st.status == LanguageServerStatus::NotInstalled)
-        });
+        let show_install_notice = self.trust_state == ProjectTrustState::Trusted
+            && active_server_lang.is_some_and(|srv| {
+                !self.dismissed_notices.contains(srv)
+                    && !CoreGlobal::read(cx)
+                        .storage
+                        .read::<bool>(&keys::language_dismissed(srv))
+                        .unwrap_or(false)
+                    && server_state
+                        .as_ref()
+                        .is_some_and(|st| st.status == LanguageServerStatus::NotInstalled)
+            });
 
         let on_toggle_maximize = Rc::clone(&self.on_toggle_maximize);
         let entity = cx.entity();
@@ -1287,12 +1433,21 @@ impl Render for CodeWorkbenchView {
                     .as_deref()
                     .map(language_display_label)
                     .unwrap_or("Plain Text");
-                let lang_btn_text = if let Some(st) = server_state {
+                let lang_btn_text = if self.trust_state != ProjectTrustState::Trusted
+                    && srv_opt.is_some()
+                {
+                    format!("{lang_label} · Restricted Mode")
+                } else if let Some(st) = server_state {
                     format!("{lang_label} · LSP {}", st.status.label())
                 } else {
                     lang_label.to_string()
                 };
-                let srv_state_snapshot = srv_opt.as_ref().map(|s| (s.clone(), self.lsp.state_for(s)));
+                let is_trusted = self.trust_state == ProjectTrustState::Trusted;
+                let srv_state_snapshot =
+                    is_trusted
+                        .then_some(srv_opt.as_ref())
+                        .flatten()
+                        .map(|s| (s.clone(), self.lsp.state_for(s)));
                 let view_for_lang = entity;
 
                 StatusBar::new()
@@ -1376,10 +1531,76 @@ impl Render for CodeWorkbenchView {
                                     .content(move |_, _, cx| {
                                         let srv_snap = srv_state_snapshot.clone();
                                         let v_lang = view_for_lang.clone();
+                                        let v_trust = view_for_lang.clone();
                                         let cur_l = current_lang.clone();
                                         v_flex()
                                             .w(px(280.))
                                             .gap_2()
+                                            .child(
+                                                v_flex()
+                                                    .gap_1p5()
+                                                    .pb_2()
+                                                    .border_b_1()
+                                                    .border_color(cx.theme().border)
+                                                    .child(
+                                                        h_flex()
+                                                            .justify_between()
+                                                            .items_center()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_semibold()
+                                                                    .child("Project trust"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(if is_trusted {
+                                                                        cx.theme().success
+                                                                    } else {
+                                                                        cx.theme().warning
+                                                                    })
+                                                                    .child(if is_trusted {
+                                                                        "Trusted"
+                                                                    } else {
+                                                                        "Restricted Mode"
+                                                                    }),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(cx.theme().muted_foreground)
+                                                            .child(if is_trusted {
+                                                                "Language servers may run workspace build scripts and plugins."
+                                                            } else {
+                                                                "Language servers are disabled to avoid running untrusted workspace code."
+                                                            }),
+                                                    )
+                                                    .child(if is_trusted {
+                                                        Button::new("lsp-pop-restrict")
+                                                            .outline()
+                                                            .xsmall()
+                                                            .label("Switch to Restricted Mode")
+                                                            .on_click(move |_, _, cx| {
+                                                                v_trust.update(cx, |this, cx| {
+                                                                    this.language_popover_open = false;
+                                                                    this.revoke_project_trust(cx);
+                                                                });
+                                                            })
+                                                    } else {
+                                                        Button::new("lsp-pop-trust")
+                                                            .primary()
+                                                            .xsmall()
+                                                            .label("Trust Project")
+                                                            .on_click(move |_, _, cx| {
+                                                                v_trust.update(cx, |this, cx| {
+                                                                    this.language_popover_open = false;
+                                                                    this.trust_project(cx);
+                                                                });
+                                                            })
+                                                    }),
+                                            )
                                             .when_some(srv_snap, |el, (srv, st)| {
                                                 let srv_install = srv.clone();
                                                 let srv_restart = srv.clone();
@@ -1472,8 +1693,9 @@ impl Render for CodeWorkbenchView {
                                                                 .justify_start()
                                                                 .when(is_cur, |b| b.primary())
                                                                 .label(language_display_label(lang))
-                                                                .on_click(move |_, _, cx| {
+                                                                .on_click(move |_, window, cx| {
                                                                     v_set.update(cx, |this, cx| {
+                                                                        let mut opened_for_lsp = None;
                                                                         if let Some(active) = this.active_path.clone()
                                                                             && let Some(tab) = this
                                                                                 .tabs
@@ -1491,9 +1713,43 @@ impl Render for CodeWorkbenchView {
                                                                                     );
                                                                                 },
                                                                             );
+                                                                            if !tab.binary
+                                                                                && !tab.loading
+                                                                                && let Some(srv) = server_language(lang)
+                                                                            {
+                                                                                let content = tab
+                                                                                    .editor_state
+                                                                                    .read(cx)
+                                                                                    .value()
+                                                                                    .to_string();
+                                                                                opened_for_lsp = Some((
+                                                                                    tab.path.clone(),
+                                                                                    srv,
+                                                                                    content,
+                                                                                ));
+                                                                            }
                                                                         }
                                                                         this.language_popover_open =
                                                                             false;
+                                                                        if let Some((path, srv, content)) = opened_for_lsp {
+                                                                            match this.trust_state {
+                                                                                ProjectTrustState::Trusted => {
+                                                                                    this.lsp.did_open(
+                                                                                        &path,
+                                                                                        lang,
+                                                                                        Some(srv),
+                                                                                        content,
+                                                                                        cx,
+                                                                                        |v| &mut v.lsp,
+                                                                                    );
+                                                                                }
+                                                                                ProjectTrustState::Undecided => {
+                                                                                    let entity = cx.entity();
+                                                                                    this.prompt_project_trust(entity, window, cx);
+                                                                                }
+                                                                                ProjectTrustState::Restricted => {}
+                                                                            }
+                                                                        }
                                                                         this.sync_lsp_to_tabs(cx);
                                                                         cx.notify();
                                                                     });

@@ -197,6 +197,13 @@ impl LspManager {
         cx: &mut Context<V>,
         get_mgr: impl Fn(&mut V) -> &mut LspManager + Copy + 'static,
     ) {
+        if !CoreGlobal::read(cx)
+            .core
+            .project_trusted(self.project_id)
+            .unwrap_or(false)
+        {
+            return;
+        }
         let Some(server_lang) = server_lang else {
             return;
         };
@@ -346,6 +353,13 @@ impl LspManager {
         cx: &mut Context<V>,
         get_mgr: impl Fn(&mut V) -> &mut LspManager + Copy + 'static,
     ) {
+        if !CoreGlobal::read(cx)
+            .core
+            .project_trusted(self.project_id)
+            .unwrap_or(false)
+        {
+            return;
+        }
         if let Some(old) = self.connections.remove(language) {
             let core = Arc::clone(&CoreGlobal::read(cx).core);
             cx.background_executor()
@@ -360,6 +374,20 @@ impl LspManager {
     pub fn stop_all(&mut self, cx: &App) {
         let core = Arc::clone(&CoreGlobal::read(cx).core);
         let ids: Vec<u32> = self.connections.drain().map(|(_, c)| c.server_id).collect();
+        let langs: Vec<String> = self
+            .generations
+            .keys()
+            .chain(self.states.keys())
+            .cloned()
+            .collect();
+        for lang in langs {
+            self.next_generation(&lang);
+        }
+        self.states.clear();
+        self.diagnostics.clear();
+        self.opened_uris.clear();
+        self.doc_versions.clear();
+        self.pending_opens.clear();
         self.debounce_tasks.clear();
         if ids.is_empty() {
             return;
@@ -435,6 +463,21 @@ impl LspManager {
                     let lang_reader = language.clone();
 
                     let _updated = this.update(cx, |view, cx| {
+                        let server_id = summary.id;
+                        let init_options: Value =
+                            serde_json::from_str(&summary.initialization_options)
+                                .unwrap_or_else(|_| json!({}));
+                        let mgr = get_mgr(view);
+                        if mgr.generations.get(&language).copied() != Some(generation) {
+                            let core_stop = Arc::clone(&core);
+                            cx.background_executor()
+                                .spawn(async move {
+                                    core_stop.stop_language_server(server_id);
+                                })
+                                .detach();
+                            return;
+                        }
+
                         let reader_task = bridge_channel(rx, cx, move |view, messages, cx| {
                             let mgr = get_mgr(view);
                             if mgr.generations.get(&lang_reader).copied() != Some(generation) {
@@ -451,16 +494,13 @@ impl LspManager {
                         });
 
                         let conn = Arc::new(ServerConnection {
-                            server_id: summary.id,
+                            server_id,
                             next_id: AtomicI64::new(1),
                             pending,
                             _reader_task: reader_task,
                         });
 
                         let mgr = get_mgr(view);
-                        if mgr.generations.get(&language).copied() != Some(generation) {
-                            return;
-                        }
                         mgr.connections.insert(language.clone(), Arc::clone(&conn));
 
                         let init_rx = conn.request_async(
@@ -469,6 +509,7 @@ impl LspManager {
                             &json!({
                                 "processId": std::process::id(),
                                 "rootUri": root_uri,
+                                "initializationOptions": init_options,
                                 "capabilities": {
                                     "textDocument": {
                                         "completion": { "completionItem": { "snippetSupport": false } },

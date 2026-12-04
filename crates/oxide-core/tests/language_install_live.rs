@@ -17,6 +17,7 @@ fn managed_python_typescript_and_rust_install_and_initialize() {
     std::fs::create_dir_all(project.join(".git")).unwrap();
     let core = Core::open(temporary.path().join("home")).unwrap();
     let id = core.add_project(&project.to_string_lossy()).unwrap().id;
+    core.set_project_trusted(id, true).unwrap();
     for language in ["python", "typescript", "rust"] {
         println!("Installing {language}");
         assert!(
@@ -58,6 +59,7 @@ fn managed_clangd_download_connect_and_unsaved_diagnostics() {
     std::fs::write(&file, "int main() { return 0; }\n").unwrap();
     let core = Core::open(temporary.path().join("home")).unwrap();
     let id = core.add_project(&project.to_string_lossy()).unwrap().id;
+    core.set_project_trusted(id, true).unwrap();
     let tool = core
         .install_language_support("cpp", |message| {
             if !message.contains('%') {
