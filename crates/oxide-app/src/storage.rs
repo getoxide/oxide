@@ -20,6 +20,7 @@ pub mod keys {
     pub const SESSION: &str = "oxide:session:v2";
     pub const SHORTCUTS: &str = "oxide:shortcuts:v1";
     pub const TERMINAL_HISTORY: &str = "oxide:terminal-history:global:v1";
+    pub const WINDOW: &str = "oxide:window:v1";
 
     pub fn panel_size(panel: &str) -> String {
         format!("oxide.layout.{panel}")

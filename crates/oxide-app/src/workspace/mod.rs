@@ -9,3 +9,4 @@ pub mod panel_layout;
 pub mod session;
 pub mod shell;
 pub mod split_layout;
+pub mod window_state;

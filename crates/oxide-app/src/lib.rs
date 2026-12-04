@@ -22,7 +22,7 @@ use std::sync::Arc;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    App, AppContext as _, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
+    App, AppContext as _, DisplayId, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
     WindowDecorations, WindowOptions, px, size,
 };
 use oxide_core::{Core, diag};
@@ -36,6 +36,7 @@ use crate::storage::UiStorage;
 use crate::system::HostSystem;
 use crate::theme::{Appearance, apply_theme};
 use crate::workspace::shell::WorkspaceShell;
+use crate::workspace::window_state::{self, SavedWindow};
 
 const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
 const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
@@ -166,11 +167,15 @@ pub fn init_app(core: &Arc<Core>, storage: UiStorage, cx: &mut App) {
     updates::init(core, cx);
 }
 
-/// Builds the default [`WindowOptions`] for the main Oxide window across macOS, Windows, and Linux.
+/// Builds the [`WindowOptions`] for the main Oxide window across macOS, Windows, and Linux,
+/// opening it with `window_bounds` on `display_id` (see [`main_window_placement`]).
 ///
 /// Uses `WindowBackgroundAppearance::Opaque` rather than `Blurred`/`Transparent` so macOS
 /// `CAMetalLayer` keeps direct-to-display scanout for 120Hz ProMotion and avoids contrast loss.
-pub fn main_window_options() -> WindowOptions {
+pub fn main_window_options(
+    window_bounds: WindowBounds,
+    display_id: Option<DisplayId>,
+) -> WindowOptions {
     let base = TitleBar::window_options();
     let (titlebar, window_decorations) = if cfg!(target_os = "macos") || cfg!(target_os = "windows")
     {
@@ -198,10 +203,8 @@ pub fn main_window_options() -> WindowOptions {
     };
 
     WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-            Default::default(),
-            size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
-        ))),
+        window_bounds: Some(window_bounds),
+        display_id,
         window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
         titlebar,
         window_decorations,
@@ -209,6 +212,30 @@ pub fn main_window_options() -> WindowOptions {
         app_id: Some("com.getoxide.oxide".to_string()),
         ..base
     }
+}
+
+/// Where the main window opens: as it was when last saved, or maximized on the primary display
+/// on a first launch or when its saved display is gone.
+pub fn main_window_placement(cx: &App) -> (WindowBounds, Option<DisplayId>) {
+    let saved: Option<SavedWindow> = CoreGlobal::read(cx).storage.read(storage::keys::WINDOW);
+    let saved_display = saved
+        .as_ref()
+        .and_then(|s| s.display.as_deref())
+        .and_then(|uuid| {
+            cx.displays()
+                .into_iter()
+                .find(|d| d.uuid().is_ok_and(|u| u.to_string() == uuid))
+        });
+    let on_saved_display = saved_display.is_some();
+    let display = saved_display.or_else(|| cx.primary_display());
+    let bounds = window_state::initial_bounds(
+        saved.as_ref(),
+        display.as_ref().map(|d| d.bounds().size),
+        on_saved_display,
+        size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
+        size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT)),
+    );
+    (bounds, display.map(|d| d.id()))
 }
 
 /// Launches the Oxide desktop application.
@@ -252,7 +279,9 @@ pub fn run() {
             })
             .detach();
 
-            let window_result = gpui_kit::open_window(main_window_options(), cx, |window, cx| {
+            let (window_bounds, display_id) = main_window_placement(cx);
+            let options = main_window_options(window_bounds, display_id);
+            let window_result = gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| WorkspaceShell::new(window, cx))
             });
             oxide_platform::system::configure_hybrid_window();
@@ -334,7 +363,9 @@ mod tests {
 
     #[test]
     fn main_window_options_configure_platform_titlebar_and_decorations() {
-        let opts = main_window_options();
+        let bounds = WindowBounds::Maximized(gpui_kit::Bounds::default());
+        let opts = main_window_options(bounds, None);
+        assert_eq!(opts.window_bounds, Some(bounds));
         assert_eq!(opts.app_id.as_deref(), Some("com.getoxide.oxide"));
         assert_eq!(
             opts.window_min_size,
