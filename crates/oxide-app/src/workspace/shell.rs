@@ -953,7 +953,9 @@ impl WorkspaceShell {
                         let subtitle = project
                             .as_ref()
                             .map(|p| p.name.clone())
-                            .or_else(|| tab.folder.as_deref().map(readable_path));
+                            .or_else(|| tab.folder.as_deref().map(readable_path))
+                            // A Terminal outside any Project starts in the home folder.
+                            .or_else(|| Some("~".to_string()));
                         self.render_terminal_row(&tab, subtitle, false, project.map(|p| p.id), cx)
                             .into_any_element()
                     }
