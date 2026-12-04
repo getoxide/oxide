@@ -444,6 +444,7 @@ mod tests {
                     merge_methods: vec![MergeMethod::Squash],
                     default_merge_method: Some(MergeMethod::Squash),
                     delete_branch_on_merge: false,
+                    viewer_can_merge: true,
                     changed_files: 0,
                     node_id: String::new(),
                     participants: vec![],

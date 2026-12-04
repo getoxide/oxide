@@ -1617,6 +1617,26 @@ fn detail_offers_only_the_merge_methods_the_repository_allows() {
 }
 
 #[test]
+fn detail_respects_viewer_permission_for_merging() {
+    let f = fixture();
+    let mut state = state_with_prs(&[detailed_pr()]);
+    state["repo"] = serde_json::json!({
+        "mergeCommitAllowed": false, "squashMergeAllowed": true,
+        "rebaseMergeAllowed": false, "deleteBranchOnMerge": false,
+        "viewerPermission": "READ",
+    });
+    install_gh(&f, &state);
+    let detail = f.core.pull_request_detail(f.project.id, 5).unwrap();
+    assert!(!detail.viewer_can_merge);
+
+    let f2 = fixture();
+    state["repo"]["viewerPermission"] = serde_json::json!("WRITE");
+    install_gh(&f2, &state);
+    let detail = f2.core.pull_request_detail(f2.project.id, 5).unwrap();
+    assert!(detail.viewer_can_merge);
+}
+
+#[test]
 fn comment_sends_the_body_and_shows_up_on_the_next_view() {
     let f = fixture();
     install_gh(&f, &state_with_prs(&[detailed_pr()]));

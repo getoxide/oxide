@@ -140,6 +140,7 @@ fn issues_and_pr_450_item_timelines_render_in_viewport_time(cx: &mut TestAppCont
         merge_methods: vec![MergeMethod::Squash],
         default_merge_method: Some(MergeMethod::Squash),
         delete_branch_on_merge: false,
+        viewer_can_merge: true,
         changed_files: 1,
         node_id: "PR_node_1".to_string(),
         participants: vec![],
