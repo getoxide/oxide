@@ -215,20 +215,15 @@ impl WorkspaceShell {
         ];
 
         let shell_weak_close = cx.entity().downgrade();
+        // Closing the window quits Oxide (asking first about unsaved files), like the titlebar's
+        // close button. Closing only the window would leave Oxide running with its shells alive
+        // and no window, and on macOS the Dock icon could not bring it back.
         window.on_window_should_close(cx, move |window, cx| {
-            let _updated = shell_weak_close.update(cx, |shell, cx| {
-                shell.model.read(cx).flush_pending_layout(cx);
-            });
-            let dirty_count = crate::bridge::CoreGlobal::read(cx)
-                .core
-                .dirty_editor_count();
-            if dirty_count == 0 {
-                return true;
-            }
-            let _updated = shell_weak_close.update(cx, |shell, cx| {
-                shell.model.update(cx, |m, cx| m.request_quit(window, cx));
-            });
-            false
+            shell_weak_close
+                .update(cx, |shell, cx| {
+                    shell.model.update(cx, |m, cx| m.request_quit(window, cx));
+                })
+                .is_err()
         });
 
         let drop_task = auto_start_terminals.then(|| {

@@ -211,17 +211,6 @@ pub fn main_window_options() -> WindowOptions {
     }
 }
 
-/// Opens the main Oxide window with a [`WorkspaceShell`].
-fn open_main_window(
-    cx: &mut App,
-) -> gpui_kit::Result<(gpui_kit::AnyWindowHandle, gpui_kit::Entity<WorkspaceShell>)> {
-    let window = gpui_kit::open_window(main_window_options(), cx, |window, cx| {
-        cx.new(|cx| WorkspaceShell::new(window, cx))
-    })?;
-    oxide_platform::system::configure_hybrid_window();
-    Ok(window)
-}
-
 /// Launches the Oxide desktop application.
 pub fn run() {
     // Inherit the login shell's PATH on macOS before spawning any worker threads (ADR-0022).
@@ -243,52 +232,52 @@ pub fn run() {
     let storage = UiStorage::open(&home);
 
     let core_for_run = Arc::clone(&core);
-    let app = gpui_kit::application().with_assets(OxideAssets);
-    // macOS keeps Oxide running after its window closes; a click on the Dock icon then opens a
-    // new main window instead of doing nothing.
-    app.on_reopen(|cx| {
-        if cx.windows().is_empty() {
-            diag::best_effort("reopen main window", open_main_window(cx));
-        }
-    });
-    app.run(move |cx| {
-        // After GPUI registers its NSApplication subclass: calling
-        // `sharedApplication` earlier creates a plain NSApplication and GPUI panics.
-        if cfg!(debug_assertions) {
-            oxide_platform::system::set_dev_dock_icon(OxideAssets::dev_dock_icon_png());
-        }
-
-        init_app(&core_for_run, storage, cx);
-
-        let core_on_quit = Arc::clone(&core_for_run);
-        cx.on_app_quit(move |cx| {
-            CoreGlobal::read(cx).storage.flush_sync();
-            core_on_quit.quit();
-            updates::run_staged_install(&core_on_quit, cx);
-            async {}
-        })
-        .detach();
-
-        let window_result = open_main_window(cx);
-
-        if startup_check {
-            match window_result {
-                Ok(_) => {
-                    schedule_startup_check(true, cx, || {
-                        use std::io::Write as _;
-                        println!("{STARTUP_READY_LINE}");
-                        diag::best_effort("flush startup ready line", std::io::stdout().flush());
-                    });
-                }
-                Err(err) => {
-                    eprintln!("oxide startup check failed to open main window: {err:#}");
-                    std::process::exit(1);
-                }
+    gpui_kit::application()
+        .with_assets(OxideAssets)
+        .run(move |cx| {
+            // After GPUI registers its NSApplication subclass: calling
+            // `sharedApplication` earlier creates a plain NSApplication and GPUI panics.
+            if cfg!(debug_assertions) {
+                oxide_platform::system::set_dev_dock_icon(OxideAssets::dev_dock_icon_png());
             }
-        } else {
-            diag::best_effort("open main window", window_result);
-        }
-    });
+
+            init_app(&core_for_run, storage, cx);
+
+            let core_on_quit = Arc::clone(&core_for_run);
+            cx.on_app_quit(move |cx| {
+                CoreGlobal::read(cx).storage.flush_sync();
+                core_on_quit.quit();
+                updates::run_staged_install(&core_on_quit, cx);
+                async {}
+            })
+            .detach();
+
+            let window_result = gpui_kit::open_window(main_window_options(), cx, |window, cx| {
+                cx.new(|cx| WorkspaceShell::new(window, cx))
+            });
+            oxide_platform::system::configure_hybrid_window();
+
+            if startup_check {
+                match window_result {
+                    Ok(_) => {
+                        schedule_startup_check(true, cx, || {
+                            use std::io::Write as _;
+                            println!("{STARTUP_READY_LINE}");
+                            diag::best_effort(
+                                "flush startup ready line",
+                                std::io::stdout().flush(),
+                            );
+                        });
+                    }
+                    Err(err) => {
+                        eprintln!("oxide startup check failed to open main window: {err:#}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                diag::best_effort("open main window", window_result);
+            }
+        });
 }
 
 #[cfg(test)]

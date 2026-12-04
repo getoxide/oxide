@@ -958,3 +958,20 @@ fn mod_w_bound_to_close_terminal_closes_the_terminal_not_the_window(cx: &mut Tes
         );
     });
 }
+
+#[gpui_kit::test]
+fn closing_the_window_quits_instead_of_leaving_oxide_windowless(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+
+    let (_shell, window) = cx.add_window_view(WorkspaceShell::new_without_pty);
+    window.run_until_parked();
+
+    // The window must not simply close: Oxide would keep running with its shells alive and no
+    // window, and the Dock icon could not bring it back. Closing goes through the quit path.
+    assert!(
+        !window.simulate_close(),
+        "closing the window must quit Oxide, not just close the window"
+    );
+}
