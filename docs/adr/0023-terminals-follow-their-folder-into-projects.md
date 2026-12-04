@@ -3,6 +3,7 @@
 > Supersedes, in [ADR-0018](0018-projects-and-plain-terminals.md), "a Terminal is a shell in a Project's folder", "the sidebar lists the Open Projects and, under each, its Terminals" and "closing a Project ends all its Terminals"; in [ADR-0020](0020-files-in-the-sidebar-and-a-split-centre.md), the Terminals view as Open Projects with their Terminals and the Project row (its Files button, its name folding its Terminals).
 > Amended by [ADR-0024](0024-native-gpui-frontend.md) (the webview is replaced by the native GPUI app).
 > Amended by [ADR-0026](0026-files-follow-the-terminal-in-a-split-sidebar.md) (the Files view follows the selected Terminal's folder, not its Project).
+> Amended by [ADR-0027](0027-adding-a-project-regroups-a-running-terminal.md) (adding a Project regroups a Terminal at once, even while a command runs).
 
 The sidebar lists Terminals, not Projects. A Terminal lives in a folder; it belongs to the innermost known Project whose folder contains the folder its shell is in, or to no Project, and that changes as the user moves with `cd`. A Project appears in the sidebar only through its Terminals.
 

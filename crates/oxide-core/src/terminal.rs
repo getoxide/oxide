@@ -30,7 +30,7 @@ pub struct TerminalSummary {
 pub struct TerminalSession {
     pub summary: TerminalSummary,
     commands: Sender<SessionCommand>,
-    subscribers: Arc<Mutex<Vec<Sender<Vec<u8>>>>>,
+    subscribers: Arc<Mutex<Subscribers>>,
     /// The folder the shell reported at the end of its last block; `summary.cwd` until then.
     live_cwd: Arc<Mutex<String>>,
     /// The token of the block that runs now: only its `end` marker may move `live_cwd`.
@@ -180,7 +180,7 @@ impl TerminalSession {
             .master
             .take_writer()
             .map_err(|e| Error::Terminal(format!("write terminal input: {e}")))?;
-        let subscribers = Arc::new(Mutex::new(Vec::<Sender<Vec<u8>>>::new()));
+        let subscribers = Arc::new(Mutex::new(Subscribers::default()));
         let output_subscribers = Arc::clone(&subscribers);
         let start_cwd = dunce::simplified(cwd).to_string_lossy().into_owned();
         let live_cwd = Arc::new(Mutex::new(start_cwd.clone()));
@@ -314,10 +314,16 @@ impl TerminalSession {
         self.live_cwd.lock_recover().clone()
     }
 
+    /// A view's copy of the output. The channel ends when the shell's output ends, so the end
+    /// cannot be faked by anything the shell prints.
     pub fn subscribe(&self) -> Receiver<Vec<u8>> {
-        let (tx, rx) = bounded(VIEW_BUFFER);
-        self.subscribers.lock_recover().push(tx);
-        rx
+        self.subscribers.lock_recover().subscribe()
+    }
+
+    /// Whether the shell's output has ended. A view's channel also ends when the view falls
+    /// behind and is dropped (`deliver`), so a view asks this before it shows the shell exited.
+    pub fn output_ended(&self) -> bool {
+        self.subscribers.lock_recover().ended
     }
 
     pub fn write(&self, bytes: &[u8]) -> Result<()> {
@@ -454,17 +460,19 @@ const VIEW_BUFFER: usize = 1024;
 /// otherwise block this reader — and with it the shell and every other view — as
 /// soon as its buffer is full. Such a view has already missed output it can never
 /// render, so it is dropped instead: its receiver ends and its reader stops.
-fn deliver(subscribers: &Mutex<Vec<Sender<Vec<u8>>>>, chunk: &[u8]) {
+fn deliver(subscribers: &Mutex<Subscribers>, chunk: &[u8]) {
     let mut subscribers = subscribers.lock_recover();
-    subscribers.retain(|sender| match sender.try_send(chunk.to_vec()) {
-        Ok(()) => true,
-        Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
-    });
+    subscribers
+        .senders
+        .retain(|sender| match sender.try_send(chunk.to_vec()) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => false,
+        });
 }
 
 /// What the output thread shares with the session.
 struct OutputState {
-    subscribers: Arc<Mutex<Vec<Sender<Vec<u8>>>>>,
+    subscribers: Arc<Mutex<Subscribers>>,
     cwd: Arc<Mutex<String>>,
     block_token: Arc<Mutex<Option<String>>>,
     place: Arc<PlaceTracker>,
@@ -603,7 +611,30 @@ fn read_output(
             }
         }
     }
-    deliver(&state.subscribers, b"\x1b]633;Oxide;closed\x07");
+    state.subscribers.lock_recover().end();
+}
+
+/// The views reading a Terminal's output. The end of the output is the end of their channels,
+/// never a marker in the stream: a program could print a fake one.
+#[derive(Default)]
+struct Subscribers {
+    senders: Vec<Sender<Vec<u8>>>,
+    ended: bool,
+}
+
+impl Subscribers {
+    fn subscribe(&mut self) -> Receiver<Vec<u8>> {
+        let (tx, rx) = bounded(VIEW_BUFFER);
+        if !self.ended {
+            self.senders.push(tx);
+        }
+        rx
+    }
+
+    fn end(&mut self) {
+        self.ended = true;
+        self.senders.clear();
+    }
 }
 
 /// Moves the live folder to where the shell reports it is: at the end of the block that runs
@@ -742,7 +773,7 @@ mod tests {
     #[test]
     fn only_end_and_prompt_markers_are_read_and_an_unfinished_one_is_dropped_past_8_kib() {
         let mut markers = ShellMarkers::default();
-        // start, complete, closed and unknown markers, and an end without its folder, are not Core's.
+        // start, complete, a printed closed and unknown markers, and an end without its folder, are not Core's.
         assert_eq!(
             markers.push(
                 b"\x1b]633;Oxide;t1;start\x07\x1b]633;Oxide;complete;7;e30=\x07\x1b]633;Oxide;closed\x07\x1b]633;Oxide;t1;end;0\x07\x1b]633;Oxide;t1;other;1;/a\x07"
@@ -903,6 +934,42 @@ mod tests {
         assert_eq!(gate.cancel(), [1, 2]);
         assert!(!gate.holds());
         assert!(written(gate.prompt()).is_empty());
+    }
+
+    #[test]
+    fn the_output_ends_by_closing_every_view_channel_not_by_a_marker() {
+        let state = state(None);
+        let early = state.subscribers.lock_recover().subscribe();
+        let output = b"out\x1b]633;Oxide;closed\x07".to_vec();
+
+        let (prompts, _writer) = unbounded();
+        read_output(
+            Box::new(std::io::Cursor::new(output.clone())),
+            &state,
+            &prompts,
+        );
+
+        // What the shell printed arrives unchanged, a fake marker included, and nothing after it.
+        assert_eq!(early.recv().unwrap(), output);
+        assert!(matches!(early.recv(), Err(crossbeam_channel::RecvError)));
+        // A view that subscribes once the output has ended sees its end at once.
+        let late = state.subscribers.lock_recover().subscribe();
+        assert!(late.recv().is_err());
+    }
+
+    #[test]
+    fn a_view_dropped_for_falling_behind_is_not_the_end_of_the_output() {
+        let state = state(None);
+        let slow = state.subscribers.lock_recover().subscribe();
+        for _ in 0..=VIEW_BUFFER {
+            deliver(&state.subscribers, b"x");
+        }
+        // Its channel ends once it has read what it was given, but the shell's output goes on.
+        while slow.recv().is_ok() {}
+        assert!(!state.subscribers.lock_recover().ended);
+        let (prompts, _writer) = unbounded();
+        read_output(Box::new(std::io::Cursor::new(Vec::new())), &state, &prompts);
+        assert!(state.subscribers.lock_recover().ended);
     }
 
     #[test]

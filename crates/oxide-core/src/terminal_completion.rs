@@ -43,9 +43,15 @@ pub fn complete(
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut output = Vec::new();
     while Instant::now() < deadline {
-        if let Ok(bytes) = receiver.recv_timeout(Duration::from_millis(100)) {
-            output.extend(bytes);
-        }
+        let ended = match receiver.recv_timeout(Duration::from_millis(100)) {
+            Ok(bytes) => {
+                output.extend(bytes);
+                false
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => false,
+            // The shell's output ended (or this reader fell behind): no answer will come.
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => true,
+        };
         if output.len() > 1024 * 1024 {
             break;
         }
@@ -58,6 +64,9 @@ pub fn complete(
                 .map_err(|error| Error::Terminal(error.to_string()))?;
             return serde_json::from_slice(&bytes)
                 .map_err(|error| Error::Terminal(format!("Invalid shell completion: {error}")));
+        }
+        if ended {
+            break;
         }
     }
     Err(Error::Terminal(
