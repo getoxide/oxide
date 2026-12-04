@@ -116,6 +116,10 @@ fn terminal_session_accepts_input_streams_output_and_shuts_down_its_process_grou
     assert_eq!(terminal.cwd, root.to_string_lossy());
     let rx = core.subscribe_terminal(terminal.id).unwrap();
     let pid = terminal.pid;
+    // Typed input is only safe once the shell reads it: a shell still starting on a busy machine
+    // can lose what was typed before its first prompt.
+    let mut output = String::new();
+    receive_until(&rx, &mut output, "\x1b]633;Oxide;prompt;");
 
     core.write_terminal(
         terminal.id,
@@ -125,14 +129,7 @@ fn terminal_session_accepts_input_streams_output_and_shuts_down_its_process_grou
         b"sleep 60 & echo CHILD=$(jobs -p | grep -oE '[0-9]{3,}' | head -n 1); echo READY$((6*7))\n",
     )
     .unwrap();
-    let mut output = String::new();
-    while !output.contains("READY42") {
-        let chunk = rx
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap_or_else(|error| panic!("terminal output: {error}; received {output:?}"));
-        output.push_str(&String::from_utf8_lossy(&chunk));
-    }
-    assert!(output.contains("READY42"));
+    receive_until(&rx, &mut output, "READY42");
     let child_pid = output
         .lines()
         // A line editor echoes the typed command too; only the printed line has a number.
@@ -141,12 +138,7 @@ fn terminal_session_accepts_input_streams_output_and_shuts_down_its_process_grou
     core.write_terminal(terminal.id, b"read value; echo received:$value\n")
         .unwrap();
     core.write_terminal(terminal.id, b"hello\n").unwrap();
-    while !output.contains("received:hello") {
-        let chunk = rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("echoed terminal input");
-        output.push_str(&String::from_utf8_lossy(&chunk));
-    }
+    receive_until(&rx, &mut output, "received:hello");
 
     core.close_terminal(terminal.id).unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -161,6 +153,18 @@ fn terminal_session_accepts_input_streams_output_and_shuts_down_its_process_grou
             "terminal process group {pid} survived shutdown"
         );
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Adds the terminal's output to `output` until it holds `needle`, for up to 30 s: a shell on a
+/// busy machine (the whole suite running) can take seconds to start or answer.
+fn receive_until(rx: &crossbeam_channel::Receiver<Vec<u8>>, output: &mut String, needle: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !output.contains(needle) {
+        let chunk = rx
+            .recv_deadline(deadline)
+            .unwrap_or_else(|error| panic!("waiting for {needle:?}: {error}; received {output:?}"));
+        output.push_str(&String::from_utf8_lossy(&chunk));
     }
 }
 

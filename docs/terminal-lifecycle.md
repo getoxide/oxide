@@ -81,7 +81,7 @@ Each cell is the new state, then what else happens. "Nothing" means no change in
 
 | Event | Result |
 | --- | --- |
-| E1 | **Running.** The block's token is set at once and the script is queued in the PTY; the shell runs it once its startup files end (a long command is typed in short lines for this). The first `prompt` marker that follows is E2/E3 in Running: ignored. |
+| E1 | **Running.** The block's token is set at once and its script waits in Core's `InputGate`: each of its lines (a long command is typed in short lines) is typed at a `prompt` marker, the first one at the first prompt, so a slow start cannot drop input. After 15 s without a prompt the rest is typed anyway. For the folder, the `prompt` markers that follow are E2/E3 in Running: ignored. |
 | E2 | **At a prompt.** The folder moves; the place is worked out again (it can change the Project). |
 | E3 | **At a prompt.** The place is worked out again, and it is sent only if it changed. |
 | E4 | Nothing. No block runs, so Core's token (`None`) matches nothing. |
@@ -100,7 +100,7 @@ the error; no Core Terminal exists.
 
 | Event | Result |
 | --- | --- |
-| E1 | **Running.** Core sets the token and writes the block's script to the shell. |
+| E1 | **Running.** Core sets the token and types the block's script, a line per `prompt` marker (`InputGate`). |
 | E2 | Stays. The folder moves and the place is worked out again: the Terminal joins, changes or leaves a Project. The shell, the view and its blocks are untouched. |
 | E3 | Nothing visible. The place is worked out again (a `git init` in the folder puts it in a repository); nothing is sent if it is equal. |
 | E4 | Cannot happen: there is no running block. If a program prints one, it is E5. |

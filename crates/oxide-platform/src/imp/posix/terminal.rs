@@ -21,8 +21,8 @@ macro_rules! end_marker {
     };
 }
 
-/// The `printf` format of the marker a prompt prints outside a block: the shell's folder. Its
-/// first one tells Core the startup files have run and the line editor reads input.
+/// The `printf` format of the marker a prompt prints outside a block: the shell's folder. Core
+/// types the next line of a Command block only at one of these (`InputGate` in `oxide-core`).
 macro_rules! prompt_marker {
     () => {
         r"'\033]633;Oxide;prompt;%s\007'"

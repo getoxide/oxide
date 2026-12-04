@@ -1,7 +1,7 @@
 use crate::branch::BranchTracker;
 use crate::place::{KnownProjects, PlaceTracker};
 use crate::{Error, Result};
-use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TrySendError, bounded, unbounded};
 use oxide_platform::ShellKind;
 use oxide_platform::diag;
 use oxide_platform::diag::SenderExt as _;
@@ -10,10 +10,12 @@ use oxide_platform::sync::LockExt as _;
 use oxide_platform::terminal as os;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,6 +44,10 @@ pub struct TerminalSession {
 
 enum SessionCommand {
     Write(Vec<u8>, Sender<std::io::Result<()>>),
+    /// A Command block's script: typed a line at a time, at prompts (see [`InputGate`]).
+    Block(Vec<u8>, Sender<std::io::Result<()>>),
+    /// The shell printed a marker at a prompt.
+    Prompt,
     Interrupt(Sender<std::io::Result<()>>),
     Resize(PtySize, Sender<std::result::Result<(), String>>),
     Close(Sender<()>),
@@ -62,7 +68,7 @@ impl TerminalSession {
         let script =
             os::block_script(token, command).map_err(|error| Error::Terminal(error.to_string()))?;
         *self.block_token.lock_recover() = Some(token.to_string());
-        self.write(script.as_bytes())
+        self.send_input(script.into_bytes(), SessionCommand::Block)
     }
 
     /// Whether a Command block is running: started and not yet reported ended.
@@ -191,26 +197,57 @@ impl TerminalSession {
             place: Arc::clone(&place),
             branch: Arc::clone(&branch),
         };
-        std::thread::spawn(move || read_output(reader, &output));
+        let prompts = commands.clone();
+        std::thread::spawn(move || read_output(reader, &output, &prompts));
         std::thread::spawn(move || {
             let mut writer = writer;
             let master = pair.master;
-            loop {
-                let Ok(command) = receiver.recv() else {
-                    break;
-                };
-                match command {
-                    SessionCommand::Write(input, reply) => {
-                        let result = os::write_input(&mut writer, &input, pid, master.as_ref());
+            let mut gate = InputGate::default();
+            // When what waits in the gate is typed anyway, if no prompt comes first.
+            let mut give_up_at: Option<Instant> = None;
+            let mut write = |pending: Vec<Pending<Sender<std::io::Result<()>>>>| {
+                let wrote = !pending.is_empty();
+                for (input, reply) in pending {
+                    let result = os::write_input(&mut writer, &input, pid, master.as_ref());
+                    // A failed line without a reply fails the lines after it too: the last one
+                    // reports it.
+                    if let Some(reply) = reply {
                         reply.tell(result);
                     }
+                }
+                wrote
+            };
+            loop {
+                let command = match give_up_at {
+                    Some(at) => match receiver.recv_deadline(at) {
+                        Ok(command) => command,
+                        Err(RecvTimeoutError::Timeout) => {
+                            write(gate.give_up());
+                            give_up_at = None;
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    },
+                    None => {
+                        let Ok(command) = receiver.recv() else {
+                            break;
+                        };
+                        command
+                    }
+                };
+                let wrote = match command {
+                    SessionCommand::Write(input, reply) => write(gate.admit(input, false, reply)),
+                    SessionCommand::Block(input, reply) => write(gate.admit(input, true, reply)),
+                    SessionCommand::Prompt => write(gate.prompt()),
                     SessionCommand::Interrupt(reply) => {
                         let result = os::force_interrupt_foreground(pid, master.as_ref());
                         reply.tell(result);
+                        false
                     }
                     SessionCommand::Resize(size, reply) => {
                         let result = master.resize(size).map_err(|error| error.to_string());
                         reply.tell(result);
+                        false
                     }
                     SessionCommand::Close(reply) => {
                         os::close_session(
@@ -228,7 +265,13 @@ impl TerminalSession {
                         reply.tell(());
                         break;
                     }
-                }
+                };
+                // The wait for a prompt starts again with each line typed.
+                give_up_at = match give_up_at {
+                    _ if !gate.holds() => None,
+                    Some(at) if !wrote => Some(at),
+                    _ => Some(Instant::now() + PROMPT_WAIT),
+                };
             }
         });
         Ok(Self {
@@ -259,9 +302,18 @@ impl TerminalSession {
     }
 
     pub fn write(&self, bytes: &[u8]) -> Result<()> {
+        self.send_input(bytes.to_vec(), SessionCommand::Write)
+    }
+
+    /// Hands `bytes` to the writer as `command` and waits until they are written.
+    fn send_input(
+        &self,
+        bytes: Vec<u8>,
+        command: fn(Vec<u8>, Sender<std::io::Result<()>>) -> SessionCommand,
+    ) -> Result<()> {
         let (reply, result) = bounded(1);
         self.commands
-            .send(SessionCommand::Write(bytes.to_vec(), reply))
+            .send(command(bytes, reply))
             .map_err(|_| Error::Terminal("terminal actor stopped".into()))?;
         result
             .recv()
@@ -400,7 +452,98 @@ struct OutputState {
     branch: Arc<BranchTracker>,
 }
 
-fn read_output(mut reader: Box<dyn Read + Send>, state: &OutputState) {
+/// How long typed lines of a Command block wait for the shell's next prompt before the rest is
+/// typed anyway.
+const PROMPT_WAIT: Duration = Duration::from_secs(15);
+
+/// What to write to the shell, and the reply to send once it is written.
+type Pending<R> = (Vec<u8>, Option<R>);
+
+/// Types a Command block one line at a time, each at a prompt. Outside its line editor (while it
+/// starts, or runs a line just read) a shell reads input a line at a time, and the terminal keeps
+/// about 1 KiB of it: what comes beyond is dropped (macOS rings the bell for each byte). So with
+/// a busy machine or long startup files, a long block typed in one go loses lines and never
+/// runs. Each line of a block waits for the shell's marker of a prompt (its first one, then the
+/// one after the line before), and input that comes after a waiting block waits behind it, in
+/// order. Other input goes through at once: startup files may ask a question before the first
+/// prompt. A shell that marks no prompt (user config that dropped the hook) gets what waits after
+/// [`PROMPT_WAIT`], as before, and from then on nothing waits.
+struct InputGate<R> {
+    at_prompt: bool,
+    given_up: bool,
+    queue: VecDeque<(Vec<u8>, bool, Option<R>)>,
+}
+
+impl<R> Default for InputGate<R> {
+    fn default() -> Self {
+        Self {
+            at_prompt: false,
+            given_up: false,
+            queue: VecDeque::new(),
+        }
+    }
+}
+
+impl<R> InputGate<R> {
+    /// Queues `input` (a block's script when `block`, typed lines ending in `\n`) and returns
+    /// what may be written now. `reply` goes with the last line.
+    fn admit(&mut self, input: Vec<u8>, block: bool, reply: R) -> Vec<Pending<R>> {
+        if block {
+            let mut lines: Vec<Vec<u8>> = input
+                .split_inclusive(|&byte| byte == b'\n')
+                .map(<[u8]>::to_vec)
+                .collect();
+            let last = lines.pop().unwrap_or_default();
+            for line in lines {
+                self.queue.push_back((line, true, None));
+            }
+            self.queue.push_back((last, true, Some(reply)));
+        } else {
+            self.queue.push_back((input, false, Some(reply)));
+        }
+        self.release()
+    }
+
+    /// The shell printed a marker at a prompt: it reads the next line.
+    fn prompt(&mut self) -> Vec<Pending<R>> {
+        self.at_prompt = true;
+        self.release()
+    }
+
+    /// No prompt came in time: write what waits, and stop waiting from now on.
+    fn give_up(&mut self) -> Vec<Pending<R>> {
+        self.given_up = true;
+        self.release()
+    }
+
+    fn holds(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
+    fn release(&mut self) -> Vec<Pending<R>> {
+        let mut ready = Vec::new();
+        while let Some((_, waits, _)) = self.queue.front() {
+            if *waits && !self.given_up {
+                if !self.at_prompt {
+                    break;
+                }
+                self.at_prompt = false;
+            }
+            if let Some((input, _, reply)) = self.queue.pop_front() {
+                ready.push((input, reply));
+            }
+        }
+        ready
+    }
+}
+
+/// Reads the shell's output until it ends, and tells the writer through `prompts` each time the
+/// shell marks a prompt (an `end` marker too: the prompt hook prints it instead after Ctrl+C).
+fn read_output(
+    mut reader: Box<dyn Read + Send>,
+    state: &OutputState,
+    prompts: &Sender<SessionCommand>,
+) {
     let mut buffer = [0_u8; 16 * 1024];
     let mut markers = ShellMarkers::default();
     loop {
@@ -408,6 +551,8 @@ fn read_output(mut reader: Box<dyn Read + Send>, state: &OutputState) {
             Ok(0) | Err(_) => break,
             Ok(count) => {
                 for marker in markers.push(&buffer[..count]) {
+                    // The writer stops only when the Terminal closes.
+                    diag::best_effort("send", prompts.send(SessionCommand::Prompt));
                     follow(state, marker);
                 }
                 deliver(&state.subscribers, &buffer[..count]);
@@ -640,6 +785,51 @@ mod tests {
 
         assert_eq!(state.place.current().project_id, Some(7));
         assert_eq!(state.block_token.lock_recover().as_deref(), Some("mine"));
+    }
+
+    fn written(pending: Vec<Pending<u32>>) -> Vec<(String, Option<u32>)> {
+        pending
+            .into_iter()
+            .map(|(input, reply)| (String::from_utf8(input).unwrap(), reply))
+            .collect()
+    }
+
+    #[test]
+    fn a_block_is_typed_a_line_per_prompt_and_input_after_it_waits_behind_it() {
+        let mut gate = InputGate::default();
+        // Before any prompt, keystrokes go through: startup files may ask a question.
+        assert_eq!(
+            written(gate.admit(b"y\n".to_vec(), false, 1)),
+            [("y\n".into(), Some(1))]
+        );
+        assert!(written(gate.admit(b"one\ntwo\nrun\n".to_vec(), true, 2)).is_empty());
+        assert!(written(gate.admit(b"typed".to_vec(), false, 3)).is_empty());
+
+        assert_eq!(written(gate.prompt()), [("one\n".into(), None)]);
+        assert_eq!(written(gate.prompt()), [("two\n".into(), None)]);
+        // The block's reply goes with its last line; what waited behind it follows.
+        assert_eq!(
+            written(gate.prompt()),
+            [("run\n".into(), Some(2)), ("typed".into(), Some(3))]
+        );
+        assert!(!gate.holds());
+        // The block runs now: the next one waits for the prompt after it.
+        assert!(written(gate.admit(b"next\n".to_vec(), true, 4)).is_empty());
+        assert_eq!(written(gate.prompt()), [("next\n".into(), Some(4))]);
+    }
+
+    #[test]
+    fn a_shell_that_marks_no_prompt_gets_its_block_after_the_wait_and_nothing_waits_again() {
+        let mut gate = InputGate::default();
+        assert!(written(gate.admit(b"one\nrun\n".to_vec(), true, 1)).is_empty());
+        assert_eq!(
+            written(gate.give_up()),
+            [("one\n".into(), None), ("run\n".into(), Some(1))]
+        );
+        assert_eq!(
+            written(gate.admit(b"next\n".to_vec(), true, 2)),
+            [("next\n".into(), Some(2))]
+        );
     }
 
     #[test]
