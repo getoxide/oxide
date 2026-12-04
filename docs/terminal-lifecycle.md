@@ -48,7 +48,7 @@ stateDiagram-v2
 | Starting | The shell is spawned and its startup files run. No `prompt` marker has arrived. The folder is the one it was started in: the Project's, or home. | `Core::start_block_terminal`, `TerminalSession::spawn` |
 | At a prompt | The shell is alive and no block runs (`block_token` is empty). Its first `prompt` marker means the startup files ran and the line editor reads input. | `TerminalSession::runs_block` is false |
 | Running a Command block | `run_block` set the block's token and no `end` marker with it has arrived. | `TerminalSession::run_block`, `follow` |
-| Shell exited | The PTY output ended, so Core ended every view's output channel and the view shows "Shell exited." with "Start a new shell". The end is the channel's, never a marker: a program cannot print it. Core still holds the shell's record, its last folder and its place. | `read_output` (`Subscribers::end`), `bridge_channel_until_end` and `shell_exited` in the view |
+| Shell exited | The PTY output ended, so Core ended every view's output channel and the view shows "Shell exited." with "Start a new shell". The end is the channel's, never a marker: a program cannot print it. Core also drops a view that falls behind, which ends its channel too, so the view asks Core (`terminal_output_ended`) before it shows the shell exited. Core still holds the shell's record, its last folder and its place. | `read_output` (`Subscribers::end`), `bridge_channel_until_end`, `output_channel_ended` and `shell_exited` in the view |
 | Closed | Core removed the shell (`close_terminal`, which kills its process group) and the view removed the Terminal with its saved session. Final. | `Core::close_terminal`, `WorkspaceModel::close_terminal` |
 | Restored | After a launch with Session restore on, the view exists with its name, saved folder, Project and last ten blocks above a "Restored session" line, and has no shell yet. Programs that were running are not restarted. | `TerminalSessionView::new`, `restore_session_enabled`, `CommandBlock::from_restored` |
 
@@ -220,5 +220,7 @@ document:
 - `the_innermost_project_containing_the_folder_wins_and_a_sibling_prefix_does_not_count` (`crates/oxide-core/src/place.rs`): membership.
 - `markers_are_read_across_split_reads` (`terminal.rs`): how markers reach `follow`.
 - `the_output_ends_by_closing_every_view_channel_not_by_a_marker` (`terminal.rs`) and
-  `ignores_the_markers_the_app_has_no_use_for_and_a_printed_closed_one` (`crates/oxide-app/src/terminal/block_parser.rs`): E7.
+  `ignores_the_markers_the_app_has_no_use_for_and_a_printed_closed_one` (`crates/oxide-app/src/terminal/block_parser.rs`),
+  `a_view_dropped_for_falling_behind_is_not_the_end_of_the_output` (`terminal.rs`) and
+  `only_an_ended_output_shows_the_shell_exited` (`crates/oxide-app/src/terminal/session_view.rs`): E7.
 - `a_new_shell_goes_back_to_the_folder_the_old_shell_was_in` (`crates/oxide-app/src/terminal/session_view.rs`): E9 in Shell exited.

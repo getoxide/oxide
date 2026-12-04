@@ -1298,6 +1298,11 @@ impl Core {
         Ok(self.terminal(terminal_id)?.subscribe())
     }
 
+    /// Whether a Terminal's shell output has ended (see `TerminalSession::output_ended`).
+    pub fn terminal_output_ended(&self, terminal_id: u32) -> Result<bool> {
+        Ok(self.terminal(terminal_id)?.output_ended())
+    }
+
     pub fn write_terminal(&self, terminal_id: u32, bytes: &[u8]) -> Result<()> {
         let session = self.terminal(terminal_id)?;
         self.mark_terminal_project_acted_upon(terminal_id)?;

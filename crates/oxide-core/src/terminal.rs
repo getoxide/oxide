@@ -320,6 +320,12 @@ impl TerminalSession {
         self.subscribers.lock_recover().subscribe()
     }
 
+    /// Whether the shell's output has ended. A view's channel also ends when the view falls
+    /// behind and is dropped (`deliver`), so a view asks this before it shows the shell exited.
+    pub fn output_ended(&self) -> bool {
+        self.subscribers.lock_recover().ended
+    }
+
     pub fn write(&self, bytes: &[u8]) -> Result<()> {
         self.send_input(bytes.to_vec(), SessionCommand::Write)
     }
@@ -944,6 +950,20 @@ mod tests {
         // A view that subscribes once the output has ended sees its end at once.
         let late = state.subscribers.lock_recover().subscribe();
         assert!(late.recv().is_err());
+    }
+
+    #[test]
+    fn a_view_dropped_for_falling_behind_is_not_the_end_of_the_output() {
+        let state = state(None);
+        let slow = state.subscribers.lock_recover().subscribe();
+        for _ in 0..=VIEW_BUFFER {
+            deliver(&state.subscribers, b"x");
+        }
+        // Its channel ends once it has read what it was given, but the shell's output goes on.
+        while slow.recv().is_ok() {}
+        assert!(!state.subscribers.lock_recover().ended);
+        read_output(Box::new(std::io::Cursor::new(Vec::new())), &state);
+        assert!(state.subscribers.lock_recover().ended);
     }
 
     #[test]

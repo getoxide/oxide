@@ -702,8 +702,7 @@ impl TerminalSessionView {
                     this.pty_write_queue = Some(Arc::new(PtyWriteQueue::new(summary.id)));
                     (this.on_shell_start)(summary.id, cx);
 
-                    if let Some(cwd) = this.restore_cwd.take() {
-                        let line = change_directory_line(&cwd, cfg!(windows));
+                    if let Some(line) = this.take_return_line() {
                         this.write_bytes(line.into_bytes(), cx);
                     }
 
@@ -717,7 +716,7 @@ impl TerminalSessionView {
                             }
                             this.process_pty_bytes(&combined, cx);
                         },
-                        |this, cx| this.shell_exited(cx),
+                        move |this, cx| this.output_channel_ended(summary.id, cx),
                     );
                     let place_task = bridge_channel(place_rx, cx, |this, places, cx| {
                         if let Some(place) = places.into_iter().last() {
@@ -754,16 +753,29 @@ impl TerminalSessionView {
             self.pty_write_queue = None;
         }
         self._bridge_tasks.clear();
+        self.reset_shell_state();
         self.closed = false;
         self.error = None;
         self.running = false;
         self.show_running = false;
+        old_id
+    }
+
+    /// What a view keeps only for the shell it reads: the running block, the history popover and
+    /// the output modes the shell left on.
+    fn reset_shell_state(&mut self) {
         self.active_token = None;
         self.history_modal = None;
         self.alt_screen_filter.reset();
         self.sync_output = false;
         self._sync_flush_task = None;
-        old_id
+    }
+
+    /// The line typed into a new shell first: a `cd` back to the saved or the old shell's folder.
+    fn take_return_line(&mut self) -> Option<String> {
+        self.restore_cwd
+            .take()
+            .map(|cwd| change_directory_line(&cwd, cfg!(windows)))
     }
 
     fn write_bytes(&self, bytes: Vec<u8>, cx: &App) {
@@ -909,14 +921,26 @@ impl TerminalSessionView {
         self.sync_output = sync_output;
     }
 
-    /// The shell's output ended, which only Core's channel can say: the shell is gone.
+    /// The view's output channel ended. Core ends it when the shell's output ends, and also drops a
+    /// view that fell behind, so ask Core which: only the first is the shell exiting.
+    fn output_channel_ended(&mut self, shell_id: u32, cx: &mut Context<Self>) {
+        run_core(
+            cx,
+            move |core| core.terminal_output_ended(shell_id),
+            move |this, ended, cx| {
+                // A shell Core no longer has is gone too.
+                if this.shell_id == Some(shell_id) && ended.unwrap_or(true) {
+                    this.shell_exited(cx);
+                }
+            },
+        )
+        .detach();
+    }
+
+    /// The shell is gone: its unfinished blocks end with no exit status.
     fn shell_exited(&mut self, cx: &mut Context<Self>) {
+        self.reset_shell_state();
         self.closed = true;
-        self.active_token = None;
-        self.history_modal = None;
-        self.alt_screen_filter.reset();
-        self.sync_output = false;
-        self._sync_flush_task = None;
         self.leave_fullscreen();
         self.set_running(false, String::new(), cx);
         for b in &mut self.blocks {
@@ -3099,6 +3123,47 @@ mod tests {
     use super::*;
 
     #[gpui_kit::test]
+    async fn only_an_ended_output_shows_the_shell_exited(cx: &mut gpui_kit::TestAppContext) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        cx.update(|cx| crate::init_app(&core, UiStorage::in_memory(), cx));
+        let (view, window) = cx.add_window_view(|window, cx| {
+            TerminalSessionView::new(
+                104,
+                None,
+                None,
+                None,
+                false,
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                window,
+                cx,
+            )
+        });
+
+        // The view's channel ended because it fell behind, while its shell still runs.
+        if !cfg!(windows) {
+            let live = core.start_block_terminal(None).expect("start a shell");
+            view.update_in(window, |v, _, cx| {
+                v.shell_id = Some(live.id);
+                v.output_channel_ended(live.id, cx);
+            });
+            window.run_until_parked();
+            view.read_with(window, |v, _| assert!(!v.closed, "the shell still runs"));
+            core.close_terminal(live.id).unwrap();
+        }
+
+        // A shell whose output ended, or that Core no longer has, has exited.
+        view.update_in(window, |v, _, cx| {
+            v.shell_id = Some(999);
+            v.output_channel_ended(999, cx);
+        });
+        window.run_until_parked();
+        view.read_with(window, |v, _| assert!(v.closed));
+    }
+
+    #[gpui_kit::test]
     async fn a_new_shell_goes_back_to_the_folder_the_old_shell_was_in(
         cx: &mut gpui_kit::TestAppContext,
     ) {
@@ -3129,10 +3194,16 @@ mod tests {
             assert_eq!(v.forget_shell(), Some(41));
         });
 
-        // The new shell is sent there by the same `cd` a restored Terminal gets.
-        view.read_with(window, |v, _| {
-            assert_eq!(v.restore_cwd.as_deref(), Some("/work/app"));
+        // The new shell is sent there by the same `cd` a restored Terminal gets, once.
+        view.update_in(window, |v, _, _| {
             assert!(!v.closed);
+            let expected = if cfg!(windows) {
+                " Set-Location -LiteralPath '/work/app'\r"
+            } else {
+                " cd -- '/work/app' 2>/dev/null\n"
+            };
+            assert_eq!(v.take_return_line().as_deref(), Some(expected));
+            assert_eq!(v.take_return_line(), None);
         });
     }
 

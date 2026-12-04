@@ -408,7 +408,7 @@ them still does: what happens when a message is lost, split, repeated or forged.
 ADRs. A marker split across two PTY reads is joined, and an unterminated one longer than 8 KiB is dropped
 (`ShellMarkers`). A Terminal's place travels on its own channel, never as a PTY marker, because a program could print a
 fake one (ADR-0023 "Place"). Core sends a `closed` marker when a shell's output ends
-(`crates/oxide-core/src/terminal.rs`). When `updates.getoxide.dev` is unreachable, the stable check falls back to
+(`crates/oxide-core/src/terminal.rs`); since #683 it ends the output channel instead, which a program cannot fake. When `updates.getoxide.dev` is unreachable, the stable check falls back to
 GitHub's releases (`crates/oxide-core/src/updates.rs`). None of this is written as a guarantee with its reason in one
 place. **Recommendation:** [R3](#r3-a-contract-for-the-shell-integration-markers),
 [R5](#r5-contracts-for-the-other-external-boundaries).
@@ -485,7 +485,7 @@ other sections are covered here briefly, so none is skipped silently:
 | Sensors, actuators, devices | **Not applicable**: Oxide drives no hardware. The nearest counterparts are child processes (shells, `git`, `gh`, language servers), covered in the architecture overview (R1). |
 | MQTT broker, topics, publish/subscribe | **Translated**: Oxide has no broker. Its flows are in-process calls and channels (`bridge::bridge_channel`, ADR-0024), PTY byte streams, LSP over stdio, child-process argument arrays and JSON output, and HTTPS. These are the "topics" of the boundary table and R1's communication matrix. |
 | QoS, retained messages, sessions, client ids | **Translated** as delivery guarantees: what happens to a lost, split, repeated or forged message (see the [checklist item](#the-protocol-specifications-state-the-delivery-guarantees-eg-qos-retained-of-each-message-with-the-reason)). Client ids and sessions have no counterpart. |
-| Last Will (offline detection) | **Translated**: the end of a shell (Core's `closed` marker, "Start a new shell"), part of R4's Terminal states. |
+| Last Will (offline detection) | **Translated**: the end of a shell (Core's `closed` marker, since #683 the end of its output channel; "Start a new shell"), part of R4's Terminal states. |
 | SenML and content types | **Translated** as payload encodings: `633;Oxide` text markers (with base64 JSON for completion results), `gh --json` output, `latest.json`. These go in R3 and R5. |
 | Units and time conventions | **Translated**: sizes (KiB caps in docs/workbench.md and ADR-0016) and timestamps (ISO-8601 UTC text in `oxide.db`). These are fields of R2's data dictionary. |
 | Command sent vs command executed | **Covered**, translated: a command typed into a Terminal is confirmed by its block's end marker with its exit status (docs/workbench.md). |
