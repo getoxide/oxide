@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::Duration;
 
@@ -228,6 +228,241 @@ where
     })
 }
 
+const BYTE_BRIDGE_SLAB_BYTES: usize = 64 * 1024;
+const BYTE_BRIDGE_MAX_TURN_BYTES: usize = 256 * 1024;
+const BYTE_BRIDGE_MAX_QUEUED_BYTES: usize = 24 * 1024 * 1024;
+
+pub(crate) struct ByteQueueState {
+    pub(crate) chunks: VecDeque<Vec<u8>>,
+    pub(crate) queued_bytes: usize,
+    pub(crate) closed: bool,
+    pub(crate) cancelled: bool,
+    pub(crate) waker: Option<Waker>,
+}
+
+pub(crate) struct ByteQueue {
+    pub(crate) state: Mutex<ByteQueueState>,
+    pub(crate) space_available: Condvar,
+}
+
+struct ByteCancelOnDrop {
+    queue: Arc<ByteQueue>,
+}
+
+impl Drop for ByteCancelOnDrop {
+    fn drop(&mut self) {
+        let mut guard = self.queue.state.lock_recover();
+        guard.cancelled = true;
+        guard.waker.take();
+        self.queue.space_available.notify_all();
+    }
+}
+
+struct NextByteBatchFuture {
+    queue: Arc<ByteQueue>,
+}
+
+impl Future for NextByteBatchFuture {
+    type Output = (Vec<u8>, bool, bool);
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let mut guard = self.queue.state.lock_recover();
+        if !guard.chunks.is_empty() {
+            let mut out = Vec::new();
+            while let Some(front) = guard.chunks.front() {
+                if !out.is_empty() && out.len() + front.len() > BYTE_BRIDGE_MAX_TURN_BYTES {
+                    break;
+                }
+                let chunk = guard.chunks.pop_front().unwrap_or_default();
+                guard.queued_bytes = guard.queued_bytes.saturating_sub(chunk.len());
+                if out.is_empty() {
+                    out = chunk;
+                } else {
+                    out.extend_from_slice(&chunk);
+                }
+                if out.len() >= BYTE_BRIDGE_MAX_TURN_BYTES {
+                    break;
+                }
+            }
+            let has_more = !guard.chunks.is_empty();
+            let closed_and_empty = !has_more && guard.closed;
+            self.queue.space_available.notify_all();
+            return Poll::Ready((out, has_more, closed_and_empty));
+        }
+        if guard.closed || guard.cancelled {
+            return Poll::Ready((Vec::new(), false, true));
+        }
+        guard.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+struct YieldOnce {
+    yielded: bool,
+}
+
+impl Future for YieldOnce {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
+        if self.yielded {
+            Poll::Ready(())
+        } else {
+            self.yielded = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+}
+
+fn spawn_byte_bridge_reader(
+    rx: Receiver<Vec<u8>>,
+    queue: Arc<ByteQueue>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("oxide-byte-bridge".to_string())
+        .spawn(move || {
+            loop {
+                match rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(first) => {
+                        let mut slab = if first.len() >= BYTE_BRIDGE_SLAB_BYTES {
+                            first
+                        } else {
+                            let mut buf = Vec::with_capacity(BYTE_BRIDGE_SLAB_BYTES);
+                            buf.extend_from_slice(&first);
+                            buf
+                        };
+                        let mut disconnected = false;
+                        while slab.len() < BYTE_BRIDGE_SLAB_BYTES {
+                            match rx.try_recv() {
+                                Ok(item) => slab.extend_from_slice(&item),
+                                Err(TryRecvError::Empty) => break,
+                                Err(TryRecvError::Disconnected) => {
+                                    disconnected = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        let waker = {
+                            let mut guard = queue.state.lock_recover();
+                            while !guard.cancelled
+                                && guard.queued_bytes >= BYTE_BRIDGE_MAX_QUEUED_BYTES
+                            {
+                                guard = queue
+                                    .space_available
+                                    .wait(guard)
+                                    .unwrap_or_else(|e| e.into_inner());
+                            }
+                            if guard.cancelled {
+                                break;
+                            }
+                            guard.queued_bytes += slab.len();
+                            guard.chunks.push_back(slab);
+                            if disconnected {
+                                guard.closed = true;
+                            }
+                            guard.waker.take()
+                        };
+                        if let Some(waker) = waker {
+                            waker.wake();
+                        }
+                        if disconnected {
+                            break;
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        if queue.state.lock_recover().cancelled {
+                            break;
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        let waker = {
+                            let mut guard = queue.state.lock_recover();
+                            guard.closed = true;
+                            guard.waker.take()
+                        };
+                        if let Some(waker) = waker {
+                            waker.wake();
+                        }
+                        break;
+                    }
+                }
+            }
+        })
+}
+
+/// Streams raw byte chunks from a `crossbeam_channel::Receiver<Vec<u8>>` with 64 KiB slab
+/// coalescing, a 24 MiB bounded queue, and a 256 KiB per-turn UI budget that yields between turns.
+pub fn bridge_byte_channel_until_end<V, F, E>(
+    rx: Receiver<Vec<u8>>,
+    cx: &mut Context<V>,
+    on_chunk: F,
+    on_end: E,
+) -> Task<()>
+where
+    V: 'static,
+    F: FnMut(&mut V, &[u8], &mut Context<V>) + 'static,
+    E: FnOnce(&mut V, &mut Context<V>) + 'static,
+{
+    let queue = Arc::new(ByteQueue {
+        state: Mutex::new(ByteQueueState {
+            chunks: VecDeque::new(),
+            queued_bytes: 0,
+            closed: false,
+            cancelled: false,
+            waker: None,
+        }),
+        space_available: Condvar::new(),
+    });
+    diag::best_effort(
+        "spawn byte bridge reader",
+        spawn_byte_bridge_reader(rx, Arc::clone(&queue)),
+    );
+    deliver_byte_batches(queue, cx, on_chunk, on_end)
+}
+
+pub(crate) fn deliver_byte_batches<V, F, E>(
+    queue: Arc<ByteQueue>,
+    cx: &mut Context<V>,
+    mut on_chunk: F,
+    on_end: E,
+) -> Task<()>
+where
+    V: 'static,
+    F: FnMut(&mut V, &[u8], &mut Context<V>) + 'static,
+    E: FnOnce(&mut V, &mut Context<V>) + 'static,
+{
+    cx.spawn(async move |this, cx: &mut AsyncApp| {
+        let _cancel = ByteCancelOnDrop {
+            queue: Arc::clone(&queue),
+        };
+        loop {
+            let (chunk, has_more, closed_and_empty) = NextByteBatchFuture {
+                queue: Arc::clone(&queue),
+            }
+            .await;
+
+            if !chunk.is_empty()
+                && this
+                    .update(cx, |view, cx| {
+                        on_chunk(view, &chunk, cx);
+                    })
+                    .is_err()
+            {
+                break;
+            }
+            if closed_and_empty {
+                let _ended = this.update(cx, |view, cx| on_end(view, cx));
+                break;
+            }
+            if has_more {
+                YieldOnce { yielded: false }.await;
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,5 +538,81 @@ mod tests {
         let handle = spawn_bridge_reader(rx, Arc::clone(&state)).expect("spawn bridge reader");
         state.lock_recover().cancelled = true;
         handle.join().expect("bridge reader should exit on cancel");
+    }
+
+    #[test]
+    fn byte_bridge_reader_coalesces_slabs_and_stops_on_disconnect() {
+        let (tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
+        let queue = Arc::new(ByteQueue {
+            state: Mutex::new(ByteQueueState {
+                chunks: VecDeque::new(),
+                queued_bytes: 0,
+                closed: false,
+                cancelled: false,
+                waker: None,
+            }),
+            space_available: Condvar::new(),
+        });
+        let handle =
+            spawn_byte_bridge_reader(rx, Arc::clone(&queue)).expect("spawn byte bridge reader");
+
+        let payload_chunk = vec![b'x'; 16 * 1024];
+        for _ in 0..64 {
+            tx.send(payload_chunk.clone()).expect("send");
+        }
+        drop(tx);
+        handle.join().expect("byte bridge reader should exit");
+
+        let guard = queue.state.lock_recover();
+        assert!(guard.closed);
+        assert_eq!(guard.queued_bytes, 64 * 16 * 1024);
+        assert!(guard.chunks.len() <= 16);
+    }
+
+    #[gpui_kit::test]
+    async fn byte_bridge_bounds_each_turn_and_delivers_all_bytes_in_order(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        #[derive(Default)]
+        struct ByteProbe {
+            received: Vec<u8>,
+            max_turn: usize,
+            turns: usize,
+            ended: u32,
+        }
+
+        let chunks: VecDeque<Vec<u8>> = (0..16).map(|_| vec![b'x'; 64 * 1024]).collect();
+        let queue = Arc::new(ByteQueue {
+            state: Mutex::new(ByteQueueState {
+                chunks,
+                queued_bytes: 16 * 64 * 1024,
+                closed: true,
+                cancelled: false,
+                waker: None,
+            }),
+            space_available: Condvar::new(),
+        });
+
+        let probe = cx.new(|_| ByteProbe::default());
+        probe.update(cx, |_, cx| {
+            deliver_byte_batches(
+                queue,
+                cx,
+                |probe: &mut ByteProbe, chunk, _| {
+                    probe.turns += 1;
+                    probe.max_turn = probe.max_turn.max(chunk.len());
+                    probe.received.extend_from_slice(chunk);
+                },
+                |probe, _| probe.ended += 1,
+            )
+            .detach();
+        });
+        cx.run_until_parked();
+        probe.read_with(cx, |probe, _| {
+            assert_eq!(probe.received.len(), 16 * 64 * 1024);
+            assert!(probe.max_turn <= BYTE_BRIDGE_MAX_TURN_BYTES);
+            assert_eq!(probe.turns, 4);
+            assert_eq!(probe.ended, 1);
+        });
     }
 }

@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -17,7 +18,7 @@ use gpui_kit::{
     App, AppContext as _, Bounds, Context, Entity, FocusHandle, Global, Image, ImageFormat,
     ImageSource, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, ObjectFit, ParentElement as _, Pixels, Point, Render, ScrollEvent,
-    SharedString, Styled as _, StyledImage as _, Window, canvas, div, img, point, px,
+    SharedString, Styled as _, StyledImage as _, Task, Window, canvas, div, img, point, px,
 };
 use oxide_core::SignedImage;
 
@@ -29,6 +30,8 @@ use crate::workspace::model::WorkspaceModel;
 /// Maximum concurrent `fetch_github_image` calls (each holds a blocking thread & HTTP request).
 pub const MAX_IMAGE_FETCHES: usize = 4;
 const MAX_CACHE_BYTES: usize = 48 * 1024 * 1024;
+pub const MAX_FAILED_ENTRIES: usize = 512;
+const NOTIFY_COALESCE_WINDOW: Duration = Duration::from_millis(40);
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 8.0;
 
@@ -42,6 +45,8 @@ const IMAGE_HOSTS: &[&str] = &[
     "media.githubusercontent.com",
     "release-assets.githubusercontent.com",
 ];
+
+pub type DecodedImage = (Arc<Image>, usize, Option<(u32, u32)>);
 
 #[derive(Clone)]
 pub enum ImageEntry {
@@ -71,9 +76,12 @@ struct PendingFetch {
 pub struct GithubImageCache {
     entries: HashMap<String, ImageEntry>,
     order: VecDeque<String>,
+    failed_order: VecDeque<String>,
     total_bytes: usize,
     in_flight: usize,
     queue: VecDeque<PendingFetch>,
+    last_notify: Option<Instant>,
+    _notify_task: Option<Task<()>>,
 }
 
 /// Global wrapper holding the retained [`GithubImageCache`] entity.
@@ -95,9 +103,12 @@ impl GithubImageCache {
         Self {
             entries: HashMap::new(),
             order: VecDeque::new(),
+            failed_order: VecDeque::new(),
             total_bytes: 0,
             in_flight: 0,
             queue: VecDeque::new(),
+            last_notify: None,
+            _notify_task: None,
         }
     }
 
@@ -114,6 +125,9 @@ impl GithubImageCache {
     ) {
         if matches!(self.entries.get(&cache_key), Some(ImageEntry::Failed)) {
             self.entries.remove(&cache_key);
+            if let Some(pos) = self.failed_order.iter().position(|k| k == &cache_key) {
+                self.failed_order.remove(pos);
+            }
         }
         self.request(project_id, cache_key, fetch_url, cx);
     }
@@ -190,16 +204,68 @@ impl GithubImageCache {
 
                 let _updated = weak.update(cx, |this, cx| {
                     this.in_flight = this.in_flight.saturating_sub(1);
-                    if let Some((image, bytes_len, natural_size)) = decoded {
-                        this.insert_loaded(req.cache_key, image, bytes_len, natural_size);
-                    } else {
-                        this.entries.insert(req.cache_key, ImageEntry::Failed);
-                    }
+                    this.record_fetched_entry(req.cache_key, decoded, cx);
                     this.pump(cx);
-                    cx.notify();
                 });
             })
             .detach();
+        }
+    }
+
+    /// Records a completed image/avatar fetch and coalesces observer notifications.
+    pub fn record_fetched_entry(
+        &mut self,
+        key: String,
+        decoded: Option<DecodedImage>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((image, bytes_len, natural_size)) = decoded {
+            self.insert_loaded(key, image, bytes_len, natural_size);
+        } else {
+            self.insert_failed(key);
+        }
+        self.schedule_notify(cx);
+    }
+
+    fn schedule_notify(&mut self, cx: &mut Context<Self>) {
+        let drained = self.in_flight == 0 && self.queue.is_empty();
+        let since_last = self.last_notify.map(|t| t.elapsed());
+        if drained && since_last.is_none_or(|d| d >= NOTIFY_COALESCE_WINDOW) {
+            self._notify_task = None;
+            self.last_notify = Some(Instant::now());
+            cx.notify();
+            return;
+        }
+        if self._notify_task.is_none() {
+            let delay = if drained {
+                NOTIFY_COALESCE_WINDOW.saturating_sub(since_last.unwrap_or_default())
+            } else {
+                NOTIFY_COALESCE_WINDOW
+            };
+            self._notify_task = Some(cx.spawn(async move |weak, cx| {
+                cx.background_executor().timer(delay).await;
+                let _updated = weak.update(cx, |this, cx| {
+                    this._notify_task = None;
+                    this.last_notify = Some(Instant::now());
+                    cx.notify();
+                });
+            }));
+        }
+    }
+
+    fn insert_failed(&mut self, key: String) {
+        if let Some(pos) = self.failed_order.iter().position(|k| k == &key) {
+            self.failed_order.remove(pos);
+        }
+        self.failed_order.push_back(key.clone());
+        self.entries.insert(key, ImageEntry::Failed);
+        while self.failed_order.len() > MAX_FAILED_ENTRIES {
+            let Some(oldest) = self.failed_order.pop_front() else {
+                break;
+            };
+            if matches!(self.entries.get(&oldest), Some(ImageEntry::Failed)) {
+                self.entries.remove(&oldest);
+            }
         }
     }
 
@@ -1121,5 +1187,25 @@ mod tests {
         // = (50 - 2*40, 40 - 2*60) = (-30, -80).
         assert!((f32::from(new_pan.x) - (-30.0)).abs() < 0.01);
         assert!((f32::from(new_pan.y) - (-80.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn failed_entries_are_bounded_by_max_failed_entries() {
+        let mut cache = GithubImageCache::new();
+        for idx in 0..2000 {
+            cache.insert_failed(format!("https://avatars.githubusercontent.com/u/{idx}"));
+        }
+        assert!(cache.failed_order.len() <= MAX_FAILED_ENTRIES);
+        assert!(cache.entries.len() <= MAX_FAILED_ENTRIES);
+        assert!(
+            !cache
+                .entries
+                .contains_key("https://avatars.githubusercontent.com/u/0")
+        );
+        assert!(
+            cache
+                .entries
+                .contains_key("https://avatars.githubusercontent.com/u/1999")
+        );
     }
 }

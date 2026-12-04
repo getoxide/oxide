@@ -245,6 +245,7 @@ pub fn run() {
 
             let core_on_quit = Arc::clone(&core_for_run);
             cx.on_app_quit(move |cx| {
+                CoreGlobal::read(cx).storage.flush_sync();
                 core_on_quit.quit();
                 updates::run_staged_install(&core_on_quit, cx);
                 async {}

@@ -11,14 +11,16 @@ use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectStat
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Selectable as _, Sizable as _,
-    StyledExt as _, h_flex, scroll::ScrollableElement as _, v_flex,
+    StyledExt as _, h_flex,
+    scroll::{ScrollableElement as _, Scrollbar},
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, AppContext as _, ClipboardItem, Context, Entity,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
-    bounce, div, ease_in_out, px,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment, ListState,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, TestSupportExt as _, Window, bounce, div, ease_in_out, list, px,
 };
 use oxide_core::{
     CheckState, GithubAvailability, IssuesState, MergeMethod, MergeState, PullRequest,
@@ -46,7 +48,9 @@ use crate::shared::markdown_editor::{MarkdownEditorProps, render_markdown_editor
 use crate::shared::people::{PeopleCardProps, render_people_card};
 use crate::shared::reactions::{render_reaction_bar, toggle_reaction_groups};
 use crate::shared::split_button::{SplitButtonProps, render_split_button, render_split_menu_item};
-use crate::shared::timeline::{TimelineCallbacks, TimelineRenderProps, render_timeline};
+use crate::shared::timeline::{
+    TimelineCallbacks, TimelineItemProps, render_timeline_item, render_timeline_truncated_row,
+};
 use crate::theme::{FontRole, OxideTheme};
 use crate::workspace::model::WorkspaceModel;
 
@@ -164,6 +168,8 @@ pub struct PullRequestsSurface {
     detail_loading: bool,
     detail_request_id: u64,
     detail_scroll_generation: u64,
+    detail_list_state: ListState,
+    detail_list_generation: u64,
     _detail_fetch_task: Option<Task<()>>,
     candidates: Option<PullRequestCandidates>,
     description_open: bool,
@@ -359,6 +365,8 @@ impl PullRequestsSurface {
             detail_loading: false,
             detail_request_id: 0,
             detail_scroll_generation: 0,
+            detail_list_state: ListState::new(0, ListAlignment::Top, px(240.0)),
+            detail_list_generation: 0,
             _detail_fetch_task: None,
             candidates: None,
             description_open: false,
@@ -486,6 +494,7 @@ impl PullRequestsSurface {
             self.detail = None;
             self.detail_loading = false;
             self.detail_request_id = self.detail_request_id.wrapping_add(1);
+            self.detail_list_state.reset(0);
             self._detail_fetch_task = None;
             self.editing_comment = None;
             self.load_list(cx);
@@ -505,6 +514,7 @@ impl PullRequestsSurface {
         self.detail_loading = false;
         self.detail_request_id = self.detail_request_id.wrapping_add(1);
         self.detail_scroll_generation = self.detail_scroll_generation.wrapping_add(1);
+        self.detail_list_state.reset(0);
         self._detail_fetch_task = None;
         self.list_request_id = self.list_request_id.wrapping_add(1);
         self._list_fetch_task = None;
@@ -1976,9 +1986,8 @@ impl PullRequestsSurface {
             .into_any_element()
     }
 
-    fn render_detail(&self, number: u32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_detail(&mut self, number: u32, cx: &mut Context<Self>) -> AnyElement {
         let mono_font = cx.theme().mono_font_family.clone();
-        let radius_lg = cx.theme().radius_lg;
         let palette = OxideTheme::read(cx).palette;
         let pid = self.project_id;
         // Strictly gate detail rendering so a previous PR's detail can never render here.
@@ -2125,577 +2134,114 @@ impl PullRequestsSurface {
 
         let body_and_footer = if let Some(d) = detail {
             let pr = &d.pull_request;
-            let live = matches!(d.phase, PullRequestPhase::Open | PullRequestPhase::Draft);
-            let is_draft = d.phase == PullRequestPhase::Draft;
-
-            let reqs = if live {
-                merge_requirements(d.phase, &d.checks, d.merge_state, d.review_decision)
-            } else {
-                Vec::new()
-            };
             let (verdict_tone, verdict_label) =
                 readiness(d.phase, &d.checks, d.merge_state, d.review_decision);
 
-            let deduped_checks = dedupe_checks(&d.checks);
-            let counts = count_checks(&d.checks);
-            let has_required = d.checks.iter().any(|c| c.required);
-            let attention_checks: Vec<_> = deduped_checks
-                .iter()
-                .filter(|c| matches!(c.state, CheckState::Failure | CheckState::Pending))
-                .cloned()
-                .collect();
-            let completed_checks: Vec<_> = deduped_checks
-                .iter()
-                .filter(|c| !matches!(c.state, CheckState::Failure | CheckState::Pending))
-                .cloned()
-                .collect();
-            let completed_counts = count_checks(&completed_checks);
-            let inline_completed = attention_checks.is_empty() && completed_checks.len() <= 3;
-
             let callbacks = self.timeline_callbacks(cx);
-            let md_ctx = MarkdownContext {
-                project_id: pid,
-                signed_images: &d.signed_images,
-                workspace_model: self.workspace_model.clone(),
-            };
-            let editing_comment_ref = self
+            let has_truncated_row = d.timeline_truncated && !pr.url.is_empty();
+            let timeline_len = d.timeline.len();
+            let timeline_rows = timeline_len + usize::from(has_truncated_row);
+            let total_slots = 1 + timeline_rows + 1;
+
+            if self.detail_list_generation != self.detail_scroll_generation {
+                self.detail_list_generation = self.detail_scroll_generation;
+                self.detail_list_state
+                    .reset_with_uniform_height(total_slots, px(72.0));
+            } else if self.detail_list_state.item_count() != total_slots {
+                let old = self.detail_list_state.item_count();
+                if old == 0 {
+                    self.detail_list_state
+                        .reset_with_uniform_height(total_slots, px(72.0));
+                } else {
+                    self.detail_list_state.splice(1..old, total_slots - 1);
+                }
+            }
+
+            let list_state = self.detail_list_state.clone();
+            let surface = cx.entity();
+            let root_author = pr.author.clone();
+            let viewer = d.viewer.clone();
+            let root_url = pr.url.clone();
+            let signed_images = Rc::new(d.signed_images.clone());
+            let workspace_model = self.workspace_model.clone();
+            let submitting = self.submitting;
+            let editing_comment = self
                 .editing_comment
                 .as_ref()
-                .map(|(id, input)| (id.as_str(), input, self.edit_comment_preview));
+                .map(|(id, input)| (id.clone(), input.clone(), self.edit_comment_preview));
 
-            let conversation_count = d
-                .timeline
-                .iter()
-                .filter(|item| {
-                    matches!(
-                        item,
-                        oxide_core::TimelineItem::Comment(_) | oxide_core::TimelineItem::Review(_)
-                    )
-                })
-                .count();
-
-            let timeline_el = render_timeline(
-                &TimelineRenderProps {
-                    id_prefix: "pr-tl",
-                    project_id: pid,
-                    items: &d.timeline,
-                    truncated: d.timeline_truncated,
-                    root_url: &pr.url,
-                    root_author: &pr.author,
-                    viewer: &d.viewer,
-                    signed_images: &d.signed_images,
-                    workspace_model: &self.workspace_model,
-                    editing_comment: editing_comment_ref,
-                    submitting: self.submitting,
-                    callbacks: &callbacks,
-                },
-                cx,
-            );
-
-            let entity_rev = cx.entity();
-            let entity_asg = cx.entity();
-            let entity_lbl = cx.entity();
-            let entity_draft = cx.entity();
-            let entity_comment_preview = cx.entity();
-            let entity_comment_submit = cx.entity();
-            let has_comment_draft = !self.comment_input.read(cx).value().trim().is_empty();
-
-            let hero = self.render_pr_hero_metadata(
-                PrHeroProps {
-                    pid,
-                    phase: d.phase,
-                    author: &pr.author,
-                    created_at: &pr.created_at,
-                    head: &pr.head,
-                    base: &pr.base,
-                    diff_stats: Some((d.additions, d.deletions, d.changed_files)),
-                },
-                cx,
-            );
-
-            let scroll_area = v_flex()
+            let scroll_area = div()
+                .id(("pr-detail-scroll", self.detail_scroll_generation))
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .p_3()
-                .gap_3()
-                .overflow_y_scrollbar()
-                .id(("pr-detail-scroll", self.detail_scroll_generation))
-                // 1. Hero
-                .child(hero)
-                // 2. Collapsible Description card (collapsed by default!)
-                .when(
-                    !d.body.trim().is_empty() || !d.reactions.is_empty() || !d.node_id.is_empty(),
-                    |col| {
-                        let has_body = !d.body.trim().is_empty();
-                        col.child(
-                            v_flex()
-                                .w_full()
-                                .rounded(radius_lg)
-                                .border_1()
-                                .border_color(palette.border)
-                                .bg(palette.surface)
-                                .overflow_hidden()
-                                .child(if has_body {
-                                    h_flex()
-                                        .id("pr-desc-toggle")
-                                        .w_full()
-                                        .min_h(px(36.0))
-                                        .px_3()
-                                        .rounded_t(radius_lg)
-                                        .when(!self.description_open, |el| el.rounded_b(radius_lg))
-                                        .justify_between()
-                                        .items_center()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(palette.elevated))
-                                        .active(|s| s.bg(palette.element_active))
-                                        .when(self.description_open, |el| {
-                                            el.border_b_1().border_color(palette.border)
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.description_open = !this.description_open;
-                                            cx.notify();
-                                        }))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_semibold()
-                                                .text_color(palette.text_bright)
-                                                .child("Description"),
-                                        )
-                                        .child(
-                                            Icon::new(if self.description_open {
-                                                IconName::ChevronUp
-                                            } else {
-                                                IconName::ChevronDown
-                                            })
-                                            .xsmall()
-                                            .text_color(palette.text_disabled),
-                                        )
-                                        .into_any_element()
-                                } else {
-                                    div()
-                                        .px_3()
-                                        .pt_2p5()
-                                        .pb_1()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(palette.text_bright)
-                                        .child("Description")
-                                        .into_any_element()
-                                })
-                                .when(has_body && self.description_open, |card| {
-                                    card.child(div().px_3().py_2().child(render_markdown(
-                                        "pr-desc-md",
-                                        &d.body,
-                                        &md_ctx,
-                                        cx,
-                                    )))
-                                })
-                                .child(div().px_3().py_2().child(render_reaction_bar(
-                                    "pr-desc",
-                                    &d.node_id,
-                                    &d.reactions,
-                                    &callbacks.on_toggle_reaction,
-                                    cx,
-                                ))),
-                        )
-                    },
-                )
-                // 3. Merge status box (.pr-status-box)
-                .when(!reqs.is_empty(), |col| {
-                    col.child(
-                        v_flex()
-                            .w_full()
-                            .rounded(radius_lg)
-                            .border_1()
-                            .border_color(palette.border)
-                            .bg(palette.surface)
-                            .overflow_hidden()
-                            .children(reqs.into_iter().enumerate().map(|(idx, req)| {
-                                h_flex()
-                                    .w_full()
-                                    .px_3()
-                                    .py_2p5()
-                                    .gap_2p5()
-                                    .items_start()
-                                    .when(idx > 0, |r| r.border_t_1().border_color(palette.border))
-                                    .when(req.tone == Tone::Bad, |r| {
-                                        r.bg(palette.tint(palette.error, 0.07))
-                                    })
-                                    .child(
-                                        div()
-                                            .pt(px(1.0))
-                                            .child(render_tone_icon(req.tone, 15.0, cx)),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap(px(2.0))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_semibold()
-                                                    .text_color(palette.text_bright)
-                                                    .child(req.title),
-                                            )
-                                            .when_some(
-                                                req.detail.filter(|_| req.tone != Tone::Ok),
-                                                |c, detail_txt| {
-                                                    c.child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(palette.text_muted)
-                                                            .child(detail_txt),
-                                                    )
-                                                },
-                                            ),
-                                    )
-                                    .when(req.kind == MergeRequirementKind::Behind, |r| {
-                                        r.child(
-                                            Button::new("pr-update-branch")
-                                                .outline()
-                                                .xsmall()
-                                                .loading(self.submitting)
-                                                .disabled(self.submitting)
-                                                .label(if self.submitting {
-                                                    "Updating…"
-                                                } else {
-                                                    "Update branch"
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.update_branch(number, cx);
-                                                })),
-                                        )
-                                    })
-                            })),
-                    )
-                })
-                // 4. Checks box (.pr-checks-box)
-                .when(!deduped_checks.is_empty(), |col| {
-                    let summary = describe_checks(counts, " · ");
-                    let segments = [
-                        (counts.failing, palette.error),
-                        (counts.neutral, palette.text_muted),
-                        (counts.skipped, palette.text_disabled),
-                        (counts.pending, palette.warning),
-                        (counts.passing, palette.success),
-                    ];
-                    let completed_label = if !attention_checks.is_empty() {
-                        describe_checks(completed_counts, " · ")
-                    } else if completed_counts.passing == completed_checks.len() {
-                        format!("All {} passed", completed_checks.len())
-                    } else {
-                        format!(
-                            "All {} completed: {}",
-                            completed_checks.len(),
-                            describe_checks(completed_counts, " · ")
-                        )
-                    };
-
-                    col.child(
-                        v_flex()
-                            .w_full()
-                            .rounded(radius_lg)
-                            .border_1()
-                            .border_color(palette.border)
-                            .bg(palette.surface)
-                            .overflow_hidden()
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .px_3()
-                                    .py_2p5()
-                                    .gap_2p5()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(palette.text_bright)
-                                            .child("Checks"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(palette.text_muted)
-                                            .child(summary),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .w(px(96.0))
-                                            .h(px(6.0))
-                                            .gap(px(2.0))
-                                            .rounded_full()
-                                            .overflow_hidden()
-                                            .flex_shrink_0()
-                                            .children(
-                                                segments.into_iter().filter(|(n, _)| *n > 0).map(
-                                                    |(n, color)| {
-                                                        div()
-                                                            .h_full()
-                                                            .min_w(px(6.0))
-                                                            .flex_grow(n as f32)
-                                                            .bg(color)
-                                                    },
-                                                ),
-                                            ),
-                                    ),
-                            )
-                            .children(attention_checks.iter().enumerate().map(|(idx, chk)| {
-                                self.render_check_row(
-                                    &format!("pr-chk-attn-{idx}"),
-                                    chk,
-                                    has_required && !chk.required,
-                                    cx,
-                                )
-                            }))
-                            .when(!completed_checks.is_empty(), |box_col| {
-                                if inline_completed {
-                                    box_col.children(completed_checks.iter().enumerate().map(
-                                        |(idx, chk)| {
-                                            self.render_check_row(
-                                                &format!("pr-chk-done-{idx}"),
-                                                chk,
-                                                has_required && !chk.required,
-                                                cx,
-                                            )
-                                        },
-                                    ))
-                                } else {
-                                    box_col
-                                        .child(
-                                            h_flex()
-                                                .id("pr-checks-completed-toggle")
-                                                .w_full()
-                                                .min_h(px(36.0))
-                                                .px_3()
-                                                .gap_2p5()
-                                                .items_center()
-                                                .border_t_1()
-                                                .border_color(palette.border)
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(palette.elevated))
-                                                .active(|s| s.bg(palette.element_active))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.checks_completed_open =
-                                                        !this.checks_completed_open;
-                                                    cx.notify();
-                                                }))
-                                                .child(
-                                                    Icon::new(LucideIcon::CircleCheck)
-                                                        .size(px(14.0))
-                                                        .text_color(
-                                                            if completed_counts.passing
-                                                                == completed_checks.len()
-                                                            {
-                                                                palette.success
-                                                            } else {
-                                                                palette.text_muted
-                                                            },
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .text_xs()
-                                                        .text_color(palette.text_muted)
-                                                        .child(completed_label),
-                                                )
-                                                .child(
-                                                    Icon::new(if self.checks_completed_open {
-                                                        IconName::ChevronUp
-                                                    } else {
-                                                        IconName::ChevronDown
-                                                    })
-                                                    .xsmall()
-                                                    .text_color(palette.text_disabled),
-                                                ),
-                                        )
-                                        .when(self.checks_completed_open, |expanded| {
-                                            expanded.children(
-                                                completed_checks.iter().enumerate().map(
-                                                    |(idx, chk)| {
-                                                        self.render_check_row(
-                                                            &format!("pr-chk-done-{idx}"),
-                                                            chk,
-                                                            has_required && !chk.required,
-                                                            cx,
-                                                        )
-                                                    },
-                                                ),
-                                            )
-                                        })
-                                }
-                            }),
-                    )
-                })
-                // 5. Details card (Reviewers, Assignees, Labels)
-                .child(render_people_card(
-                    PeopleCardProps {
-                        id_prefix: "pr-detail",
-                        project_id: pid,
-                        editable: live,
-                        busy: self.submitting,
-                        viewer: &d.viewer,
-                        author: &pr.author,
-                        assignees: &d.assignees,
-                        labels: &d.labels,
-                        reviewers: Some(&d.reviewers),
-                        show_convert_to_draft: live && !is_draft,
-                        candidates: self.candidates.as_ref(),
-                        reviewer_filter: Some(&self.reviewer_filter_input),
-                        assignee_filter: &self.assignee_filter_input,
-                        label_filter: &self.label_filter_input,
-                        on_toggle_reviewer: Some(Rc::new(move |user, add, cx| {
-                            entity_rev.update(cx, |this, cx| {
-                                let mut edit = PullRequestEdit::default();
-                                if add {
-                                    edit.add_reviewers.push(user);
-                                } else {
-                                    edit.remove_reviewers.push(user);
-                                }
-                                this.edit_pr(number, edit, cx);
-                            });
-                        })),
-                        on_toggle_assignee: Rc::new(move |user, add, cx| {
-                            entity_asg.update(cx, |this, cx| {
-                                let mut edit = PullRequestEdit::default();
-                                if add {
-                                    edit.add_assignees.push(user);
-                                } else {
-                                    edit.remove_assignees.push(user);
-                                }
-                                this.edit_pr(number, edit, cx);
-                            });
-                        }),
-                        on_toggle_label: Rc::new(move |lbl, add, cx| {
-                            entity_lbl.update(cx, |this, cx| {
-                                let mut edit = PullRequestEdit::default();
-                                if add {
-                                    edit.add_labels.push(lbl);
-                                } else {
-                                    edit.remove_labels.push(lbl);
-                                }
-                                this.edit_pr(number, edit, cx);
-                            });
-                        }),
-                        on_convert_to_draft: Some(Rc::new(move |cx| {
-                            entity_draft.update(cx, |this, cx| {
-                                this.set_draft_flag(number, true, cx);
-                            });
-                        })),
-                    },
-                    cx,
-                ))
-                // 6. Conversation
+                .w_full()
+                .overflow_hidden()
                 .child(
-                    v_flex()
-                        .w_full()
-                        .gap_2()
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .child(
-                                    Icon::new(LucideIcon::MessageSquare)
-                                        .xsmall()
-                                        .text_color(palette.text_disabled),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(palette.text_bright)
-                                        .child("Conversation"),
-                                )
-                                .when(conversation_count > 0, |row| {
-                                    row.child(
-                                        div()
-                                            .h(px(18.0))
-                                            .px(px(6.0))
-                                            .rounded_full()
-                                            .bg(palette.element)
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(11.0))
-                                            .font_medium()
-                                            .text_color(palette.text_muted)
-                                            .child(conversation_count.to_string()),
-                                    )
-                                }),
-                        )
-                        .child(timeline_el)
-                        .child(
-                            h_flex()
+                    list(list_state.clone(), move |ix, _window, cx| {
+                        if ix == 0 {
+                            let callbacks = callbacks.clone();
+                            return surface.update(cx, |this, cx| {
+                                this.render_pr_detail_header_slot(number, &callbacks, cx)
+                            });
+                        }
+                        if ix == total_slots - 1 {
+                            return surface.update(cx, |this, cx| {
+                                this.render_pr_detail_composer_slot(number, cx)
+                            });
+                        }
+                        if has_truncated_row && ix == 1 + timeline_len {
+                            return div()
                                 .w_full()
-                                .gap_2()
-                                .items_start()
-                                .when(!d.viewer.is_empty(), |row| {
-                                    row.child(
-                                        div()
-                                            .mt(px(4.0))
-                                            .flex_shrink_0()
-                                            .child(render_avatar(&d.viewer, 24.0, pid, cx)),
-                                    )
-                                })
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_2()
-                                        .items_end()
-                                        .child(render_markdown_editor(
-                                            MarkdownEditorProps {
-                                                id_prefix: "pr-comment-md",
-                                                textarea: &self.comment_input,
-                                                preview_active: self.comment_preview,
-                                                disabled: self.submitting,
-                                                md: md_ctx,
-                                                on_toggle_preview: Arc::new(
-                                                    move |preview, _, cx| {
-                                                        entity_comment_preview.update(
-                                                            cx,
-                                                            |this, cx| {
-                                                                this.comment_preview = preview;
-                                                                cx.notify();
-                                                            },
-                                                        );
-                                                    },
-                                                ),
-                                                on_submit: Some(Arc::new(move |window, cx| {
-                                                    entity_comment_submit.update(cx, |this, cx| {
-                                                        this.submit_comment(number, window, cx);
-                                                    });
-                                                })),
-                                            },
-                                            cx,
-                                        ))
-                                        .child(
-                                            Button::new("pr-comment-submit")
-                                                .outline()
-                                                .small()
-                                                .loading(self.submitting)
-                                                .disabled(self.submitting || !has_comment_draft)
-                                                .label(if self.submitting {
-                                                    "Commenting…"
-                                                } else {
-                                                    "Comment"
-                                                })
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.submit_comment(number, window, cx);
-                                                    },
-                                                )),
-                                        ),
-                                ),
-                        ),
-                );
+                                .px_3()
+                                .child(render_timeline_truncated_row(
+                                    "pr-tl",
+                                    ix - 1,
+                                    timeline_rows,
+                                    &root_url,
+                                    &workspace_model,
+                                    cx,
+                                ))
+                                .into_any_element();
+                        }
+                        let item_opt = surface
+                            .read(cx)
+                            .detail
+                            .as_ref()
+                            .and_then(|d| d.timeline.get(ix - 1))
+                            .cloned();
+                        if let Some(item) = item_opt {
+                            let editing_ref = editing_comment
+                                .as_ref()
+                                .map(|(id, input, preview)| (id.as_str(), input, *preview));
+                            let item_props = TimelineItemProps {
+                                id_prefix: "pr-tl",
+                                project_id: pid,
+                                root_author: &root_author,
+                                viewer: &viewer,
+                                signed_images: signed_images.as_slice(),
+                                workspace_model: &workspace_model,
+                                editing_comment: editing_ref,
+                                submitting,
+                                callbacks: &callbacks,
+                            };
+                            return div()
+                                .w_full()
+                                .px_3()
+                                .child(render_timeline_item(
+                                    ix - 1,
+                                    timeline_rows,
+                                    &item,
+                                    &item_props,
+                                    cx,
+                                ))
+                                .into_any_element();
+                        }
+                        div().into_any_element()
+                    })
+                    .size_full(),
+                )
+                .child(Scrollbar::vertical(&list_state));
 
             // Sticky footer (.pr-merge)
             let footer = self.render_merge_footer(number, &d, verdict_tone, verdict_label, cx);
@@ -2761,6 +2307,571 @@ impl PullRequestsSurface {
                 )
             })
             .child(body_and_footer)
+            .into_any_element()
+    }
+
+    fn render_pr_detail_header_slot(
+        &mut self,
+        number: u32,
+        callbacks: &TimelineCallbacks,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(d) = self.detail.as_ref() else {
+            return div().into_any_element();
+        };
+        let palette = OxideTheme::read(cx).palette;
+        let radius_lg = cx.theme().radius_lg;
+        let pid = self.project_id;
+        let pr = &d.pull_request;
+        let live = matches!(d.phase, PullRequestPhase::Open | PullRequestPhase::Draft);
+        let is_draft = d.phase == PullRequestPhase::Draft;
+
+        let reqs = if live {
+            merge_requirements(d.phase, &d.checks, d.merge_state, d.review_decision)
+        } else {
+            Vec::new()
+        };
+        let deduped_checks = dedupe_checks(&d.checks);
+        let counts = count_checks(&d.checks);
+        let has_required = d.checks.iter().any(|c| c.required);
+        let attention_checks: Vec<_> = deduped_checks
+            .iter()
+            .filter(|c| matches!(c.state, CheckState::Failure | CheckState::Pending))
+            .cloned()
+            .collect();
+        let completed_checks: Vec<_> = deduped_checks
+            .iter()
+            .filter(|c| !matches!(c.state, CheckState::Failure | CheckState::Pending))
+            .cloned()
+            .collect();
+        let completed_counts = count_checks(&completed_checks);
+        let inline_completed = attention_checks.is_empty() && completed_checks.len() <= 3;
+
+        let md_ctx = MarkdownContext {
+            project_id: pid,
+            signed_images: &d.signed_images,
+            workspace_model: self.workspace_model.clone(),
+        };
+        let conversation_count = d
+            .timeline
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    oxide_core::TimelineItem::Comment(_) | oxide_core::TimelineItem::Review(_)
+                )
+            })
+            .count();
+
+        let entity_rev = cx.entity();
+        let entity_asg = cx.entity();
+        let entity_lbl = cx.entity();
+        let entity_draft = cx.entity();
+
+        let hero = self.render_pr_hero_metadata(
+            PrHeroProps {
+                pid,
+                phase: d.phase,
+                author: &pr.author,
+                created_at: &pr.created_at,
+                head: &pr.head,
+                base: &pr.base,
+                diff_stats: Some((d.additions, d.deletions, d.changed_files)),
+            },
+            cx,
+        );
+
+        v_flex()
+            .w_full()
+            .px_3()
+            .pt_3()
+            .pb_2()
+            .gap_3()
+            // 1. Hero
+            .child(hero)
+            // 2. Collapsible Description card (collapsed by default!)
+            .when(
+                !d.body.trim().is_empty() || !d.reactions.is_empty() || !d.node_id.is_empty(),
+                |col| {
+                    let has_body = !d.body.trim().is_empty();
+                    col.child(
+                        v_flex()
+                            .w_full()
+                            .rounded(radius_lg)
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.surface)
+                            .overflow_hidden()
+                            .child(if has_body {
+                                h_flex()
+                                    .id("pr-desc-toggle")
+                                    .w_full()
+                                    .min_h(px(36.0))
+                                    .px_3()
+                                    .rounded_t(radius_lg)
+                                    .when(!self.description_open, |el| el.rounded_b(radius_lg))
+                                    .justify_between()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(palette.elevated))
+                                    .active(|s| s.bg(palette.element_active))
+                                    .when(self.description_open, |el| {
+                                        el.border_b_1().border_color(palette.border)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.description_open = !this.description_open;
+                                        this.detail_list_state.remeasure_items(0..1);
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(palette.text_bright)
+                                            .child("Description"),
+                                    )
+                                    .child(
+                                        Icon::new(if self.description_open {
+                                            IconName::ChevronUp
+                                        } else {
+                                            IconName::ChevronDown
+                                        })
+                                        .xsmall()
+                                        .text_color(palette.text_disabled),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .px_3()
+                                    .pt_2p5()
+                                    .pb_1()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(palette.text_bright)
+                                    .child("Description")
+                                    .into_any_element()
+                            })
+                            .when(has_body && self.description_open, |card| {
+                                card.child(div().px_3().py_2().child(render_markdown(
+                                    "pr-desc-md",
+                                    &d.body,
+                                    &md_ctx,
+                                    cx,
+                                )))
+                            })
+                            .child(div().px_3().py_2().child(render_reaction_bar(
+                                "pr-desc",
+                                &d.node_id,
+                                &d.reactions,
+                                &callbacks.on_toggle_reaction,
+                                cx,
+                            ))),
+                    )
+                },
+            )
+            // 3. Merge status box (.pr-status-box)
+            .when(!reqs.is_empty(), |col| {
+                col.child(
+                    v_flex()
+                        .w_full()
+                        .rounded(radius_lg)
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface)
+                        .overflow_hidden()
+                        .children(reqs.into_iter().enumerate().map(|(idx, req)| {
+                            h_flex()
+                                .w_full()
+                                .px_3()
+                                .py_2p5()
+                                .gap_2p5()
+                                .items_start()
+                                .when(idx > 0, |r| r.border_t_1().border_color(palette.border))
+                                .when(req.tone == Tone::Bad, |r| {
+                                    r.bg(palette.tint(palette.error, 0.07))
+                                })
+                                .child(
+                                    div()
+                                        .pt(px(1.0))
+                                        .child(render_tone_icon(req.tone, 15.0, cx)),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(palette.text_bright)
+                                                .child(req.title),
+                                        )
+                                        .when_some(
+                                            req.detail.filter(|_| req.tone != Tone::Ok),
+                                            |c, detail_txt| {
+                                                c.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(palette.text_muted)
+                                                        .child(detail_txt),
+                                                )
+                                            },
+                                        ),
+                                )
+                                .when(req.kind == MergeRequirementKind::Behind, |r| {
+                                    r.child(
+                                        Button::new("pr-update-branch")
+                                            .outline()
+                                            .xsmall()
+                                            .loading(self.submitting)
+                                            .disabled(self.submitting)
+                                            .label(if self.submitting {
+                                                "Updating…"
+                                            } else {
+                                                "Update branch"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.update_branch(number, cx);
+                                            })),
+                                    )
+                                })
+                        })),
+                )
+            })
+            // 4. Checks box (.pr-checks-box)
+            .when(!deduped_checks.is_empty(), |col| {
+                let summary = describe_checks(counts, " · ");
+                let segments = [
+                    (counts.failing, palette.error),
+                    (counts.neutral, palette.text_muted),
+                    (counts.skipped, palette.text_disabled),
+                    (counts.pending, palette.warning),
+                    (counts.passing, palette.success),
+                ];
+                let completed_label = if !attention_checks.is_empty() {
+                    describe_checks(completed_counts, " · ")
+                } else if completed_counts.passing == completed_checks.len() {
+                    format!("All {} passed", completed_checks.len())
+                } else {
+                    format!(
+                        "All {} completed: {}",
+                        completed_checks.len(),
+                        describe_checks(completed_counts, " · ")
+                    )
+                };
+
+                col.child(
+                    v_flex()
+                        .w_full()
+                        .rounded(radius_lg)
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface)
+                        .overflow_hidden()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .px_3()
+                                .py_2p5()
+                                .gap_2p5()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(palette.text_bright)
+                                        .child("Checks"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .child(summary),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w(px(96.0))
+                                        .h(px(6.0))
+                                        .gap(px(2.0))
+                                        .rounded_full()
+                                        .overflow_hidden()
+                                        .flex_shrink_0()
+                                        .children(
+                                            segments.into_iter().filter(|(n, _)| *n > 0).map(
+                                                |(n, color)| {
+                                                    div()
+                                                        .h_full()
+                                                        .min_w(px(6.0))
+                                                        .flex_grow(n as f32)
+                                                        .bg(color)
+                                                },
+                                            ),
+                                        ),
+                                ),
+                        )
+                        .children(attention_checks.iter().enumerate().map(|(idx, chk)| {
+                            self.render_check_row(
+                                &format!("pr-chk-attn-{idx}"),
+                                chk,
+                                has_required && !chk.required,
+                                cx,
+                            )
+                        }))
+                        .when(!completed_checks.is_empty(), |box_col| {
+                            if inline_completed {
+                                box_col.children(completed_checks.iter().enumerate().map(
+                                    |(idx, chk)| {
+                                        self.render_check_row(
+                                            &format!("pr-chk-done-{idx}"),
+                                            chk,
+                                            has_required && !chk.required,
+                                            cx,
+                                        )
+                                    },
+                                ))
+                            } else {
+                                box_col
+                                    .child(
+                                        h_flex()
+                                            .id("pr-checks-completed-toggle")
+                                            .w_full()
+                                            .min_h(px(36.0))
+                                            .px_3()
+                                            .gap_2p5()
+                                            .items_center()
+                                            .border_t_1()
+                                            .border_color(palette.border)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(palette.elevated))
+                                            .active(|s| s.bg(palette.element_active))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.checks_completed_open =
+                                                    !this.checks_completed_open;
+                                                this.detail_list_state.remeasure_items(0..1);
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                Icon::new(LucideIcon::CircleCheck)
+                                                    .size(px(14.0))
+                                                    .text_color(
+                                                        if completed_counts.passing
+                                                            == completed_checks.len()
+                                                        {
+                                                            palette.success
+                                                        } else {
+                                                            palette.text_muted
+                                                        },
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(palette.text_muted)
+                                                    .child(completed_label),
+                                            )
+                                            .child(
+                                                Icon::new(if self.checks_completed_open {
+                                                    IconName::ChevronUp
+                                                } else {
+                                                    IconName::ChevronDown
+                                                })
+                                                .xsmall()
+                                                .text_color(palette.text_disabled),
+                                            ),
+                                    )
+                                    .when(self.checks_completed_open, |expanded| {
+                                        expanded.children(completed_checks.iter().enumerate().map(
+                                            |(idx, chk)| {
+                                                self.render_check_row(
+                                                    &format!("pr-chk-done-{idx}"),
+                                                    chk,
+                                                    has_required && !chk.required,
+                                                    cx,
+                                                )
+                                            },
+                                        ))
+                                    })
+                            }
+                        }),
+                )
+            })
+            // 5. Details card (Reviewers, Assignees, Labels)
+            .child(render_people_card(
+                PeopleCardProps {
+                    id_prefix: "pr-detail",
+                    project_id: pid,
+                    editable: live,
+                    busy: self.submitting,
+                    viewer: &d.viewer,
+                    author: &pr.author,
+                    assignees: &d.assignees,
+                    labels: &d.labels,
+                    reviewers: Some(&d.reviewers),
+                    show_convert_to_draft: live && !is_draft,
+                    candidates: self.candidates.as_ref(),
+                    reviewer_filter: Some(&self.reviewer_filter_input),
+                    assignee_filter: &self.assignee_filter_input,
+                    label_filter: &self.label_filter_input,
+                    on_toggle_reviewer: Some(Rc::new(move |user, add, cx| {
+                        entity_rev.update(cx, |this, cx| {
+                            let mut edit = PullRequestEdit::default();
+                            if add {
+                                edit.add_reviewers.push(user);
+                            } else {
+                                edit.remove_reviewers.push(user);
+                            }
+                            this.edit_pr(number, edit, cx);
+                        });
+                    })),
+                    on_toggle_assignee: Rc::new(move |user, add, cx| {
+                        entity_asg.update(cx, |this, cx| {
+                            let mut edit = PullRequestEdit::default();
+                            if add {
+                                edit.add_assignees.push(user);
+                            } else {
+                                edit.remove_assignees.push(user);
+                            }
+                            this.edit_pr(number, edit, cx);
+                        });
+                    }),
+                    on_toggle_label: Rc::new(move |lbl, add, cx| {
+                        entity_lbl.update(cx, |this, cx| {
+                            let mut edit = PullRequestEdit::default();
+                            if add {
+                                edit.add_labels.push(lbl);
+                            } else {
+                                edit.remove_labels.push(lbl);
+                            }
+                            this.edit_pr(number, edit, cx);
+                        });
+                    }),
+                    on_convert_to_draft: Some(Rc::new(move |cx| {
+                        entity_draft.update(cx, |this, cx| {
+                            this.set_draft_flag(number, true, cx);
+                        });
+                    })),
+                },
+                cx,
+            ))
+            // 6. Conversation header
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        Icon::new(LucideIcon::MessageSquare)
+                            .xsmall()
+                            .text_color(palette.text_disabled),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(palette.text_bright)
+                            .child("Conversation"),
+                    )
+                    .when(conversation_count > 0, |row| {
+                        row.child(
+                            div()
+                                .h(px(18.0))
+                                .px(px(6.0))
+                                .rounded_full()
+                                .bg(palette.element)
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.0))
+                                .font_medium()
+                                .text_color(palette.text_muted)
+                                .child(conversation_count.to_string()),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_pr_detail_composer_slot(
+        &mut self,
+        number: u32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(d) = self.detail.as_ref() else {
+            return div().into_any_element();
+        };
+        let pid = self.project_id;
+        let md_ctx = MarkdownContext {
+            project_id: pid,
+            signed_images: &d.signed_images,
+            workspace_model: self.workspace_model.clone(),
+        };
+        let has_comment_draft = !self.comment_input.read(cx).value().trim().is_empty();
+        let entity_comment_preview = cx.entity();
+        let entity_comment_submit = cx.entity();
+
+        h_flex()
+            .w_full()
+            .px_3()
+            .pt_2()
+            .pb_3()
+            .gap_2()
+            .items_start()
+            .when(!d.viewer.is_empty(), |row| {
+                row.child(
+                    div()
+                        .mt(px(4.0))
+                        .flex_shrink_0()
+                        .child(render_avatar(&d.viewer, 24.0, pid, cx)),
+                )
+            })
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .items_end()
+                    .child(render_markdown_editor(
+                        MarkdownEditorProps {
+                            id_prefix: "pr-comment-md",
+                            textarea: &self.comment_input,
+                            preview_active: self.comment_preview,
+                            disabled: self.submitting,
+                            md: md_ctx,
+                            on_toggle_preview: Arc::new(move |preview, _, cx| {
+                                entity_comment_preview.update(cx, |this, cx| {
+                                    this.comment_preview = preview;
+                                    cx.notify();
+                                });
+                            }),
+                            on_submit: Some(Arc::new(move |window, cx| {
+                                entity_comment_submit.update(cx, |this, cx| {
+                                    this.submit_comment(number, window, cx);
+                                });
+                            })),
+                        },
+                        cx,
+                    ))
+                    .child(
+                        Button::new("pr-comment-submit")
+                            .outline()
+                            .small()
+                            .loading(self.submitting)
+                            .disabled(self.submitting || !has_comment_draft)
+                            .label(if self.submitting {
+                                "Commenting…"
+                            } else {
+                                "Comment"
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.submit_comment(number, window, cx);
+                            })),
+                    ),
+            )
             .into_any_element()
     }
 

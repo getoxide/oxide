@@ -29,6 +29,24 @@ pub struct BlockParser {
 
 impl BlockParser {
     pub fn push(&mut self, text: &str) -> Vec<BlockEvent> {
+        if self.pending.is_empty() && !text.contains(PREFIX) {
+            let mut keep = 0;
+            for n in 1..PREFIX.len() {
+                if text.ends_with(&PREFIX[..n]) {
+                    keep = n;
+                }
+            }
+            let cut = text.len() - keep;
+            if keep > 0 {
+                self.pending.push_str(&text[cut..]);
+            }
+            return if cut > 0 {
+                vec![BlockEvent::Output(text[..cut].to_string())]
+            } else {
+                Vec::new()
+            };
+        }
+
         self.pending.push_str(text);
         let mut events = Vec::new();
 
@@ -48,6 +66,9 @@ impl BlockParser {
                     self.pending = self.pending[cut..].to_string();
                 } else {
                     self.pending.clear();
+                    if self.pending.capacity() > 64 * 1024 {
+                        self.pending.shrink_to_fit();
+                    }
                 }
                 break;
             };
@@ -131,6 +152,33 @@ impl AltScreenFilter {
     }
 
     pub fn push(&mut self, text: &str) -> AltScreenSplit {
+        if self.pending.is_empty() && !text.contains("\x1b[?") {
+            let mut keep = 0;
+            for seq in ALL_ALT_SEQS {
+                for n in 1..seq.len() {
+                    if text.ends_with(&seq[..n]) {
+                        keep = keep.max(n);
+                    }
+                }
+            }
+            let cut = text.len() - keep;
+            if keep > 0 {
+                self.pending.push_str(&text[cut..]);
+            }
+            let mut out = AltScreenSplit {
+                used_alt: self.used_alt,
+                ..Default::default()
+            };
+            if cut > 0 {
+                if self.in_alt {
+                    out.alt.push_str(&text[..cut]);
+                } else {
+                    out.main.push_str(&text[..cut]);
+                }
+            }
+            return out;
+        }
+
         self.pending.push_str(text);
         let mut out = AltScreenSplit {
             used_alt: self.used_alt,
@@ -139,18 +187,20 @@ impl AltScreenFilter {
 
         while !self.pending.is_empty() {
             let mut next_match: Option<(usize, usize, bool)> = None;
-            for seq in ALT_ENTER_SEQS {
-                if let Some(pos) = self.pending.find(seq)
-                    && next_match.is_none_or(|(best, _, _)| pos < best)
-                {
-                    next_match = Some((pos, seq.len(), true));
+            if self.pending.contains("\x1b[?") {
+                for seq in ALT_ENTER_SEQS {
+                    if let Some(pos) = self.pending.find(seq)
+                        && next_match.is_none_or(|(best, _, _)| pos < best)
+                    {
+                        next_match = Some((pos, seq.len(), true));
+                    }
                 }
-            }
-            for seq in ALT_EXIT_SEQS {
-                if let Some(pos) = self.pending.find(seq)
-                    && next_match.is_none_or(|(best, _, _)| pos < best)
-                {
-                    next_match = Some((pos, seq.len(), false));
+                for seq in ALT_EXIT_SEQS {
+                    if let Some(pos) = self.pending.find(seq)
+                        && next_match.is_none_or(|(best, _, _)| pos < best)
+                    {
+                        next_match = Some((pos, seq.len(), false));
+                    }
                 }
             }
 
@@ -176,6 +226,9 @@ impl AltScreenFilter {
                     self.pending = self.pending[cut..].to_string();
                 } else {
                     self.pending.clear();
+                    if self.pending.capacity() > 64 * 1024 {
+                        self.pending.shrink_to_fit();
+                    }
                 }
                 break;
             };
