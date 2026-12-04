@@ -8,7 +8,8 @@ use gpui_kit::{App, Context, Task, Window};
 use oxide_core::{ProjectSummary, TerminalPlace};
 
 use super::session::{
-    PersistedTerminalTab, PersistedTerminals, SessionSnapshot, read_session, write_session,
+    PersistedTerminalTab, PersistedTerminals, SessionSnapshot, read_session, read_terminal_cwd,
+    write_session,
 };
 use super::split_layout::{Half, ProjectLayouts};
 use crate::bridge::{CoreGlobal, run_core};
@@ -86,7 +87,7 @@ impl WorkspaceModel {
                         id: t.id,
                         shell_id: None,
                         project_id: t.project_id,
-                        folder: None,
+                        folder: read_terminal_cwd(&storage, t.id),
                         repository: None,
                         name: t.name,
                         custom_name: t.custom_name,

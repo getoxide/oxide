@@ -94,6 +94,14 @@ pub fn read_session(storage: &UiStorage) -> Option<SessionSnapshot> {
     Some(snapshot)
 }
 
+/// The folder a restored Terminal was last in, so the sidebar can show it before its shell starts.
+pub fn read_terminal_cwd(storage: &UiStorage, tab_id: u32) -> Option<String> {
+    storage
+        .read::<TerminalSession>(&keys::terminal_session(&tab_id.to_string()))?
+        .cwd
+        .filter(|cwd| !cwd.trim().is_empty())
+}
+
 pub fn write_session(storage: &UiStorage, snapshot: &SessionSnapshot) {
     if !restore_session_enabled(storage) {
         return;
@@ -128,5 +136,32 @@ mod tests {
 
         set_restore_session(&storage, false);
         assert!(read_session(&storage).is_none());
+    }
+
+    #[test]
+    fn restored_terminal_cwd_is_read_from_its_saved_session() {
+        let storage = UiStorage::in_memory();
+        assert_eq!(read_terminal_cwd(&storage, 3), None);
+
+        storage.write(
+            &keys::terminal_session("3"),
+            &TerminalSession {
+                cwd: Some("/Users/me/code".into()),
+                blocks: vec![],
+            },
+        );
+        assert_eq!(
+            read_terminal_cwd(&storage, 3).as_deref(),
+            Some("/Users/me/code")
+        );
+
+        storage.write(
+            &keys::terminal_session("4"),
+            &TerminalSession {
+                cwd: Some("  ".into()),
+                blocks: vec![],
+            },
+        );
+        assert_eq!(read_terminal_cwd(&storage, 4), None);
     }
 }
