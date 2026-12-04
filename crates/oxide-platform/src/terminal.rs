@@ -15,7 +15,7 @@
 //! |---|---|---|---|
 //! | start | `<token>;start` | the block wrapper of [`block_script`] (`imp/posix`, `imp/windows`), before the command | app `BlockParser` (`Start`); Core ignores it |
 //! | end | `<token>;end;<exit>;<folder>` | the block wrapper after the command, or the shell's prompt hook when the wrapper could not finish (Ctrl+C): zsh `precmd`, bash `PROMPT_COMMAND`, PowerShell `prompt` | Core `ShellMarkers` (token and folder; ignores `<exit>`); app `BlockParser` (`End`, `<exit>` must be an integer, else the marker is dropped) |
-//! | prompt | `prompt;<folder>` | the same prompt hooks, only outside a block | Core `ShellMarkers`; the app ignores it (it is consumed, not shown) |
+//! | prompt | `prompt;<folder>` | the same prompt hooks, only outside a block | Core `ShellMarkers` (folder; with `end`, it also tells Core's `InputGate` to type a block's next line); the app ignores it (it is consumed, not shown) |
 //! | complete | `complete;<id>;<base64 JSON>` | [`completion_script`], PowerShell only: `<id>` is a number Core chose for the request, the JSON holds `replacementIndex`, `replacementLength` and `matches` | `terminal_completion::complete` in Core, which scans the raw stream for its own `<id>`; `ShellMarkers` and the app ignore it |
 //! | closed | `closed` | Core itself, to the subscribers of a Terminal's output, once the shell's output ends; never the shell | app `BlockParser` (`Closed`); `ShellMarkers` never sees it |
 //!
