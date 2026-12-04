@@ -247,6 +247,99 @@ fn code_workbench_open_edit_and_save_file(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn opening_lsp_file_in_untrusted_project_prompts_once_and_respects_restricted_mode(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::WindowExt as _;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("untrusted-rs");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+    std::fs::write(repo_dir.join("lib.rs"), "pub fn lib() {}\n").expect("write lib.rs");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    assert_eq!(
+        core.project_trust_state(project.id).unwrap(),
+        oxide_core::ProjectTrustState::Undecided
+    );
+
+    let storage = UiStorage::in_memory();
+    let mut workbench_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                workbench_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = workbench_slot.expect("workbench created");
+
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "opening an LSP-supported file in an undecided project must open the trust dialog"
+        );
+        // Simulate choosing Restricted Mode and closing the dialog.
+        wb.update(cx, |view, cx| {
+            view.restrict_project(cx);
+        });
+        window.close_dialog(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(
+        core.project_trust_state(project.id).unwrap(),
+        oxide_core::ProjectTrustState::Restricted
+    );
+
+    // Opening another LSP-supported file in Restricted Mode must not re-open the dialog.
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("lib.rs".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            !window.has_active_dialog(cx),
+            "Restricted Mode must not re-prompt on subsequent file opens"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn context_menu_item_renders_and_dispatches_click(cx: &mut TestAppContext) {
     use std::cell::Cell;
 

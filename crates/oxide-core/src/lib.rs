@@ -92,6 +92,15 @@ use terminal::{TerminalSession, next_id};
 const DB_FILE: &str = "oxide.db";
 const PROCESSES_FILE: &str = "processes.json";
 
+/// Explicit workspace trust state for a Project (ADR-0016).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ProjectTrustState {
+    Undecided,
+    Restricted,
+    Trusted,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProjectSummary {
     pub id: u32,
@@ -736,9 +745,12 @@ impl Core {
     }
 
     /// Creates `parent/name` with `git init` and registers it as a Project.
+    /// Newly created empty folders start trusted.
     pub fn create_project(&self, parent: &str, name: &str) -> Result<ProjectSummary> {
         let dest = project_setup::create(&self.expand_home(parent.trim()), name)?;
-        self.add_created_project(&dest)
+        let project = self.add_created_project(&dest)?;
+        self.set_project_trusted(project.id, true)?;
+        Ok(project)
     }
 
     /// Clones a Git URL into `parent/<repository name>` and registers it as a Project.
@@ -836,6 +848,46 @@ impl Core {
             [project_id],
             |r| r.get(0),
         )?)
+    }
+
+    /// Explicit workspace trust state for language servers on this Project.
+    pub fn project_trust_state(&self, project_id: u32) -> Result<ProjectTrustState> {
+        let db = self.db.lock_recover();
+        let trusted: Option<i64> = db.query_row(
+            "SELECT trusted FROM projects WHERE id = ?1",
+            [project_id],
+            |r| r.get(0),
+        )?;
+        Ok(match trusted {
+            Some(1) => ProjectTrustState::Trusted,
+            Some(0) => ProjectTrustState::Restricted,
+            _ => ProjectTrustState::Undecided,
+        })
+    }
+
+    /// Whether the Project has been explicitly trusted by the user.
+    pub fn project_trusted(&self, project_id: u32) -> Result<bool> {
+        Ok(self.project_trust_state(project_id)? == ProjectTrustState::Trusted)
+    }
+
+    /// Persists the user's explicit workspace trust decision for the Project.
+    pub fn set_project_trusted(&self, project_id: u32, trusted: bool) -> Result<ProjectTrustState> {
+        let value: i64 = i64::from(trusted);
+        let changed = {
+            let db = self.db.lock_recover();
+            db.execute(
+                "UPDATE projects SET trusted = ?2 WHERE id = ?1",
+                rusqlite::params![project_id, value],
+            )?
+        };
+        if changed == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows.into());
+        }
+        Ok(if trusted {
+            ProjectTrustState::Trusted
+        } else {
+            ProjectTrustState::Restricted
+        })
     }
 
     fn project(&self, id: u32) -> Result<ProjectSummary> {
@@ -1035,6 +1087,11 @@ impl Core {
         project_id: u32,
         language: &str,
     ) -> Result<(LanguageServerSummary, crossbeam_channel::Receiver<String>)> {
+        if !self.project_trusted(project_id)? {
+            return Err(Error::Editor(
+                "Trust this Project before starting a language server.".into(),
+            ));
+        }
         let root = PathBuf::from(self.checkout_path(project_id)?);
         self.language_servers
             .start(&self.home, &root, language, Arc::clone(&self.processes))

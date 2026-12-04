@@ -455,6 +455,7 @@ fn language_server_transports_unsaved_diagnostics_and_completion() {
         .to_string(),
     )
     .unwrap();
+    core.set_project_trusted(id, true).unwrap();
     let (server, rx) = core.start_language_server(id, "python").unwrap();
     core.language_server_message(
         server.id,

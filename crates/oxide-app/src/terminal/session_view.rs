@@ -1760,15 +1760,7 @@ impl TerminalSessionView {
     }
 
     fn paste_to_pty(&self, text: &str, cx: &App) {
-        let bytes = if self.active_bracketed_paste() {
-            let mut buf = Vec::with_capacity(text.len() + 12);
-            buf.extend_from_slice(b"\x1b[200~");
-            buf.extend_from_slice(text.as_bytes());
-            buf.extend_from_slice(b"\x1b[201~");
-            buf
-        } else {
-            text.as_bytes().to_vec()
-        };
+        let bytes = encode_pty_paste(text, self.active_bracketed_paste());
         self.write_bytes(bytes, cx);
     }
 
@@ -3375,6 +3367,24 @@ fn merge_composer_dropped_text(current: &str, dropped_text: &str) -> String {
     }
 }
 
+/// Encodes text for PTY input, wrapping with bracketed paste markers when `bracketed` is true
+/// and stripping `ESC` (`0x1b`) and C1 CSI (`U+009B`) so pasted text cannot escape bracketed mode.
+fn encode_pty_paste(text: &str, bracketed: bool) -> Vec<u8> {
+    if !bracketed {
+        return text.as_bytes().to_vec();
+    }
+    let mut buf = Vec::with_capacity(text.len() + 12);
+    buf.extend_from_slice(b"\x1b[200~");
+    for ch in text.chars() {
+        if ch != '\x1b' && ch != '\u{009b}' {
+            let mut utf8 = [0u8; 4];
+            buf.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
+        }
+    }
+    buf.extend_from_slice(b"\x1b[201~");
+    buf
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4084,5 +4094,27 @@ mod tests {
                 assert_eq!(parser_sb, 0);
             }
         });
+    }
+
+    #[test]
+    fn encode_pty_paste_sanitizes_escape_sequences_in_bracketed_mode() {
+        assert_eq!(encode_pty_paste("hello", true), b"\x1b[200~hello\x1b[201~");
+        assert_eq!(encode_pty_paste("hello\x1b[201~", false), b"hello\x1b[201~");
+
+        for malicious in [
+            "safe\x1b[201~id\r",
+            "safe\u{009b}201~id\r",
+            "\x1b[\x1b[201~201~id\r",
+        ] {
+            let encoded = encode_pty_paste(malicious, true);
+            assert!(encoded.starts_with(b"\x1b[200~"));
+            assert!(encoded.ends_with(b"\x1b[201~"));
+            let payload = &encoded[b"\x1b[200~".len()..encoded.len() - b"\x1b[201~".len()];
+            let payload_str = std::str::from_utf8(payload).unwrap();
+            assert!(!payload_str.contains('\x1b'));
+            assert!(!payload_str.contains('\u{009b}'));
+            assert!(!payload_str.contains("\x1b[201~"));
+            assert!(!payload_str.contains("\u{009b}201~"));
+        }
     }
 }

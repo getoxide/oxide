@@ -41,6 +41,11 @@ pub const MIGRATIONS: &[&str] = &[
     ALTER TABLE projects ADD COLUMN last_used_at TEXT;
     UPDATE projects SET last_used_at = opened_at WHERE opened_at IS NOT NULL;
 ",
+    "
+    -- Explicit Project trust state for workspace code (language servers):
+    -- NULL = undecided (prompt once), 0 = restricted, 1 = trusted.
+    ALTER TABLE projects ADD COLUMN trusted INTEGER;
+",
 ];
 
 /// Brings a database written before the baseline schema existed to the baseline, in place,
@@ -430,7 +435,36 @@ mod tests {
 
         let again = open_app(&path).unwrap();
         assert_eq!(rows(&again), before);
-        assert!(!directory.path().join("oxide.db.bak-2").exists());
+        assert!(
+            !directory
+                .path()
+                .join(format!("oxide.db.bak-{}", MIGRATIONS.len()))
+                .exists()
+        );
+    }
+
+    #[test]
+    fn migrating_to_v3_adds_nullable_project_trust() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("oxide.db");
+        drop(open(&path, &MIGRATIONS[..2]).unwrap());
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute(
+                "INSERT INTO projects (id, name, path) VALUES (1, 'repo', '/repo')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let migrated = open_app(&path).unwrap();
+        let trusted: Option<i64> = migrated
+            .query_row("SELECT trusted FROM projects WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(trusted, None);
+        assert!(directory.path().join("oxide.db.bak-2").exists());
     }
 
     #[test]
