@@ -1480,6 +1480,27 @@ pub fn confirmed_url(url: &str) -> Result<&str> {
     parse_https_link(url).map(|_| url)
 }
 
+/// A well-formed `http` or `https` link clicked in a terminal, with no embedded credentials.
+pub fn terminal_url(url: &str) -> Result<&str> {
+    let unexpected =
+        || Error::Terminal(format!("Unexpected link: {}", redact_url_credentials(url)));
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(unexpected());
+    }
+    let parsed = url::Url::parse(url).map_err(|_| unexpected())?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(unexpected());
+    }
+    parsed
+        .host_str()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(unexpected)?;
+    Ok(url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

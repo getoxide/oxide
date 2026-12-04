@@ -621,6 +621,7 @@ impl TerminalSessionView {
         let composer = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
+                .submit_on_enter(true)
                 .placeholder("")
         });
         let branch_filter =
@@ -750,6 +751,21 @@ impl TerminalSessionView {
 
     pub fn focus_composer(&self, window: &mut Window, cx: &mut App) {
         self.composer.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
+    /// Focuses the active input target for this terminal: the PTY view while a command or
+    /// alternate screen is active, or the command line when idle.
+    pub fn focus_for_input(&self, window: &mut Window, cx: &mut App) {
+        if self.running || self.fullscreen_parser.screen().alternate_screen() {
+            self.focus_handle.focus(window, cx);
+        } else {
+            self.focus_composer(window, cx);
+        }
+    }
+
+    pub fn has_input_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus_handle.is_focused(window)
+            || self.composer.read(cx).focus_handle(cx).is_focused(window)
     }
 
     pub fn shell_id(&self) -> Option<u32> {
@@ -2539,7 +2555,6 @@ impl Render for TerminalSessionView {
                 .size,
         );
         let term_line_height = (term_font_size * (20.0 / 13.0)).round();
-        let is_running_or_alt = self.running || alt_screen;
         let view_focus_click = view_entity.clone();
         let view_ctx_bg = view_entity.clone();
         if std::mem::take(&mut self.refocus_composer)
@@ -2666,16 +2681,17 @@ impl Render for TerminalSessionView {
             .on_action(cx.listener(|this, _: &TerminalTabPrev, window, cx| {
                 this.on_tab(true, window, cx);
             }))
+            .on_action(cx.listener(|_, action: &InputEnter, _, cx| {
+                if !action.shift {
+                    cx.stop_propagation();
+                }
+            }))
             .on_mouse_down(MouseButton::Left, move |_: &MouseDownEvent, window, cx| {
                 // Prevent `track_focus` on this container from re-focusing `self.focus_handle`
                 // after `focus_composer` transfers focus to the command line.
                 window.prevent_default();
                 view_focus_click.update(cx, |this, cx| {
-                    if is_running_or_alt {
-                        this.focus_handle.focus(window, cx);
-                    } else {
-                        this.focus_composer(window, cx);
-                    }
+                    this.focus_for_input(window, cx);
                     cx.notify();
                 });
             })
@@ -2742,6 +2758,12 @@ impl Render for TerminalSessionView {
                                     this.fullscreen_selection = next_sel;
                                     cx.notify();
                                 });
+                            })
+                            .on_open_url(move |url, _, cx| {
+                                diag::best_effort(
+                                    "open terminal link",
+                                    CoreGlobal::read(cx).core.open_terminal_link(&url),
+                                );
                             }),
                     )
                     .into_any_element()
@@ -3082,6 +3104,14 @@ impl Render for TerminalSessionView {
                                                                 cx.notify();
                                                             }
                                                         });
+                                                    })
+                                                    .on_open_url(move |url, _, cx| {
+                                                        diag::best_effort(
+                                                            "open terminal link",
+                                                            CoreGlobal::read(cx)
+                                                                .core
+                                                                .open_terminal_link(&url),
+                                                        );
                                                     });
                                                     if is_running {
                                                         let view_mouse = view_entity.clone();
@@ -4116,5 +4146,56 @@ mod tests {
             assert!(!payload_str.contains("\x1b[201~"));
             assert!(!payload_str.contains("\u{009b}201~"));
         }
+    }
+
+    #[gpui_kit::test]
+    async fn enter_without_shift_does_not_insert_newline_in_composer(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let storage = UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::init_app(&core, storage, cx);
+        });
+
+        let (view, window) = cx.add_window_view(|window, cx| {
+            TerminalSessionView::new(
+                104,
+                None,
+                None,
+                None,
+                false,
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                window,
+                cx,
+            )
+        });
+        window.run_until_parked();
+        window.update(|window, cx| {
+            view.update(cx, |v, cx| v.focus_composer(window, cx));
+        });
+        window.run_until_parked();
+
+        // Plain Enter must not insert a newline even when shell_id is None (submit returns early).
+        window.simulate_input("./start.sh");
+        window.simulate_keystrokes("enter");
+        window.simulate_input(" q8-1m");
+        window.run_until_parked();
+
+        window.read_entity(&view, |v, cx| {
+            assert_eq!(v.composer.read(cx).value(), "./start.sh q8-1m");
+        });
+
+        // Shift+Enter still inserts a newline for intentional multi-line commands.
+        window.simulate_keystrokes("shift-enter");
+        window.simulate_input("echo next");
+        window.run_until_parked();
+
+        window.read_entity(&view, |v, cx| {
+            assert_eq!(v.composer.read(cx).value(), "./start.sh q8-1m\necho next");
+        });
     }
 }

@@ -71,6 +71,8 @@ impl TerminalLineCache {
 
 pub type LineShapeCache = Rc<RefCell<TerminalLineCache>>;
 
+pub type TerminalOpenUrlCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
 type DragAnchorState = Rc<Cell<Option<(u32, u16)>>>;
 
 /// Renders a `vt100::Screen` snapshot directly via GPUI quads and shaped text runs.
@@ -92,6 +94,7 @@ pub struct TerminalGridElement {
     on_selection: Option<TerminalSelectionCallback>,
     on_scroll: Option<TerminalScrollCallback>,
     on_mouse: Option<TerminalMouseCallback>,
+    on_open_url: Option<TerminalOpenUrlCallback>,
 }
 
 impl TerminalGridElement {
@@ -115,6 +118,7 @@ impl TerminalGridElement {
             on_selection: None,
             on_scroll: None,
             on_mouse: None,
+            on_open_url: None,
         }
     }
 
@@ -133,6 +137,11 @@ impl TerminalGridElement {
         cb: impl Fn(TerminalMouseKind, u16, u16, Modifiers, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_mouse = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_open_url(mut self, cb: impl Fn(String, &mut Window, &mut App) + 'static) -> Self {
+        self.on_open_url = Some(Rc::new(cb));
         self
     }
 
@@ -1109,6 +1118,36 @@ impl Element for TerminalGridElement {
             });
         }
 
+        if let Some(on_open_url) = &self.on_open_url {
+            let hitbox = paint_state.hitbox.clone();
+            let screen = Rc::clone(&self.screen);
+            let cell_w = layout.cell_width;
+            let line_h = layout.line_height;
+            let origin = bounds.origin;
+            let on_open_url = Rc::clone(on_open_url);
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if event.button == MouseButton::Left
+                    && is_link_modifier(event.modifiers)
+                    && hitbox.is_hovered(window)
+                    && phase.bubble()
+                {
+                    let col = (((event.position.x - origin.x) / cell_w).floor().max(0.0) as u16)
+                        .min(max_col);
+                    let visual_row =
+                        ((event.position.y - origin.y) / line_h).floor().max(0.0) as u32;
+                    let row = visual_row.saturating_add(start_row).min(max_logical_row);
+                    let url = {
+                        let mut guard = screen.borrow_mut();
+                        url_at_cell(&mut guard, row, col)
+                    };
+                    if let Some(url) = url {
+                        on_open_url(url, window, cx);
+                        cx.stop_propagation();
+                    }
+                }
+            });
+        }
+
         if let Some(on_mouse) = &self.on_mouse
             && mouse_reporting
         {
@@ -1136,6 +1175,7 @@ impl Element for TerminalGridElement {
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                 if phase.bubble()
                     && !event.modifiers.shift
+                    && !is_link_modifier(event.modifiers)
                     && matches!(
                         event.button,
                         MouseButton::Left | MouseButton::Middle | MouseButton::Right
@@ -1244,6 +1284,7 @@ impl Element for TerminalGridElement {
             let anchor_down = Rc::clone(&drag_anchor);
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                 if event.button == MouseButton::Left
+                    && !is_link_modifier(event.modifiers)
                     && (!mouse_reporting || event.modifiers.shift)
                     && hitbox.is_hovered(window)
                     && phase.bubble()
@@ -1318,6 +1359,156 @@ pub fn selected_text(screen: &mut vt100::Screen, selection: ((u32, u16), (u32, u
     }
     screen.set_scrollback(0);
     out.join("\n")
+}
+
+fn is_link_modifier(modifiers: Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        modifiers.platform && !modifiers.control && !modifiers.alt
+    } else {
+        modifiers.control && !modifiers.platform && !modifiers.alt
+    }
+}
+
+fn logical_row_grid_index(screen: &mut vt100::Screen, row: u32, scrollback_len: u32) -> u16 {
+    if row < scrollback_len {
+        let offset = usize::try_from(scrollback_len - row).unwrap_or(usize::MAX);
+        screen.set_scrollback(offset);
+        0
+    } else {
+        screen.set_scrollback(0);
+        u16::try_from(row - scrollback_len).unwrap_or(u16::MAX)
+    }
+}
+
+fn read_terminal_row(
+    screen: &mut vt100::Screen,
+    row: u32,
+    scrollback_len: u32,
+    cols: u16,
+) -> (String, Vec<usize>, bool) {
+    let grid_row = logical_row_grid_index(screen, row, scrollback_len);
+    let mut text = String::new();
+    let mut col_offsets = Vec::with_capacity(usize::from(cols) + 1);
+    let mut last_non_empty = false;
+    for c in 0..cols {
+        col_offsets.push(text.len());
+        if let Some(cell) = screen.cell(grid_row, c) {
+            if !cell.is_wide_continuation() {
+                if cell.has_contents() {
+                    text.push_str(cell.contents());
+                } else {
+                    text.push(' ');
+                }
+            }
+            if c + 1 == cols {
+                last_non_empty = cell.has_contents();
+            }
+        } else {
+            text.push(' ');
+        }
+    }
+    col_offsets.push(text.len());
+    (text, col_offsets, last_non_empty)
+}
+
+fn trim_trailing_url_punctuation(mut url: &str) -> &str {
+    while let Some(last) = url.chars().next_back() {
+        let strip = match last {
+            '.' | ',' | ';' | ':' | '!' | '?' => true,
+            ')' => url.matches(')').count() > url.matches('(').count(),
+            ']' => url.matches(']').count() > url.matches('[').count(),
+            '}' => url.matches('}').count() > url.matches('{').count(),
+            _ => false,
+        };
+        if strip {
+            url = &url[..url.len() - last.len_utf8()];
+        } else {
+            break;
+        }
+    }
+    url
+}
+
+fn url_end_offset(s: &str) -> usize {
+    let mut end = 0;
+    for (idx, ch) in s.char_indices() {
+        if ch.is_whitespace()
+            || ch.is_control()
+            || matches!(ch, '<' | '>' | '"' | '\'' | '`' | '\\')
+        {
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+    end
+}
+
+/// Returns the `http://` or `https://` URL under `(row, col)`, joining soft-wrapped terminal rows.
+pub fn url_at_cell(screen: &mut vt100::Screen, row: u32, col: u16) -> Option<String> {
+    let (screen_rows, screen_cols) = screen.size();
+    let cols = screen_cols.get();
+    let scrollback_len = u32::try_from(screen.scrollback_len()).unwrap_or(u32::MAX);
+    let total_rows = scrollback_len.saturating_add(u32::from(screen_rows.get()));
+    if row >= total_rows || col >= cols {
+        return None;
+    }
+
+    // Walk backward across rows whose final column is non-empty (wrapped lines).
+    let mut first_row = row;
+    while first_row > 0 {
+        let (_, _, wrapped) = read_terminal_row(screen, first_row - 1, scrollback_len, cols);
+        if !wrapped {
+            break;
+        }
+        first_row -= 1;
+    }
+
+    let mut joined = String::new();
+    let mut target_offset = None;
+    let mut r = first_row;
+    while r < total_rows {
+        let (row_text, col_offsets, wrapped) = read_terminal_row(screen, r, scrollback_len, cols);
+        let row_base = joined.len();
+        if r == row {
+            let rel = col_offsets
+                .get(usize::from(col))
+                .copied()
+                .unwrap_or(row_text.len());
+            target_offset = Some(row_base + rel);
+        }
+        if wrapped {
+            joined.push_str(&row_text);
+            r += 1;
+        } else {
+            joined.push_str(row_text.trim_end());
+            break;
+        }
+    }
+    screen.set_scrollback(0);
+
+    let target = target_offset?;
+    let mut search_from = 0;
+    while search_from < joined.len() {
+        let rest = &joined[search_from..];
+        let rel_start = match (rest.find("https://"), rest.find("http://")) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => break,
+        };
+        let start = search_from + rel_start;
+        let raw_end = start + url_end_offset(&joined[start..]);
+        let candidate = trim_trailing_url_punctuation(&joined[start..raw_end]);
+        let end = start + candidate.len();
+        if target >= start
+            && target < end
+            && (candidate.starts_with("https://") || candidate.starts_with("http://"))
+        {
+            return Some(candidate.to_string());
+        }
+        search_from = raw_end.max(start + 1);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1449,5 +1640,20 @@ mod tests {
         }
         assert!(scroll_parser.screen().scrollback_len() > 0);
         assert_eq!(first_content_row(scroll_parser.screen(), false), 0);
+    }
+
+    #[test]
+    fn url_at_cell_extracts_single_and_wrapped_urls() {
+        let mut parser = vt100::Parser::new(nz(10), nz(40), 100);
+        let long_url = "https://accounts.google.com/o/oauth2/auth?response_type=code&client_id=32555940559&scope=openid+email";
+        parser.process(format!("Open: {long_url}\\n\\nOnce finished, enter code").as_bytes());
+        let screen = parser.screen_mut();
+
+        // Click on the first line of the wrapped URL (col 10) and on the wrapped continuation (row 1, col 5).
+        assert_eq!(url_at_cell(screen, 0, 10).as_deref(), Some(long_url));
+        assert_eq!(url_at_cell(screen, 1, 5).as_deref(), Some(long_url));
+        // Click outside the URL ("Open:" at col 1, or "enter" on row 3).
+        assert_eq!(url_at_cell(screen, 0, 1), None);
+        assert_eq!(url_at_cell(screen, 3, 5), None);
     }
 }

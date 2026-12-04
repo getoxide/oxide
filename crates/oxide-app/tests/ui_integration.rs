@@ -855,3 +855,60 @@ fn terminal_font_zoom_via_shortcuts(cx: &mut TestAppContext) {
         assert_eq!(OxideTheme::read(cx).appearance.typography.terminal.size, 32);
     });
 }
+
+#[gpui_kit::test]
+fn opening_terminal_and_activating_window_focuses_terminal_composer(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| {
+        init_app(&core, storage, cx);
+    });
+    let (shell, window) = cx.add_window_view(WorkspaceShell::new_without_pty);
+    window.run_until_parked();
+
+    window.update(|_window, cx| {
+        // Opening a new terminal focuses its composer immediately, ready to type.
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.open_terminal(None, cx);
+        });
+    });
+    window.run_until_parked();
+
+    window.update(|window, cx| {
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "opening a new terminal should focus its input"
+        );
+
+        // If focus fell back to the root shell (e.g. app switched away and reactivated),
+        // window activation restores focus to the active terminal.
+        let fh = shell.read(cx).focus_handle().clone();
+        fh.focus(window, cx);
+    });
+    window.run_until_parked();
+
+    window.update(|window, cx| {
+        shell.update(cx, |s, cx| {
+            s.restore_terminal_focus_if_unfocused(window, cx)
+        });
+    });
+    window.run_until_parked();
+
+    window.update(|window, cx| {
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "activating the window should restore focus to the active terminal"
+        );
+    });
+}
