@@ -285,10 +285,11 @@ export const RELEASE_MANIFEST = [
     runner: "macos-15",
     target: "aarch64-apple-darwin",
     launch: { executable: "Oxide.app/Contents/MacOS/oxide-app", binary: "oxide-app" },
-    updater: { key: "darwin-aarch64", asset: "Oxide.app.tar.gz" },
+    updater: { key: "darwin-aarch64", asset: "Oxide.app.tar.gz", r2Asset: () => "Oxide.app.tar.gz" },
     deliverables: [
       {
         name: "Oxide.dmg",
+        r2Name: (version) => `Oxide_${version}_aarch64.dmg`,
         kind: "dmg",
         platform: "macOS (Apple Silicon)",
         format: "Disk image",
@@ -296,6 +297,7 @@ export const RELEASE_MANIFEST = [
       },
       {
         name: "Oxide.app.tar.gz",
+        r2Name: () => "Oxide.app.tar.gz",
         kind: "app-archive",
         updaterOnly: true,
         bundlePath: () => "macos/Oxide.app.tar.gz",
@@ -308,10 +310,11 @@ export const RELEASE_MANIFEST = [
     runner: "windows-2025",
     target: "x86_64-pc-windows-msvc",
     launch: { executable: "oxide-app.exe", binary: "oxide-app.exe" },
-    updater: { key: "windows-x86_64", asset: "Oxide-x64.exe" },
+    updater: { key: "windows-x86_64", asset: "Oxide-x64.exe", r2Asset: (version) => `Oxide_${version}_x64-setup.exe` },
     deliverables: [
       {
         name: "Oxide-x64.exe",
+        r2Name: (version) => `Oxide_${version}_x64-setup.exe`,
         kind: "nsis",
         platform: "Windows (Intel/AMD, 64-bit)",
         format: "Installer",
@@ -325,10 +328,11 @@ export const RELEASE_MANIFEST = [
     runner: "windows-11-arm",
     target: "aarch64-pc-windows-msvc",
     launch: { executable: "oxide-app.exe", binary: "oxide-app.exe" },
-    updater: { key: "windows-aarch64", asset: "Oxide-arm64.exe" },
+    updater: { key: "windows-aarch64", asset: "Oxide-arm64.exe", r2Asset: (version) => `Oxide_${version}_arm64-setup.exe` },
     deliverables: [
       {
         name: "Oxide-arm64.exe",
+        r2Name: (version) => `Oxide_${version}_arm64-setup.exe`,
         kind: "nsis",
         platform: "Windows (Arm)",
         format: "Installer",
@@ -342,10 +346,11 @@ export const RELEASE_MANIFEST = [
     runner: "ubuntu-22.04",
     target: "x86_64-unknown-linux-gnu",
     launch: { executable: "oxide-app", binary: "oxide-app" },
-    updater: { key: "linux-x86_64", asset: "Oxide-x64.AppImage" },
+    updater: { key: "linux-x86_64", asset: "Oxide-x64.AppImage", r2Asset: (version) => `Oxide_${version}_amd64.AppImage` },
     deliverables: [
       {
         name: "Oxide-x64.AppImage",
+        r2Name: (version) => `Oxide_${version}_amd64.AppImage`,
         kind: "appimage",
         platform: "Linux (Intel/AMD, 64-bit)",
         format: "AppImage, runs on any distribution",
@@ -354,6 +359,7 @@ export const RELEASE_MANIFEST = [
       },
       {
         name: "Oxide-x64.deb",
+        r2Name: (version) => `Oxide_${version}_amd64.deb`,
         kind: "deb",
         platform: "Linux (Intel/AMD, 64-bit): Debian, Ubuntu",
         format: ".deb package",
@@ -362,6 +368,7 @@ export const RELEASE_MANIFEST = [
       },
       {
         name: "Oxide-x64.rpm",
+        r2Name: (version) => `Oxide-${version.replace(/-/, "~")}-1.x86_64.rpm`,
         kind: "rpm",
         platform: "Linux (Intel/AMD, 64-bit): Fedora, RHEL, openSUSE",
         format: ".rpm package",
@@ -376,10 +383,11 @@ export const RELEASE_MANIFEST = [
     runner: "ubuntu-22.04-arm",
     target: "aarch64-unknown-linux-gnu",
     launch: { executable: "oxide-app", binary: "oxide-app" },
-    updater: { key: "linux-aarch64", asset: "Oxide-arm64.AppImage" },
+    updater: { key: "linux-aarch64", asset: "Oxide-arm64.AppImage", r2Asset: (version) => `Oxide_${version}_aarch64.AppImage` },
     deliverables: [
       {
         name: "Oxide-arm64.AppImage",
+        r2Name: (version) => `Oxide_${version}_aarch64.AppImage`,
         kind: "appimage",
         platform: "Linux (Arm)",
         format: "AppImage, runs on any distribution",
@@ -388,6 +396,7 @@ export const RELEASE_MANIFEST = [
       },
       {
         name: "Oxide-arm64.deb",
+        r2Name: (version) => `Oxide_${version}_arm64.deb`,
         kind: "deb",
         platform: "Linux (Arm): Debian, Ubuntu",
         format: ".deb package",
@@ -396,6 +405,7 @@ export const RELEASE_MANIFEST = [
       },
       {
         name: "Oxide-arm64.rpm",
+        r2Name: (version) => `Oxide-${version.replace(/-/, "~")}-1.aarch64.rpm`,
         kind: "rpm",
         platform: "Linux (Arm): Fedora, RHEL, openSUSE",
         format: ".rpm package",
@@ -482,9 +492,66 @@ export function stagePlan({ platform, version, bundleFiles }) {
   return { copies, updaterPackage };
 }
 
-/** Where a release's assets are served; the update feed points here and the check accepts nothing else. */
-function releaseAssetBase(repository, tag) {
-  return `https://github.com/${repository}/releases/download/${tag}/`;
+/** Dedicated R2 bucket domain serving release installers and `releases/latest.json`. */
+export const DOWNLOAD_SITE = "https://dl.getoxide.dev/";
+
+/** Where a release's assets are served on Cloudflare R2 (`dl.getoxide.dev/releases/<tag>/`). */
+export function r2ReleaseBase(tag) {
+  return `${DOWNLOAD_SITE}releases/${tag}/`;
+}
+
+/** Secrets required in the `release` environment to upload to R2. */
+export const R2_SECRETS = [
+  "R2_ACCESS_KEY_ID",
+  "R2_SECRET_ACCESS_KEY",
+  "R2_ENDPOINT",
+  "R2_BUCKET",
+];
+
+/** Maps each deliverable of `tag` from its staged name to its R2 filename. */
+export function r2Deliverables(tag) {
+  const version = String(tag ?? "").match(TAG)?.[1];
+  if (!version) throw new Error(`The tag "${tag}" is not a release tag (vX.Y.Z).`);
+  return RELEASE_MANIFEST.flatMap((entry) =>
+    entry.deliverables.map((d) => ({
+      stagedName: d.name,
+      r2Name: d.r2Name(version),
+      updaterOnly: Boolean(d.updaterOnly),
+    })),
+  );
+}
+
+/**
+ * Generates `releases/latest.json` for `getoxide/website` (stable releases only).
+ * `sizes` maps each R2 installer filename to its exact byte size.
+ */
+export function buildWebsiteManifest({ tag, sizes }) {
+  const version = String(tag ?? "").match(TAG)?.[1];
+  if (!version) throw new Error(`The tag "${tag}" is not a release tag (vX.Y.Z).`);
+  if (version.includes("-")) throw new Error(`Refusing to build releases/latest.json for pre-release "${tag}".`);
+  const base = r2ReleaseBase(tag);
+  const assets = {};
+  for (const { r2Name, updaterOnly } of r2Deliverables(tag)) {
+    if (updaterOnly) continue;
+    const size = sizes?.[r2Name];
+    if (!Number.isSafeInteger(size) || size <= 0) {
+      throw new Error(`Missing or invalid byte size for ${r2Name}.`);
+    }
+    assets[r2Name] = { url: `${base}${r2Name}`, size };
+  }
+  return { tag, assets };
+}
+
+/**
+ * Returns R2 object keys under `releases/v.../` belonging to older releases than `tag`.
+ * Refuses to run for pre-releases and never touches `releases/latest.json` or `releases/<tag>/`.
+ */
+export function r2StaleReleaseKeys({ tag, keys }) {
+  const version = String(tag ?? "").match(TAG)?.[1];
+  if (!version) throw new Error(`The tag "${tag}" is not a release tag (vX.Y.Z).`);
+  if (version.includes("-")) throw new Error(`Refusing to clean up R2 releases for pre-release "${tag}".`);
+  const currentPrefix = `releases/${tag}/`;
+  return (keys ?? []).filter((key) => /^releases\/v[^/]+\//.test(key) && !key.startsWith(currentPrefix));
 }
 
 /**
@@ -495,10 +562,10 @@ export function buildUpdateFeed({ tag, repository, signatures, pubDate }) {
   const version = String(tag ?? "").match(TAG)?.[1];
   if (!version) throw new Error(`The tag "${tag}" is not a release tag (vX.Y.Z).`);
   const platforms = {};
-  for (const { key, asset: name } of UPDATER_PLATFORMS) {
+  for (const { key, asset: name, r2Asset } of UPDATER_PLATFORMS) {
     const signature = String(signatures?.[name] ?? "").trim();
     if (!signature) throw new Error(`The signature of ${name} is missing or empty.`);
-    platforms[key] = { url: `${releaseAssetBase(repository, tag)}${name}`, signature };
+    platforms[key] = { url: `${r2ReleaseBase(tag)}${r2Asset(version)}`, signature };
   }
   return { version, notes: `https://github.com/${repository}/releases/tag/${tag}`, pub_date: pubDate, platforms };
 }
@@ -632,37 +699,39 @@ export function prereleaseFeedUrl(releases) {
   return best?.url;
 }
 
-function feedProblems(feed, label, { repository, tag }) {
+function feedProblems(feed, label, { tag }) {
   if (!feed || typeof feed !== "object") return [`the ${label} is missing or not JSON`];
   const problems = [];
   const entries = Object.entries(feed.platforms ?? {});
   if (entries.length === 0) problems.push(`the ${label} has no platforms`);
   for (const [key, entry] of entries) {
     if (!String(entry?.signature ?? "").trim()) problems.push(`the ${label} has no signature for ${key}`);
-    if (!String(entry?.url ?? "").startsWith(releaseAssetBase(repository, tag))) problems.push(`the ${label} points ${key} outside ${tag}'s assets`);
+    if (!String(entry?.url ?? "").startsWith(r2ReleaseBase(tag))) problems.push(`the ${label} points ${key} outside ${tag}'s assets`);
   }
   return problems;
 }
 
 /**
- * The post-publish check of both feeds. The pre-release feed always names the published
- * release. The stable feed names it only when it is stable, and must never name a pre-release.
+ * The post-publish check of both feeds. The stable feed names the published release only when
+ * it is stable, and must never name a pre-release.
  */
-export function checkPublishedFeeds({ tag, stable, prerelease, repository = "getoxide/oxide" }) {
+export function checkPublishedFeeds({ tag, stable, prerelease }) {
   const version = String(tag ?? "").match(TAG)?.[1];
   if (!version) return { ok: false, message: `The tag "${tag}" is not a release tag.` };
   const isStable = !version.includes("-");
   const problems = [];
-  if (prerelease?.version !== version) problems.push(`the pre-release feed names ${prerelease?.version ?? "nothing"}, not ${version}`);
-  problems.push(...feedProblems(prerelease, "pre-release feed", { repository, tag }));
   if (isStable) {
     if (stable?.version !== version) problems.push(`the stable feed names ${stable?.version ?? "nothing"}, not ${version}`);
-    problems.push(...feedProblems(stable, "stable feed", { repository, tag }));
+    problems.push(...feedProblems(stable, "stable feed", { tag }));
   } else if (stable?.version === version) {
     problems.push(`the stable feed names the pre-release ${version}`);
   }
+  if (prerelease !== undefined) {
+    if (prerelease?.version !== version) problems.push(`the pre-release feed names ${prerelease?.version ?? "nothing"}, not ${version}`);
+    problems.push(...feedProblems(prerelease, "pre-release feed", { tag }));
+  }
   if (problems.length > 0) return { ok: false, message: `Feeds are wrong for ${tag}: ${problems.join("; ")}.` };
-  return { ok: true, message: `Both feeds are right for ${tag}.` };
+  return { ok: true, message: `Feeds are right for ${tag}.` };
 }
 
 /**
@@ -686,11 +755,14 @@ const REPOSITORY_ARCHES = [
  * Pre-releases are signed too (a draft's assets rehearse the repositories) but never reach DNF:
  * GitHub's "latest" link already keeps them out of APT, and `dnf.publish` keeps them off the update site.
  */
-export function repositoryPlan({ tag, repository, assetNames }) {
+export function repositoryPlan({ tag, assetNames }) {
   const version = String(tag ?? "").match(TAG)?.[1];
   if (!version) throw new Error(`The tag "${tag}" is not a release tag (vX.Y.Z).`);
+  const rpmVersion = version.replace(/-/, "~");
   const pick = (extension, field) => REPOSITORY_ARCHES.map((arch) => {
-    const name = `Oxide-${arch.asset}.${extension}`;
+    const name = extension === "deb"
+      ? `Oxide_${version}_${arch.deb}.deb`
+      : `Oxide-${rpmVersion}-1.${arch.rpm}.rpm`;
     if (!assetNames.includes(name)) throw new Error(`The release has no ${name}; the repositories need one .${extension} per architecture.`);
     return { name, arch: arch[field] };
   });
@@ -701,7 +773,7 @@ export function repositoryPlan({ tag, repository, assetNames }) {
     debs: pick("deb", "deb"),
     rpms: pick("rpm", "rpm"),
     aptFiles: [...APT_REPOSITORY_FILES, ...REPOSITORY_KEY_FILES],
-    dnf: { publish: stable, baseUrl: releaseAssetBase(repository, tag), sitePath: "rpm" },
+    dnf: { publish: stable, baseUrl: r2ReleaseBase(tag), sitePath: "rpm" },
   };
 }
 

@@ -16,10 +16,13 @@
 //   node tools/ci/cli.mjs stage <platform> <version> <bundle-dir> <staged-dir> [--pubkey <b64>]   stages deliverables and verifies updater signature
 //   node tools/ci/cli.mjs updater-feed <tag> <dir>      prints latest.json from the packages' .sig files in <dir>; fails unless
 //                                                       each .sig verifies its package against the app's updater pubkey
+//   node tools/ci/cli.mjs r2-stage <tag> <in-dir> <out-dir>   copies deliverables from staged names to R2 versioned names
+//   node tools/ci/cli.mjs website-manifest <tag> <dir>  prints releases/latest.json for getoxide/website from <dir>
+//   node tools/ci/cli.mjs r2-stale-keys <tag> <list.json>     prints Delete JSON for older R2 releases/v*/ objects
 //   node tools/ci/cli.mjs release-checksums <file>      prints a sha256sum listing without the updater-only assets
 //   node tools/ci/cli.mjs feed-urls <feed.json>         prints every package URL of a feed
 //   node tools/ci/cli.mjs prerelease-feed-url <releases.json>   prints latest.json URL of the newest non-draft release
-//   node tools/ci/cli.mjs check-feeds <tag> <stable.json> <prerelease.json>
+//   node tools/ci/cli.mjs check-feeds <tag> <stable.json> [<prerelease.json>]
 //   node tools/ci/cli.mjs repository-plan <tag> <dir>   fails unless <dir> has every package; writes publish=<DNF metadata goes to the site>
 //   node tools/ci/cli.mjs apt-release <Packages>        prints the APT Release file for a Packages index
 //   node tools/ci/cli.mjs dnf-repo-file                 prints the .repo file users add for DNF
@@ -32,7 +35,7 @@
 // Untrusted values (titles, file lists) arrive through files and environment
 // variables, never through workflow expressions in a shell script.
 import { execFileSync } from "node:child_process";
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { basename, join, relative } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -40,7 +43,7 @@ import { fileURLToPath } from "node:url";
 import { generateMinisignKeypair, signUpdaterPackage } from "./minisign.mjs";
 import {
   bumpVersion, checkPrTitle, checkPrerelease, checkReleaseVersion, dependabotDecision, evaluateGate, lanesFor,
-  aptReleaseFile, checkAptRepository, checkDnfRepository, dnfRepoFile, downloadsSection, prereleaseFeedUrl, previousReleaseTag, releaseNotes, repositoryPlan, UPDATER_PLATFORMS, buildMatrix, buildUpdateFeed, checkPublishedFeeds, extractUpdatePublicKey, feedUrls, missingPresent, missingSecrets, releaseChecksums, stagePlan, verifyUpdaterPackages,
+  aptReleaseFile, buildWebsiteManifest, checkAptRepository, checkDnfRepository, dnfRepoFile, downloadsSection, prereleaseFeedUrl, previousReleaseTag, r2Deliverables, r2StaleReleaseKeys, releaseNotes, repositoryPlan, UPDATER_PLATFORMS, buildMatrix, buildUpdateFeed, checkPublishedFeeds, extractUpdatePublicKey, feedUrls, missingPresent, missingSecrets, releaseChecksums, stagePlan, verifyUpdaterPackages,
   cachePrunePlan,
 } from "./policy.mjs";
 
@@ -200,6 +203,29 @@ const commands = {
     const pubDate = new Date().toISOString().replace(/\.\d+Z$/, "Z");
     process.stdout.write(`${JSON.stringify(buildUpdateFeed({ tag, repository: repo(), signatures, pubDate }), null, 2)}\n`);
   },
+  "r2-stage"([tag, inDir, outDir]) {
+    mkdirSync(outDir, { recursive: true });
+    for (const { stagedName, r2Name } of r2Deliverables(tag)) {
+      const from = existsSync(join(inDir, r2Name)) ? join(inDir, r2Name) : join(inDir, stagedName);
+      if (existsSync(from)) copyFileSync(from, join(outDir, r2Name));
+    }
+  },
+  "website-manifest"([tag, dir]) {
+    const sizes = {};
+    for (const { r2Name, updaterOnly } of r2Deliverables(tag)) {
+      if (updaterOnly) continue;
+      const path = join(dir, r2Name);
+      if (!existsSync(path)) throw new Error(`Missing installer ${r2Name} in ${dir}.`);
+      sizes[r2Name] = statSync(path).size;
+    }
+    process.stdout.write(`${JSON.stringify(buildWebsiteManifest({ tag, sizes }), null, 2)}\n`);
+  },
+  "r2-stale-keys"([tag, listFile]) {
+    const data = JSON.parse(readFileSync(listFile, "utf8"));
+    const keys = (data?.Contents ?? []).map((entry) => entry?.Key).filter(Boolean);
+    const stale = r2StaleReleaseKeys({ tag, keys });
+    for (const key of stale) console.log(key);
+  },
   "release-checksums"([file]) {
     process.stdout.write(releaseChecksums(readFileSync(file, "utf8")));
   },
@@ -212,7 +238,8 @@ const commands = {
   },
   "check-feeds"([tag, stableFile, prereleaseFile]) {
     const parse = (file) => { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return undefined; } };
-    report(checkPublishedFeeds({ tag, stable: parse(stableFile), prerelease: parse(prereleaseFile), repository: repo() }));
+    const prerelease = prereleaseFile ? parse(prereleaseFile) : undefined;
+    report(checkPublishedFeeds({ tag, stable: parse(stableFile), prerelease, repository: repo() }));
   },
   "repository-plan"([tag, dir]) {
     const plan = repositoryPlan({ tag, repository: repo(), assetNames: readdirSync(dir) });

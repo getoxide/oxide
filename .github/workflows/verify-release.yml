@@ -1,9 +1,10 @@
 name: Verify release
 
 # Runs when a Release Manager publishes the draft: check what users will actually
-# download (checksums and attestations), deploy the update site (Cloudflare Workers Static Assets)
-# from the latest stable release's DNF archive plus redirects, and check both update feeds and
-# Linux repositories on updates.getoxide.dev (ADR-0021). A failure opens a needs-triage issue.
+# download (checksums and attestations), upload stable installers and `releases/latest.json`
+# to Cloudflare R2 (dl.getoxide.dev) and prune older releases, deploy the update site
+# (updates.getoxide.dev) from the latest stable release's feeds and Linux repo metadata,
+# and verify both feeds and Linux repositories (ADR-0021). A failure opens a needs-triage issue.
 # This workflow holds no signing key.
 on:
   release:
@@ -35,21 +36,23 @@ jobs:
           package-manager-cache: false
 
       # First, before anything is downloaded or written: the pre-release flag and the tag must agree.
-      # Releases v0.0.2 to v0.0.4 were flagged by hand without a suffix; a stable release flagged as a
-      # pre-release is skipped by GitHub's "latest", so no feed or repository would ever serve it.
+      # A stable release flagged as a pre-release is skipped by GitHub's "latest", so no feed or
+      # repository would ever serve it.
       - name: Check that the pre-release flag agrees with the tag
         run: node tools/ci/cli.mjs check-prerelease "$TAG" "$PRERELEASE"
 
-      - name: Download the assets, metadata and check the checksums
+      - name: Download the deliverables, metadata and check the checksums
         run: |
-          mkdir verify-assets verify-metadata
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir verify-assets
+          mkdir -p verify-assets verify-metadata verify-release
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS.txt --dir verify-release
           run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow release.yml --branch "$TAG" --status success --limit 1 --json databaseId --jq '.[0].databaseId')
           if [ -z "$run_id" ] || [ "$run_id" = "null" ]; then
             echo "::error::Could not find a completed Release workflow run for $TAG."
             exit 1
           fi
           gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name release-metadata --dir verify-metadata
+          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name release-deliverables --dir verify-assets
+          cmp verify-release/SHA256SUMS.txt verify-metadata/SHA256SUMS.txt
           (cd verify-assets && sha256sum --check ../verify-metadata/SHA256SUMS.txt)
 
       - name: Verify the attestations
@@ -69,9 +72,10 @@ jobs:
             --title "Release $TAG failed post-publish verification" \
             --body "Verification of the published release **$TAG** failed: the pre-release flag, checksums or attestations. See $RUN_URL. Roll forward with a patch release if the assets are bad (published releases are immutable)."
 
-  # Deploys the update site to Cloudflare Workers Static Assets (oxide-updates at updates.getoxide.dev)
-  # with no git branch: _redirects routes the stable feed and APT paths to the latest GitHub release
-  # assets, and /rpm/ serves the DNF metadata rebuilt from the latest published stable release.
+  # For stable releases only: uploads installers + Oxide.app.tar.gz to Cloudflare R2 under
+  # releases/<tag>/, publishes releases/latest.json (Cache-Control: no-cache), removes older
+  # releases/v*/ folders from R2, and deploys the update site (oxide-updates at updates.getoxide.dev).
+  # Pre-releases leave R2, releases/latest.json, and updates.getoxide.dev untouched.
   deploy-site:
     name: deploy update site
     needs: verify
@@ -80,6 +84,7 @@ jobs:
     environment: release
     permissions:
       contents: read
+      actions: read
       issues: write
     concurrency:
       group: update-site
@@ -89,6 +94,10 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      R2_BUCKET: ${{ secrets.R2_BUCKET }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -98,24 +107,78 @@ jobs:
           node-version-file: .node-version
           package-manager-cache: false
 
-      - name: Assemble the update site from the latest stable release
+      - name: Check whether this is a stable release
+        id: kind
         run: |
-          mkdir -p site dnf-archive
-          cat > site/_redirects << 'EOF'
-          /latest.json https://github.com/getoxide/oxide/releases/latest/download/latest.json 302
-          /apt/* https://github.com/getoxide/oxide/releases/latest/download/:splat 302
-          EOF
-          stable_tag=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 50 --json tagName,isDraft,isPrerelease \
-            --jq '[.[] | select((.isDraft | not) and (.isPrerelease | not))][0].tagName')
-          if [ -n "$stable_tag" ] && [ "$stable_tag" != "null" ]; then
-            echo "Building DNF repository from latest stable release: $stable_tag"
-            gh release download "$stable_tag" --repo "$GITHUB_REPOSITORY" --pattern dnf-site.tar.gz --dir dnf-archive
-            tar -xzf dnf-archive/dnf-site.tar.gz -C site
-          else
-            echo "No published stable release yet; deploying redirects only."
+          case "$TAG" in
+            *-*) echo "stable=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "stable=true" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      - name: Check Cloudflare and R2 secrets
+        if: steps.kind.outputs.stable == 'true'
+        run: node tools/ci/cli.mjs require-secrets CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_ENDPOINT R2_BUCKET
+
+      - name: Download release deliverables
+        if: steps.kind.outputs.stable == 'true'
+        run: |
+          mkdir -p deliverables r2-upload
+          run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow release.yml --branch "$TAG" --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          if [ -z "$run_id" ] || [ "$run_id" = "null" ]; then
+            echo "::error::Could not find a completed Release workflow run for $TAG."
+            exit 1
           fi
+          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name release-deliverables --dir deliverables
+          node tools/ci/cli.mjs r2-stage "$TAG" deliverables r2-upload
+
+      - name: Upload installers and releases/latest.json to Cloudflare R2
+        if: steps.kind.outputs.stable == 'true'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+        run: |
+          for file in r2-upload/*; do
+            name=$(basename "$file")
+            aws s3 cp "$file" "s3://${R2_BUCKET}/releases/${TAG}/${name}" \
+              --endpoint-url "$R2_ENDPOINT" \
+              --cache-control "public, max-age=31536000, immutable"
+          done
+          node tools/ci/cli.mjs website-manifest "$TAG" r2-upload > releases-latest.json
+          aws s3 cp releases-latest.json "s3://${R2_BUCKET}/releases/latest.json" \
+            --endpoint-url "$R2_ENDPOINT" \
+            --cache-control "no-cache" \
+            --content-type "application/json"
+
+      - name: Clean up older releases on Cloudflare R2
+        if: steps.kind.outputs.stable == 'true'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+        run: |
+          aws s3api list-objects-v2 --bucket "$R2_BUCKET" --prefix "releases/" --endpoint-url "$R2_ENDPOINT" > r2-list.json
+          while IFS= read -r key; do
+            [ -n "$key" ] || continue
+            echo "Deleting stale R2 object: $key"
+            aws s3 rm "s3://${R2_BUCKET}/${key}" --endpoint-url "$R2_ENDPOINT"
+          done < <(node tools/ci/cli.mjs r2-stale-keys "$TAG" r2-list.json)
+
+      - name: Assemble the update site from the latest stable release
+        if: steps.kind.outputs.stable == 'true'
+        run: |
+          mkdir -p site/apt
+          version="${TAG#v}"
+          cp deliverables/latest.json site/latest.json
+          cp deliverables/InRelease deliverables/Release deliverables/Packages deliverables/oxide-repository.gpg site/apt/
+          tar -xzf deliverables/dnf-site.tar.gz -C site
+          cat > site/_redirects << EOF
+          /apt/Oxide_${version}_amd64.deb https://dl.getoxide.dev/releases/${TAG}/Oxide_${version}_amd64.deb 302
+          /apt/Oxide_${version}_arm64.deb https://dl.getoxide.dev/releases/${TAG}/Oxide_${version}_arm64.deb 302
+          EOF
 
       - name: Deploy to Cloudflare Workers Static Assets
+        if: steps.kind.outputs.stable == 'true'
         run: npx --yes wrangler@4.168.0 deploy --name oxide-updates --assets site --compatibility-date 2026-11-26
 
       - name: Open an issue
@@ -125,10 +188,10 @@ jobs:
         run: |
           gh issue create --repo "$GITHUB_REPOSITORY" --label needs-triage \
             --title "Release $TAG failed to deploy the update site" \
-            --body "Deploying the update site for **$TAG** to Cloudflare failed (the previous deployment remains online). See $RUN_URL."
+            --body "Deploying the update site or R2 assets for **$TAG** failed (the previous deployment remains online). See $RUN_URL."
 
-  # Checks that the stable feed on updates.getoxide.dev and the GitHub releases API pre-release feed
-  # both resolve to the expected release and every package URL resolves.
+  # Checks that the stable feed on updates.getoxide.dev and releases/latest.json on dl.getoxide.dev
+  # name the expected release and every package URL resolves. Pre-releases must not overwrite either.
   update-feeds:
     name: update feeds
     needs: deploy-site
@@ -141,7 +204,7 @@ jobs:
       TAG: ${{ github.event.release.tag_name }}
       GH_TOKEN: ${{ github.token }}
       STABLE_FEED: https://updates.getoxide.dev/latest.json
-      PRERELEASE_API: https://api.github.com/repos/getoxide/oxide/releases?per_page=10
+      WEBSITE_MANIFEST: https://dl.getoxide.dev/releases/latest.json
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -151,33 +214,48 @@ jobs:
           node-version-file: .node-version
           package-manager-cache: false
 
-      - name: Check that both feeds name the release and every URL resolves
+      - name: Check that the feeds name the release and every URL resolves
         run: |
           mkdir feeds
-          ok=false
-          for attempt in $(seq 1 12); do
-            curl -fsSL "$STABLE_FEED" -o feeds/stable.json || echo '{}' > feeds/stable.json
-            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$PRERELEASE_API" -o feeds/releases.json || echo '[]' > feeds/releases.json
-            prerelease_url=$(node tools/ci/cli.mjs prerelease-feed-url feeds/releases.json)
-            if [ -n "$prerelease_url" ]; then
-              curl -fsSL "$prerelease_url" -o feeds/prerelease.json || echo '{}' > feeds/prerelease.json
-            else
-              echo '{}' > feeds/prerelease.json
+          is_stable=true
+          case "$TAG" in *-*) is_stable=false ;; esac
+          if [ "$is_stable" = "true" ]; then
+            ok=false
+            for attempt in $(seq 1 12); do
+              curl -fsSL "$STABLE_FEED" -o feeds/stable.json || echo '{}' > feeds/stable.json
+              if node tools/ci/cli.mjs check-feeds "$TAG" feeds/stable.json; then ok=true; break; fi
+              echo "Attempt $attempt: stable feed not updated yet. Waiting."
+              sleep 15
+            done
+            if [ "$ok" != "true" ]; then
+              node tools/ci/cli.mjs check-feeds "$TAG" feeds/stable.json
+              exit 1
             fi
-            if node tools/ci/cli.mjs check-feeds "$TAG" feeds/stable.json feeds/prerelease.json; then ok=true; break; fi
-            echo "Attempt $attempt: not yet. Waiting."
-            sleep 15
-          done
-          if [ "$ok" != "true" ]; then
-            node tools/ci/cli.mjs check-feeds "$TAG" feeds/stable.json feeds/prerelease.json
-            exit 1
+            for url in $(node tools/ci/cli.mjs feed-urls feeds/stable.json | sort -u); do
+              curl -fsSL -r 0-0 -o /dev/null "$url" || { echo "::error::$url does not resolve."; exit 1; }
+              echo "$url resolves."
+            done
+            curl -fsSL "$WEBSITE_MANIFEST" -o feeds/website.json
+            manifest_tag=$(node -p 'JSON.parse(require("fs").readFileSync("feeds/website.json", "utf8")).tag')
+            if [ "$manifest_tag" != "$TAG" ]; then
+              echo "::error::$WEBSITE_MANIFEST tag is $manifest_tag, expected $TAG."
+              exit 1
+            fi
+            for url in $(node -p 'Object.values(JSON.parse(require("fs").readFileSync("feeds/website.json", "utf8")).assets).map((a) => a.url).join("\n")'); do
+              curl -fsSL -r 0-0 -o /dev/null "$url" || { echo "::error::$url does not resolve."; exit 1; }
+              echo "$url resolves."
+            done
+          else
+            curl -fsSL "$STABLE_FEED" -o feeds/stable.json || echo '{}' > feeds/stable.json
+            node tools/ci/cli.mjs check-feeds "$TAG" feeds/stable.json
+            if curl -fsSL "$WEBSITE_MANIFEST" -o feeds/website.json; then
+              manifest_tag=$(node -p 'JSON.parse(require("fs").readFileSync("feeds/website.json", "utf8")).tag')
+              if [ "$manifest_tag" = "$TAG" ]; then
+                echo "::error::Pre-release $TAG overwrote $WEBSITE_MANIFEST."
+                exit 1
+              fi
+            fi
           fi
-          urls=$(node tools/ci/cli.mjs feed-urls feeds/prerelease.json)
-          case "$TAG" in *-*) ;; *) urls="$urls"$'\n'"$(node tools/ci/cli.mjs feed-urls feeds/stable.json)" ;; esac
-          for url in $(printf '%s\n' "$urls" | sort -u); do
-            curl -fsSL -r 0-0 -o /dev/null "$url" || { echo "::error::$url does not resolve."; exit 1; }
-            echo "$url resolves."
-          done
 
       - name: Open an issue
         if: failure()
@@ -186,10 +264,10 @@ jobs:
         run: |
           gh issue create --repo "$GITHUB_REPOSITORY" --label needs-triage \
             --title "Release $TAG failed the update feed check" \
-            --body "The update feeds do not both name the published release **$TAG**, or a package URL does not resolve. See $RUN_URL. Installs would not be offered the update."
+            --body "The update feeds or R2 manifest for **$TAG** failed verification. See $RUN_URL."
 
   # The Linux repositories (ADR-0021). Both APT and DNF are checked through updates.getoxide.dev
-  # the way a user's system fetches them, verifying signatures and package hashes.
+  # (packages served from dl.getoxide.dev) the way a user's system fetches them, verifying signatures and package hashes.
   linux-repositories:
     name: linux repositories
     needs: update-feeds
@@ -197,6 +275,7 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+      actions: read
       issues: write
     env:
       TAG: ${{ github.event.release.tag_name }}
@@ -214,32 +293,33 @@ jobs:
       - name: Install the verification tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rpm gpgv gnupg
 
-      - name: Download the release's assets and decide what the repositories take
+      - name: Download the release deliverables and decide what the repositories take
         id: plan
         run: |
-          # Not "assets": the checkout already has the repository's assets/ directory (the icon masters).
-          mkdir release-assets
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir release-assets
+          mkdir -p release-assets
+          run_id=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow release.yml --branch "$TAG" --status success --limit 1 --json databaseId --jq '.[0].databaseId')
+          if [ -z "$run_id" ] || [ "$run_id" = "null" ]; then
+            echo "::error::Could not find a completed Release workflow run for $TAG."
+            exit 1
+          fi
+          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name release-deliverables --dir release-assets
           node tools/ci/cli.mjs repository-plan "$TAG" release-assets | tee plan.json
 
       - name: Check the APT repository
-        env:
-          STABLE: ${{ steps.plan.outputs.stable }}
+        if: steps.plan.outputs.publish == 'true'
         run: |
-          # Stable releases are served through updates.getoxide.dev/apt/; a pre-release is only reachable by its tag.
-          if [ "$STABLE" = "true" ]; then base="$APT_SITE"; else base="https://github.com/${GITHUB_REPOSITORY}/releases/download/$TAG/"; fi
           mkdir apt
           for file in InRelease Release Packages oxide-repository.gpg; do
             ok=false
             for attempt in $(seq 1 12); do
-              if curl -fsSL "${base}${file}" -o "apt/$file" && { [ "$STABLE" != "true" ] || cmp -s "apt/$file" "release-assets/$file"; }; then ok=true; break; fi
+              if curl -fsSL "${APT_SITE}${file}" -o "apt/$file" && cmp -s "apt/$file" "release-assets/$file"; then ok=true; break; fi
               echo "Attempt $attempt: $file is not the release's yet."
               sleep 10
             done
-            if [ "$ok" != "true" ]; then echo "::error::$base$file is not this release's file."; exit 1; fi
+            if [ "$ok" != "true" ]; then echo "::error::${APT_SITE}${file} is not this release's file."; exit 1; fi
           done
           for deb in $(node -p 'JSON.parse(require("fs").readFileSync("plan.json", "utf8")).debs.map((p) => p.name).join(" ")'); do
-            curl -fsSL "${base}${deb}" -o "apt/$deb"
+            curl -fsSL "${APT_SITE}${deb}" -o "apt/$deb"
           done
           # What apt does: the signed InRelease must verify against the published key and carry the Release file.
           gpgv --keyring "$PWD/apt/oxide-repository.gpg" --output apt/Release.verified apt/InRelease
