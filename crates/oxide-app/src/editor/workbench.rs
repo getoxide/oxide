@@ -322,10 +322,16 @@ impl CodeWorkbenchView {
         let lsp = LspManager::new(
             project_id,
             root_path.clone(),
+            // Every caller of `on_update` runs while this view is already being updated (inside
+            // `did_open` or a `this.update` of an LSP task), so updating it again right away would
+            // panic with a double lease. Defer to the end of the current effect cycle instead.
             std::sync::Arc::new(move |cx| {
-                let _updated = weak.update(cx, |this, cx| {
-                    this.sync_lsp_to_tabs(cx);
-                    cx.notify();
+                let weak = weak.clone();
+                cx.defer(move |cx| {
+                    let _updated = weak.update(cx, |this, cx| {
+                        this.sync_lsp_to_tabs(cx);
+                        cx.notify();
+                    });
                 });
             }),
         );

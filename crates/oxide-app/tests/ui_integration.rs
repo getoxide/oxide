@@ -912,3 +912,81 @@ fn opening_terminal_and_activating_window_focuses_terminal_composer(cx: &mut Tes
         );
     });
 }
+
+#[gpui_kit::test]
+fn opening_rs_and_tsx_files_in_trusted_project_does_not_crash(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("trusted-rs");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+    std::fs::write(
+        repo_dir.join("app.tsx"),
+        "export const A = () => <div />;\n",
+    )
+    .expect("write app.tsx");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+    // Point the managed servers at a missing command, so the language server path runs without
+    // spawning a real rust-analyzer or typescript-language-server found on this machine's PATH.
+    std::fs::write(
+        temp.path().join("language-servers.json"),
+        r#"{
+            "rust": {"command": "oxide-test-missing-ls", "args": [], "interpreter": null},
+            "typescript": {"command": "oxide-test-missing-ls", "args": [], "interpreter": null}
+        }"#,
+    )
+    .expect("write language-servers.json");
+
+    let storage = UiStorage::in_memory();
+    let mut workbench_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                workbench_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = workbench_slot.expect("workbench created");
+
+    for path in ["main.rs", "app.tsx"] {
+        cx.update_window(handle, |_, window, cx| {
+            wb.update(cx, |view, cx| {
+                view.open_file(path.to_string(), true, window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let editor_state = wb
+                .read(cx)
+                .active_editor_state()
+                .expect("active editor state")
+                .clone();
+            assert!(
+                !editor_state.read(cx).value().to_string().is_empty(),
+                "{path} loaded"
+            );
+        })
+        .unwrap();
+    }
+}
