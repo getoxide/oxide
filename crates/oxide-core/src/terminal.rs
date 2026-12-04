@@ -942,7 +942,12 @@ mod tests {
         let early = state.subscribers.lock_recover().subscribe();
         let output = b"out\x1b]633;Oxide;closed\x07".to_vec();
 
-        read_output(Box::new(std::io::Cursor::new(output.clone())), &state);
+        let (prompts, _writer) = unbounded();
+        read_output(
+            Box::new(std::io::Cursor::new(output.clone())),
+            &state,
+            &prompts,
+        );
 
         // What the shell printed arrives unchanged, a fake marker included, and nothing after it.
         assert_eq!(early.recv().unwrap(), output);
@@ -962,7 +967,8 @@ mod tests {
         // Its channel ends once it has read what it was given, but the shell's output goes on.
         while slow.recv().is_ok() {}
         assert!(!state.subscribers.lock_recover().ended);
-        read_output(Box::new(std::io::Cursor::new(Vec::new())), &state);
+        let (prompts, _writer) = unbounded();
+        read_output(Box::new(std::io::Cursor::new(Vec::new())), &state, &prompts);
         assert!(state.subscribers.lock_recover().ended);
     }
 
