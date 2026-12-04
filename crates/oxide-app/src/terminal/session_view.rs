@@ -457,6 +457,8 @@ pub struct TerminalSessionView {
     scroll_handle: ScrollHandle,
     /// The candidates Tab offered for the command line's word, while they are open.
     completion: Option<CompletionMenu>,
+    /// The completion menu's list, scrolled to keep the chosen candidate in view.
+    completion_scroll: ScrollHandle,
     pty_rows: u16,
     pty_cols: u16,
     block_parser: BlockParser,
@@ -722,6 +724,7 @@ impl TerminalSessionView {
             mouse_track: Rc::new(RefCell::new(TerminalMouseTrack::default())),
             scroll_handle: ScrollHandle::new(),
             completion: None,
+            completion_scroll: ScrollHandle::new(),
             pty_rows,
             pty_cols,
             block_parser: BlockParser::default(),
@@ -1551,6 +1554,7 @@ impl TerminalSessionView {
                 }
                 let next = menu.line();
                 this.completion = (!menu.is_single()).then_some(menu);
+                this.completion_scroll = ScrollHandle::new();
                 let _updated = window_handle.update(cx, |_, window, cx| {
                     this.composer.update(cx, |input, cx| {
                         set_command_line(input, next, window, cx);
@@ -1564,6 +1568,9 @@ impl TerminalSessionView {
 
     /// Puts the menu's current choice in the command line.
     fn show_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.completion.as_ref().and_then(|menu| menu.selected) {
+            self.completion_scroll.scroll_to_item(ix);
+        }
         if let Some(line) = self.completion.as_ref().map(CompletionMenu::line) {
             self.composer.update(cx, |input, cx| {
                 set_command_line(input, line, window, cx);
@@ -3223,6 +3230,9 @@ impl Render for TerminalSessionView {
                                 this.completion = None;
                                 this.focus_composer(window, cx);
                             }))
+                            .when(menu.selected == Some(ix), |row| {
+                                row.debug_selector(|| "completion-selected".into())
+                            })
                             .child(div().flex_1().min_w_0().truncate().child(item.clone()))
                             .into_any_element()
                         })
@@ -3316,6 +3326,7 @@ impl Render for TerminalSessionView {
                         .when(!menu_rows.is_empty(), |composer| {
                             composer.child(
                                 v_flex()
+                                    .debug_selector(|| "completion-menu".into())
                                     .absolute()
                                     .bottom_full()
                                     .left(px(24.))
@@ -3330,9 +3341,13 @@ impl Render for TerminalSessionView {
                                     .font_family(mono_font.clone())
                                     .text_size(px(term_font_size))
                                     .child(
+                                        // Scrolls by wheel and follows Tab and the arrows,
+                                        // without a scrollbar.
                                         v_flex()
+                                            .id(("terminal-completion-list", self.tab_id))
                                             .max_h(px(264.))
-                                            .overflow_y_scrollbar()
+                                            .overflow_y_scroll()
+                                            .track_scroll(&self.completion_scroll)
                                             .children(menu_rows),
                                     ),
                             )
@@ -3849,6 +3864,68 @@ mod tests {
             v.process_pty_bytes(b"\x1b]633;Oxide;tok-next;start\x07\x1b[6n", cx);
             assert_eq!(v.fullscreen_parser.screen().cursor_position(), (0, 0));
         });
+    }
+
+    #[gpui_kit::test]
+    async fn tab_and_arrows_keep_the_chosen_completion_in_view(cx: &mut gpui_kit::TestAppContext) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        cx.update(|cx| crate::init_app(&core, UiStorage::in_memory(), cx));
+        let (view, window) = cx.add_window_view(|window, cx| {
+            TerminalSessionView::new(
+                104,
+                None,
+                None,
+                None,
+                false,
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                window,
+                cx,
+            )
+        });
+        window.run_until_parked();
+        let items: Vec<String> = (0..40).map(|ix| format!("tools/file{ix:02}.py")).collect();
+        view.update(window, |this, cx| {
+            this.completion = CompletionMenu::new("tools/", 0, 6, items);
+            cx.notify();
+        });
+        window.run_until_parked();
+
+        let assert_visible = |window: &mut gpui_kit::VisualTestContext, when: &str| {
+            let menu = window.debug_bounds("completion-menu").expect("menu drawn");
+            let row = window
+                .debug_bounds("completion-selected")
+                .expect("row drawn");
+            assert!(
+                row.top() >= menu.top() && row.bottom() <= menu.bottom(),
+                "{when}: the chosen row {row:?} is outside the menu {menu:?}"
+            );
+        };
+        // Tab down past the rows the menu first shows.
+        for _ in 0..30 {
+            view.update_in(window, |this, window, cx| this.on_tab(false, window, cx));
+            window.run_until_parked();
+        }
+        assert_visible(window, "after Tab");
+        // Shift+Tab wraps to the last row.
+        for _ in 0..31 {
+            view.update_in(window, |this, window, cx| this.on_tab(true, window, cx));
+            window.run_until_parked();
+        }
+        assert_visible(window, "after Shift+Tab");
+        // The Up arrow (the same step) back to the top rows.
+        for _ in 0..38 {
+            view.update_in(window, |this, window, cx| {
+                if let Some(menu) = this.completion.as_mut() {
+                    menu.step(true);
+                }
+                this.show_completion(window, cx);
+            });
+            window.run_until_parked();
+        }
+        assert_visible(window, "after Up");
     }
 
     #[gpui_kit::test]
