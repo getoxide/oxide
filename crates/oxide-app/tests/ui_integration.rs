@@ -677,3 +677,88 @@ sys.exit(0)
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn terminal_font_zoom_via_shortcuts(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| {
+        init_app(&core, storage, cx);
+    });
+
+    let (shell, window) = cx.add_window_view(WorkspaceShell::new_without_pty);
+
+    let tab_id = shell.update(window, |s, cx| {
+        s.model().update(cx, |m, cx| {
+            m.open_terminal(None, cx);
+            m.selected_tab_id.expect("active terminal tab")
+        })
+    });
+    window.run_until_parked();
+
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        window.click(("terminal-session", tab_id), cx);
+        window.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    window.read_entity(&shell, |_, cx| {
+        assert_eq!(OxideTheme::read(cx).appearance.typography.terminal.size, 13);
+    });
+
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+
+    window.simulate_keystrokes(&format!("{mod_key}-+"));
+    window.run_until_parked();
+    window.read_entity(&shell, |_, cx| {
+        assert_eq!(OxideTheme::read(cx).appearance.typography.terminal.size, 14);
+    });
+
+    window.simulate_keystrokes(&format!("{mod_key}-="));
+    window.run_until_parked();
+    window.read_entity(&shell, |_, cx| {
+        assert_eq!(OxideTheme::read(cx).appearance.typography.terminal.size, 15);
+    });
+
+    window.simulate_keystrokes(&format!("shift-{mod_key}-="));
+    window.run_until_parked();
+    window.read_entity(&shell, |_, cx| {
+        assert_eq!(OxideTheme::read(cx).appearance.typography.terminal.size, 16);
+    });
+
+    window.simulate_keystrokes(&format!("{mod_key}--"));
+    window.run_until_parked();
+    window.read_entity(&shell, |_, cx| {
+        assert_eq!(OxideTheme::read(cx).appearance.typography.terminal.size, 15);
+    });
+
+    window.simulate_keystrokes(&format!("{mod_key}-0"));
+    window.run_until_parked();
+    window.read_entity(&shell, |_, cx| {
+        assert_eq!(OxideTheme::read(cx).appearance.typography.terminal.size, 13);
+    });
+
+    // Clamps at MIN_FONT_SIZE (10) and MAX_FONT_SIZE (32).
+    for _ in 0..10 {
+        window.simulate_keystrokes(&format!("{mod_key}--"));
+    }
+    window.run_until_parked();
+    window.read_entity(&shell, |_, cx| {
+        assert_eq!(OxideTheme::read(cx).appearance.typography.terminal.size, 10);
+    });
+
+    for _ in 0..30 {
+        window.simulate_keystrokes(&format!("{mod_key}-+"));
+    }
+    window.run_until_parked();
+    window.read_entity(&shell, |_, cx| {
+        assert_eq!(OxideTheme::read(cx).appearance.typography.terminal.size, 32);
+    });
+}

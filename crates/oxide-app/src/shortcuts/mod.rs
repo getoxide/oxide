@@ -39,6 +39,9 @@ actions!(
         CloseWindow,
         TerminalTab,
         TerminalTabPrev,
+        TerminalZoomIn,
+        TerminalZoomOut,
+        TerminalZoomReset,
     ]
 );
 
@@ -63,6 +66,9 @@ pub enum ShortcutActionId {
     ToggleMaximizeHalf,
     SaveFile,
     SaveAllFiles,
+    TerminalZoomIn,
+    TerminalZoomOut,
+    TerminalZoomReset,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +101,7 @@ impl ShortcutCategory {
 pub enum ShortcutScope {
     Global,
     Code,
+    Terminal,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -162,6 +169,27 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         label: "Next terminal",
         default_binding: "Mod+PageDown",
         scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::TerminalZoomIn,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Zoom in terminal",
+        default_binding: "Mod++",
+        scope: ShortcutScope::Terminal,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::TerminalZoomOut,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Zoom out terminal",
+        default_binding: "Mod+-",
+        scope: ShortcutScope::Terminal,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::TerminalZoomReset,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Reset terminal zoom",
+        default_binding: "Mod+0",
+        scope: ShortcutScope::Terminal,
     },
     ShortcutSpec {
         id: ShortcutActionId::OpenFiles,
@@ -566,6 +594,7 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
                 }
             }
             ShortcutScope::Code => CODE_CONTEXT.to_string(),
+            ShortcutScope::Terminal => TERMINAL_CONTEXT.to_string(),
         };
         let predicate = KeyBindingContextPredicate::parse(&context_expr)
             .ok()
@@ -585,9 +614,33 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
             ShortcutActionId::ToggleMaximizeHalf => Box::new(ToggleMaximizeHalf),
             ShortcutActionId::SaveFile => Box::new(SaveFile),
             ShortcutActionId::SaveAllFiles => Box::new(SaveAllFiles),
+            ShortcutActionId::TerminalZoomIn => Box::new(TerminalZoomIn),
+            ShortcutActionId::TerminalZoomOut => Box::new(TerminalZoomOut),
+            ShortcutActionId::TerminalZoomReset => Box::new(TerminalZoomReset),
         };
-        if let Ok(binding) = KeyBinding::load(&keystroke, action, predicate, false, None, cx) {
+        if let Ok(binding) =
+            KeyBinding::load(&keystroke, action, predicate.clone(), false, None, cx)
+        {
             bindings.push(binding);
+        }
+        // US keyboards send `=` (unshifted) or `+`/`=` (with Shift) for Cmd/Ctrl-+;
+        // European keyboards send `+` (unshifted). Bind the `=` and shifted variants too.
+        if spec.id == ShortcutActionId::TerminalZoomIn && parsed.key == "+" && !parsed.shift {
+            for (alt_key, alt_shift) in [("=", false), ("=", true), ("+", true)] {
+                let mut variant = parsed.clone();
+                variant.key = alt_key.to_string();
+                variant.shift = alt_shift;
+                if let Ok(binding) = KeyBinding::load(
+                    &variant.to_gpui_keystroke(),
+                    Box::new(TerminalZoomIn),
+                    predicate.clone(),
+                    false,
+                    None,
+                    cx,
+                ) {
+                    bindings.push(binding);
+                }
+            }
         }
     }
 
@@ -683,6 +736,10 @@ fn build_menus() -> Vec<Menu> {
                 MenuItem::action("Issues", OpenIssues),
                 MenuItem::action("Pull requests", OpenPullRequests),
                 MenuItem::separator(),
+                MenuItem::action("Zoom In Terminal", TerminalZoomIn),
+                MenuItem::action("Zoom Out Terminal", TerminalZoomOut),
+                MenuItem::action("Reset Terminal Zoom", TerminalZoomReset),
+                MenuItem::separator(),
                 MenuItem::action("Maximize / Restore Half", ToggleMaximizeHalf),
             ],
             disabled: false,
@@ -714,5 +771,27 @@ mod tests {
         let mod_n = ParsedShortcut::parse("Mod+N").expect("mod+n");
         assert!(!mod_n.is_terminal_conflict(true));
         assert!(mod_n.is_terminal_conflict(false));
+    }
+
+    #[test]
+    fn parses_and_formats_terminal_zoom_shortcuts() {
+        let zoom_in = ParsedShortcut::parse("Mod++").expect("mod++");
+        assert_eq!(zoom_in.to_gpui_keystroke(), "secondary-+");
+        assert_eq!(format_shortcut("Mod++", true), "⌘+");
+        assert_eq!(format_shortcut("Mod++", false), "Ctrl++");
+        assert!(!zoom_in.is_terminal_conflict(true));
+        assert!(!zoom_in.is_terminal_conflict(false));
+
+        let zoom_out = ParsedShortcut::parse("Mod+-").expect("mod+-");
+        assert_eq!(zoom_out.to_gpui_keystroke(), "secondary--");
+        assert_eq!(format_shortcut("Mod+-", true), "⌘-");
+        assert_eq!(format_shortcut("Mod+-", false), "Ctrl+-");
+        assert!(!zoom_out.is_terminal_conflict(true));
+        assert!(!zoom_out.is_terminal_conflict(false));
+
+        let zoom_reset = ParsedShortcut::parse("Mod+0").expect("mod+0");
+        assert_eq!(zoom_reset.to_gpui_keystroke(), "secondary-0");
+        assert_eq!(format_shortcut("Mod+0", true), "⌘0");
+        assert_eq!(format_shortcut("Mod+0", false), "Ctrl+0");
     }
 }

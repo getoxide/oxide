@@ -36,8 +36,8 @@ use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
     CloseTerminal, CloseWindow, NewTerminal, NewTerminalPicker as NewTerminalPickerAction,
     NextTerminal, OpenFiles, OpenIssues, OpenPullRequests, OpenSettings, PreviousTerminal, Quit,
-    SaveAllFiles, SaveFile, ShortcutActionId, ShortcutsGlobal, ToggleMaximizeHalf, ToggleSidebar,
-    ToggleTools, WORKSPACE_CONTEXT,
+    SaveAllFiles, SaveFile, ShortcutActionId, ShortcutsGlobal, TerminalZoomIn, TerminalZoomOut,
+    TerminalZoomReset, ToggleMaximizeHalf, ToggleSidebar, ToggleTools, WORKSPACE_CONTEXT,
 };
 use crate::terminal::agent_icons::detect_cli_agent;
 use crate::terminal::session_view::TerminalSessionView;
@@ -653,6 +653,31 @@ impl WorkspaceShell {
         } else {
             self.model.update(cx, |m, cx| m.request_quit(window, cx));
         }
+    }
+
+    fn on_terminal_zoom_in(&mut self, _: &TerminalZoomIn, _: &mut Window, cx: &mut Context<Self>) {
+        crate::theme::zoom_terminal_font(Some(1), cx);
+        cx.notify();
+    }
+
+    fn on_terminal_zoom_out(
+        &mut self,
+        _: &TerminalZoomOut,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::theme::zoom_terminal_font(Some(-1), cx);
+        cx.notify();
+    }
+
+    fn on_terminal_zoom_reset(
+        &mut self,
+        _: &TerminalZoomReset,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::theme::zoom_terminal_font(None, cx);
+        cx.notify();
     }
 
     fn render_terminal_row(
@@ -1637,6 +1662,9 @@ impl Render for WorkspaceShell {
             .on_action(cx.listener(Self::on_toggle_maximize_half))
             .on_action(cx.listener(Self::on_quit))
             .on_action(cx.listener(Self::on_close_window))
+            .on_action(cx.listener(Self::on_terminal_zoom_in))
+            .on_action(cx.listener(Self::on_terminal_zoom_out))
+            .on_action(cx.listener(Self::on_terminal_zoom_reset))
             .child(render_titlebar(
                 TitlebarProps {
                     sidebar_visible,
