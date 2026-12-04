@@ -40,6 +40,7 @@ Owner: `oxide-core` (`crates/oxide-core/src/db.rs`, `lib.rs`). SQLite in WAL mod
 | --- | --- |
 | `user_version` 1 | Baseline: sets `application_id` 1331185988 ("OXID"); creates `projects` and `app_state` |
 | `user_version` 2 | Adds `projects.last_used_at`; seeds it from `opened_at` |
+| `user_version` 3 | Adds `projects.trusted` (NULL = undecided, 0 = restricted, 1 = trusted) |
 
 ### projects
 
@@ -55,6 +56,7 @@ One row per folder Oxide knows as a Project, whether the user opened it or a sca
 | `projects.opened_at` | TEXT, NULL allowed | UTC ISO-8601 or NULL | **Leftover: kept, no longer read** ([ADR-0023](adr/0023-terminals-follow-their-folder-into-projects.md)). Migration 2 copied it once into `last_used_at`; `adopt_legacy` still fills it when it converts an old database | Never written by current code: NULL on rows inserted since the baseline |
 | `projects.acted_upon` | INTEGER NOT NULL | `0` or `1`; default `0` | Live: Oxide fetches the Project's remote in the background only when `1` | `mark_project_acted_upon` (a prompt, a Terminal command, Pull or Push); never reset |
 | `projects.last_used_at` | TEXT, NULL allowed | UTC ISO-8601 or NULL while never used | Live: orders the New Terminal picker | `mark_project_used`, when the user opens or selects one of the Project's Terminals |
+| `projects.trusted` | INTEGER, NULL allowed | NULL (undecided), `0` (restricted), or `1` (trusted); default NULL | Live: Core starts language servers for the Project only when `1` | `create_project` sets `1` for newly created empty folders; `set_project_trusted` writes `1` or `0` from the trust dialog or Language popover |
 
 ### app_state
 

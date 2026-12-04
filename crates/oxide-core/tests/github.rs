@@ -253,13 +253,15 @@ fn gh_runs_with_the_git_hardening_in_its_environment() {
     let calls = f.gh_git_config();
     assert!(!calls.is_empty());
     for config in calls {
-        assert_eq!(config["GIT_CONFIG_COUNT"], "3");
+        assert_eq!(config["GIT_CONFIG_COUNT"], "4");
         assert_eq!(config["GIT_CONFIG_KEY_0"], "core.fsmonitor");
         assert_eq!(config["GIT_CONFIG_VALUE_0"], "false");
         assert_eq!(config["GIT_CONFIG_KEY_1"], "core.untrackedCache");
         assert_eq!(config["GIT_CONFIG_VALUE_1"], "false");
         assert_eq!(config["GIT_CONFIG_KEY_2"], "protocol.ext.allow");
         assert_eq!(config["GIT_CONFIG_VALUE_2"], "never");
+        assert_eq!(config["GIT_CONFIG_KEY_3"], "log.showSignature");
+        assert_eq!(config["GIT_CONFIG_VALUE_3"], "false");
     }
 }
 

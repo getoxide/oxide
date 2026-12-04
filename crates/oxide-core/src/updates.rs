@@ -184,6 +184,7 @@ pub fn prerelease_feed_from_releases_json(json: &str) -> Result<String, String> 
 /// Fetches GitHub's releases API and returns the `latest.json` asset URL of the newest published release.
 pub fn resolve_prerelease_feed_url() -> Result<String, String> {
     let client = reqwest::blocking::Client::builder()
+        .https_only(!cfg!(debug_assertions))
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|error| error.to_string())?;
