@@ -1,7 +1,7 @@
 //! Per-project retained GitHub cache (`IssuesState`, Issues, Pull Requests, details,
 //! templates, candidates) with background prefetch on terminal open.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,17 +16,29 @@ use crate::issues::templates::IssueTemplateSet;
 
 /// Cached entries younger than this are served without background revalidation.
 pub const FRESH_TTL: Duration = Duration::from_secs(60);
+pub const MAX_CACHED_ISSUE_DETAILS: usize = 24;
+pub const MAX_CACHED_PR_DETAILS: usize = 24;
+pub const MAX_CACHED_LIST_KEYS_PER_PROJECT: usize = 8;
 
 pub type IssueListKey = (bool, bool, String);
 pub type PrListKey = (bool, String);
+
+fn touch_lru<K: PartialEq>(order: &mut VecDeque<K>, key: K) {
+    if let Some(pos) = order.iter().position(|existing| existing == &key) {
+        order.remove(pos);
+    }
+    order.push_back(key);
+}
 
 #[derive(Clone, Default)]
 pub struct ProjectGithubData {
     pub state: Option<(IssuesState, Instant)>,
     pub issues_lists: HashMap<IssueListKey, (Vec<IssueSummary>, Instant)>,
+    issues_lists_order: VecDeque<IssueListKey>,
     pub issue_details: HashMap<u32, (IssueDetail, Instant)>,
     pub issue_templates: Option<(IssueTemplateSet, Instant)>,
     pub prs_lists: HashMap<PrListKey, (Vec<PullRequest>, Instant)>,
+    prs_lists_order: VecDeque<PrListKey>,
     pub pr_details: HashMap<u32, (PullRequestDetail, Instant)>,
     pub candidates: Option<(PullRequestCandidates, Instant)>,
 }
@@ -39,6 +51,8 @@ impl Global for GithubProjectCacheGlobal {}
 /// Retained per-project cache of GitHub Issues and Pull Requests data.
 pub struct GithubProjectCache {
     projects: HashMap<u32, ProjectGithubData>,
+    issue_detail_order: VecDeque<(u32, u32)>,
+    pr_detail_order: VecDeque<(u32, u32)>,
     in_flight_prefetch: HashSet<u32>,
     last_updated_project: Option<u32>,
 }
@@ -56,6 +70,8 @@ impl GithubProjectCache {
     pub fn new() -> Self {
         Self {
             projects: HashMap::new(),
+            issue_detail_order: VecDeque::new(),
+            pr_detail_order: VecDeque::new(),
             in_flight_prefetch: HashSet::new(),
             last_updated_project: None,
         }
@@ -129,11 +145,16 @@ impl GithubProjectCache {
     }
 
     pub fn put_issues_list(&mut self, project_id: u32, key: IssueListKey, list: Vec<IssueSummary>) {
-        self.projects
-            .entry(project_id)
-            .or_default()
-            .issues_lists
-            .insert(key, (list, Instant::now()));
+        let data = self.projects.entry(project_id).or_default();
+        data.issues_lists
+            .insert(key.clone(), (list, Instant::now()));
+        touch_lru(&mut data.issues_lists_order, key);
+        while data.issues_lists.len() > MAX_CACHED_LIST_KEYS_PER_PROJECT {
+            let Some(oldest) = data.issues_lists_order.pop_front() else {
+                break;
+            };
+            data.issues_lists.remove(&oldest);
+        }
     }
 
     pub fn put_issue_detail(&mut self, project_id: u32, number: u32, detail: IssueDetail) {
@@ -142,6 +163,15 @@ impl GithubProjectCache {
             .or_default()
             .issue_details
             .insert(number, (detail, Instant::now()));
+        touch_lru(&mut self.issue_detail_order, (project_id, number));
+        while self.issue_detail_order.len() > MAX_CACHED_ISSUE_DETAILS {
+            let Some((old_pid, old_num)) = self.issue_detail_order.pop_front() else {
+                break;
+            };
+            if let Some(data) = self.projects.get_mut(&old_pid) {
+                data.issue_details.remove(&old_num);
+            }
+        }
     }
 
     pub fn put_issue_templates(&mut self, project_id: u32, templates: IssueTemplateSet) {
@@ -150,11 +180,15 @@ impl GithubProjectCache {
     }
 
     pub fn put_prs_list(&mut self, project_id: u32, key: PrListKey, list: Vec<PullRequest>) {
-        self.projects
-            .entry(project_id)
-            .or_default()
-            .prs_lists
-            .insert(key, (list, Instant::now()));
+        let data = self.projects.entry(project_id).or_default();
+        data.prs_lists.insert(key.clone(), (list, Instant::now()));
+        touch_lru(&mut data.prs_lists_order, key);
+        while data.prs_lists.len() > MAX_CACHED_LIST_KEYS_PER_PROJECT {
+            let Some(oldest) = data.prs_lists_order.pop_front() else {
+                break;
+            };
+            data.prs_lists.remove(&oldest);
+        }
     }
 
     pub fn put_pr_detail(&mut self, project_id: u32, number: u32, detail: PullRequestDetail) {
@@ -163,6 +197,15 @@ impl GithubProjectCache {
             .or_default()
             .pr_details
             .insert(number, (detail, Instant::now()));
+        touch_lru(&mut self.pr_detail_order, (project_id, number));
+        while self.pr_detail_order.len() > MAX_CACHED_PR_DETAILS {
+            let Some((old_pid, old_num)) = self.pr_detail_order.pop_front() else {
+                break;
+            };
+            if let Some(data) = self.projects.get_mut(&old_pid) {
+                data.pr_details.remove(&old_num);
+            }
+        }
     }
 
     pub fn put_candidates(&mut self, project_id: u32, candidates: PullRequestCandidates) {
@@ -173,12 +216,14 @@ impl GithubProjectCache {
     pub fn invalidate_issues_lists(&mut self, project_id: u32) {
         if let Some(data) = self.projects.get_mut(&project_id) {
             data.issues_lists.clear();
+            data.issues_lists_order.clear();
         }
     }
 
     pub fn invalidate_prs_lists(&mut self, project_id: u32) {
         if let Some(data) = self.projects.get_mut(&project_id) {
             data.prs_lists.clear();
+            data.prs_lists_order.clear();
         }
     }
 
@@ -331,5 +376,109 @@ mod tests {
         assert!(cache.is_prefetching(42));
         cache.in_flight_prefetch.remove(&42);
         assert!(!cache.is_prefetching(42));
+    }
+
+    #[test]
+    fn evicts_details_and_search_lists_past_capacity_caps() {
+        use oxide_core::{MergeMethod, MergeState, PullRequestPhase};
+        let mut cache = GithubProjectCache::new();
+        for idx in 0..200u32 {
+            let pid = (idx % 20) + 1;
+            cache.put_issue_detail(
+                pid,
+                idx,
+                IssueDetail {
+                    number: idx,
+                    title: format!("Issue {idx}"),
+                    body: String::new(),
+                    state: "OPEN".to_string(),
+                    state_reason: String::new(),
+                    author: "a".to_string(),
+                    url: String::new(),
+                    created_at: String::new(),
+                    labels: vec![],
+                    assignees: vec![],
+                    viewer: "me".to_string(),
+                    node_id: String::new(),
+                    participants: vec![],
+                    timeline: vec![],
+                    timeline_truncated: false,
+                    reactions: vec![],
+                    signed_images: vec![],
+                    parent: None,
+                    sub_issues_total: 0,
+                    sub_issues_completed: 0,
+                    sub_issues: vec![],
+                    blocked_by_count: 0,
+                    blocked_by: vec![],
+                    blocking: vec![],
+                },
+            );
+            cache.put_pr_detail(
+                pid,
+                idx,
+                PullRequestDetail {
+                    pull_request: PullRequest {
+                        number: idx,
+                        title: format!("PR {idx}"),
+                        url: String::new(),
+                        draft: false,
+                        base: "main".to_string(),
+                        head: "feat".to_string(),
+                        cross_repository: false,
+                        author: "a".to_string(),
+                        created_at: String::new(),
+                    },
+                    phase: PullRequestPhase::Open,
+                    body: String::new(),
+                    head_sha: String::new(),
+                    checks: vec![],
+                    merge_state: MergeState::Clean,
+                    review_decision: None,
+                    reviewers: vec![],
+                    assignees: vec![],
+                    labels: vec![],
+                    additions: 0,
+                    deletions: 0,
+                    viewer: "me".to_string(),
+                    merge_methods: vec![MergeMethod::Squash],
+                    default_merge_method: Some(MergeMethod::Squash),
+                    delete_branch_on_merge: false,
+                    changed_files: 0,
+                    node_id: String::new(),
+                    participants: vec![],
+                    timeline: vec![],
+                    timeline_truncated: false,
+                    reactions: vec![],
+                    signed_images: vec![],
+                },
+            );
+            cache.put_issues_list(1, (false, false, format!("q-{idx}")), Vec::new());
+            cache.put_prs_list(1, (false, format!("q-{idx}")), Vec::new());
+        }
+
+        let total_issue_details: usize =
+            cache.projects.values().map(|p| p.issue_details.len()).sum();
+        let total_pr_details: usize = cache.projects.values().map(|p| p.pr_details.len()).sum();
+        assert!(total_issue_details <= MAX_CACHED_ISSUE_DETAILS);
+        assert!(total_pr_details <= MAX_CACHED_PR_DETAILS);
+        assert!(cache.projects[&1].issues_lists.len() <= MAX_CACHED_LIST_KEYS_PER_PROJECT);
+        assert!(cache.projects[&1].prs_lists.len() <= MAX_CACHED_LIST_KEYS_PER_PROJECT);
+
+        // Oldest entries were evicted; newest entries remain.
+        assert!(cache.get_issue_detail(1, 0).is_none());
+        assert!(cache.get_issue_detail(20, 199).is_some());
+        assert!(cache.get_pr_detail(1, 0).is_none());
+        assert!(cache.get_pr_detail(20, 199).is_some());
+        assert!(
+            cache
+                .get_issues_list(1, &(false, false, "q-0".to_string()))
+                .is_none()
+        );
+        assert!(
+            cache
+                .get_issues_list(1, &(false, false, "q-199".to_string()))
+                .is_some()
+        );
     }
 }

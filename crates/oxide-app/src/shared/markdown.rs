@@ -1,7 +1,7 @@
 //! GitHub-flavored Markdown cleaning, image extraction with Lightbox preview,
 //! label pills, and compact ISO relative time formatting.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -39,7 +39,7 @@ pub struct MarkdownContext<'a> {
 /// A cleaned segment of GitHub Markdown: either prose/blocks or an embedded image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MarkdownSegment {
-    Text(String),
+    Text(SharedString),
     Image { alt: String, url: String },
 }
 
@@ -324,7 +324,9 @@ pub fn split_markdown_segments(src: &str) -> Vec<MarkdownSegment> {
     let flush_text = |buf: &mut String, out: &mut Vec<MarkdownSegment>| {
         let trimmed = buf.trim();
         if !trimmed.is_empty() {
-            out.push(MarkdownSegment::Text(trimmed.to_string()));
+            out.push(MarkdownSegment::Text(SharedString::from(
+                trimmed.to_string(),
+            )));
         }
         buf.clear();
     };
@@ -366,36 +368,47 @@ pub fn split_markdown_segments(src: &str) -> Vec<MarkdownSegment> {
     segments
 }
 
-const MAX_MARKDOWN_CACHE_ENTRIES: usize = 256;
+const MAX_MARKDOWN_CACHE_ENTRIES: usize = 1024;
 
 struct MarkdownSegmentCache {
-    entries: HashMap<String, Arc<[MarkdownSegment]>>,
-    order: VecDeque<String>,
+    entries: HashMap<String, (Arc<[MarkdownSegment]>, u64)>,
+    clock: u64,
 }
 
 impl MarkdownSegmentCache {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
-            order: VecDeque::new(),
+            clock: 0,
         }
     }
 
-    fn get(&self, key: &str) -> Option<Arc<[MarkdownSegment]>> {
-        self.entries.get(key).cloned()
+    fn get(&mut self, key: &str) -> Option<Arc<[MarkdownSegment]>> {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        let (segments, last_used) = self.entries.get_mut(key)?;
+        *last_used = tick;
+        Some(Arc::clone(segments))
     }
 
     fn insert(&mut self, key: String, segments: Arc<[MarkdownSegment]>) {
-        if self.entries.contains_key(&key) {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if let Some((existing, last_used)) = self.entries.get_mut(&key) {
+            *existing = segments;
+            *last_used = tick;
             return;
         }
         if self.entries.len() >= MAX_MARKDOWN_CACHE_ENTRIES
-            && let Some(oldest) = self.order.pop_front()
+            && let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| k.clone())
         {
-            self.entries.remove(&oldest);
+            self.entries.remove(&lru_key);
         }
-        self.order.push_back(key.clone());
-        self.entries.insert(key, segments);
+        self.entries.insert(key, (segments, tick));
     }
 }
 

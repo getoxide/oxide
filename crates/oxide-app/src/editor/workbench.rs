@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
@@ -19,8 +20,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
     IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
-    px,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    div, px,
 };
 use lsp_types::DiagnosticSeverity as LspSeverity;
 
@@ -60,12 +61,37 @@ impl EditorTab {
 
 type QuickOpenPickCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
+const QUICK_OPEN_INDEX_LIMIT: usize = 50_000;
+const QUICK_OPEN_MAX_RESULTS: usize = 40;
+const QUICK_OPEN_DEBOUNCE_MS: u64 = 50;
+
+fn filter_cached_files(files: &[(String, String)], query: &str, limit: usize) -> Vec<String> {
+    let needle = query.to_lowercase();
+    if needle.is_empty() {
+        return files
+            .iter()
+            .take(limit)
+            .map(|(path, _)| path.clone())
+            .collect();
+    }
+    files
+        .iter()
+        .filter(|(_, lower)| lower.contains(&needle))
+        .take(limit)
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
 struct QuickOpenModal {
     project_id: u32,
     input: Entity<InputState>,
     results: Vec<String>,
     selected: usize,
+    search_generation: u64,
+    cached_files: Option<Vec<(String, String)>>,
     on_pick: QuickOpenPickCallback,
+    _index_task: Option<Task<()>>,
+    _search_task: Option<Task<()>>,
     _sub: Subscription,
 }
 
@@ -89,25 +115,101 @@ impl QuickOpenModal {
             input,
             results: Vec::new(),
             selected: 0,
+            search_generation: 0,
+            cached_files: None,
             on_pick,
+            _index_task: None,
+            _search_task: None,
             _sub: sub,
         };
-        modal.refresh(String::new(), cx);
+        modal.start_initial_index(cx);
         modal
     }
 
-    fn refresh(&mut self, query: String, cx: &mut Context<Self>) {
+    fn start_initial_index(&mut self, cx: &mut Context<Self>) {
         let project_id = self.project_id;
-        run_core(
-            cx,
-            move |core| core.find_files(project_id, &query),
-            |this, result, cx| {
-                this.results = result.unwrap_or_default().into_iter().take(40).collect();
-                this.selected = 0;
-                cx.notify();
-            },
-        )
-        .detach();
+        let core = std::sync::Arc::clone(&CoreGlobal::read(cx).core);
+        self._index_task = Some(cx.spawn(async move |this, cx| {
+            let indexed = cx
+                .background_executor()
+                .spawn(async move {
+                    let (paths, complete) = core
+                        .list_project_files(project_id, QUICK_OPEN_INDEX_LIMIT)
+                        .ok()?;
+                    if complete {
+                        let pairs: Vec<(String, String)> = paths
+                            .into_iter()
+                            .map(|path| {
+                                let lower = path.to_lowercase();
+                                (path, lower)
+                            })
+                            .collect();
+                        Some((pairs, Vec::new(), true))
+                    } else {
+                        Some((Vec::new(), paths, false))
+                    }
+                })
+                .await;
+            let _updated = this.update(cx, |this, cx| {
+                let Some((pairs, partial, complete)) = indexed else {
+                    return;
+                };
+                if complete {
+                    this.cached_files = Some(pairs);
+                    this.search_generation = this.search_generation.wrapping_add(1);
+                    this._search_task = None;
+                    let query = this.input.read(cx).value().to_string();
+                    if let Some(files) = &this.cached_files {
+                        this.results = filter_cached_files(files, &query, QUICK_OPEN_MAX_RESULTS);
+                        this.selected = 0;
+                    }
+                    cx.notify();
+                } else if this.search_generation == 0 {
+                    this.results = partial.into_iter().take(QUICK_OPEN_MAX_RESULTS).collect();
+                    this.selected = 0;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn apply_search_results(&mut self, generation: u64, results: Vec<String>) -> bool {
+        if self.search_generation != generation || self.cached_files.is_some() {
+            return false;
+        }
+        self.results = results.into_iter().take(QUICK_OPEN_MAX_RESULTS).collect();
+        self.selected = 0;
+        true
+    }
+
+    fn refresh(&mut self, query: String, cx: &mut Context<Self>) {
+        self.search_generation = self.search_generation.wrapping_add(1);
+        let generation = self.search_generation;
+        self._search_task = None;
+
+        if let Some(files) = &self.cached_files {
+            self.results = filter_cached_files(files, &query, QUICK_OPEN_MAX_RESULTS);
+            self.selected = 0;
+            cx.notify();
+            return;
+        }
+
+        let project_id = self.project_id;
+        let core = std::sync::Arc::clone(&CoreGlobal::read(cx).core);
+        self._search_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(QUICK_OPEN_DEBOUNCE_MS))
+                .await;
+            let found = cx
+                .background_executor()
+                .spawn(async move { core.find_files(project_id, &query).unwrap_or_default() })
+                .await;
+            let _updated = this.update(cx, |this, cx| {
+                if this.apply_search_results(generation, found) {
+                    cx.notify();
+                }
+            });
+        }));
     }
 }
 
@@ -1506,5 +1608,95 @@ impl Render for CodeWorkbenchView {
                             }),
                     )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn quick_open_in_memory_filter_scales_sub_millisecond_on_8000_paths() {
+        let pairs: Vec<(String, String)> = (0..8000)
+            .map(|i| {
+                let p = format!("crates/pkg_{:03}/src/module_{:02}.rs", i / 10, i % 10);
+                let l = p.to_lowercase();
+                (p, l)
+            })
+            .collect();
+
+        let start = std::time::Instant::now();
+        let hits = filter_cached_files(&pairs, "pkg_079", QUICK_OPEN_MAX_RESULTS);
+        let misses = filter_cached_files(&pairs, "zzz_no_match_anywhere", QUICK_OPEN_MAX_RESULTS);
+        let elapsed = start.elapsed();
+        eprintln!(
+            "PERF-07 filter_cached_files (2 queries over 8000 paths): {:.3} ms",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        assert_eq!(hits.len(), 10);
+        assert!(misses.is_empty());
+        #[cfg(not(debug_assertions))]
+        assert!(
+            elapsed < Duration::from_millis(2),
+            "in-memory filter took {elapsed:?}, expected < 2ms"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn quick_open_drops_stale_generations_and_uses_cached_index(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).expect("mkdir");
+        std::fs::write(repo.join("src/alpha.rs"), "fn a() {}\n").expect("write alpha");
+        std::fs::write(repo.join("src/beta.rs"), "fn b() {}\n").expect("write beta");
+        std::fs::write(repo.join("src/gamma.rs"), "fn g() {}\n").expect("write gamma");
+
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let project = core
+            .add_project(repo.to_str().unwrap())
+            .expect("add project");
+        let storage = crate::storage::UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::init_app(&core, storage, cx);
+        });
+
+        let (modal, window) = cx.add_window_view(|window, cx| {
+            QuickOpenModal::new(project.id, Rc::new(|_, _, _| {}), window, cx)
+        });
+        window.run_until_parked();
+
+        // Initial background index should have populated cached_files and all 3 results.
+        modal.read_with(window, |m, _| {
+            assert_eq!(m.cached_files.as_ref().map(Vec::len), Some(3));
+            assert_eq!(m.results.len(), 3);
+        });
+
+        // Rapid sequential typing filters synchronously from cached_files with no extra scans.
+        modal.update(window, |m, cx| {
+            m.refresh("a".to_string(), cx);
+            m.refresh("be".to_string(), cx);
+            m.refresh("bet".to_string(), cx);
+            m.refresh("beta".to_string(), cx);
+            assert_eq!(m.results, vec!["src/beta.rs".to_string()]);
+        });
+
+        // Verify generation guard rejects out-of-order responses when uncached.
+        modal.update(window, |m, cx| {
+            m.cached_files = None;
+            m.refresh("alpha".to_string(), cx);
+            let gen1 = m.search_generation;
+            m.refresh("gamma".to_string(), cx);
+            let gen2 = m.search_generation;
+            assert!(gen2 > gen1);
+
+            // Stale response for gen1 is dropped.
+            assert!(!m.apply_search_results(gen1, vec!["src/alpha.rs".to_string()]));
+            // Current response for gen2 is accepted.
+            assert!(m.apply_search_results(gen2, vec!["src/gamma.rs".to_string()]));
+            assert_eq!(m.results, vec!["src/gamma.rs".to_string()]);
+        });
     }
 }

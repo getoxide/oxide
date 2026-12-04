@@ -222,6 +222,38 @@ pub fn find_files(root: &Path, query: &str) -> Vec<String> {
         .collect()
 }
 
+/// Lists up to `limit` files under `root` in a single walk.
+/// Returns `(paths, complete)` where `complete` is `false` if more than `limit` files exist.
+pub fn list_files_bounded(root: &Path, limit: usize) -> (Vec<String>, bool) {
+    let mut paths = Vec::new();
+    let mut complete = true;
+    let walker = WalkBuilder::new(root)
+        .hidden(false)
+        .require_git(false)
+        .filter_entry(|e| e.file_name() != ".git")
+        .build();
+    for entry in walker.flatten() {
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(root) else {
+            continue;
+        };
+        if paths.len() >= limit {
+            complete = false;
+            break;
+        }
+        let s = rel.to_string_lossy();
+        let normalized = if cfg!(windows) && s.contains('\\') {
+            s.replace('\\', "/")
+        } else {
+            s.into_owned()
+        };
+        paths.push(normalized);
+    }
+    (paths, complete)
+}
+
 pub fn list_dir(root: &Path, relative: &str) -> Result<Vec<FileEntry>> {
     let dir = resolve(root, relative)?;
     let prefix = relative.trim_matches('/');

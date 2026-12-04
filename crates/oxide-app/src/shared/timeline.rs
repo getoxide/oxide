@@ -79,9 +79,48 @@ fn close_reason_suffix(reason: &str) -> &'static str {
     }
 }
 
-/// Renders the complete Conversation timeline with a continuous vertical rail connecting
-/// comment/review cards and compact activity rows.
-pub fn render_timeline(props: &TimelineRenderProps<'_>, cx: &mut App) -> AnyElement {
+pub struct TimelineItemProps<'a> {
+    pub id_prefix: &'a str,
+    pub project_id: Option<u32>,
+    pub root_author: &'a str,
+    pub viewer: &'a str,
+    pub signed_images: &'a [SignedImage],
+    pub workspace_model: &'a Entity<WorkspaceModel>,
+    pub editing_comment: Option<(&'a str, &'a Entity<TextareaState>, bool)>,
+    pub submitting: bool,
+    pub callbacks: &'a TimelineCallbacks,
+}
+
+fn timeline_rail_row(idx: usize, total_rows: usize, inner: AnyElement, cx: &App) -> AnyElement {
+    let palette = OxideTheme::read(cx).palette;
+    let is_last = idx + 1 >= total_rows;
+    div()
+        .relative()
+        .w_full()
+        .when(is_last, |d| {
+            d.pb_2().border_b_1().border_color(palette.border)
+        })
+        .child(
+            div()
+                .absolute()
+                .left(px(11.0))
+                .w(px(2.0))
+                .bg(palette.border)
+                .bottom_0()
+                .when_else(idx == 0, |r| r.top(px(12.0)), |r| r.top_0()),
+        )
+        .child(inner)
+        .into_any_element()
+}
+
+/// Renders a single timeline item wrapped with its continuous vertical rail segment.
+pub fn render_timeline_item(
+    idx: usize,
+    total_rows: usize,
+    item: &TimelineItem,
+    props: &TimelineItemProps<'_>,
+    cx: &mut App,
+) -> AnyElement {
     let palette = OxideTheme::read(cx).palette;
     let id_prefix = props.id_prefix;
     let pid = props.project_id;
@@ -91,24 +130,21 @@ pub fn render_timeline(props: &TimelineRenderProps<'_>, cx: &mut App) -> AnyElem
         workspace_model: props.workspace_model.clone(),
     };
 
-    let mut rows: Vec<AnyElement> = props
-        .items
-        .iter()
-        .enumerate()
-        .map(|(idx, item)| match item {
-            TimelineItem::Comment(comment) => {
-                let is_viewer = !props.viewer.is_empty() && comment.author == props.viewer;
-                let is_root_author = !props.root_author.is_empty() && comment.author == props.root_author;
-                let is_editing = props
-                    .editing_comment
-                    .is_some_and(|(id, _, _)| id == comment.id);
-                let cid_edit = comment.id.clone();
-                let cbody_edit = comment.body.clone();
-                let cid_del = comment.id.clone();
-                let on_start_edit = Arc::clone(&props.callbacks.on_start_edit_comment);
-                let on_del = Arc::clone(&props.callbacks.on_delete_comment);
+    let row = match item {
+        TimelineItem::Comment(comment) => {
+            let is_viewer = !props.viewer.is_empty() && comment.author == props.viewer;
+            let is_root_author =
+                !props.root_author.is_empty() && comment.author == props.root_author;
+            let is_editing = props
+                .editing_comment
+                .is_some_and(|(id, _, _)| id == comment.id);
+            let cid_edit = comment.id.clone();
+            let cbody_edit = comment.body.clone();
+            let cid_del = comment.id.clone();
+            let on_start_edit = Arc::clone(&props.callbacks.on_start_edit_comment);
+            let on_del = Arc::clone(&props.callbacks.on_delete_comment);
 
-                let header = h_flex()
+            let header = h_flex()
                     .w_full()
                     .px_2p5()
                     .py_1p5()
@@ -193,699 +229,725 @@ pub fn render_timeline(props: &TimelineRenderProps<'_>, cx: &mut App) -> AnyElem
                         )
                     });
 
-                let body_el = if let Some((_, edit_input, preview)) = props
-                    .editing_comment
-                    .filter(|(id, _, _)| *id == comment.id)
-                {
-                    let cid_save = comment.id.clone();
-                    let input_for_save = edit_input.clone();
-                    let input_for_submit = edit_input.clone();
-                    let on_save = Arc::clone(&props.callbacks.on_save_edit_comment);
-                    let on_save_submit = Arc::clone(&props.callbacks.on_save_edit_comment);
-                    let cid_submit = comment.id.clone();
-                    let on_cancel = Arc::clone(&props.callbacks.on_cancel_edit_comment);
-                    let edit_prefix = format!("{id_prefix}-edit-box-{idx}");
-                    v_flex()
-                        .w_full()
-                        .p_2p5()
-                        .gap_2()
-                        .child(render_markdown_editor(
-                            MarkdownEditorProps {
-                                id_prefix: &edit_prefix,
-                                textarea: edit_input,
-                                preview_active: preview,
-                                disabled: false,
-                                md: md_ctx.clone(),
-                                on_toggle_preview: Arc::clone(
-                                    &props.callbacks.on_toggle_edit_preview,
-                                ),
-                                on_submit: Some(Arc::new(move |_, cx| {
-                                    let body = input_for_submit.read(cx).value().to_string();
-                                    if !body.trim().is_empty() {
-                                        on_save_submit(cid_submit.clone(), body, cx);
-                                    }
-                                })),
-                            },
-                            cx,
-                        ))
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .justify_end()
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "{id_prefix}-edit-cancel-{idx}"
-                                    )))
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Cancel")
-                                    .on_click(move |_, _, cx| on_cancel(cx)),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "{id_prefix}-edit-save-{idx}"
-                                    )))
-                                    .primary()
-                                    .xsmall()
-                                    .loading(props.submitting)
-                                    .disabled(props.submitting)
-                                    .label("Save")
-                                    .on_click(move |_, _, cx| {
-                                        let body = input_for_save.read(cx).value().to_string();
-                                        on_save(cid_save.clone(), body, cx);
-                                    }),
-                                ),
-                        )
-                        .into_any_element()
-                } else {
-                    let has_body = !comment.body.trim().is_empty();
-                    let has_reactions = comment.reactions.as_ref().is_some_and(|r| !r.is_empty() || !comment.id.is_empty());
-                    v_flex()
-                        .w_full()
-                        .when(has_body || has_reactions, |col| col.px_2p5().py_2().gap_2())
-                        .when(has_body, |col| {
-                            col.child(render_markdown(
-                                SharedString::from(format!("{id_prefix}-md-{idx}")),
-                                &comment.body,
-                                &md_ctx,
-                                cx,
-                            ))
-                        })
-                        .when_some(comment.reactions.as_ref(), |col, reactions| {
-                            col.child(render_reaction_bar(
-                                &format!("{id_prefix}-c-{idx}"),
-                                &comment.id,
-                                reactions,
-                                &props.callbacks.on_toggle_reaction,
-                                cx,
-                            ))
-                        })
-                        .into_any_element()
-                };
-
-                entry_row(
-                    &comment.author,
-                    pid,
-                    palette.border,
-                    header.into_any_element(),
-                    body_el,
-                    cx,
-                )
-            }
-            TimelineItem::Review(review) => {
-                let is_root_author = !props.root_author.is_empty() && review.author == props.root_author;
-                let border_color = match review.state {
-                    ReviewState::Approved => palette.tint(palette.success, 0.40),
-                    ReviewState::ChangesRequested => palette.tint(palette.error, 0.40),
-                    _ => palette.border,
-                };
-                let header = h_flex()
+            let body_el = if let Some((_, edit_input, preview)) =
+                props.editing_comment.filter(|(id, _, _)| *id == comment.id)
+            {
+                let cid_save = comment.id.clone();
+                let input_for_save = edit_input.clone();
+                let input_for_submit = edit_input.clone();
+                let on_save = Arc::clone(&props.callbacks.on_save_edit_comment);
+                let on_save_submit = Arc::clone(&props.callbacks.on_save_edit_comment);
+                let cid_submit = comment.id.clone();
+                let on_cancel = Arc::clone(&props.callbacks.on_cancel_edit_comment);
+                let edit_prefix = format!("{id_prefix}-edit-box-{idx}");
+                v_flex()
                     .w_full()
-                    .px_2p5()
-                    .py_1p5()
-                    .gap_1p5()
-                    .flex_wrap()
-                    .items_center()
-                    .bg(palette.elevated)
-                    .border_b_1()
-                    .border_color(palette.border)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(palette.text_bright)
-                            .child(review.author.clone()),
-                    )
-                    .when(is_root_author, |row| row.child(author_pill(cx)))
+                    .p_2p5()
+                    .gap_2()
+                    .child(render_markdown_editor(
+                        MarkdownEditorProps {
+                            id_prefix: &edit_prefix,
+                            textarea: edit_input,
+                            preview_active: preview,
+                            disabled: false,
+                            md: md_ctx.clone(),
+                            on_toggle_preview: Arc::clone(&props.callbacks.on_toggle_edit_preview),
+                            on_submit: Some(Arc::new(move |_, cx| {
+                                let body = input_for_submit.read(cx).value().to_string();
+                                if !body.trim().is_empty() {
+                                    on_save_submit(cid_submit.clone(), body, cx);
+                                }
+                            })),
+                        },
+                        cx,
+                    ))
                     .child(
                         h_flex()
-                            .gap_1()
-                            .items_center()
-                            .child(render_review_state_icon(
-                                SharedString::from(format!("{id_prefix}-rev-icon-{idx}")),
-                                review.state,
-                                cx,
-                            ))
+                            .gap_1p5()
+                            .justify_end()
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .child(review_action_label(review.state)),
+                                Button::new(SharedString::from(format!(
+                                    "{id_prefix}-edit-cancel-{idx}"
+                                )))
+                                .ghost()
+                                .xsmall()
+                                .label("Cancel")
+                                .on_click(move |_, _, cx| on_cancel(cx)),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "{id_prefix}-edit-save-{idx}"
+                                )))
+                                .primary()
+                                .xsmall()
+                                .loading(props.submitting)
+                                .disabled(props.submitting)
+                                .label("Save")
+                                .on_click(move |_, _, cx| {
+                                    let body = input_for_save.read(cx).value().to_string();
+                                    on_save(cid_save.clone(), body, cx);
+                                }),
                             ),
                     )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.text_disabled)
-                            .child(format_relative_iso(&review.created_at)),
-                    );
-
-                let has_body = !review.body.trim().is_empty();
-                let has_reactions = review.reactions.as_ref().is_some_and(|r| !r.is_empty() || !review.id.is_empty());
-                let body_el = v_flex()
+                    .into_any_element()
+            } else {
+                let has_body = !comment.body.trim().is_empty();
+                let has_reactions = comment
+                    .reactions
+                    .as_ref()
+                    .is_some_and(|r| !r.is_empty() || !comment.id.is_empty());
+                v_flex()
                     .w_full()
                     .when(has_body || has_reactions, |col| col.px_2p5().py_2().gap_2())
                     .when(has_body, |col| {
                         col.child(render_markdown(
-                            SharedString::from(format!("{id_prefix}-rev-md-{idx}")),
-                            &review.body,
+                            SharedString::from(format!("{id_prefix}-md-{idx}")),
+                            &comment.body,
                             &md_ctx,
                             cx,
                         ))
                     })
-                    .when_some(review.reactions.as_ref(), |col, reactions| {
+                    .when_some(comment.reactions.as_ref(), |col, reactions| {
                         col.child(render_reaction_bar(
-                            &format!("{id_prefix}-r-{idx}"),
-                            &review.id,
+                            &format!("{id_prefix}-c-{idx}"),
+                            &comment.id,
                             reactions,
                             &props.callbacks.on_toggle_reaction,
                             cx,
                         ))
                     })
-                    .into_any_element();
+                    .into_any_element()
+            };
 
-                entry_row(
-                    &review.author,
-                    pid,
-                    border_color,
-                    header.into_any_element(),
-                    body_el,
-                    cx,
-                )
-            }
-            TimelineItem::Commit(commit) => {
-                let wm = props.workspace_model.clone();
-                let url = commit.url.clone();
-                let status_dot = commit.status.map(|st| {
-                    let color = match st {
-                        CheckState::Success => palette.success,
-                        CheckState::Failure => palette.error,
-                        CheckState::Pending => palette.warning,
-                        _ => palette.text_disabled,
-                    };
-                    div().size(px(7.0)).rounded_full().bg(color).flex_shrink_0()
-                });
-                let sha_el = if url.is_empty() {
+            entry_row(
+                &comment.author,
+                pid,
+                palette.border,
+                header.into_any_element(),
+                body_el,
+                cx,
+            )
+        }
+        TimelineItem::Review(review) => {
+            let is_root_author =
+                !props.root_author.is_empty() && review.author == props.root_author;
+            let border_color = match review.state {
+                ReviewState::Approved => palette.tint(palette.success, 0.40),
+                ReviewState::ChangesRequested => palette.tint(palette.error, 0.40),
+                _ => palette.border,
+            };
+            let header = h_flex()
+                .w_full()
+                .px_2p5()
+                .py_1p5()
+                .gap_1p5()
+                .flex_wrap()
+                .items_center()
+                .bg(palette.elevated)
+                .border_b_1()
+                .border_color(palette.border)
+                .child(
                     div()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_size(px(11.0))
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(palette.text_bright)
+                        .child(review.author.clone()),
+                )
+                .when(is_root_author, |row| row.child(author_pill(cx)))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(render_review_state_icon(
+                            SharedString::from(format!("{id_prefix}-rev-icon-{idx}")),
+                            review.state,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child(review_action_label(review.state)),
+                        ),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .text_xs()
                         .text_color(palette.text_disabled)
-                        .child(commit.abbreviated_oid.clone())
-                        .into_any_element()
-                } else {
-                    div()
-                        .id(SharedString::from(format!("{id_prefix}-commit-{idx}")))
-                        .cursor_pointer()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_size(px(11.0))
-                        .text_color(palette.text_accent)
-                        .hover(|s| s.underline())
-                        .active(|s| s.opacity(0.7))
-                        .on_click(move |_, window, cx| {
-                            wm.update(cx, |m, cx| m.open_external_link(&url, window, cx));
-                        })
-                        .child(commit.abbreviated_oid.clone())
-                        .into_any_element()
-                };
+                        .child(format_relative_iso(&review.created_at)),
+                );
 
-                activity_row(
-                    LucideIcon::GitCommitHorizontal,
-                    ActivityTone::Default,
-                    h_flex()
-                        .w_full()
-                        .gap_1p5()
-                        .items_center()
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1p5()
-                                .items_center()
-                                .when(!commit.author.is_empty(), |row| {
-                                    row.child(render_avatar(&commit.author, 16.0, pid, cx))
-                                })
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(palette.text_bright)
-                                        .child(commit.headline.clone()),
-                                ),
-                        )
-                        .when(commit.verified, |row| {
-                            row.child(
-                                h_flex()
-                                    .px_1p5()
-                                    .gap(px(3.0))
-                                    .items_center()
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(palette.success)
-                                    .text_size(px(10.5))
-                                    .text_color(palette.success)
-                                    .child(Icon::new(LucideIcon::BadgeCheck).xsmall())
-                                    .child("Verified"),
-                            )
-                        })
-                        .when_some(status_dot, |row, dot| row.child(dot))
-                        .child(sha_el)
-                        .into_any_element(),
-                    cx,
-                )
-            }
-            TimelineItem::ForcePush(fp) => {
-                let wm = props.workspace_model.clone();
-                let cmp = fp.compare_url.clone();
-                let before = if fp.before.is_empty() {
-                    "unknown".to_string()
-                } else {
-                    fp.before.clone()
-                };
-                let after = if fp.after.is_empty() {
-                    "unknown".to_string()
-                } else {
-                    fp.after.clone()
-                };
-                activity_actor_row(
-                    LucideIcon::Upload,
-                    ActivityTone::Default,
-                    &fp.actor,
-                    &fp.created_at,
-                    pid,
-                    h_flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .items_center()
-                        .child("force-pushed")
-                        .child(mono_chip(&fp.branch, cx))
-                        .child("from")
-                        .child(mono_chip(&before, cx))
-                        .child("to")
-                        .child(mono_chip(&after, cx))
-                        .when(!cmp.is_empty(), |row| {
-                            row.child(
-                                div()
-                                    .id(SharedString::from(format!("{id_prefix}-fp-{idx}")))
-                                    .cursor_pointer()
-                                    .text_color(palette.text_accent)
-                                    .hover(|s| s.underline())
-                        .active(|s| s.opacity(0.7))
-                                    .on_click(move |_, window, cx| {
-                                        wm.update(cx, |m, cx| {
-                                            m.open_external_link(&cmp, window, cx)
-                                        });
-                                    })
-                                    .child("Compare"),
-                            )
-                        })
-                        .into_any_element(),
-                    cx,
-                )
-            }
-            TimelineItem::Assigned(p) => activity_actor_row(
-                LucideIcon::User,
-                ActivityTone::Default,
-                &p.actor,
-                &p.created_at,
-                pid,
-                if p.actor == p.login {
-                    div().child("self-assigned this").into_any_element()
-                } else {
-                    h_flex()
-                        .gap_1()
-                        .child("assigned")
-                        .child(
-                            div()
-                                .font_semibold()
-                                .text_color(palette.text_bright)
-                                .child(p.login.clone()),
-                        )
-                        .into_any_element()
-                },
-                cx,
-            ),
-            TimelineItem::Unassigned(p) => activity_actor_row(
-                LucideIcon::User,
-                ActivityTone::Default,
-                &p.actor,
-                &p.created_at,
-                pid,
-                if p.actor == p.login {
-                    div().child("removed their assignment").into_any_element()
-                } else {
-                    h_flex()
-                        .gap_1()
-                        .child("unassigned")
-                        .child(
-                            div()
-                                .font_semibold()
-                                .text_color(palette.text_bright)
-                                .child(p.login.clone()),
-                        )
-                        .into_any_element()
-                },
-                cx,
-            ),
-            TimelineItem::Labeled(l) => activity_actor_row(
-                LucideIcon::Tag,
-                ActivityTone::Default,
-                &l.actor,
-                &l.created_at,
-                pid,
-                h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .items_center()
-                    .child("added the")
-                    .child(render_label_badge(&l.label, cx))
-                    .child("label")
-                    .into_any_element(),
-                cx,
-            ),
-            TimelineItem::Unlabeled(l) => activity_actor_row(
-                LucideIcon::Tag,
-                ActivityTone::Default,
-                &l.actor,
-                &l.created_at,
-                pid,
-                h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .items_center()
-                    .child("removed the")
-                    .child(render_label_badge(&l.label, cx))
-                    .child("label")
-                    .into_any_element(),
-                cx,
-            ),
-            TimelineItem::ReviewRequested(p) => activity_actor_row(
-                LucideIcon::Eye,
-                ActivityTone::Default,
-                &p.actor,
-                &p.created_at,
-                pid,
-                h_flex()
-                    .gap_1()
-                    .child("requested a review from")
-                    .child(
-                        div()
-                            .font_semibold()
-                            .text_color(palette.text_bright)
-                            .child(p.login.clone()),
-                    )
-                    .into_any_element(),
-                cx,
-            ),
-            TimelineItem::ReviewRequestRemoved(p) => activity_actor_row(
-                LucideIcon::EyeOff,
-                ActivityTone::Default,
-                &p.actor,
-                &p.created_at,
-                pid,
-                h_flex()
-                    .gap_1()
-                    .child("removed the review request for")
-                    .child(
-                        div()
-                            .font_semibold()
-                            .text_color(palette.text_bright)
-                            .child(p.login.clone()),
-                    )
-                    .into_any_element(),
-                cx,
-            ),
-            TimelineItem::Closed(c) => {
-                let not_planned = c.state_reason == "NOT_PLANNED";
-                activity_actor_row(
-                    if not_planned {
-                        LucideIcon::CircleSlash
-                    } else {
-                        LucideIcon::CircleCheck
-                    },
-                    if not_planned {
-                        ActivityTone::Neutral
-                    } else {
-                        ActivityTone::Purple
-                    },
-                    &c.actor,
-                    &c.created_at,
-                    pid,
-                    div()
-                        .child(format!("closed this{}", close_reason_suffix(&c.state_reason)))
-                        .into_any_element(),
-                    cx,
-                )
-            }
-            TimelineItem::Reopened(a) => activity_actor_row(
-                LucideIcon::CircleDot,
-                ActivityTone::Open,
-                &a.actor,
-                &a.created_at,
-                pid,
-                div().child("reopened this").into_any_element(),
-                cx,
-            ),
-            TimelineItem::Merged(m) => activity_actor_row(
-                LucideIcon::GitMerge,
-                ActivityTone::Purple,
-                &m.actor,
-                &m.created_at,
-                pid,
-                h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .items_center()
-                    .child("merged commit")
-                    .child(mono_chip(&m.commit, cx))
-                    .child("into")
-                    .child(mono_chip(&m.base, cx))
-                    .into_any_element(),
-                cx,
-            ),
-            TimelineItem::ConvertedToDraft(a) => activity_actor_row(
-                LucideIcon::GitPullRequestDraft,
-                ActivityTone::Default,
-                &a.actor,
-                &a.created_at,
-                pid,
-                div()
-                    .child("marked this pull request as draft")
-                    .into_any_element(),
-                cx,
-            ),
-            TimelineItem::ReadyForReview(a) => activity_actor_row(
-                LucideIcon::Eye,
-                ActivityTone::Open,
-                &a.actor,
-                &a.created_at,
-                pid,
-                div()
-                    .child("marked this pull request as ready for review")
-                    .into_any_element(),
-                cx,
-            ),
-            TimelineItem::Renamed(r) => activity_actor_row(
-                LucideIcon::Pencil,
-                ActivityTone::Default,
-                &r.actor,
-                &r.created_at,
-                pid,
-                h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .items_center()
-                    .child("changed the title")
-                    .child(
-                        div()
-                            .line_through()
-                            .text_color(palette.text_disabled)
-                            .child(r.from.clone()),
-                    )
-                    .child(div().text_color(palette.text_bright).child(r.to.clone()))
-                    .into_any_element(),
-                cx,
-            ),
-            TimelineItem::HeadRefDeleted(a) => activity_actor_row(
-                LucideIcon::GitBranch,
-                ActivityTone::Default,
-                &a.actor,
-                &a.created_at,
-                pid,
-                div().child("deleted the head branch").into_any_element(),
-                cx,
-            ),
-            TimelineItem::HeadRefRestored(a) => activity_actor_row(
-                LucideIcon::GitBranch,
-                ActivityTone::Default,
-                &a.actor,
-                &a.created_at,
-                pid,
-                div().child("restored the head branch").into_any_element(),
-                cx,
-            ),
-            TimelineItem::CrossReferenced(xref) => {
-                let on_ref = Arc::clone(&props.callbacks.on_open_reference);
-                let wm = props.workspace_model.clone();
-                let num = xref.number;
-                let is_pr = xref.pull_request;
-                let cross = xref.cross_repository;
-                let url = xref.url.clone();
-                let lower_state = xref.state.to_ascii_lowercase();
-                let state_label = match lower_state.as_str() {
-                    "open" => "Open",
-                    "merged" => "Merged",
-                    "closed" => "Closed",
-                    _ => xref.state.as_str(),
-                };
-                let (state_bg, state_fg) = match lower_state.as_str() {
-                    "open" => (
-                        palette.tint(palette.success, 0.14),
-                        palette.green_on_tint(),
-                    ),
-                    "merged" | "closed" => (
-                        palette.tint(palette.hint, 0.14),
-                        palette.purple_on_tint(),
-                    ),
-                    _ => (palette.element, palette.text_muted),
-                };
-
-                activity_row(
-                    LucideIcon::CornerDownRight,
-                    ActivityTone::Default,
-                    v_flex()
-                        .w_full()
-                        .gap_1p5()
-                        .child(
-                            h_flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .items_center()
-                                .when(!xref.actor.is_empty(), |row| {
-                                    row.child(render_avatar(&xref.actor, 16.0, pid, cx)).child(
-                                        div()
-                                            .font_semibold()
-                                            .text_color(palette.text_bright)
-                                            .child(xref.actor.clone()),
-                                    )
-                                })
-                                .child("mentioned this")
-                                .child(
-                                    div()
-                                        .text_color(palette.text_disabled)
-                                        .child(format_relative_iso(&xref.created_at)),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .p_2()
-                                .gap_2()
-                                .items_center()
-                                .justify_between()
-                                .rounded(cx.theme().radius)
-                                .border_1()
-                                .border_color(palette.border)
-                                .bg(palette.surface)
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("{id_prefix}-xref-{idx}")))
-                                        .flex_1()
-                                        .min_w_0()
-                                        .cursor_pointer()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(palette.text)
-                                        .hover(|s| s.text_color(palette.text_accent))
-                                        .active(|s| s.opacity(0.7))
-                                        .on_click(move |_, window, cx| {
-                                            if cross && !url.is_empty() {
-                                                wm.update(cx, |m, cx| {
-                                                    m.open_external_link(&url, window, cx)
-                                                });
-                                            } else {
-                                                on_ref(num, is_pr, cx);
-                                            }
-                                        })
-                                        .child(format!(
-                                            "{} {}#{}",
-                                            xref.title,
-                                            if xref.cross_repository {
-                                                xref.repository.as_str()
-                                            } else {
-                                                ""
-                                            },
-                                            xref.number
-                                        )),
-                                )
-                                .when(!state_label.is_empty(), |row| {
-                                    row.child(
-                                        div()
-                                            .h(px(18.0))
-                                            .px(px(6.0))
-                                            .rounded_full()
-                                            .bg(state_bg)
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(11.0))
-                                            .font_semibold()
-                                            .text_color(state_fg)
-                                            .child(state_label.to_string()),
-                                    )
-                                }),
-                        )
-                        .into_any_element(),
-                    cx,
-                )
-            }
-        })
-        .collect();
-
-    if props.truncated && !props.root_url.is_empty() {
-        let wm = props.workspace_model.clone();
-        let url = props.root_url.to_string();
-        rows.push(activity_row(
-            LucideIcon::CircleSlash,
-            ActivityTone::Neutral,
-            div()
-                .id(SharedString::from(format!("{id_prefix}-more-gh")))
-                .cursor_pointer()
-                .text_xs()
-                .text_color(palette.text_accent)
-                .hover(|s| s.underline())
-                .active(|s| s.opacity(0.7))
-                .on_click(move |_, window, cx| {
-                    wm.update(cx, |m, cx| m.open_external_link(&url, window, cx));
+            let has_body = !review.body.trim().is_empty();
+            let has_reactions = review
+                .reactions
+                .as_ref()
+                .is_some_and(|r| !r.is_empty() || !review.id.is_empty());
+            let body_el = v_flex()
+                .w_full()
+                .when(has_body || has_reactions, |col| col.px_2p5().py_2().gap_2())
+                .when(has_body, |col| {
+                    col.child(render_markdown(
+                        SharedString::from(format!("{id_prefix}-rev-md-{idx}")),
+                        &review.body,
+                        &md_ctx,
+                        cx,
+                    ))
                 })
-                .child("See more activity on GitHub")
+                .when_some(review.reactions.as_ref(), |col, reactions| {
+                    col.child(render_reaction_bar(
+                        &format!("{id_prefix}-r-{idx}"),
+                        &review.id,
+                        reactions,
+                        &props.callbacks.on_toggle_reaction,
+                        cx,
+                    ))
+                })
+                .into_any_element();
+
+            entry_row(
+                &review.author,
+                pid,
+                border_color,
+                header.into_any_element(),
+                body_el,
+                cx,
+            )
+        }
+        TimelineItem::Commit(commit) => {
+            let wm = props.workspace_model.clone();
+            let url = commit.url.clone();
+            let status_dot = commit.status.map(|st| {
+                let color = match st {
+                    CheckState::Success => palette.success,
+                    CheckState::Failure => palette.error,
+                    CheckState::Pending => palette.warning,
+                    _ => palette.text_disabled,
+                };
+                div().size(px(7.0)).rounded_full().bg(color).flex_shrink_0()
+            });
+            let sha_el = if url.is_empty() {
+                div()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(px(11.0))
+                    .text_color(palette.text_disabled)
+                    .child(commit.abbreviated_oid.clone())
+                    .into_any_element()
+            } else {
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-commit-{idx}")))
+                    .cursor_pointer()
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(px(11.0))
+                    .text_color(palette.text_accent)
+                    .hover(|s| s.underline())
+                    .active(|s| s.opacity(0.7))
+                    .on_click(move |_, window, cx| {
+                        wm.update(cx, |m, cx| m.open_external_link(&url, window, cx));
+                    })
+                    .child(commit.abbreviated_oid.clone())
+                    .into_any_element()
+            };
+
+            activity_row(
+                LucideIcon::GitCommitHorizontal,
+                ActivityTone::Default,
+                h_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1p5()
+                            .items_center()
+                            .when(!commit.author.is_empty(), |row| {
+                                row.child(render_avatar(&commit.author, 16.0, pid, cx))
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(palette.text_bright)
+                                    .child(commit.headline.clone()),
+                            ),
+                    )
+                    .when(commit.verified, |row| {
+                        row.child(
+                            h_flex()
+                                .px_1p5()
+                                .gap(px(3.0))
+                                .items_center()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(palette.success)
+                                .text_size(px(10.5))
+                                .text_color(palette.success)
+                                .child(Icon::new(LucideIcon::BadgeCheck).xsmall())
+                                .child("Verified"),
+                        )
+                    })
+                    .when_some(status_dot, |row, dot| row.child(dot))
+                    .child(sha_el)
+                    .into_any_element(),
+                cx,
+            )
+        }
+        TimelineItem::ForcePush(fp) => {
+            let wm = props.workspace_model.clone();
+            let cmp = fp.compare_url.clone();
+            let before = if fp.before.is_empty() {
+                "unknown".to_string()
+            } else {
+                fp.before.clone()
+            };
+            let after = if fp.after.is_empty() {
+                "unknown".to_string()
+            } else {
+                fp.after.clone()
+            };
+            activity_actor_row(
+                LucideIcon::Upload,
+                ActivityTone::Default,
+                &fp.actor,
+                &fp.created_at,
+                pid,
+                h_flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .items_center()
+                    .child("force-pushed")
+                    .child(mono_chip(&fp.branch, cx))
+                    .child("from")
+                    .child(mono_chip(&before, cx))
+                    .child("to")
+                    .child(mono_chip(&after, cx))
+                    .when(!cmp.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .id(SharedString::from(format!("{id_prefix}-fp-{idx}")))
+                                .cursor_pointer()
+                                .text_color(palette.text_accent)
+                                .hover(|s| s.underline())
+                                .active(|s| s.opacity(0.7))
+                                .on_click(move |_, window, cx| {
+                                    wm.update(cx, |m, cx| m.open_external_link(&cmp, window, cx));
+                                })
+                                .child("Compare"),
+                        )
+                    })
+                    .into_any_element(),
+                cx,
+            )
+        }
+        TimelineItem::Assigned(p) => activity_actor_row(
+            LucideIcon::User,
+            ActivityTone::Default,
+            &p.actor,
+            &p.created_at,
+            pid,
+            if p.actor == p.login {
+                div().child("self-assigned this").into_any_element()
+            } else {
+                h_flex()
+                    .gap_1()
+                    .child("assigned")
+                    .child(
+                        div()
+                            .font_semibold()
+                            .text_color(palette.text_bright)
+                            .child(p.login.clone()),
+                    )
+                    .into_any_element()
+            },
+            cx,
+        ),
+        TimelineItem::Unassigned(p) => activity_actor_row(
+            LucideIcon::User,
+            ActivityTone::Default,
+            &p.actor,
+            &p.created_at,
+            pid,
+            if p.actor == p.login {
+                div().child("removed their assignment").into_any_element()
+            } else {
+                h_flex()
+                    .gap_1()
+                    .child("unassigned")
+                    .child(
+                        div()
+                            .font_semibold()
+                            .text_color(palette.text_bright)
+                            .child(p.login.clone()),
+                    )
+                    .into_any_element()
+            },
+            cx,
+        ),
+        TimelineItem::Labeled(l) => activity_actor_row(
+            LucideIcon::Tag,
+            ActivityTone::Default,
+            &l.actor,
+            &l.created_at,
+            pid,
+            h_flex()
+                .flex_wrap()
+                .gap_1()
+                .items_center()
+                .child("added the")
+                .child(render_label_badge(&l.label, cx))
+                .child("label")
                 .into_any_element(),
+            cx,
+        ),
+        TimelineItem::Unlabeled(l) => activity_actor_row(
+            LucideIcon::Tag,
+            ActivityTone::Default,
+            &l.actor,
+            &l.created_at,
+            pid,
+            h_flex()
+                .flex_wrap()
+                .gap_1()
+                .items_center()
+                .child("removed the")
+                .child(render_label_badge(&l.label, cx))
+                .child("label")
+                .into_any_element(),
+            cx,
+        ),
+        TimelineItem::ReviewRequested(p) => activity_actor_row(
+            LucideIcon::Eye,
+            ActivityTone::Default,
+            &p.actor,
+            &p.created_at,
+            pid,
+            h_flex()
+                .gap_1()
+                .child("requested a review from")
+                .child(
+                    div()
+                        .font_semibold()
+                        .text_color(palette.text_bright)
+                        .child(p.login.clone()),
+                )
+                .into_any_element(),
+            cx,
+        ),
+        TimelineItem::ReviewRequestRemoved(p) => activity_actor_row(
+            LucideIcon::EyeOff,
+            ActivityTone::Default,
+            &p.actor,
+            &p.created_at,
+            pid,
+            h_flex()
+                .gap_1()
+                .child("removed the review request for")
+                .child(
+                    div()
+                        .font_semibold()
+                        .text_color(palette.text_bright)
+                        .child(p.login.clone()),
+                )
+                .into_any_element(),
+            cx,
+        ),
+        TimelineItem::Closed(c) => {
+            let not_planned = c.state_reason == "NOT_PLANNED";
+            activity_actor_row(
+                if not_planned {
+                    LucideIcon::CircleSlash
+                } else {
+                    LucideIcon::CircleCheck
+                },
+                if not_planned {
+                    ActivityTone::Neutral
+                } else {
+                    ActivityTone::Purple
+                },
+                &c.actor,
+                &c.created_at,
+                pid,
+                div()
+                    .child(format!(
+                        "closed this{}",
+                        close_reason_suffix(&c.state_reason)
+                    ))
+                    .into_any_element(),
+                cx,
+            )
+        }
+        TimelineItem::Reopened(a) => activity_actor_row(
+            LucideIcon::CircleDot,
+            ActivityTone::Open,
+            &a.actor,
+            &a.created_at,
+            pid,
+            div().child("reopened this").into_any_element(),
+            cx,
+        ),
+        TimelineItem::Merged(m) => activity_actor_row(
+            LucideIcon::GitMerge,
+            ActivityTone::Purple,
+            &m.actor,
+            &m.created_at,
+            pid,
+            h_flex()
+                .flex_wrap()
+                .gap_1()
+                .items_center()
+                .child("merged commit")
+                .child(mono_chip(&m.commit, cx))
+                .child("into")
+                .child(mono_chip(&m.base, cx))
+                .into_any_element(),
+            cx,
+        ),
+        TimelineItem::ConvertedToDraft(a) => activity_actor_row(
+            LucideIcon::GitPullRequestDraft,
+            ActivityTone::Default,
+            &a.actor,
+            &a.created_at,
+            pid,
+            div()
+                .child("marked this pull request as draft")
+                .into_any_element(),
+            cx,
+        ),
+        TimelineItem::ReadyForReview(a) => activity_actor_row(
+            LucideIcon::Eye,
+            ActivityTone::Open,
+            &a.actor,
+            &a.created_at,
+            pid,
+            div()
+                .child("marked this pull request as ready for review")
+                .into_any_element(),
+            cx,
+        ),
+        TimelineItem::Renamed(r) => activity_actor_row(
+            LucideIcon::Pencil,
+            ActivityTone::Default,
+            &r.actor,
+            &r.created_at,
+            pid,
+            h_flex()
+                .flex_wrap()
+                .gap_1()
+                .items_center()
+                .child("changed the title")
+                .child(
+                    div()
+                        .line_through()
+                        .text_color(palette.text_disabled)
+                        .child(r.from.clone()),
+                )
+                .child(div().text_color(palette.text_bright).child(r.to.clone()))
+                .into_any_element(),
+            cx,
+        ),
+        TimelineItem::HeadRefDeleted(a) => activity_actor_row(
+            LucideIcon::GitBranch,
+            ActivityTone::Default,
+            &a.actor,
+            &a.created_at,
+            pid,
+            div().child("deleted the head branch").into_any_element(),
+            cx,
+        ),
+        TimelineItem::HeadRefRestored(a) => activity_actor_row(
+            LucideIcon::GitBranch,
+            ActivityTone::Default,
+            &a.actor,
+            &a.created_at,
+            pid,
+            div().child("restored the head branch").into_any_element(),
+            cx,
+        ),
+        TimelineItem::CrossReferenced(xref) => {
+            let on_ref = Arc::clone(&props.callbacks.on_open_reference);
+            let wm = props.workspace_model.clone();
+            let num = xref.number;
+            let is_pr = xref.pull_request;
+            let cross = xref.cross_repository;
+            let url = xref.url.clone();
+            let lower_state = xref.state.to_ascii_lowercase();
+            let state_label = match lower_state.as_str() {
+                "open" => "Open",
+                "merged" => "Merged",
+                "closed" => "Closed",
+                _ => xref.state.as_str(),
+            };
+            let (state_bg, state_fg) = match lower_state.as_str() {
+                "open" => (palette.tint(palette.success, 0.14), palette.green_on_tint()),
+                "merged" | "closed" => (palette.tint(palette.hint, 0.14), palette.purple_on_tint()),
+                _ => (palette.element, palette.text_muted),
+            };
+
+            activity_row(
+                LucideIcon::CornerDownRight,
+                ActivityTone::Default,
+                v_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .items_center()
+                            .when(!xref.actor.is_empty(), |row| {
+                                row.child(render_avatar(&xref.actor, 16.0, pid, cx)).child(
+                                    div()
+                                        .font_semibold()
+                                        .text_color(palette.text_bright)
+                                        .child(xref.actor.clone()),
+                                )
+                            })
+                            .child("mentioned this")
+                            .child(
+                                div()
+                                    .text_color(palette.text_disabled)
+                                    .child(format_relative_iso(&xref.created_at)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .p_2()
+                            .gap_2()
+                            .items_center()
+                            .justify_between()
+                            .rounded(cx.theme().radius)
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.surface)
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("{id_prefix}-xref-{idx}")))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(palette.text)
+                                    .hover(|s| s.text_color(palette.text_accent))
+                                    .active(|s| s.opacity(0.7))
+                                    .on_click(move |_, window, cx| {
+                                        if cross && !url.is_empty() {
+                                            wm.update(cx, |m, cx| {
+                                                m.open_external_link(&url, window, cx)
+                                            });
+                                        } else {
+                                            on_ref(num, is_pr, cx);
+                                        }
+                                    })
+                                    .child(format!(
+                                        "{} {}#{}",
+                                        xref.title,
+                                        if xref.cross_repository {
+                                            xref.repository.as_str()
+                                        } else {
+                                            ""
+                                        },
+                                        xref.number
+                                    )),
+                            )
+                            .when(!state_label.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .h(px(18.0))
+                                        .px(px(6.0))
+                                        .rounded_full()
+                                        .bg(state_bg)
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.0))
+                                        .font_semibold()
+                                        .text_color(state_fg)
+                                        .child(state_label.to_string()),
+                                )
+                            }),
+                    )
+                    .into_any_element(),
+                cx,
+            )
+        }
+    };
+    timeline_rail_row(idx, total_rows, row, cx)
+}
+
+/// Renders the trailing "See more activity on GitHub" row when a timeline is truncated.
+pub fn render_timeline_truncated_row(
+    id_prefix: &str,
+    idx: usize,
+    total_rows: usize,
+    root_url: &str,
+    workspace_model: &Entity<WorkspaceModel>,
+    cx: &App,
+) -> AnyElement {
+    let palette = OxideTheme::read(cx).palette;
+    let wm = workspace_model.clone();
+    let url = root_url.to_string();
+    let row = activity_row(
+        LucideIcon::CircleSlash,
+        ActivityTone::Neutral,
+        div()
+            .id(SharedString::from(format!("{id_prefix}-more-gh")))
+            .cursor_pointer()
+            .text_xs()
+            .text_color(palette.text_accent)
+            .hover(|s| s.underline())
+            .active(|s| s.opacity(0.7))
+            .on_click(move |_, window, cx| {
+                wm.update(cx, |m, cx| m.open_external_link(&url, window, cx));
+            })
+            .child("See more activity on GitHub")
+            .into_any_element(),
+        cx,
+    );
+    timeline_rail_row(idx, total_rows, row, cx)
+}
+
+/// Renders the complete Conversation timeline with a continuous vertical rail connecting
+/// comment/review cards and compact activity rows.
+pub fn render_timeline(props: &TimelineRenderProps<'_>, cx: &mut App) -> AnyElement {
+    let has_truncated = props.truncated && !props.root_url.is_empty();
+    let total_rows = props.items.len() + usize::from(has_truncated);
+    if total_rows == 0 {
+        return div().into_any_element();
+    }
+    let item_props = TimelineItemProps {
+        id_prefix: props.id_prefix,
+        project_id: props.project_id,
+        root_author: props.root_author,
+        viewer: props.viewer,
+        signed_images: props.signed_images,
+        workspace_model: props.workspace_model,
+        editing_comment: props.editing_comment,
+        submitting: props.submitting,
+        callbacks: props.callbacks,
+    };
+    let mut rows: Vec<AnyElement> = props
+        .items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| render_timeline_item(idx, total_rows, item, &item_props, cx))
+        .collect();
+    if has_truncated {
+        rows.push(render_timeline_truncated_row(
+            props.id_prefix,
+            props.items.len(),
+            total_rows,
+            props.root_url,
+            props.workspace_model,
             cx,
         ));
     }
 
-    if rows.is_empty() {
-        return div().into_any_element();
-    }
-
-    v_flex()
-        .relative()
-        .w_full()
-        .pb_2()
-        .border_b_1()
-        .border_color(palette.border)
-        .child(
-            div()
-                .absolute()
-                .top(px(12.0))
-                .bottom_0()
-                .left(px(11.0))
-                .w(px(2.0))
-                .bg(palette.border),
-        )
-        .children(rows)
-        .into_any_element()
+    v_flex().w_full().children(rows).into_any_element()
 }
 
 pub fn author_pill(cx: &App) -> AnyElement {

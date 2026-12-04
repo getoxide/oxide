@@ -1001,7 +1001,7 @@ pub fn pull_request_draft(gh: &Gh, cwd: &Path, head: Option<&str>) -> Result<Pul
 /// most recently committed of `heads` (the local branches that are not main ones), else
 /// the checked-out main branch, which the draft reports as protected.
 fn default_head(cwd: &Path, heads: &[String]) -> Result<String> {
-    let current = git::status(cwd)?.branch;
+    let current = git::current_branch(cwd)?;
     current
         .clone()
         .filter(|branch| !git::is_protected(branch))
@@ -1708,6 +1708,61 @@ mod tests {
             "https://avatars.githubusercontent.com/dependabot?size=40"
         );
         assert!(resolve_avatar_url(&gh, cwd.path(), "../evil", 20).is_err());
+    }
+
+    #[test]
+    fn pull_request_draft_default_head_ignores_untracked_files() {
+        let repo = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            crate::git_command::GitCommand::user_initiated(repo.path())
+                .args(args.iter().copied())
+                .run()
+                .unwrap()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        std::fs::write(repo.path().join("README.md"), "init\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-m", "init"]);
+        git(&["checkout", "-b", "feature/fast-draft"]);
+        std::fs::write(repo.path().join("work.txt"), "change\n").unwrap();
+        git(&["add", "work.txt"]);
+        git(&["commit", "-m", "work"]);
+
+        // Populate 500 x 64 KiB untracked files so full `git status` would be slow.
+        let payload = vec![b'a'; 64 * 1024];
+        for idx in 0..500 {
+            std::fs::write(
+                repo.path().join(format!("untracked_{idx:03}.txt")),
+                &payload,
+            )
+            .unwrap();
+        }
+
+        let start = Instant::now();
+        let head = default_head(repo.path(), &["feature/fast-draft".into()]).unwrap();
+        let elapsed = start.elapsed();
+        eprintln!(
+            "PERF-06 default_head with 500x64KiB untracked files: {:.2} ms",
+            elapsed.as_secs_f64() * 1000.0
+        );
+        assert_eq!(head, "feature/fast-draft");
+        #[cfg(not(debug_assertions))]
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "default_head took {elapsed:?}, expected < 100ms"
+        );
+
+        // Detached HEAD falls back to `heads.first()` or returns the detached-HEAD error.
+        let sha = git(&["rev-parse", "HEAD"]);
+        git(&["checkout", "--detach", sha.trim()]);
+        assert_eq!(git::current_branch(repo.path()).unwrap(), None);
+        assert_eq!(
+            default_head(repo.path(), &["feature/fast-draft".into()]).unwrap(),
+            "feature/fast-draft"
+        );
+        assert!(default_head(repo.path(), &[]).is_err());
     }
 }
 

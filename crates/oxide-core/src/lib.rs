@@ -1010,6 +1010,13 @@ impl Core {
         ))
     }
 
+    pub fn list_project_files(&self, project_id: u32, limit: usize) -> Result<(Vec<String>, bool)> {
+        Ok(files::list_files_bounded(
+            Path::new(&self.checkout_path(project_id)?),
+            limit,
+        ))
+    }
+
     pub fn set_editor_dirty(&self, id: String, dirty: bool) {
         let mut editors = self.dirty_editors.lock_recover();
         if dirty {

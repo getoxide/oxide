@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::storage::UiStorage;
 use gpui_kit::component::button::Button;
@@ -46,7 +46,7 @@ use super::grid_element::{
 use super::history_modal::{TerminalHistoryModal, deduplicate_history};
 use super::sidebar_entries::readable_path;
 use crate::assets::LucideIcon;
-use crate::bridge::{CoreGlobal, bridge_channel, bridge_channel_until_end, run_core};
+use crate::bridge::{CoreGlobal, bridge_byte_channel_until_end, bridge_channel, run_core};
 use crate::editor::files_view::DraggedFilePath;
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{TERMINAL_CONTEXT, TerminalTab, TerminalTabPrev};
@@ -60,6 +60,9 @@ use crate::workspace::session::{
 /// Above this many branches the branch menu gets a filter field.
 const BRANCH_FILTER_FROM: usize = 8;
 const OUTPUT_LIMIT: usize = 256 * 1024;
+const RUNNING_BLOCK_SCROLLBACK: usize = 4000;
+const FINISHED_BLOCK_SCROLLBACK: usize = 1000;
+const REWRAP_DEBOUNCE: Duration = Duration::from_millis(120);
 const REMOTE_CHECK_INTERVAL: Duration = Duration::from_secs(300);
 const RUNNING_INDICATOR_DELAY: Duration = Duration::from_millis(250);
 
@@ -72,7 +75,7 @@ pub struct CommandBlock {
     pub token: String,
     pub command: String,
     pub output: String,
-    pub parser: Arc<std::sync::Mutex<vt100::Parser>>,
+    pub parser: Arc<std::sync::Mutex<vt100::Parser<TerminalQueryHandler>>>,
     pub exit_code: Option<i32>,
     /// The agent CLI this block ran, known from its command or from what it printed.
     pub agent: Option<CliAgent>,
@@ -91,6 +94,8 @@ pub struct CommandBlock {
     pub start_row: u32,
     /// Content rows of `screen_cache`, counted when it was taken.
     pub content_rows: u32,
+    /// Column width the block's screen/parser was last wrapped at.
+    pub wrapped_cols: u16,
     /// Where a drag that selects in this block started.
     pub drag_anchor: Rc<Cell<Option<(u32, u16)>>>,
     /// Per-row shaped line cache for 120Hz scrolling of static blocks.
@@ -108,10 +113,11 @@ impl CommandBlock {
             token,
             command,
             output: String::new(),
-            parser: Arc::new(std::sync::Mutex::new(vt100::Parser::new(
+            parser: Arc::new(std::sync::Mutex::new(vt100::Parser::new_with_callbacks(
                 nz(rows.max(4)),
                 nz(cols),
-                4000,
+                RUNNING_BLOCK_SCROLLBACK,
+                TerminalQueryHandler::default(),
             ))),
             exit_code: None,
             started: false,
@@ -126,6 +132,7 @@ impl CommandBlock {
             screen_cache: None,
             start_row: 0,
             content_rows: 1,
+            wrapped_cols: cols,
             drag_anchor: Rc::new(Cell::new(None)),
             line_cache: Rc::new(RefCell::new(TerminalLineCache::default())),
         }
@@ -134,19 +141,21 @@ impl CommandBlock {
     fn from_restored(block: TerminalSessionBlock, rows: u16, cols: u16) -> Self {
         let mut filter = AltScreenFilter::default();
         let split = filter.push(&block.output);
-        let mut parser = vt100::Parser::new(nz(rows.max(24)), nz(cols), 4000);
-        if !split.main.is_empty() {
-            let normalized = normalize_vt_sequences(split.main.as_bytes());
-            parser.process(&normalized);
-        }
-        let has_visible_output = has_visible_content(parser.screen());
+        let (screen, has_visible_output, start_row, content_rows) = if !split.main.is_empty() {
+            build_finished_block_screen(&split.main, rows, cols)
+        } else {
+            let parser = vt100::Parser::new(nz(rows.max(24)), nz(cols), 0);
+            (parser.screen().clone(), false, 0, 1)
+        };
+        let empty_parser =
+            vt100::Parser::new_with_callbacks(nz(1), nz(1), 0, TerminalQueryHandler::default());
         Self {
             agent: detect_cli_agent(Some(&block.command))
                 .or_else(|| detect_cli_agent_in_output(&block.output)),
             token: format!("restored-{}", block.at),
             command: block.command,
             output: split.main,
-            parser: Arc::new(std::sync::Mutex::new(parser)),
+            parser: Arc::new(std::sync::Mutex::new(empty_parser)),
             exit_code: block.exit_code,
             started: true,
             ended: true,
@@ -157,13 +166,72 @@ impl CommandBlock {
             at_ms: block.at,
             completed_at_ms: block.completed_at,
             selection: None,
-            screen_cache: None,
-            start_row: 0,
-            content_rows: 1,
+            screen_cache: Some(Rc::new(RefCell::new(screen))),
+            start_row,
+            content_rows,
+            wrapped_cols: cols,
             drag_anchor: Rc::new(Cell::new(None)),
             line_cache: Rc::new(RefCell::new(TerminalLineCache::default())),
         }
     }
+}
+
+fn estimate_scrollback_rows(output: &str, cols: u16, min_rows: u16) -> usize {
+    let cols = usize::from(cols.max(1));
+    let total_lines: usize = output.split('\n').map(|line| (line.len() / cols) + 1).sum();
+    total_lines
+        .saturating_sub(usize::from(min_rows))
+        .min(FINISHED_BLOCK_SCROLLBACK)
+}
+
+fn build_finished_block_screen(
+    output: &str,
+    rows: u16,
+    cols: u16,
+) -> (vt100::Screen, bool, u32, u32) {
+    let min_rows = rows.max(24);
+    let scrollback = estimate_scrollback_rows(output, cols, min_rows);
+    let mut parser = vt100::Parser::new(nz(min_rows), nz(cols), scrollback);
+    if !output.is_empty() {
+        let normalized = normalize_vt_sequences(output.as_bytes());
+        parser.process(&normalized);
+    }
+    let screen = parser.screen();
+    let has_visible = has_visible_content(screen);
+    let start_row = first_content_row(screen, false);
+    let end_row = total_content_rows(screen, false);
+    let content_rows = end_row.saturating_sub(start_row).max(1);
+    (screen.clone(), has_visible, start_row, content_rows)
+}
+
+fn compact_finished_block(block: &mut CommandBlock, rows: u16, cols: u16) {
+    if block.output.len() > OUTPUT_LIMIT {
+        let cut = block.output.len() - OUTPUT_LIMIT;
+        let safe = block.output.ceil_char_boundary(cut);
+        block.output.drain(..safe);
+        block.truncated = true;
+    }
+    let (screen, has_visible, start_row, content_rows) = {
+        let mut parser = oxide_core::LockExt::lock_recover(&*block.parser);
+        let result = if parser.screen().scrollback_len() > FINISHED_BLOCK_SCROLLBACK {
+            build_finished_block_screen(&block.output, rows, cols)
+        } else {
+            let screen = parser.screen();
+            let has_visible = has_visible_content(screen);
+            let start_row = first_content_row(screen, false);
+            let end_row = total_content_rows(screen, false);
+            let content_rows = end_row.saturating_sub(start_row).max(1);
+            (screen.clone(), has_visible, start_row, content_rows)
+        };
+        *parser =
+            vt100::Parser::new_with_callbacks(nz(1), nz(1), 0, TerminalQueryHandler::default());
+        result
+    };
+    block.screen_cache = Some(Rc::new(RefCell::new(screen)));
+    block.wrapped_cols = cols;
+    block.has_visible_output = has_visible;
+    block.start_row = start_row;
+    block.content_rows = content_rows;
 }
 
 /// Extracts the visible output text of a command block from its VT screen.
@@ -171,9 +239,13 @@ fn block_output_text(block: &CommandBlock) -> String {
     if !block.has_visible_output {
         return String::new();
     }
-    let mut screen = oxide_core::LockExt::lock_recover(&*block.parser)
-        .screen()
-        .clone();
+    let mut screen = if let Some(cached) = &block.screen_cache {
+        cached.borrow().clone()
+    } else {
+        oxide_core::LockExt::lock_recover(&*block.parser)
+            .screen()
+            .clone()
+    };
     if !has_visible_content(&screen) {
         return String::new();
     }
@@ -256,7 +328,7 @@ fn hsla_to_rgb8(color: Hsla) -> (u8, u8, u8) {
 }
 
 #[derive(Default)]
-struct TerminalQueryHandler {
+pub struct TerminalQueryHandler {
     replies: Vec<u8>,
     sync_output: bool,
     fg_rgb: (u8, u8, u8),
@@ -399,6 +471,10 @@ pub struct TerminalSessionView {
     _remote_task: Option<Task<()>>,
     _indicator_task: Option<Task<()>>,
     _sync_flush_task: Option<Task<()>>,
+    last_output_notify: Option<Instant>,
+    _notify_coalesce_task: Option<Task<()>>,
+    rewrap_generation: u64,
+    _rewrap_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -659,6 +735,10 @@ impl TerminalSessionView {
             _remote_task: remote_task,
             _indicator_task: None,
             _sync_flush_task: None,
+            last_output_notify: None,
+            _notify_coalesce_task: None,
+            rewrap_generation: 0,
+            _rewrap_task: None,
             _subscriptions,
         };
 
@@ -706,15 +786,11 @@ impl TerminalSessionView {
                         this.write_bytes(line.into_bytes(), cx);
                     }
 
-                    let out_task = bridge_channel_until_end(
+                    let out_task = bridge_byte_channel_until_end(
                         out_rx,
                         cx,
-                        |this, batches, cx| {
-                            let mut combined = Vec::new();
-                            for b in batches {
-                                combined.extend_from_slice(&b);
-                            }
-                            this.process_pty_bytes(&combined, cx);
+                        |this, chunk, cx| {
+                            this.process_pty_bytes(chunk, cx);
                         },
                         move |this, cx| this.output_channel_ended(summary.id, cx),
                     );
@@ -769,6 +845,8 @@ impl TerminalSessionView {
         self.alt_screen_filter.reset();
         self.sync_output = false;
         self._sync_flush_task = None;
+        self.last_output_notify = None;
+        self._notify_coalesce_task = None;
     }
 
     /// The line typed into a new shell first: a `cd` back to the saved or the old shell's folder.
@@ -818,12 +896,13 @@ impl TerminalSessionView {
         let up = steps > 0.0;
         let count = steps.abs().min(50.0) as usize;
         let screen = self.fullscreen_parser.screen();
+        let (mouse_mode, mouse_encoding) = self.active_mouse_protocol();
         let mut bytes = Vec::new();
-        if screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None {
+        if mouse_mode != vt100::MouseProtocolMode::None {
             let button: u16 = if up { 64 } else { 65 };
             let (x, y) = (col.saturating_add(1), row.saturating_add(1));
             for _ in 0..count {
-                match screen.mouse_protocol_encoding() {
+                match mouse_encoding {
                     vt100::MouseProtocolEncoding::Sgr => {
                         bytes.extend_from_slice(format!("\x1b[<{button};{x};{y}M").as_bytes());
                     }
@@ -871,15 +950,10 @@ impl TerminalSessionView {
         if matches!(kind, TerminalMouseKind::Down(_)) {
             self.focus_handle.focus(window, cx);
         }
-        let screen = self.fullscreen_parser.screen();
-        if let Some(bytes) = encode_mouse_event(
-            screen.mouse_protocol_mode(),
-            screen.mouse_protocol_encoding(),
-            kind,
-            row,
-            col,
-            modifiers,
-        ) {
+        let (mouse_mode, mouse_encoding) = self.active_mouse_protocol();
+        if let Some(bytes) =
+            encode_mouse_event(mouse_mode, mouse_encoding, kind, row, col, modifiers)
+        {
             self.write_bytes(bytes, cx);
         }
     }
@@ -895,6 +969,81 @@ impl TerminalSessionView {
         self.fullscreen_selection = None;
     }
 
+    fn feed_parser_with_callbacks(
+        parser: &mut vt100::Parser<TerminalQueryHandler>,
+        bytes: &[u8],
+        palette: &OxidePalette,
+        sync_output: bool,
+    ) -> (Vec<u8>, bool) {
+        {
+            let cb = parser.callbacks_mut();
+            cb.replies.clear();
+            cb.sync_output = sync_output;
+            cb.fg_rgb = hsla_to_rgb8(palette.terminal_fg);
+            cb.bg_rgb = hsla_to_rgb8(palette.terminal_bg);
+        }
+        parser.process(bytes);
+        let cb = parser.callbacks_mut();
+        (std::mem::take(&mut cb.replies), cb.sync_output)
+    }
+
+    fn active_block_parser(
+        &self,
+    ) -> Option<&Arc<std::sync::Mutex<vt100::Parser<TerminalQueryHandler>>>> {
+        let token = self.active_token.as_ref()?;
+        self.blocks
+            .iter()
+            .find(|b| &b.token == token && b.started && !b.ended)
+            .map(|b| &b.parser)
+    }
+
+    fn active_bracketed_paste(&self) -> bool {
+        let screen = self.fullscreen_parser.screen();
+        if screen.alternate_screen() {
+            return screen.bracketed_paste();
+        }
+        if screen.bracketed_paste() {
+            return true;
+        }
+        self.active_block_parser().is_some_and(|p| {
+            oxide_core::LockExt::lock_recover(&**p)
+                .screen()
+                .bracketed_paste()
+        })
+    }
+
+    fn active_application_cursor(&self) -> bool {
+        let screen = self.fullscreen_parser.screen();
+        if screen.alternate_screen() {
+            return screen.application_cursor();
+        }
+        if screen.application_cursor() {
+            return true;
+        }
+        self.active_block_parser().is_some_and(|p| {
+            oxide_core::LockExt::lock_recover(&**p)
+                .screen()
+                .application_cursor()
+        })
+    }
+
+    fn active_mouse_protocol(&self) -> (vt100::MouseProtocolMode, vt100::MouseProtocolEncoding) {
+        let screen = self.fullscreen_parser.screen();
+        let mode = screen.mouse_protocol_mode();
+        if screen.alternate_screen() || mode != vt100::MouseProtocolMode::None {
+            return (mode, screen.mouse_protocol_encoding());
+        }
+        if let Some(parser) = self.active_block_parser() {
+            let guard = oxide_core::LockExt::lock_recover(&**parser);
+            let bscreen = guard.screen();
+            let bmode = bscreen.mouse_protocol_mode();
+            if bmode != vt100::MouseProtocolMode::None {
+                return (bmode, bscreen.mouse_protocol_encoding());
+            }
+        }
+        (mode, screen.mouse_protocol_encoding())
+    }
+
     fn feed_fullscreen_parser(
         &mut self,
         bytes: &[u8],
@@ -902,19 +1051,13 @@ impl TerminalSessionView {
         cx: &mut Context<Self>,
     ) {
         let normalized = normalize_vt_sequences(bytes);
-        {
-            let cb = self.fullscreen_parser.callbacks_mut();
-            cb.replies.clear();
-            cb.sync_output = self.sync_output;
-            cb.fg_rgb = hsla_to_rgb8(palette.terminal_fg);
-            cb.bg_rgb = hsla_to_rgb8(palette.terminal_bg);
-        }
-        self.fullscreen_parser.process(&normalized);
+        let (replies, sync_output) = Self::feed_parser_with_callbacks(
+            &mut self.fullscreen_parser,
+            &normalized,
+            palette,
+            self.sync_output,
+        );
         self.fullscreen_screen = None;
-        let (replies, sync_output) = {
-            let cb = self.fullscreen_parser.callbacks_mut();
-            (std::mem::take(&mut cb.replies), cb.sync_output)
-        };
         if !replies.is_empty() {
             self.write_bytes(replies, cx);
         }
@@ -947,6 +1090,7 @@ impl TerminalSessionView {
             if !b.ended {
                 b.ended = true;
                 b.completed_at_ms = now_ms();
+                compact_finished_block(b, self.pty_rows, self.pty_cols);
             }
         }
         cx.notify();
@@ -955,6 +1099,7 @@ impl TerminalSessionView {
     fn process_pty_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         let follow = self.follows_output();
         let palette = OxideTheme::read(cx).palette;
+        let mut force_notify = false;
 
         let decoded = String::from_utf8_lossy(bytes);
         let events = self.block_parser.push(&decoded);
@@ -962,8 +1107,23 @@ impl TerminalSessionView {
         for event in events {
             match event {
                 BlockEvent::Output(text) => {
-                    self.feed_fullscreen_parser(text.as_bytes(), &palette, cx);
+                    let has_active_block = self.active_token.as_ref().is_some_and(|token| {
+                        self.blocks
+                            .iter()
+                            .any(|b| &b.token == token && b.started && !b.ended)
+                    });
+                    if !has_active_block {
+                        self.feed_fullscreen_parser(text.as_bytes(), &palette, cx);
+                        continue;
+                    }
+
                     let split = self.alt_screen_filter.push(&text);
+                    if !split.alt.is_empty() {
+                        self.feed_fullscreen_parser(split.alt.as_bytes(), &palette, cx);
+                    }
+
+                    let mut pending_replies = Vec::new();
+                    let mut next_sync = self.sync_output;
                     if let Some(token) = &self.active_token
                         && let Some(block) = self.blocks.iter_mut().find(|b| &b.token == token)
                         && block.started
@@ -976,26 +1136,49 @@ impl TerminalSessionView {
                             }
                         }
                         if !split.main.is_empty() {
-                            let main_bytes = normalize_vt_sequences(split.main.as_bytes());
-                            let has_visible = {
+                            let (replies, sync_out, has_visible) = {
                                 let mut parser = oxide_core::LockExt::lock_recover(&*block.parser);
-                                parser.process(&main_bytes);
-                                has_visible_content(parser.screen())
+                                let (replies, sync_out) = Self::feed_parser_with_callbacks(
+                                    &mut parser,
+                                    split.main.as_bytes(),
+                                    &palette,
+                                    next_sync,
+                                );
+                                let has_visible = has_visible_content(parser.screen());
+                                (replies, sync_out, has_visible)
                             };
+                            pending_replies = replies;
+                            next_sync = sync_out;
                             block.has_visible_output = has_visible;
                             block.screen_cache = None;
                             block.line_cache.borrow_mut().clear();
-                            if block.agent.is_none() {
+                            if block.agent.is_none()
+                                && !block.truncated
+                                && block.output.len() < 64 * 1024
+                            {
                                 block.agent = detect_cli_agent_in_output(&split.main);
                             }
-                            block.output.push_str(&split.main);
-                            if block.output.len() > OUTPUT_LIMIT {
-                                let cut = block.output.len() - OUTPUT_LIMIT;
-                                let safe = block.output.ceil_char_boundary(cut);
-                                block.output.drain(..safe);
+                            if split.main.len() >= OUTPUT_LIMIT {
+                                let start = split
+                                    .main
+                                    .ceil_char_boundary(split.main.len() - OUTPUT_LIMIT);
+                                block.output.clear();
+                                block.output.push_str(&split.main[start..]);
                                 block.truncated = true;
+                            } else {
+                                block.output.push_str(&split.main);
+                                if block.output.len() > OUTPUT_LIMIT * 2 {
+                                    let cut = block.output.len() - OUTPUT_LIMIT;
+                                    let safe = block.output.ceil_char_boundary(cut);
+                                    block.output.drain(..safe);
+                                    block.truncated = true;
+                                }
                             }
                         }
+                    }
+                    self.sync_output = next_sync;
+                    if !pending_replies.is_empty() {
+                        self.write_bytes(pending_replies, cx);
                     }
                 }
                 BlockEvent::Start { token } => {
@@ -1014,6 +1197,7 @@ impl TerminalSessionView {
                     cwd,
                 } => {
                     if self.active_token.as_deref() == Some(token.as_str()) {
+                        force_notify = true;
                         if let Some(block) = self.blocks.iter_mut().find(|b| b.token == token) {
                             block.ended = true;
                             block.exit_code = Some(exit_code);
@@ -1021,6 +1205,7 @@ impl TerminalSessionView {
                                 block.agent = detect_cli_agent_in_output(&block.output);
                             }
                             block.completed_at_ms = now_ms();
+                            compact_finished_block(block, self.pty_rows, self.pty_cols);
                         }
                         if !cwd.is_empty() {
                             self.shell_cwd = Some(cwd.clone());
@@ -1059,13 +1244,31 @@ impl TerminalSessionView {
                     let _updated = this.update(cx, |this, cx| {
                         this.sync_output = false;
                         this._sync_flush_task = None;
+                        this.last_output_notify = Some(Instant::now());
                         cx.notify();
                     });
                 }));
             }
         } else {
             self._sync_flush_task = None;
-            cx.notify();
+            let frame_window = Duration::from_millis(16);
+            let since_last = self.last_output_notify.map(|t| t.elapsed());
+            if force_notify || since_last.is_none_or(|d| d >= frame_window) {
+                self._notify_coalesce_task = None;
+                self.last_output_notify = Some(Instant::now());
+                cx.notify();
+            } else if self._notify_coalesce_task.is_none() {
+                let remaining = frame_window.saturating_sub(since_last.unwrap_or_default());
+                self._notify_coalesce_task =
+                    Some(cx.spawn(async move |this, cx: &mut AsyncApp| {
+                        cx.background_executor().timer(remaining).await;
+                        let _updated = this.update(cx, |this, cx| {
+                            this._notify_coalesce_task = None;
+                            this.last_output_notify = Some(Instant::now());
+                            cx.notify();
+                        });
+                    }));
+            }
         }
     }
 
@@ -1192,11 +1395,12 @@ impl TerminalSessionView {
             vt100::Parser::new(nz(rows), nz(cols), 0).screen().clone(),
         ));
         // Running blocks resize in-place so live TUIs don't lose state; finished blocks rewrap
-        // when width changes.
+        // asynchronously after a short debounce so dragging never stalls the UI thread.
+        let mut needs_finished_rewrap = false;
         for block in &mut self.blocks {
-            let rewrapped = {
-                let mut parser = oxide_core::LockExt::lock_recover(&*block.parser);
-                if !block.ended {
+            if !block.ended {
+                let resized = {
+                    let mut parser = oxide_core::LockExt::lock_recover(&*block.parser);
                     let cur = parser.screen().size();
                     if cur.0.get() != rows || cur.1.get() != cols {
                         parser.screen_mut().set_size(nz(rows), nz(cols));
@@ -1204,21 +1408,75 @@ impl TerminalSessionView {
                     } else {
                         false
                     }
-                } else if parser.screen().size().1.get() == cols {
-                    false
-                } else {
-                    let mut next = vt100::Parser::new(nz(rows.max(24)), nz(cols), 4000);
-                    let normalized = normalize_vt_sequences(block.output.as_bytes());
-                    next.process(&normalized);
-                    *parser = next;
-                    true
+                };
+                block.wrapped_cols = cols;
+                if resized {
+                    block.screen_cache = None;
+                    block.line_cache.borrow_mut().clear();
+                    block.selection = None;
                 }
-            };
-            if rewrapped {
-                block.screen_cache = None;
-                block.line_cache.borrow_mut().clear();
-                block.selection = None;
+            } else if block.wrapped_cols != cols {
+                needs_finished_rewrap = true;
             }
+        }
+
+        if needs_finished_rewrap {
+            self.rewrap_generation = self.rewrap_generation.wrapping_add(1);
+            let rewrap_gen = self.rewrap_generation;
+            let target_rows = rows;
+            let target_cols = cols;
+            self._rewrap_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(REWRAP_DEBOUNCE).await;
+                let Ok(pending) = this.read_with(cx, |this, _| {
+                    if this.rewrap_generation != rewrap_gen {
+                        return Vec::new();
+                    }
+                    this.blocks
+                        .iter()
+                        .filter(|b| b.ended && b.wrapped_cols != target_cols)
+                        .map(|b| (b.token.clone(), b.output.clone()))
+                        .collect::<Vec<_>>()
+                }) else {
+                    return;
+                };
+                if pending.is_empty() {
+                    return;
+                }
+                let rebuilt = cx
+                    .background_executor()
+                    .spawn(async move {
+                        pending
+                            .into_iter()
+                            .map(|(tok, out)| {
+                                (
+                                    tok,
+                                    build_finished_block_screen(&out, target_rows, target_cols),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                let _updated = this.update(cx, |this, cx| {
+                    if this.rewrap_generation != rewrap_gen {
+                        return;
+                    }
+                    for (tok, (screen, has_visible, start_row, content_rows)) in rebuilt {
+                        if let Some(block) = this.blocks.iter_mut().find(|b| b.token == tok) {
+                            block.screen_cache = Some(Rc::new(RefCell::new(screen)));
+                            block.has_visible_output = has_visible;
+                            block.start_row = start_row;
+                            block.content_rows = content_rows;
+                            block.wrapped_cols = target_cols;
+                            block.line_cache.borrow_mut().clear();
+                            block.selection = None;
+                        }
+                    }
+                    cx.notify();
+                });
+            }));
+        } else {
+            self.rewrap_generation = self.rewrap_generation.wrapping_add(1);
+            self._rewrap_task = None;
         }
         let Some(id) = self.shell_id else {
             return;
@@ -1502,7 +1760,7 @@ impl TerminalSessionView {
     }
 
     fn paste_to_pty(&self, text: &str, cx: &App) {
-        let bytes = if self.fullscreen_parser.screen().bracketed_paste() {
+        let bytes = if self.active_bracketed_paste() {
             let mut buf = Vec::with_capacity(text.len() + 12);
             buf.extend_from_slice(b"\x1b[200~");
             buf.extend_from_slice(text.as_bytes());
@@ -1693,8 +1951,7 @@ impl TerminalSessionView {
         }
 
         if (self.running || alt_screen)
-            && let Some(bytes) =
-                translate_pty_key(event, self.fullscreen_parser.screen().application_cursor())
+            && let Some(bytes) = translate_pty_key(event, self.active_application_cursor())
         {
             self.write_bytes(bytes, cx);
             self.scroll_handle.scroll_to_bottom();
@@ -2811,7 +3068,7 @@ impl Render for TerminalSessionView {
                                                 block.has_visible_output && ended_agent.is_none(),
                                                 |el| {
                                                     let mouse_active = is_running
-                                                        && self.fullscreen_parser.screen().mouse_protocol_mode()
+                                                        && self.active_mouse_protocol().0
                                                             != vt100::MouseProtocolMode::None;
                                                     let mut grid = TerminalGridElement::new(
                                                         ("block-grid", ix),
@@ -3506,6 +3763,7 @@ mod tests {
         });
 
         // A fresh UiStorage reopened from disk (simulating app restart) also restores it.
+        storage.flush_sync();
         let reopened = UiStorage::open(temp.path());
         let loaded = load_shared_history(&reopened);
         assert!(
@@ -3615,5 +3873,216 @@ mod tests {
 
         assert_eq!(block_output_text(&block), "hello\nworld");
         assert_eq!(block_command_and_output(&block), "echo hello\nhello\nworld");
+    }
+
+    #[gpui_kit::test]
+    async fn bench_terminal_burst(cx: &mut gpui_kit::TestAppContext) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let storage = UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::init_app(&core, storage, cx);
+        });
+
+        let (view, window) = cx.add_window_view(|window, cx| {
+            let mut v = TerminalSessionView::new(
+                104,
+                None,
+                None,
+                None,
+                false,
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                window,
+                cx,
+            );
+            let mut block = CommandBlock::new("blk-burst".into(), "cat 25mb".into(), 40, 140);
+            block.started = true;
+            v.blocks.push(block);
+            v.active_token = Some("blk-burst".into());
+            v.running = true;
+            v
+        });
+        window.run_until_parked();
+
+        let line = "\x1b[32mINFO\x1b[0m │ 2026-12-04T17:00:00Z worker_pool::dispatch \
+                    processed batch_id=00042 status=ok latency_us=184 \
+                    box=┌───┬───┐ payload=0123456789abcdef0123456789abcdef\
+                    0123456789abcdef0123456789abcdef0123456789abcdef\r\n";
+        let mut chunk_64k = Vec::with_capacity(64 * 1024 + line.len());
+        while chunk_64k.len() < 64 * 1024 {
+            chunk_64k.extend_from_slice(line.as_bytes());
+        }
+
+        let total_target: usize = if cfg!(debug_assertions) {
+            512 * 1024
+        } else {
+            25 * 1024 * 1024
+        };
+        let chunks_needed = total_target.div_ceil(chunk_64k.len());
+        let total_bytes = chunks_needed * chunk_64k.len();
+
+        let t0 = Instant::now();
+        view.update(window, |v, cx| {
+            for _ in 0..chunks_needed {
+                v.process_pty_bytes(&chunk_64k, cx);
+            }
+        });
+        let elapsed = t0.elapsed();
+        let mb_per_sec = (total_bytes as f64 / (1024.0 * 1024.0)) / elapsed.as_secs_f64();
+        eprintln!(
+            "PERF-02 single-pass process_pty_bytes ({:.2} MiB): {:.2} ms ({:.1} MB/s)",
+            total_bytes as f64 / (1024.0 * 1024.0),
+            elapsed.as_secs_f64() * 1000.0,
+            mb_per_sec
+        );
+        view.read_with(window, |v, _| {
+            assert_eq!(v.fullscreen_parser.screen().cursor_position(), (0, 0));
+            assert!(v.blocks[0].has_visible_output);
+        });
+        #[cfg(not(debug_assertions))]
+        assert!(
+            mb_per_sec >= 45.0,
+            "single-pass ingestion throughput was {mb_per_sec:.1} MB/s, expected >= 45.0 MB/s"
+        );
+
+        // Part B: live byte bridge turn latency under a 20 MiB burst.
+        let bridge_target = if cfg!(debug_assertions) {
+            512 * 1024
+        } else {
+            20 * 1024 * 1024
+        };
+        let slab_count = bridge_target / chunk_64k.len();
+        let slabs: std::collections::VecDeque<Vec<u8>> =
+            (0..slab_count).map(|_| chunk_64k.clone()).collect();
+        let queue = Arc::new(crate::bridge::ByteQueue {
+            state: std::sync::Mutex::new(crate::bridge::ByteQueueState {
+                chunks: slabs,
+                queued_bytes: slab_count * chunk_64k.len(),
+                closed: true,
+                cancelled: false,
+                waker: None,
+            }),
+            space_available: std::sync::Condvar::new(),
+        });
+
+        let ended = Rc::new(Cell::new(false));
+        let ended_cb = Rc::clone(&ended);
+        let max_turn = Rc::new(Cell::new(Duration::ZERO));
+        let max_turn_cb = Rc::clone(&max_turn);
+        view.update(window, |v, cx| {
+            v._bridge_tasks.push(crate::bridge::deliver_byte_batches(
+                queue,
+                cx,
+                move |this, chunk, cx| {
+                    let turn_start = Instant::now();
+                    this.process_pty_bytes(chunk, cx);
+                    let d = turn_start.elapsed();
+                    if d > max_turn_cb.get() {
+                        max_turn_cb.set(d);
+                    }
+                },
+                move |_, _| ended_cb.set(true),
+            ));
+        });
+        window.run_until_parked();
+        assert!(ended.get(), "byte bridge did not finish");
+        let max_turn_ms = max_turn.get().as_secs_f64() * 1000.0;
+        eprintln!(
+            "PERF-02 byte_bridge ({:.2} MiB) max single UI turn: {max_turn_ms:.2} ms",
+            (slab_count * chunk_64k.len()) as f64 / (1024.0 * 1024.0)
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            max_turn_ms < 16.0,
+            "max single UI turn was {max_turn_ms:.2} ms, expected < 16.0 ms"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn resize_pty_rewrap_does_not_stall_ui(cx: &mut gpui_kit::TestAppContext) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let storage = UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::init_app(&core, storage, cx);
+        });
+
+        let block_output_target = if cfg!(debug_assertions) {
+            16 * 1024
+        } else {
+            256 * 1024
+        };
+        let line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+        let mut block_output = String::with_capacity(block_output_target + line.len());
+        while block_output.len() < block_output_target {
+            block_output.push_str(line);
+        }
+
+        let (view, window) = cx.add_window_view(|window, cx| {
+            let mut v = TerminalSessionView::new(
+                105,
+                None,
+                None,
+                None,
+                false,
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                window,
+                cx,
+            );
+            v.pty_rows = 40;
+            v.pty_cols = 140;
+            for i in 0..24 {
+                let mut block = CommandBlock::new(format!("fin-{i}"), format!("cmd-{i}"), 40, 140);
+                block.started = true;
+                block.ended = true;
+                block.output = block_output.clone();
+                compact_finished_block(&mut block, 40, 140);
+                v.blocks.push(block);
+            }
+            v
+        });
+        window.run_until_parked();
+
+        let mut max_resize = Duration::ZERO;
+        for cols in [130u16, 125, 120, 115, 110] {
+            view.update(window, |v, cx| {
+                let t0 = Instant::now();
+                v.resize_pty(40, cols, cx);
+                max_resize = max_resize.max(t0.elapsed());
+            });
+        }
+        eprintln!(
+            "PERF-03 5 rapid resize_pty calls over 24 finished blocks: max_single={:.3} ms",
+            max_resize.as_secs_f64() * 1000.0
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            max_resize < Duration::from_millis(5),
+            "resize_pty stalled UI for {max_resize:?}, expected < 5ms"
+        );
+
+        window
+            .executor()
+            .advance_clock(REWRAP_DEBOUNCE + Duration::from_millis(20));
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| {
+            assert_eq!(v.blocks.len(), 24);
+            for block in &v.blocks {
+                assert_eq!(block.wrapped_cols, 110);
+                let cached = block.screen_cache.as_ref().expect("screen_cache populated");
+                let screen = cached.borrow();
+                assert_eq!(screen.size().1.get(), 110);
+                assert!(screen.scrollback_len() <= FINISHED_BLOCK_SCROLLBACK);
+                let parser_sb = oxide_core::LockExt::lock_recover(&*block.parser)
+                    .screen()
+                    .scrollback_len();
+                assert_eq!(parser_sb, 0);
+            }
+        });
     }
 }

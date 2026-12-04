@@ -5,7 +5,6 @@
 use crate::git_command::GitCommand;
 use crate::{Error, Result};
 use oxide_platform::sync::LockExt as _;
-use serde::Serialize;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
@@ -18,28 +17,6 @@ pub const FETCH_INTERVAL: Duration = Duration::from_secs(20);
 
 /// Untracked files larger than this are not line-counted for the dirty chip.
 pub(crate) const MAX_COUNTED_BYTES: u64 = 8 * 1024 * 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GitStatus {
-    /// `None` while HEAD is detached.
-    pub branch: Option<String>,
-    pub upstream: Option<String>,
-    pub ahead: u32,
-    pub behind: u32,
-    /// Lines added by uncommitted changes, untracked files included.
-    pub added: u32,
-    pub removed: u32,
-    /// Files with uncommitted changes, untracked included.
-    pub changed_files: u32,
-    /// Why the branch picker is disabled, if it is.
-    pub picker_disabled_reason: Option<String>,
-    /// A branch pushing to which needs the user's explicit consent.
-    pub protected: bool,
-    /// On a branch with commits that has no upstream yet, while an `origin`
-    /// exists: the first push will publish it.
-    pub unpublished: bool,
-}
 
 /// Branches that Oxide never pushes to without being told to.
 const PROTECTED_BRANCHES: [&str; 2] = ["main", "master"];
@@ -127,14 +104,6 @@ pub(crate) fn run_user(cwd: &Path, args: &[&str]) -> Result<String> {
 
 pub(crate) fn succeeds(cwd: &Path, args: &[&str]) -> bool {
     run(cwd, args).is_ok()
-}
-
-/// Whether HEAD holds a commit no remote-tracking branch has.
-fn has_unpushed_commits(cwd: &Path) -> bool {
-    run(cwd, &["rev-list", "--count", "HEAD", "--not", "--remotes"])
-        .ok()
-        .and_then(|n| n.trim().parse::<u32>().ok())
-        .is_none_or(|n| n > 0)
 }
 
 /// The longest base branch name accepted from the UI.
@@ -255,6 +224,25 @@ pub(crate) fn push_branch_if_needed(cwd: &Path, branch: &str) -> Result<()> {
     Ok(())
 }
 
+/// The checked-out branch name, or `None` while HEAD is detached.
+/// Uses `symbolic-ref` rather than `git status` so untracked files are never scanned.
+pub(crate) fn current_branch(cwd: &Path) -> Result<Option<String>> {
+    match run(cwd, &["symbolic-ref", "--short", "-q", "HEAD"]) {
+        Ok(name) => {
+            let trimmed = name.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+        }
+        Err(err) => {
+            // `symbolic-ref -q` exits 1 with empty output when HEAD is detached.
+            if succeeds(cwd, &["rev-parse", "--git-dir"]) {
+                Ok(None)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
 pub(crate) fn ref_exists(cwd: &Path, name: &str) -> bool {
     succeeds(
         cwd,
@@ -265,72 +253,6 @@ pub(crate) fn ref_exists(cwd: &Path, name: &str) -> bool {
             &format!("{name}^{{commit}}"),
         ],
     )
-}
-
-pub fn status(cwd: &Path) -> Result<GitStatus> {
-    let porcelain = run(
-        cwd,
-        &[
-            "--no-optional-locks",
-            "status",
-            "--porcelain=v2",
-            "-z",
-            "--branch",
-            "--untracked-files=all",
-        ],
-    )?;
-    let mut status = GitStatus {
-        branch: None,
-        upstream: None,
-        ahead: 0,
-        behind: 0,
-        added: 0,
-        removed: 0,
-        changed_files: 0,
-        picker_disabled_reason: None,
-        protected: false,
-        unpublished: false,
-    };
-    let mut untracked = Vec::new();
-    let mut tracked = 0;
-    let mut records = porcelain.split('\0').filter(|r| !r.is_empty());
-    while let Some(record) = records.next() {
-        if let Some(header) = record.strip_prefix("# ") {
-            match header.split_once(' ') {
-                Some(("branch.head", head)) if head != "(detached)" => {
-                    status.branch = Some(head.to_string())
-                }
-                Some(("branch.upstream", upstream)) => status.upstream = Some(upstream.to_string()),
-                Some(("branch.ab", ab)) => {
-                    let mut counts = ab.split(' ').map(|n| n[1..].parse().unwrap_or(0));
-                    status.ahead = counts.next().unwrap_or(0);
-                    status.behind = counts.next().unwrap_or(0);
-                }
-                _ => {}
-            }
-        } else if let Some(path) = record.strip_prefix("? ") {
-            untracked.push(path.to_string());
-        } else if record.starts_with("2 ") {
-            // Renames carry the original path as a separate record.
-            records.next();
-            tracked += 1;
-        } else if record.starts_with("1 ") || record.starts_with("u ") {
-            tracked += 1;
-        }
-    }
-    status.changed_files = tracked + untracked.len() as u32;
-
-    let has_head = succeeds(cwd, &["rev-parse", "--verify", "--quiet", "HEAD"]);
-    status.protected = status.branch.as_deref().is_some_and(is_protected);
-    status.unpublished = has_head
-        && status.branch.is_some()
-        && status.upstream.is_none()
-        && succeeds(cwd, &["config", "--get", "remote.origin.url"])
-        // A branch cut from main with no commit of its own has nothing to publish.
-        && has_unpushed_commits(cwd);
-
-    (status.added, status.removed) = uncommitted_lines(cwd, has_head, &untracked)?;
-    Ok(status)
 }
 
 /// Lines added and removed by the uncommitted changes in the checkout at `cwd`: tracked files

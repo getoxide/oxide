@@ -11,14 +11,16 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-    StyledExt as _, h_flex, scroll::ScrollableElement as _, v_flex,
+    StyledExt as _, h_flex,
+    scroll::{ScrollableElement as _, Scrollbar},
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
+    IntoElement, KeyDownEvent, ListAlignment, ListState, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
-    div, px,
+    div, list, px,
 };
 use oxide_core::{
     GithubAvailability, IssueCloseReason, IssueDetail, IssueEdit, IssueSummary, IssuesState,
@@ -45,7 +47,9 @@ use crate::shared::markdown_editor::{MarkdownEditorProps, render_markdown_editor
 use crate::shared::people::{PeopleCardProps, render_people_card};
 use crate::shared::reactions::{render_reaction_bar, toggle_reaction_groups};
 use crate::shared::split_button::{SplitButtonProps, render_split_button, render_split_menu_item};
-use crate::shared::timeline::{TimelineCallbacks, TimelineRenderProps, render_timeline};
+use crate::shared::timeline::{
+    TimelineCallbacks, TimelineItemProps, render_timeline_item, render_timeline_truncated_row,
+};
 use crate::theme::{FontRole, OxideTheme};
 use crate::workspace::model::WorkspaceModel;
 
@@ -132,6 +136,8 @@ pub struct IssuesSurface {
     detail_loading: bool,
     detail_request_id: u64,
     detail_scroll_generation: u64,
+    detail_list_state: ListState,
+    detail_list_generation: u64,
     _detail_fetch_task: Option<Task<()>>,
     candidates: Option<PullRequestCandidates>,
     body_open: bool,
@@ -280,6 +286,8 @@ impl IssuesSurface {
             detail_loading: false,
             detail_request_id: 0,
             detail_scroll_generation: 0,
+            detail_list_state: ListState::new(0, ListAlignment::Top, px(240.0)),
+            detail_list_generation: 0,
             _detail_fetch_task: None,
             candidates: None,
             body_open: true,
@@ -413,6 +421,7 @@ impl IssuesSurface {
             self.detail = None;
             self.detail_loading = false;
             self.detail_request_id = self.detail_request_id.wrapping_add(1);
+            self.detail_list_state.reset(0);
             self._detail_fetch_task = None;
             self.editing_title = false;
             self.editing_body = false;
@@ -435,6 +444,7 @@ impl IssuesSurface {
         self.detail_loading = false;
         self.detail_request_id = self.detail_request_id.wrapping_add(1);
         self.detail_scroll_generation = self.detail_scroll_generation.wrapping_add(1);
+        self.detail_list_state.reset(0);
         self._detail_fetch_task = None;
         self.list_request_id = self.list_request_id.wrapping_add(1);
         self._list_fetch_task = None;
@@ -634,6 +644,7 @@ impl IssuesSurface {
             self.detail = None;
             self.detail_loading = false;
             self.detail_request_id = self.detail_request_id.wrapping_add(1);
+            self.detail_list_state.reset(0);
             self._detail_fetch_task = None;
             self.load_list(cx);
             cx.notify();
@@ -2844,9 +2855,8 @@ impl IssuesSurface {
             .into_any_element()
     }
 
-    fn render_detail(&self, number: u32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_detail(&mut self, number: u32, cx: &mut Context<Self>) -> AnyElement {
         let mono_font = cx.theme().mono_font_family.clone();
-        let radius_lg = cx.theme().radius_lg;
         let palette = OxideTheme::read(cx).palette;
         let pid = self.project_id;
         // Strictly gate detail rendering so a previous issue's detail can never render here.
@@ -3042,448 +3052,112 @@ impl IssuesSurface {
             let phase = issue_phase(&d.state, &d.state_reason);
             let is_open = phase == IssuePhase::Open;
             let callbacks = self.timeline_callbacks(cx);
-            let md_ctx = MarkdownContext {
-                project_id: pid,
-                signed_images: &d.signed_images,
-                workspace_model: self.workspace_model.clone(),
-            };
-            let editing_comment_ref = self
-                .editing_comment
-                .as_ref()
-                .map(|(id, input)| (id.as_str(), input, self.edit_comment_preview));
-
-            let conversation_count = d
-                .timeline
-                .iter()
-                .filter(|item| {
-                    matches!(
-                        item,
-                        oxide_core::TimelineItem::Comment(_) | oxide_core::TimelineItem::Review(_)
-                    )
-                })
-                .count();
-
-            let d_body = d.body.clone();
-            let entity_body_preview = cx.entity();
-            let entity_body_save = cx.entity();
-            let entity_comment_preview = cx.entity();
-            let entity_comment_submit = cx.entity();
-            let entity_assignee = cx.entity();
-            let entity_label = cx.entity();
             let has_comment_draft = !self.comment_input.read(cx).value().trim().is_empty();
 
-            let timeline_el = render_timeline(
-                &TimelineRenderProps {
-                    id_prefix: "issue-tl",
-                    project_id: pid,
-                    items: &d.timeline,
-                    truncated: d.timeline_truncated,
-                    root_url: &d.url,
-                    root_author: &d.author,
-                    viewer: &d.viewer,
-                    signed_images: &d.signed_images,
-                    workspace_model: &self.workspace_model,
-                    editing_comment: editing_comment_ref,
-                    submitting: self.submitting,
-                    callbacks: &callbacks,
-                },
-                cx,
-            );
+            let has_truncated_row = d.timeline_truncated && !d.url.is_empty();
+            let timeline_len = d.timeline.len();
+            let timeline_rows = timeline_len + usize::from(has_truncated_row);
+            let total_slots = 1 + timeline_rows + 1;
 
-            let hero = self.render_issue_hero_metadata(
-                IssueHeroProps {
-                    pid,
-                    phase,
-                    blocked_by_count: d.blocked_by_count,
-                    author: &d.author,
-                    created_at: &d.created_at,
-                    parent: d.parent.clone(),
-                    labels: None,
-                },
-                cx,
-            );
+            if self.detail_list_generation != self.detail_scroll_generation {
+                self.detail_list_generation = self.detail_scroll_generation;
+                self.detail_list_state
+                    .reset_with_uniform_height(total_slots, px(72.0));
+            } else if self.detail_list_state.item_count() != total_slots {
+                let old = self.detail_list_state.item_count();
+                if old == 0 {
+                    self.detail_list_state
+                        .reset_with_uniform_height(total_slots, px(72.0));
+                } else {
+                    self.detail_list_state.splice(1..old, total_slots - 1);
+                }
+            }
 
-            let scroll_area = v_flex()
+            let list_state = self.detail_list_state.clone();
+            let surface = cx.entity();
+            let root_author = d.author.clone();
+            let viewer = d.viewer.clone();
+            let root_url = d.url.clone();
+            let signed_images = Rc::new(d.signed_images);
+            let workspace_model = self.workspace_model.clone();
+            let submitting = self.submitting;
+            let editing_comment = self
+                .editing_comment
+                .as_ref()
+                .map(|(id, input)| (id.clone(), input.clone(), self.edit_comment_preview));
+
+            let scroll_area = div()
+                .id(("issue-detail-scroll", self.detail_scroll_generation))
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .p_3()
-                .gap_3()
-                .overflow_y_scrollbar()
-                .id(("issue-detail-scroll", self.detail_scroll_generation))
-                // 1. Hero
-                .child(hero)
-                // 2. Description card (.pr-entry)
+                .w_full()
+                .overflow_hidden()
                 .child(
-                    h_flex()
-                        .id("issue-detail-description")
-                        .test_support()
-                        .w_full()
-                        .gap_2p5()
-                        .items_start()
-                        .child(
-                            div()
-                                .mt(px(4.0))
-                                .flex_shrink_0()
-                                .child(render_avatar(&d.author, 24.0, pid, cx)),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .rounded(radius_lg)
-                                .border_1()
-                                .border_color(palette.border)
-                                .bg(palette.surface)
-                                .overflow_hidden()
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .px_2p5()
-                                        .py_1p5()
-                                        .gap_1p5()
-                                        .items_center()
-                                        .bg(palette.elevated)
-                                        .when(self.body_open, |h| {
-                                            h.border_b_1().border_color(palette.border)
-                                        })
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_semibold()
-                                                .text_color(palette.text_bright)
-                                                .child(d.author.clone()),
-                                        )
-                                        .child(crate::shared::timeline::author_pill(cx))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(palette.text_muted)
-                                                .child("wrote"),
-                                        )
-                                        .child(div().flex_1())
-                                        .when(!self.editing_body, |h| {
-                                            let body_for_edit = d_body.clone();
-                                            h.child(
-                                                Button::new("issue-body-edit-btn")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .icon(LucideIcon::Pencil)
-                                                    .tooltip("Edit description")
-                                                    .disabled(self.submitting)
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            let b = body_for_edit.clone();
-                                                            this.edit_body_input
-                                                                .update(cx, |s, cx| {
-                                                                    s.set_value(b, window, cx)
-                                                                });
-                                                            this.body_open = true;
-                                                            this.editing_body = true;
-                                                            this.edit_body_preview = false;
-                                                            cx.notify();
-                                                        },
-                                                    )),
-                                            )
-                                        })
-                                        .child(
-                                            Button::new("issue-body-collapse")
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(if self.body_open {
-                                                    IconName::ChevronUp
-                                                } else {
-                                                    IconName::ChevronDown
-                                                })
-                                                .tooltip(if self.body_open {
-                                                    "Collapse description"
-                                                } else {
-                                                    "Expand description"
-                                                })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.body_open = !this.body_open;
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                )
-                                .when(self.body_open, |card| {
-                                    card.child(if self.editing_body {
-                                        v_flex()
-                                            .w_full()
-                                            .p_2p5()
-                                            .gap_2()
-                                            .child(render_markdown_editor(
-                                                MarkdownEditorProps {
-                                                    id_prefix: "issue-body-edit-md",
-                                                    textarea: &self.edit_body_input,
-                                                    preview_active: self.edit_body_preview,
-                                                    disabled: self.submitting,
-                                                    md: md_ctx.clone(),
-                                                    on_toggle_preview: Arc::new(
-                                                        move |preview, _, cx| {
-                                                            entity_body_preview.update(
-                                                                cx,
-                                                                |this, cx| {
-                                                                    this.edit_body_preview =
-                                                                        preview;
-                                                                    cx.notify();
-                                                                },
-                                                            );
-                                                        },
-                                                    ),
-                                                    on_submit: Some(Arc::new(move |_, cx| {
-                                                        entity_body_save.update(cx, |this, cx| {
-                                                            this.save_body_edit(number, cx);
-                                                        });
-                                                    })),
-                                                },
-                                                cx,
-                                            ))
-                                            .child(
-                                                h_flex()
-                                                    .gap_1p5()
-                                                    .justify_end()
-                                                    .child(
-                                                        Button::new("issue-body-cancel")
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .label("Cancel")
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.editing_body = false;
-                                                                    cx.notify();
-                                                                },
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        Button::new("issue-body-save")
-                                                            .primary()
-                                                            .xsmall()
-                                                            .loading(self.submitting)
-                                                            .disabled(self.submitting)
-                                                            .label(if self.submitting {
-                                                                "Saving…"
-                                                            } else {
-                                                                "Save"
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.save_body_edit(number, cx);
-                                                                },
-                                                            )),
-                                                    ),
-                                            )
-                                            .into_any_element()
-                                    } else {
-                                        v_flex()
-                                            .w_full()
-                                            .px_2p5()
-                                            .py_2()
-                                            .gap_2()
-                                            .child(render_markdown(
-                                                "issue-desc-md",
-                                                &d.body,
-                                                &md_ctx,
-                                                cx,
-                                            ))
-                                            .child(render_reaction_bar(
-                                                "issue-desc",
-                                                &d.node_id,
-                                                &d.reactions,
-                                                &callbacks.on_toggle_reaction,
-                                                cx,
-                                            ))
-                                            .into_any_element()
-                                    })
-                                }),
-                        ),
-                )
-                // 3. Linked issues
-                .when(d.sub_issues_total > 0 || !d.sub_issues.is_empty(), |col| {
-                    col.child(
-                        self.render_linked_section(
-                            "issue-sub",
-                            "Sub-issues",
-                            LucideIcon::ListChecks,
-                            format!("{}/{}", d.sub_issues_completed, d.sub_issues_total),
-                            &d.sub_issues,
-                            self.sub_issues_open,
-                            (d.sub_issues_total > 0)
-                                .then_some((d.sub_issues_completed, d.sub_issues_total)),
-                            |this, cx| {
-                                this.sub_issues_open = !this.sub_issues_open;
-                                cx.notify();
-                            },
-                            cx,
-                        ),
-                    )
-                })
-                .when(!d.blocked_by.is_empty(), |col| {
-                    col.child(self.render_linked_section(
-                        "issue-blk-by",
-                        "Blocked by",
-                        LucideIcon::Ban,
-                        d.blocked_by.len().to_string(),
-                        &d.blocked_by,
-                        self.blocked_by_open,
-                        None,
-                        |this, cx| {
-                            this.blocked_by_open = !this.blocked_by_open;
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                })
-                .when(!d.blocking.is_empty(), |col| {
-                    col.child(self.render_linked_section(
-                        "issue-blocking",
-                        "Blocking",
-                        LucideIcon::CircleAlert,
-                        d.blocking.len().to_string(),
-                        &d.blocking,
-                        self.blocking_open,
-                        None,
-                        |this, cx| {
-                            this.blocking_open = !this.blocking_open;
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                })
-                // 4. Details card (Assignees, Labels)
-                .child(render_people_card(
-                    PeopleCardProps {
-                        id_prefix: "issue-detail",
-                        project_id: pid,
-                        editable: true,
-                        busy: self.submitting,
-                        viewer: &d.viewer,
-                        author: &d.author,
-                        assignees: &d.assignees,
-                        labels: &d.labels,
-                        reviewers: None,
-                        show_convert_to_draft: false,
-                        candidates: self.candidates.as_ref(),
-                        reviewer_filter: None,
-                        assignee_filter: &self.assignee_filter_input,
-                        label_filter: &self.label_filter_input,
-                        on_toggle_reviewer: None,
-                        on_toggle_assignee: Rc::new(move |user, add, cx| {
-                            entity_assignee.update(cx, |this, cx| {
-                                this.toggle_issue_assignee(number, user, add, cx);
+                    list(list_state.clone(), move |ix, _window, cx| {
+                        if ix == 0 {
+                            let callbacks = callbacks.clone();
+                            return surface.update(cx, |this, cx| {
+                                this.render_issue_detail_header_slot(number, &callbacks, cx)
                             });
-                        }),
-                        on_toggle_label: Rc::new(move |lbl, add, cx| {
-                            entity_label.update(cx, |this, cx| {
-                                this.toggle_issue_label(number, lbl, add, cx);
+                        }
+                        if ix == total_slots - 1 {
+                            return surface.update(cx, |this, cx| {
+                                this.render_issue_detail_composer_slot(number, cx)
                             });
-                        }),
-                        on_convert_to_draft: None,
-                    },
-                    cx,
-                ))
-                // 5. Conversation
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap_2()
-                        .child(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .child(
-                                    Icon::new(LucideIcon::MessageSquare)
-                                        .xsmall()
-                                        .text_color(palette.text_disabled),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(palette.text_bright)
-                                        .child("Conversation"),
-                                )
-                                .when(conversation_count > 0, |row| {
-                                    row.child(
-                                        div()
-                                            .h(px(18.0))
-                                            .px(px(6.0))
-                                            .rounded_full()
-                                            .bg(palette.element)
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(11.0))
-                                            .font_medium()
-                                            .text_color(palette.text_muted)
-                                            .child(conversation_count.to_string()),
-                                    )
-                                }),
-                        )
-                        .child(timeline_el)
-                        .child(
-                            h_flex()
+                        }
+                        if has_truncated_row && ix == 1 + timeline_len {
+                            return div()
                                 .w_full()
-                                .gap_2()
-                                .items_start()
-                                .when(!d.viewer.is_empty(), |row| {
-                                    row.child(
-                                        div()
-                                            .mt(px(4.0))
-                                            .flex_shrink_0()
-                                            .child(render_avatar(&d.viewer, 24.0, pid, cx)),
-                                    )
-                                })
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap_2()
-                                        .items_end()
-                                        .child(render_markdown_editor(
-                                            MarkdownEditorProps {
-                                                id_prefix: "issue-comment-md",
-                                                textarea: &self.comment_input,
-                                                preview_active: self.comment_preview,
-                                                disabled: self.submitting,
-                                                md: md_ctx,
-                                                on_toggle_preview: Arc::new(
-                                                    move |preview, _, cx| {
-                                                        entity_comment_preview.update(
-                                                            cx,
-                                                            |this, cx| {
-                                                                this.comment_preview = preview;
-                                                                cx.notify();
-                                                            },
-                                                        );
-                                                    },
-                                                ),
-                                                on_submit: Some(Arc::new(move |window, cx| {
-                                                    entity_comment_submit.update(cx, |this, cx| {
-                                                        this.submit_comment(number, window, cx);
-                                                    });
-                                                })),
-                                            },
-                                            cx,
-                                        ))
-                                        .child(
-                                            Button::new("issue-comment-submit")
-                                                .outline()
-                                                .small()
-                                                .loading(self.submitting)
-                                                .disabled(self.submitting || !has_comment_draft)
-                                                .label(if self.submitting {
-                                                    "Commenting…"
-                                                } else {
-                                                    "Comment"
-                                                })
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.submit_comment(number, window, cx);
-                                                    },
-                                                )),
-                                        ),
-                                ),
-                        ),
-                );
+                                .px_3()
+                                .child(render_timeline_truncated_row(
+                                    "issue-tl",
+                                    ix - 1,
+                                    timeline_rows,
+                                    &root_url,
+                                    &workspace_model,
+                                    cx,
+                                ))
+                                .into_any_element();
+                        }
+                        let item_opt = surface
+                            .read(cx)
+                            .detail
+                            .as_ref()
+                            .and_then(|d| d.timeline.get(ix - 1))
+                            .cloned();
+                        if let Some(item) = item_opt {
+                            let editing_ref = editing_comment
+                                .as_ref()
+                                .map(|(id, input, preview)| (id.as_str(), input, *preview));
+                            let item_props = TimelineItemProps {
+                                id_prefix: "issue-tl",
+                                project_id: pid,
+                                root_author: &root_author,
+                                viewer: &viewer,
+                                signed_images: signed_images.as_slice(),
+                                workspace_model: &workspace_model,
+                                editing_comment: editing_ref,
+                                submitting,
+                                callbacks: &callbacks,
+                            };
+                            return div()
+                                .w_full()
+                                .px_3()
+                                .child(render_timeline_item(
+                                    ix - 1,
+                                    timeline_rows,
+                                    &item,
+                                    &item_props,
+                                    cx,
+                                ))
+                                .into_any_element();
+                        }
+                        div().into_any_element()
+                    })
+                    .size_full(),
+                )
+                .child(Scrollbar::vertical(&list_state));
 
             // Sticky footer
             let footer = if is_open {
@@ -3697,6 +3371,451 @@ impl IssuesSurface {
                 )
             })
             .child(body_and_footer)
+            .into_any_element()
+    }
+
+    fn render_issue_detail_header_slot(
+        &mut self,
+        number: u32,
+        callbacks: &TimelineCallbacks,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(d) = self.detail.as_ref() else {
+            return div().into_any_element();
+        };
+        let palette = OxideTheme::read(cx).palette;
+        let radius_lg = cx.theme().radius_lg;
+        let pid = self.project_id;
+        let phase = issue_phase(&d.state, &d.state_reason);
+        let md_ctx = MarkdownContext {
+            project_id: pid,
+            signed_images: &d.signed_images,
+            workspace_model: self.workspace_model.clone(),
+        };
+        let conversation_count = d
+            .timeline
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    oxide_core::TimelineItem::Comment(_) | oxide_core::TimelineItem::Review(_)
+                )
+            })
+            .count();
+        let d_body = d.body.clone();
+        let entity_body_preview = cx.entity();
+        let entity_body_save = cx.entity();
+        let entity_assignee = cx.entity();
+        let entity_label = cx.entity();
+
+        let hero = self.render_issue_hero_metadata(
+            IssueHeroProps {
+                pid,
+                phase,
+                blocked_by_count: d.blocked_by_count,
+                author: &d.author,
+                created_at: &d.created_at,
+                parent: d.parent.clone(),
+                labels: None,
+            },
+            cx,
+        );
+
+        v_flex()
+            .w_full()
+            .px_3()
+            .pt_3()
+            .pb_2()
+            .gap_3()
+            // 1. Hero
+            .child(hero)
+            // 2. Description card (.pr-entry)
+            .child(
+                h_flex()
+                    .id("issue-detail-description")
+                    .test_support()
+                    .w_full()
+                    .gap_2p5()
+                    .items_start()
+                    .child(
+                        div()
+                            .mt(px(4.0))
+                            .flex_shrink_0()
+                            .child(render_avatar(&d.author, 24.0, pid, cx)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .rounded(radius_lg)
+                            .border_1()
+                            .border_color(palette.border)
+                            .bg(palette.surface)
+                            .overflow_hidden()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .bg(palette.elevated)
+                                    .when(self.body_open, |h| {
+                                        h.border_b_1().border_color(palette.border)
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(palette.text_bright)
+                                            .child(d.author.clone()),
+                                    )
+                                    .child(crate::shared::timeline::author_pill(cx))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.text_muted)
+                                            .child("wrote"),
+                                    )
+                                    .child(div().flex_1())
+                                    .when(!self.editing_body, |h| {
+                                        let body_for_edit = d_body.clone();
+                                        h.child(
+                                            Button::new("issue-body-edit-btn")
+                                                .ghost()
+                                                .xsmall()
+                                                .icon(LucideIcon::Pencil)
+                                                .tooltip("Edit description")
+                                                .disabled(self.submitting)
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        let b = body_for_edit.clone();
+                                                        this.edit_body_input.update(cx, |s, cx| {
+                                                            s.set_value(b, window, cx)
+                                                        });
+                                                        this.body_open = true;
+                                                        this.editing_body = true;
+                                                        this.edit_body_preview = false;
+                                                        this.detail_list_state
+                                                            .remeasure_items(0..1);
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("issue-body-collapse")
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(if self.body_open {
+                                                IconName::ChevronUp
+                                            } else {
+                                                IconName::ChevronDown
+                                            })
+                                            .tooltip(if self.body_open {
+                                                "Collapse description"
+                                            } else {
+                                                "Expand description"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.body_open = !this.body_open;
+                                                this.detail_list_state.remeasure_items(0..1);
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .when(self.body_open, |card| {
+                                card.child(if self.editing_body {
+                                    v_flex()
+                                        .w_full()
+                                        .p_2p5()
+                                        .gap_2()
+                                        .child(render_markdown_editor(
+                                            MarkdownEditorProps {
+                                                id_prefix: "issue-body-edit-md",
+                                                textarea: &self.edit_body_input,
+                                                preview_active: self.edit_body_preview,
+                                                disabled: self.submitting,
+                                                md: md_ctx.clone(),
+                                                on_toggle_preview: Arc::new(
+                                                    move |preview, _, cx| {
+                                                        entity_body_preview.update(
+                                                            cx,
+                                                            |this, cx| {
+                                                                this.edit_body_preview = preview;
+                                                                this.detail_list_state
+                                                                    .remeasure_items(0..1);
+                                                                cx.notify();
+                                                            },
+                                                        );
+                                                    },
+                                                ),
+                                                on_submit: Some(Arc::new(move |_, cx| {
+                                                    entity_body_save.update(cx, |this, cx| {
+                                                        this.save_body_edit(number, cx);
+                                                    });
+                                                })),
+                                            },
+                                            cx,
+                                        ))
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .justify_end()
+                                                .child(
+                                                    Button::new("issue-body-cancel")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .label("Cancel")
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.editing_body = false;
+                                                            this.detail_list_state
+                                                                .remeasure_items(0..1);
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("issue-body-save")
+                                                        .primary()
+                                                        .xsmall()
+                                                        .loading(self.submitting)
+                                                        .disabled(self.submitting)
+                                                        .label(if self.submitting {
+                                                            "Saving…"
+                                                        } else {
+                                                            "Save"
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.save_body_edit(number, cx);
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    v_flex()
+                                        .w_full()
+                                        .px_2p5()
+                                        .py_2()
+                                        .gap_2()
+                                        .child(render_markdown(
+                                            "issue-desc-md",
+                                            &d.body,
+                                            &md_ctx,
+                                            cx,
+                                        ))
+                                        .child(render_reaction_bar(
+                                            "issue-desc",
+                                            &d.node_id,
+                                            &d.reactions,
+                                            &callbacks.on_toggle_reaction,
+                                            cx,
+                                        ))
+                                        .into_any_element()
+                                })
+                            }),
+                    ),
+            )
+            // 3. Linked issues
+            .when(d.sub_issues_total > 0 || !d.sub_issues.is_empty(), |col| {
+                col.child(
+                    self.render_linked_section(
+                        "issue-sub",
+                        "Sub-issues",
+                        LucideIcon::ListChecks,
+                        format!("{}/{}", d.sub_issues_completed, d.sub_issues_total),
+                        &d.sub_issues,
+                        self.sub_issues_open,
+                        (d.sub_issues_total > 0)
+                            .then_some((d.sub_issues_completed, d.sub_issues_total)),
+                        |this, cx| {
+                            this.sub_issues_open = !this.sub_issues_open;
+                            this.detail_list_state.remeasure_items(0..1);
+                            cx.notify();
+                        },
+                        cx,
+                    ),
+                )
+            })
+            .when(!d.blocked_by.is_empty(), |col| {
+                col.child(self.render_linked_section(
+                    "issue-blk-by",
+                    "Blocked by",
+                    LucideIcon::Ban,
+                    d.blocked_by.len().to_string(),
+                    &d.blocked_by,
+                    self.blocked_by_open,
+                    None,
+                    |this, cx| {
+                        this.blocked_by_open = !this.blocked_by_open;
+                        this.detail_list_state.remeasure_items(0..1);
+                        cx.notify();
+                    },
+                    cx,
+                ))
+            })
+            .when(!d.blocking.is_empty(), |col| {
+                col.child(self.render_linked_section(
+                    "issue-blocking",
+                    "Blocking",
+                    LucideIcon::CircleAlert,
+                    d.blocking.len().to_string(),
+                    &d.blocking,
+                    self.blocking_open,
+                    None,
+                    |this, cx| {
+                        this.blocking_open = !this.blocking_open;
+                        this.detail_list_state.remeasure_items(0..1);
+                        cx.notify();
+                    },
+                    cx,
+                ))
+            })
+            // 4. Details card (Assignees, Labels)
+            .child(render_people_card(
+                PeopleCardProps {
+                    id_prefix: "issue-detail",
+                    project_id: pid,
+                    editable: true,
+                    busy: self.submitting,
+                    viewer: &d.viewer,
+                    author: &d.author,
+                    assignees: &d.assignees,
+                    labels: &d.labels,
+                    reviewers: None,
+                    show_convert_to_draft: false,
+                    candidates: self.candidates.as_ref(),
+                    reviewer_filter: None,
+                    assignee_filter: &self.assignee_filter_input,
+                    label_filter: &self.label_filter_input,
+                    on_toggle_reviewer: None,
+                    on_toggle_assignee: Rc::new(move |user, add, cx| {
+                        entity_assignee.update(cx, |this, cx| {
+                            this.toggle_issue_assignee(number, user, add, cx);
+                        });
+                    }),
+                    on_toggle_label: Rc::new(move |lbl, add, cx| {
+                        entity_label.update(cx, |this, cx| {
+                            this.toggle_issue_label(number, lbl, add, cx);
+                        });
+                    }),
+                    on_convert_to_draft: None,
+                },
+                cx,
+            ))
+            // 5. Conversation header
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        Icon::new(LucideIcon::MessageSquare)
+                            .xsmall()
+                            .text_color(palette.text_disabled),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(palette.text_bright)
+                            .child("Conversation"),
+                    )
+                    .when(conversation_count > 0, |row| {
+                        row.child(
+                            div()
+                                .h(px(18.0))
+                                .px(px(6.0))
+                                .rounded_full()
+                                .bg(palette.element)
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.0))
+                                .font_medium()
+                                .text_color(palette.text_muted)
+                                .child(conversation_count.to_string()),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_issue_detail_composer_slot(
+        &mut self,
+        number: u32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(d) = self.detail.as_ref() else {
+            return div().into_any_element();
+        };
+        let pid = self.project_id;
+        let md_ctx = MarkdownContext {
+            project_id: pid,
+            signed_images: &d.signed_images,
+            workspace_model: self.workspace_model.clone(),
+        };
+        let has_comment_draft = !self.comment_input.read(cx).value().trim().is_empty();
+        let entity_comment_preview = cx.entity();
+        let entity_comment_submit = cx.entity();
+
+        h_flex()
+            .w_full()
+            .px_3()
+            .pt_2()
+            .pb_3()
+            .gap_2()
+            .items_start()
+            .when(!d.viewer.is_empty(), |row| {
+                row.child(
+                    div()
+                        .mt(px(4.0))
+                        .flex_shrink_0()
+                        .child(render_avatar(&d.viewer, 24.0, pid, cx)),
+                )
+            })
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .items_end()
+                    .child(render_markdown_editor(
+                        MarkdownEditorProps {
+                            id_prefix: "issue-comment-md",
+                            textarea: &self.comment_input,
+                            preview_active: self.comment_preview,
+                            disabled: self.submitting,
+                            md: md_ctx,
+                            on_toggle_preview: Arc::new(move |preview, _, cx| {
+                                entity_comment_preview.update(cx, |this, cx| {
+                                    this.comment_preview = preview;
+                                    cx.notify();
+                                });
+                            }),
+                            on_submit: Some(Arc::new(move |window, cx| {
+                                entity_comment_submit.update(cx, |this, cx| {
+                                    this.submit_comment(number, window, cx);
+                                });
+                            })),
+                        },
+                        cx,
+                    ))
+                    .child(
+                        Button::new("issue-comment-submit")
+                            .outline()
+                            .small()
+                            .loading(self.submitting)
+                            .disabled(self.submitting || !has_comment_draft)
+                            .label(if self.submitting {
+                                "Commenting…"
+                            } else {
+                                "Comment"
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.submit_comment(number, window, cx);
+                            })),
+                    ),
+            )
             .into_any_element()
     }
 }

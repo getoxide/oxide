@@ -1,0 +1,296 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "performance regression tests: unwrap/expect/panic are test failures"
+)]
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{
+    AppContext as _, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions, px, size,
+};
+use oxide_app_lib::init_app;
+use oxide_app_lib::issues::surface::IssuesSurface;
+use oxide_app_lib::pull_requests::surface::PullRequestsSurface;
+use oxide_app_lib::shared::github_cache::GithubProjectCache;
+use oxide_app_lib::shared::images::GithubImageCache;
+use oxide_app_lib::storage::UiStorage;
+use oxide_app_lib::workspace::model::WorkspaceModel;
+use oxide_core::{
+    Core, GithubAvailability, IssueDetail, IssueSummary, IssuesState, MergeMethod, MergeState,
+    PullRequest, PullRequestDetail, PullRequestPhase, TimelineComment, TimelineItem,
+};
+
+fn heavy_markdown_timeline(count: usize) -> Vec<TimelineItem> {
+    (0..count)
+        .map(|idx| {
+            TimelineItem::Comment(TimelineComment {
+                id: format!("IC_kwDOperf_{idx}"),
+                author: format!("reviewer-{}", idx % 12),
+                body: format!(
+                    "### Review note #{idx}\n\n\
+                     See @alice and @bob regarding `module_{idx}`:\n\n\
+                     - Item one with **bold** and [link](https://github.com/getoxide/oxide/issues/{idx})\n\
+                     - Item two with `inline_code_{idx}`\n\n\
+                     ```rust\n\
+                     pub fn check_{idx}(val: usize) -> usize {{\n\
+                         val.saturating_add({idx})\n\
+                     }}\n\
+                     ```\n"
+                ),
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                reactions: None,
+            })
+        })
+        .collect()
+}
+
+#[gpui_kit::test]
+fn issues_and_pr_450_item_timelines_render_in_viewport_time(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    let mut issues_slot: Option<Entity<IssuesSurface>> = None;
+    let mut prs_slot: Option<Entity<PullRequestsSurface>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(480.), px(720.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |window, cx| {
+                let model = cx.new(WorkspaceModel::new);
+                let issues = cx.new(|cx| IssuesSurface::new(model.clone(), window, cx));
+                let prs = cx.new(|cx| PullRequestsSurface::new(model, window, cx));
+                issues_slot = Some(issues.clone());
+                prs_slot = Some(prs);
+                issues
+            },
+        )
+        .expect("open window")
+    });
+    let issues = issues_slot.expect("issues surface");
+    let prs = prs_slot.expect("prs surface");
+
+    let item_count = if cfg!(debug_assertions) { 60 } else { 450 };
+    let timeline = heavy_markdown_timeline(item_count);
+
+    let issue_detail = IssueDetail {
+        number: 1,
+        title: "Heavy timeline issue".to_string(),
+        body: "Root issue description".to_string(),
+        state: "OPEN".to_string(),
+        state_reason: String::new(),
+        author: "author-1".to_string(),
+        url: "https://github.com/org/repo/issues/1".to_string(),
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        labels: vec![],
+        assignees: vec![],
+        viewer: "me".to_string(),
+        node_id: "I_node_1".to_string(),
+        participants: vec![],
+        timeline: timeline.clone(),
+        timeline_truncated: false,
+        reactions: vec![],
+        signed_images: vec![],
+        parent: None,
+        sub_issues_total: 0,
+        sub_issues_completed: 0,
+        sub_issues: vec![],
+        blocked_by_count: 0,
+        blocked_by: vec![],
+        blocking: vec![],
+    };
+
+    let pr_detail = PullRequestDetail {
+        pull_request: PullRequest {
+            number: 1,
+            title: "Heavy timeline PR".to_string(),
+            url: "https://github.com/org/repo/pull/1".to_string(),
+            draft: false,
+            base: "main".to_string(),
+            head: "feat/perf".to_string(),
+            cross_repository: false,
+            author: "author-1".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        },
+        phase: PullRequestPhase::Open,
+        body: "Root PR description".to_string(),
+        head_sha: "deadbeef".to_string(),
+        checks: vec![],
+        merge_state: MergeState::Clean,
+        review_decision: None,
+        reviewers: vec![],
+        assignees: vec![],
+        labels: vec![],
+        additions: 10,
+        deletions: 2,
+        viewer: "me".to_string(),
+        merge_methods: vec![MergeMethod::Squash],
+        default_merge_method: Some(MergeMethod::Squash),
+        delete_branch_on_merge: false,
+        changed_files: 1,
+        node_id: "PR_node_1".to_string(),
+        participants: vec![],
+        timeline,
+        timeline_truncated: false,
+        reactions: vec![],
+        signed_images: vec![],
+    };
+
+    cx.update_window(handle, |_, window, cx| {
+        GithubProjectCache::try_entity(cx)
+            .expect("cache global")
+            .update(cx, |cache, _| {
+                cache.put_state(
+                    1,
+                    IssuesState {
+                        availability: GithubAvailability::Ready,
+                        guidance: None,
+                    },
+                );
+                cache.put_issues_list(
+                    1,
+                    (false, false, String::new()),
+                    vec![IssueSummary {
+                        number: 1,
+                        title: "Heavy timeline issue".to_string(),
+                        state: "OPEN".to_string(),
+                        state_reason: String::new(),
+                        author: "author-1".to_string(),
+                        url: "https://github.com/org/repo/issues/1".to_string(),
+                        created_at: "2026-01-01T00:00:00Z".to_string(),
+                        labels: vec![],
+                        assignees: vec![],
+                        comments_count: item_count as u32,
+                        parent: None,
+                        sub_issues_total: 0,
+                        sub_issues_completed: 0,
+                        blocked_by_count: 0,
+                    }],
+                );
+                cache.put_issue_detail(1, 1, issue_detail);
+                cache.put_prs_list(1, (false, String::new()), vec![pr_detail.pull_request.clone()]);
+                cache.put_pr_detail(1, 1, pr_detail);
+            });
+
+        issues.update(cx, |s, cx| {
+            s.set_project(Some(1), cx);
+            s.open_detail(1, cx);
+        });
+        window.render_frame(cx);
+
+        let mut issue_steady = Vec::new();
+        for _ in 0..9 {
+            let t0 = Instant::now();
+            window.render_frame(cx);
+            issue_steady.push(t0.elapsed());
+        }
+        let issue_avg_ms = issue_steady
+            .iter()
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .sum::<f64>()
+            / issue_steady.len() as f64;
+        eprintln!(
+            "PERF-01 IssuesSurface ({item_count} items) steady-state avg: {issue_avg_ms:.2} ms/frame"
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            issue_avg_ms < 16.0,
+            "IssuesSurface steady-state render_frame took {issue_avg_ms:.2} ms/frame, expected < 16.0 ms"
+        );
+
+        // Now benchmark PullRequestsSurface in a second window.
+        prs.update(cx, |s, cx| {
+            s.set_project(Some(1), cx);
+            s.open_detail(1, cx);
+        });
+    })
+    .unwrap();
+
+    let pr_handle = cx.update(|cx| {
+        let prs_view = prs.clone();
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(480.), px(720.)),
+                ))),
+                ..Default::default()
+            },
+            move |_, _| prs_view,
+        )
+        .expect("open pr window")
+    });
+    cx.update_window(pr_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let mut pr_steady = Vec::new();
+        for _ in 0..9 {
+            let t0 = Instant::now();
+            window.render_frame(cx);
+            pr_steady.push(t0.elapsed());
+        }
+        let pr_avg_ms = pr_steady
+            .iter()
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .sum::<f64>()
+            / pr_steady.len() as f64;
+        eprintln!(
+            "PERF-01 PullRequestsSurface ({item_count} items) steady-state avg: {pr_avg_ms:.2} ms/frame"
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            pr_avg_ms < 16.0,
+            "PullRequestsSurface steady-state render_frame took {pr_avg_ms:.2} ms/frame, expected < 16.0 ms"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn github_image_cache_coalesces_burst_notifications(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    let notify_count = Rc::new(Cell::new(0usize));
+    let notify_count_obs = Rc::clone(&notify_count);
+    let cache = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        let cache = GithubImageCache::try_entity(cx).expect("image cache");
+        cx.observe(&cache, move |_, _| {
+            notify_count_obs.set(notify_count_obs.get() + 1);
+        })
+        .detach();
+        cache
+    });
+
+    cx.update(|cx| {
+        cache.update(cx, |c, cx| {
+            for idx in 0..20 {
+                c.record_fetched_entry(format!("avatar:user:u{idx}:24"), None, cx);
+            }
+        });
+    });
+
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+
+    let count = notify_count.get();
+    eprintln!("PERF-01 GithubImageCache 20 completions coalesced into {count} notifications");
+    assert!(
+        (1..=3).contains(&count),
+        "expected 1..=3 coalesced notifications, got {count}"
+    );
+}
