@@ -2989,6 +2989,9 @@ impl PullRequestsSurface {
                 .into_any_element();
         }
 
+        let can_close =
+            d.viewer_can_merge || (!d.viewer.is_empty() && d.viewer == d.pull_request.author);
+
         let close_btn = Button::new("pr-close-btn")
             .outline()
             .h(px(32.0))
@@ -3004,6 +3007,25 @@ impl PullRequestsSurface {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.close_pr(number, cx);
             }));
+
+        if !d.viewer_can_merge {
+            return v_flex()
+                .w_full()
+                .px_3()
+                .py_2p5()
+                .gap_2()
+                .bg(palette.surface)
+                .border_t_1()
+                .border_color(palette.border)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child("You don't have write access to merge this pull request."),
+                )
+                .when(can_close, |col| col.child(close_btn))
+                .into_any_element();
+        }
 
         if d.phase == PullRequestPhase::Draft {
             return v_flex()
@@ -3363,6 +3385,7 @@ mod tests {
             merge_methods: vec![MergeMethod::Squash],
             default_merge_method: Some(MergeMethod::Squash),
             delete_branch_on_merge: false,
+            viewer_can_merge: true,
             changed_files: 1,
             node_id: format!("PR_node_{number}"),
             participants: vec![],

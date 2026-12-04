@@ -240,6 +240,8 @@ pub struct PullRequestDetail {
     pub default_merge_method: Option<MergeMethod>,
     /// Whether the repository deletes merged branches on its own.
     pub delete_branch_on_merge: bool,
+    /// Whether the signed-in user has write/maintain/admin permission to merge in this repo.
+    pub viewer_can_merge: bool,
     /// The number of changed files.
     pub changed_files: u32,
     /// GitHub's GraphQL node id of the pull request; empty when the timeline could not be read.
@@ -322,6 +324,13 @@ fn pipe_stdin(mut command: Command, input: &str) -> std::io::Result<std::process
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RepoMergeSettings {
+    methods: Vec<MergeMethod>,
+    delete_branch_on_merge: bool,
+    viewer_can_merge: bool,
+}
+
 /// How `gh` is found: the process PATH plus Homebrew's, unless a search path
 /// replaces it (tests put a fake `gh` alone on it).
 /// Only success is cached: a missing or logged-out `gh` is checked again every time.
@@ -330,7 +339,7 @@ pub struct Gh {
     search_path: Mutex<Option<Vec<PathBuf>>>,
     auth_check: AuthCheck,
     default_branches: Cached<PathBuf, String>,
-    merge_settings: Cached<PathBuf, (Vec<MergeMethod>, bool)>,
+    merge_settings: Cached<PathBuf, RepoMergeSettings>,
     default_merge_methods: Cached<PathBuf, Option<MergeMethod>>,
     viewer_logins: Cached<PathBuf, Option<String>>,
     bot_avatars: Cached<(PathBuf, String), String>,
@@ -718,7 +727,7 @@ const PR_DETAIL_EXTRA_FIELDS: &str = "body,headRefOid,comments,reviews,latestRev
 
 /// The merge settings of the repository `gh repo view` resolves from the checkout.
 const REPO_SETTINGS_FIELDS: &str =
-    "mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed,deleteBranchOnMerge";
+    "mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed,deleteBranchOnMerge,viewerPermission";
 
 /// The people and labels a pull request or an issue can be given.
 const REPO_PEOPLE_FIELDS: &str = "assignableUsers,labels";
@@ -874,14 +883,19 @@ fn check_from(v: &serde_json::Value) -> PullRequestCheck {
             Some("PENDING" | "EXPECTED") => CheckState::Pending,
             _ => CheckState::Failure,
         }
-    } else if v["status"].as_str() != Some("COMPLETED") {
-        CheckState::Pending
     } else {
-        match v["conclusion"].as_str() {
-            Some("SUCCESS") => CheckState::Success,
-            Some("NEUTRAL") => CheckState::Neutral,
-            Some("SKIPPED") => CheckState::Skipped,
-            _ => CheckState::Failure,
+        let conclusion = v["conclusion"].as_str().filter(|s| !s.is_empty());
+        // GitHub's statusCheckRollup can report `status: "IN_PROGRESS"` alongside a populated
+        // `conclusion` (e.g. "SUCCESS") when a check finishes; trust the conclusion if present.
+        if v["status"].as_str() != Some("COMPLETED") && conclusion.is_none() {
+            CheckState::Pending
+        } else {
+            match conclusion {
+                Some("SUCCESS") => CheckState::Success,
+                Some("NEUTRAL") => CheckState::Neutral,
+                Some("SKIPPED") => CheckState::Skipped,
+                _ => CheckState::Failure,
+            }
         }
     };
     PullRequestCheck {
@@ -1163,7 +1177,11 @@ pub fn pull_request_detail(
             )
         });
     let v = parse(&view?)?;
-    let (merge_methods, delete_branch_on_merge) = settings?;
+    let RepoMergeSettings {
+        methods: merge_methods,
+        delete_branch_on_merge,
+        viewer_can_merge,
+    } = settings?;
 
     let pull_request = pull_request_from(&v);
     let list = |key: &str| v[key].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -1208,6 +1226,7 @@ pub fn pull_request_detail(
         default_merge_method: default_method.filter(|m| merge_methods.contains(m)),
         merge_methods,
         delete_branch_on_merge,
+        viewer_can_merge,
         changed_files: v["changedFiles"].as_u64().unwrap_or(0) as u32,
         pull_request,
         node_id,
@@ -1478,6 +1497,27 @@ pub fn checked_url(url: &str) -> Result<&str> {
 /// A well-formed `https` link on any host, for after the user confirmed the host.
 pub fn confirmed_url(url: &str) -> Result<&str> {
     parse_https_link(url).map(|_| url)
+}
+
+/// A well-formed `http` or `https` link clicked in a terminal, with no embedded credentials.
+pub fn terminal_url(url: &str) -> Result<&str> {
+    let unexpected =
+        || Error::Terminal(format!("Unexpected link: {}", redact_url_credentials(url)));
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(unexpected());
+    }
+    let parsed = url::Url::parse(url).map_err(|_| unexpected())?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(unexpected());
+    }
+    parsed
+        .host_str()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(unexpected)?;
+    Ok(url)
 }
 
 #[cfg(test)]
@@ -1836,14 +1876,14 @@ pub fn delete_comment(gh: &Gh, cwd: &Path, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// The merge methods the repository allows, and whether it deletes merged
-/// branches on its own.
-fn merge_settings(gh: &Gh, cwd: &Path) -> Result<(Vec<MergeMethod>, bool)> {
+/// The merge methods the repository allows, whether it deletes merged
+/// branches on its own, and whether the viewer has write/maintain/admin permission.
+fn merge_settings(gh: &Gh, cwd: &Path) -> Result<RepoMergeSettings> {
     gh.merge_settings
         .get_or(&cwd.to_path_buf(), || read_merge_settings(gh, cwd))
 }
 
-fn read_merge_settings(gh: &Gh, cwd: &Path) -> Result<(Vec<MergeMethod>, bool)> {
+fn read_merge_settings(gh: &Gh, cwd: &Path) -> Result<RepoMergeSettings> {
     let repo = parse(&gh.run(cwd, &["repo", "view", "--json", REPO_SETTINGS_FIELDS])?)?;
     let allowed = |key: &str| repo[key].as_bool().unwrap_or(false);
     let methods = [
@@ -1855,7 +1895,15 @@ fn read_merge_settings(gh: &Gh, cwd: &Path) -> Result<(Vec<MergeMethod>, bool)> 
     .filter(|(key, _)| allowed(key))
     .map(|(_, method)| method)
     .collect();
-    Ok((methods, allowed("deleteBranchOnMerge")))
+    let viewer_can_merge = match repo.get("viewerPermission").and_then(|v| v.as_str()) {
+        Some(perm) => matches!(perm, "ADMIN" | "MAINTAIN" | "WRITE"),
+        None => repo.get("viewerPermission").is_none(),
+    };
+    Ok(RepoMergeSettings {
+        methods,
+        delete_branch_on_merge: allowed("deleteBranchOnMerge"),
+        viewer_can_merge,
+    })
 }
 
 /// Merges with a method the repository allows, or with `auto` turns on
@@ -1874,13 +1922,13 @@ pub fn merge_pull_request(
     // Cached settings may predate a change on GitHub: read them again once before refusing.
     // Settings just read are current, so they are not read twice.
     let key = cwd.to_path_buf();
-    let ((methods, _), cached) = gh
+    let (settings, cached) = gh
         .merge_settings
         .get_or_report(&key, || read_merge_settings(gh, cwd))?;
-    let mut ok = methods.contains(&method);
+    let mut ok = settings.methods.contains(&method);
     if !ok && cached {
         gh.merge_settings.remove(&key);
-        ok = merge_settings(gh, cwd)?.0.contains(&method);
+        ok = merge_settings(gh, cwd)?.methods.contains(&method);
     }
     if !ok {
         return Err(Error::Github(format!(
@@ -2544,5 +2592,28 @@ mod auth_status_tests {
         );
 
         assert_eq!(parse_auth_status_output("not logged in"), (None, None));
+    }
+
+    #[test]
+    fn check_from_uses_conclusion_even_when_status_lags_as_in_progress() {
+        let finished_with_lagging_status = serde_json::json!({
+            "__typename": "CheckRun",
+            "name": "changes",
+            "status": "IN_PROGRESS",
+            "conclusion": "SUCCESS",
+            "detailsUrl": "https://github.com/getoxide/oxide/actions/runs/1/job/2"
+        });
+        assert_eq!(
+            check_from(&finished_with_lagging_status).state,
+            CheckState::Success
+        );
+
+        let actually_running = serde_json::json!({
+            "__typename": "CheckRun",
+            "name": "rust (macos)",
+            "status": "IN_PROGRESS",
+            "conclusion": null,
+        });
+        assert_eq!(check_from(&actually_running).state, CheckState::Pending);
     }
 }

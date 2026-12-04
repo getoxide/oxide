@@ -15,7 +15,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Axis, ClipboardItem, Context, Empty, Entity, FocusHandle,
+    App, AppContext as _, Axis, ClipboardItem, Context, Empty, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
     img, px, relative,
@@ -201,10 +201,16 @@ impl WorkspaceShell {
                 cx.notify();
             }),
             cx.on_focus_lost(window, |this, window, cx| {
-                let target = window
-                    .focus_lost_restore_target(cx)
-                    .unwrap_or_else(|| this.focus_handle.clone());
-                target.focus(window, cx);
+                if let Some(target) = window.focus_lost_restore_target(cx) {
+                    target.focus(window, cx);
+                } else if !this.focus_active_terminal(window, cx) {
+                    this.focus_handle.focus(window, cx);
+                }
+            }),
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.restore_terminal_focus_if_unfocused(window, cx);
+                }
             }),
         ];
 
@@ -276,6 +282,44 @@ impl WorkspaceShell {
 
     pub fn files_view(&self) -> &Entity<FilesView> {
         &self.files_view
+    }
+
+    pub fn restore_terminal_focus_if_unfocused(&self, window: &mut Window, cx: &mut App) {
+        if window.focused(cx).is_none() || self.focus_handle.is_focused(window) {
+            self.focus_active_terminal(window, cx);
+        }
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
+    }
+
+    pub fn active_terminal_view(&self, cx: &App) -> Option<Entity<TerminalSessionView>> {
+        let tab_id = self.model.read(cx).selected_tab_id?;
+        self.terminal_views.get(&tab_id).cloned()
+    }
+
+    fn is_terminal_visible(&self, cx: &App) -> bool {
+        let m = self.model.read(cx);
+        if m.show_settings {
+            return false;
+        }
+        let is_max_code = m
+            .selected_project()
+            .and_then(|p| m.layouts.get(&p.id))
+            .is_some_and(|l| l.maximized == Some(Half::Code));
+        !is_max_code
+    }
+
+    fn focus_active_terminal(&self, window: &mut Window, cx: &mut App) -> bool {
+        if self.renaming_tab.is_some() || !self.is_terminal_visible(cx) {
+            return false;
+        }
+        let Some(tv) = self.active_terminal_view(cx) else {
+            return false;
+        };
+        tv.update(cx, |v, cx| v.focus_for_input(window, cx));
+        true
     }
 
     fn open_file_in_project(
@@ -445,6 +489,8 @@ impl WorkspaceShell {
         if self.last_synced.as_ref() == Some(&snapshot) {
             return;
         }
+        let selected_tab_changed =
+            self.last_synced.as_ref().and_then(|s| s.selected_tab_id) != snapshot.selected_tab_id;
         self.last_synced = Some(snapshot);
 
         self.issues_view.update(cx, |iv, cx| {
@@ -457,6 +503,9 @@ impl WorkspaceShell {
 
         if let Some(tab) = selected_tab {
             let _ = self.ensure_terminal_view(&tab, window, cx);
+            if selected_tab_changed {
+                self.focus_active_terminal(window, cx);
+            }
         }
         if let Some(project) = selected_project {
             let pid = project.id;

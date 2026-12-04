@@ -1289,6 +1289,12 @@ impl Core {
         Ok(())
     }
 
+    /// Opens an `http` or `https` link explicitly clicked by the user in a Terminal.
+    pub fn open_terminal_link(&self, url: &str) -> Result<()> {
+        self.system().open_url(github::terminal_url(url)?);
+        Ok(())
+    }
+
     /// Open pull requests of the Project's repository: only the user's own, if
     /// `mine`, and matching the GitHub search query, if not empty.
     pub fn list_pull_requests(
