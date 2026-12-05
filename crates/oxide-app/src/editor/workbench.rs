@@ -1,17 +1,17 @@
 //! Multi-tab Code workbench with `gpui-kit` `Editor`, optimistic saves, Quick Open,
 //! Problems drawer, Language popover, and native LSP integration.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
-    Editor, EditorState, Enter, Escape as InputEscape, IndentInline, Input, InputEvent, InputState,
-    OutdentInline, Position as EditorPosition, RangeDecoration, RangeDecorationCollection,
-    RangeDecorationStyle, TabSize, TextDecoration, TextDecorationCollection, ToggleCodeActions,
-    highlight_characters,
+    Editor, EditorState, Enter, Escape as InputEscape, GoToDefinition as EditorGoToDefinition,
+    IndentInline, Input, InputEvent, InputState, OutdentInline, Position as EditorPosition,
+    RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, TabSize, TextDecoration,
+    TextDecorationCollection, ToggleCodeActions, highlight_characters,
 };
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
@@ -59,10 +59,10 @@ use crate::bridge::{CoreGlobal, run_core};
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
     CODE_CONTEXT, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine, DuplicateLineDown,
-    DuplicateLineUp, FindAndReplace, FindInFile, Fold, FoldAll, InsertLineBelow,
-    JumpToMatchingBracket, MoveLineDown, MoveLineUp, QuickFix, QuickOpen, SaveAllFiles, SaveFile,
-    SelectAllOccurrences, SelectNextOccurrence, ToggleBlockComment, ToggleLineComment,
-    TriggerCompletions, Unfold, UnfoldAll,
+    DuplicateLineUp, FindAndReplace, FindInFile, Fold, FoldAll, GoToDefinition, InsertLineBelow,
+    JumpToMatchingBracket, MoveLineDown, MoveLineUp, NavigateBack, NavigateForward, QuickFix,
+    QuickOpen, SaveAllFiles, SaveFile, SelectAllOccurrences, SelectNextOccurrence, ShowHover,
+    ToggleBlockComment, ToggleLineComment, TriggerCompletions, Unfold, UnfoldAll,
 };
 use crate::storage::keys;
 use crate::theme::OxideTheme;
@@ -324,6 +324,21 @@ impl Render for QuickOpenModal {
 
 type MaximizeCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
+const NAV_HISTORY_CAP: usize = 64;
+
+#[derive(Clone, PartialEq, Eq)]
+struct NavLocation {
+    path: String,
+    line: u32,
+    col: u32,
+}
+
+struct PendingJump {
+    path: String,
+    line: u32,
+    col: u32,
+}
+
 /// Retained per-Project multi-tab Code workbench.
 pub struct CodeWorkbenchView {
     project_id: u32,
@@ -333,6 +348,9 @@ pub struct CodeWorkbenchView {
     lsp: LspManager,
     tabs: Vec<EditorTab>,
     active_path: Option<String>,
+    pending_jump: Option<PendingJump>,
+    nav_back: VecDeque<NavLocation>,
+    nav_forward: Vec<NavLocation>,
     problems_open: bool,
     language_popover_open: bool,
     indentation_popover_open: bool,
@@ -391,6 +409,9 @@ impl CodeWorkbenchView {
             lsp,
             tabs: Vec::new(),
             active_path: None,
+            pending_jump: None,
+            nav_back: VecDeque::new(),
+            nav_forward: Vec::new(),
             problems_open: false,
             language_popover_open: false,
             indentation_popover_open: false,
@@ -547,6 +568,7 @@ impl CodeWorkbenchView {
             tab_size: usize::from(self.settings.tab_size),
             hard_tabs: !self.settings.insert_spaces,
         };
+        let weak = cx.entity().downgrade();
         let auto_close = self.settings.auto_closing_brackets || self.settings.auto_closing_quotes;
         let smart_indent = matches!(
             self.settings.auto_indent,
@@ -575,6 +597,22 @@ impl CodeWorkbenchView {
             state
                 .lsp_mut()
                 .set_completion_highlighter(Rc::new(highlight_characters));
+            state.lsp_mut().show_document = Some(Rc::new(move |params, window, cx| {
+                let external = params.external == Some(true)
+                    || url::Url::parse(params.uri.as_str())
+                        .is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
+                if external {
+                    return false;
+                }
+                let params = params.clone();
+                let weak = weak.clone();
+                window.defer(cx, move |window, cx| {
+                    let _updated = weak.update(cx, |this, cx| {
+                        this.handle_show_document(&params, window, cx);
+                    });
+                });
+                true
+            }));
             state
         })
     }
@@ -695,9 +733,23 @@ impl CodeWorkbenchView {
                         let content_for_editor = fc.content.clone();
                         let effective_lang = tab.effective_language();
                         let srv = server_language(&effective_lang);
+                        let pending = if this
+                            .pending_jump
+                            .as_ref()
+                            .is_some_and(|j| j.path == rel_path)
+                        {
+                            this.pending_jump.take()
+                        } else {
+                            None
+                        };
                         let _updated = window_handle.update(cx, |_, window, cx| {
                             editor_state.update(cx, |s, cx| {
                                 s.set_value(content_for_editor, window, cx);
+                                if let Some(jump) = pending {
+                                    let pos = EditorPosition::new(jump.line, jump.col);
+                                    s.unfold_at(pos, cx);
+                                    s.set_cursor_position(pos, window, cx);
+                                }
                             });
                         });
                         this.sync_tab_visuals(&rel_path, true, true, cx);
@@ -860,7 +912,76 @@ impl CodeWorkbenchView {
         });
     }
 
+    fn current_nav_location(&self, cx: &App) -> Option<NavLocation> {
+        let tab = self.active_tab()?;
+        let pos = tab.editor_state.read(cx).cursor_position();
+        Some(NavLocation {
+            path: tab.path.clone(),
+            line: pos.line,
+            col: pos.character,
+        })
+    }
+
+    fn push_nav_back(&mut self, loc: NavLocation) {
+        if self.nav_back.back() == Some(&loc) {
+            return;
+        }
+        if self.nav_back.len() >= NAV_HISTORY_CAP {
+            self.nav_back.pop_front();
+        }
+        self.nav_back.push_back(loc);
+    }
+
+    fn push_nav_forward(&mut self, loc: NavLocation) {
+        if self.nav_forward.last() == Some(&loc) {
+            return;
+        }
+        if self.nav_forward.len() >= NAV_HISTORY_CAP {
+            self.nav_forward.remove(0);
+        }
+        self.nav_forward.push(loc);
+    }
+
+    fn handle_show_document(
+        &mut self,
+        params: &lsp_types::ShowDocumentParams,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rel_path) = LspManager::resolve_project_file_uri(&self.root_path, &params.uri)
+        else {
+            return;
+        };
+        let pos = params
+            .selection
+            .map(|r| r.start)
+            .unwrap_or_else(|| lsp_types::Position::new(0, 0));
+        self.jump_to(&rel_path, pos.line, pos.character, window, cx);
+    }
+
     pub fn jump_to(
+        &mut self,
+        rel_path: &str,
+        line: u32,
+        col: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = NavLocation {
+            path: rel_path.to_string(),
+            line,
+            col,
+        };
+        if let Some(origin) = self.current_nav_location(cx)
+            && origin != target
+        {
+            self.push_nav_back(origin);
+            self.nav_forward.clear();
+        }
+        self.jump_to_internal(rel_path, line, col, window, cx);
+    }
+
+    fn jump_to_internal(
         &mut self,
         rel_path: &str,
         line: u32,
@@ -870,11 +991,19 @@ impl CodeWorkbenchView {
     ) {
         self.open_file(rel_path.to_string(), true, window, cx);
         if let Some(tab) = self.tabs.iter().find(|t| t.path == rel_path) {
-            let pos = EditorPosition::new(line, col);
-            tab.editor_state.update(cx, |s, cx| {
-                s.unfold_at(pos, cx);
-                s.set_cursor_position(pos, window, cx);
-            });
+            if tab.loading {
+                self.pending_jump = Some(PendingJump {
+                    path: rel_path.to_string(),
+                    line,
+                    col,
+                });
+            } else {
+                let pos = EditorPosition::new(line, col);
+                tab.editor_state.update(cx, |s, cx| {
+                    s.unfold_at(pos, cx);
+                    s.set_cursor_position(pos, window, cx);
+                });
+            }
             cx.notify();
         }
     }
@@ -1484,6 +1613,71 @@ impl CodeWorkbenchView {
         });
     }
 
+    fn on_go_to_definition_action(
+        &mut self,
+        _: &GoToDefinition,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        editor_state.update(cx, |s, cx| {
+            s.focus(window, cx);
+        });
+        window.dispatch_action(Box::new(EditorGoToDefinition), cx);
+    }
+
+    fn on_show_hover_action(&mut self, _: &ShowHover, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        editor_state.update(cx, |s, cx| {
+            s.show_hover(window, cx);
+        });
+    }
+
+    fn on_navigate_back_action(
+        &mut self,
+        _: &NavigateBack,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_focused_editor(window, cx).is_none() && !self.focus_handle.is_focused(window)
+        {
+            cx.propagate();
+            return;
+        }
+        let Some(target) = self.nav_back.pop_back() else {
+            return;
+        };
+        if let Some(current) = self.current_nav_location(cx) {
+            self.push_nav_forward(current);
+        }
+        self.jump_to_internal(&target.path, target.line, target.col, window, cx);
+    }
+
+    fn on_navigate_forward_action(
+        &mut self,
+        _: &NavigateForward,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_focused_editor(window, cx).is_none() && !self.focus_handle.is_focused(window)
+        {
+            cx.propagate();
+            return;
+        }
+        let Some(target) = self.nav_forward.pop() else {
+            return;
+        };
+        if let Some(current) = self.current_nav_location(cx) {
+            self.push_nav_back(current);
+        }
+        self.jump_to_internal(&target.path, target.line, target.col, window, cx);
+    }
     fn try_confirm_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if let Some(tab) = self.active_tab()
             && tab.editor_state.read(cx).completion_menu_state().open
@@ -2247,6 +2441,10 @@ impl Render for CodeWorkbenchView {
             .on_action(cx.listener(Self::on_trigger_completions_action))
             .on_action(cx.listener(Self::on_quick_fix_action))
             .on_action(cx.listener(Self::on_jump_to_matching_bracket_action))
+            .on_action(cx.listener(Self::on_go_to_definition_action))
+            .on_action(cx.listener(Self::on_show_hover_action))
+            .on_action(cx.listener(Self::on_navigate_back_action))
+            .on_action(cx.listener(Self::on_navigate_forward_action))
             .capture_action(cx.listener(Self::on_capture_enter))
             .capture_action(cx.listener(Self::on_capture_indent_inline))
             .capture_action(cx.listener(Self::on_capture_outdent_inline))

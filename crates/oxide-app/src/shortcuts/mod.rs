@@ -47,6 +47,10 @@ actions!(
         TriggerCompletions,
         QuickFix,
         JumpToMatchingBracket,
+        GoToDefinition,
+        ShowHover,
+        NavigateBack,
+        NavigateForward,
         CodeBackspace,
         CodeIndent,
         CodeOutdent,
@@ -105,6 +109,10 @@ pub enum ShortcutActionId {
     TriggerCompletions,
     QuickFix,
     JumpToMatchingBracket,
+    GoToDefinition,
+    ShowHover,
+    NavigateBack,
+    NavigateForward,
     TerminalZoomIn,
     TerminalZoomOut,
     TerminalZoomReset,
@@ -415,6 +423,42 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         category: ShortcutCategory::Code,
         label: "Jump to matching bracket",
         default_binding: "Mod+Shift+\\",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::GoToDefinition,
+        category: ShortcutCategory::Code,
+        label: "Go to definition",
+        default_binding: "F12",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::ShowHover,
+        category: ShortcutCategory::Code,
+        label: "Show hover",
+        default_binding: "Mod+Alt+I",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::NavigateBack,
+        category: ShortcutCategory::Code,
+        label: "Go back",
+        default_binding: if cfg!(target_os = "macos") {
+            "Ctrl+-"
+        } else {
+            "Alt+Left"
+        },
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::NavigateForward,
+        category: ShortcutCategory::Code,
+        label: "Go forward",
+        default_binding: if cfg!(target_os = "macos") {
+            "Ctrl+Shift+-"
+        } else {
+            "Alt+Right"
+        },
         scope: ShortcutScope::Code,
     },
 ];
@@ -768,6 +812,10 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
         ShortcutActionId::TriggerCompletions => Box::new(TriggerCompletions),
         ShortcutActionId::QuickFix => Box::new(QuickFix),
         ShortcutActionId::JumpToMatchingBracket => Box::new(JumpToMatchingBracket),
+        ShortcutActionId::GoToDefinition => Box::new(GoToDefinition),
+        ShortcutActionId::ShowHover => Box::new(ShowHover),
+        ShortcutActionId::NavigateBack => Box::new(NavigateBack),
+        ShortcutActionId::NavigateForward => Box::new(NavigateForward),
         ShortcutActionId::TerminalZoomIn => Box::new(TerminalZoomIn),
         ShortcutActionId::TerminalZoomOut => Box::new(TerminalZoomOut),
         ShortcutActionId::TerminalZoomReset => Box::new(TerminalZoomReset),
@@ -1039,5 +1087,51 @@ mod tests {
         assert_eq!(spec.default_binding, "Mod+.");
         let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid Mod+.");
         assert_eq!(parsed.to_gpui_keystroke(), "secondary-.");
+    }
+
+    #[test]
+    fn goto_def_hover_and_nav_history_shortcuts_are_scoped_to_code() {
+        let expected = [
+            (ShortcutActionId::GoToDefinition, "F12", "f12"),
+            (ShortcutActionId::ShowHover, "Mod+Alt+I", "alt-secondary-i"),
+            (
+                ShortcutActionId::NavigateBack,
+                if cfg!(target_os = "macos") {
+                    "Ctrl+-"
+                } else {
+                    "Alt+Left"
+                },
+                if cfg!(target_os = "macos") {
+                    "ctrl--"
+                } else {
+                    "alt-left"
+                },
+            ),
+            (
+                ShortcutActionId::NavigateForward,
+                if cfg!(target_os = "macos") {
+                    "Ctrl+Shift+-"
+                } else {
+                    "Alt+Right"
+                },
+                if cfg!(target_os = "macos") {
+                    "ctrl-shift--"
+                } else {
+                    "alt-right"
+                },
+            ),
+        ];
+
+        for (id, binding, gpui_key) in expected {
+            let spec = SHORTCUT_SPECS
+                .iter()
+                .find(|s| s.id == id)
+                .expect("shortcut spec registered");
+            assert_eq!(spec.category, ShortcutCategory::Code);
+            assert_eq!(spec.scope, ShortcutScope::Code);
+            assert_eq!(spec.default_binding, binding);
+            let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid shortcut");
+            assert_eq!(parsed.to_gpui_keystroke(), gpui_key);
+        }
     }
 }
