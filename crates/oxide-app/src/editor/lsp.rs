@@ -114,6 +114,9 @@ pub struct LspManager {
     doc_versions: HashMap<String, i32>,
     pending_opens: HashMap<String, Vec<(String, String, String)>>,
     debounce_tasks: HashMap<String, Task<()>>,
+    /// Called whenever server state or diagnostics change, always while the view that owns this
+    /// `LspManager` is being updated, so it must not update that view synchronously: defer the
+    /// update with `cx.defer`.
     on_update: Arc<dyn Fn(&mut App)>,
 }
 
