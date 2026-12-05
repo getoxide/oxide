@@ -79,9 +79,9 @@ pub fn sidebar_order(entries: &[SidebarEntry]) -> Vec<TerminalTab> {
 pub fn terminal_display_title(tab: &TerminalTab) -> String {
     if !tab.custom_name
         && let Some(running) = &tab.running
-        && !running.trim().is_empty()
+        && !running.command.trim().is_empty()
     {
-        return running.clone();
+        return running.command.clone();
     }
     tab.name.clone()
 }
@@ -116,7 +116,6 @@ mod tests {
             name: format!("Terminal {id}"),
             custom_name: false,
             running: None,
-            agent: None,
         }
     }
 

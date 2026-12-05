@@ -747,7 +747,7 @@ impl WorkspaceShell {
         let title = terminal_display_title(tab);
         let folder_for_copy = tab.folder.clone();
         let can_add_project = project_id.is_none() && tab.shell_id.is_some();
-        let agent = tab.agent;
+        let agent = tab.running.as_ref().and_then(|running| running.agent);
         let is_running = tab.running.is_some();
         let row_group: gpui_kit::SharedString = format!("sidebar-row-{tab_id}").into();
 

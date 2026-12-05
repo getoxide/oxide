@@ -52,6 +52,7 @@ use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{TERMINAL_CONTEXT, TerminalTab, TerminalTabPrev};
 use crate::storage::keys;
 use crate::theme::{OxidePalette, OxideTheme, mix_hsla};
+use crate::workspace::model::RunningProgram;
 use crate::workspace::session::{
     SESSION_BLOCKS, SESSION_OUTPUT, TerminalSession as PersistedTerminalSession,
     TerminalSessionBlock, restore_session_enabled,
@@ -65,18 +66,12 @@ const FINISHED_BLOCK_SCROLLBACK: usize = 1000;
 const REWRAP_DEBOUNCE: Duration = Duration::from_millis(120);
 const REMOTE_CHECK_INTERVAL: Duration = Duration::from_secs(300);
 const RUNNING_INDICATOR_DELAY: Duration = Duration::from_millis(250);
+/// How much earlier output agent detection looks back over, for a title split across reads.
+const AGENT_LOOKBACK: usize = 4096;
 
 type PlaceChangeCallback = Arc<dyn Fn(TerminalPlace, &mut App)>;
 type RunningChangeCallback = Arc<dyn Fn(Option<RunningProgram>, &mut App)>;
 
-/// The command a Terminal runs, as its sidebar row shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunningProgram {
-    /// The command line as typed, an alias included.
-    pub command: String,
-    /// The agent CLI it is, from the command or from what it printed so far.
-    pub agent: Option<CliAgent>,
-}
 type ShellStartCallback = Arc<dyn Fn(u32, &mut App)>;
 
 #[derive(Clone)]
@@ -1126,10 +1121,7 @@ impl TerminalSessionView {
         self.feed_pty_bytes(bytes, cx);
         // A command started through an alias, a function or a script is only recognised as an
         // agent CLI once it prints its window title or interface, so the row learns it then.
-        if self.show_running
-            && let Some(agent) = self.active_block_agent()
-            && agent_before != Some(agent)
-        {
+        if self.show_running && self.active_block_agent().is_some() && agent_before.is_none() {
             (self.on_running_change)(self.running_program(), cx);
         }
     }
@@ -1204,12 +1196,6 @@ impl TerminalSessionView {
                             block.has_visible_output = has_visible;
                             block.screen_cache = None;
                             block.line_cache.borrow_mut().clear();
-                            if block.agent.is_none()
-                                && !block.truncated
-                                && block.output.len() < 64 * 1024
-                            {
-                                block.agent = detect_cli_agent_in_output(&split.main);
-                            }
                             if split.main.len() >= OUTPUT_LIMIT {
                                 let start = split
                                     .main
@@ -1225,6 +1211,20 @@ impl TerminalSessionView {
                                     block.output.drain(..safe);
                                     block.truncated = true;
                                 }
+                            }
+                            // Scans the new output with the end of what came before, so a title or a
+                            // mark split across two reads is still found.
+                            if block.agent.is_none()
+                                && !block.truncated
+                                && block.output.len() < 64 * 1024
+                            {
+                                let from = block.output.floor_char_boundary(
+                                    block
+                                        .output
+                                        .len()
+                                        .saturating_sub(split.main.len() + AGENT_LOOKBACK),
+                                );
+                                block.agent = detect_cli_agent_in_output(&block.output[from..]);
                             }
                         }
                     }
@@ -3500,6 +3500,13 @@ mod tests {
 
     const CLAUDE_TITLE: &[u8] = "\x1b]0;\u{2733} Claude Code\x07\x1b[?25l".as_bytes();
 
+    fn reported_agent(seen: &std::sync::Mutex<Option<RunningProgram>>) -> Option<&'static str> {
+        seen.lock_recover()
+            .as_ref()
+            .and_then(|p| p.agent)
+            .map(|a| a.id)
+    }
+
     /// An agent started through an alias (`cc` for `claude`) is only recognised once it prints
     /// its window title; the sidebar row must learn it then, not only from the typed command.
     #[gpui_kit::test]
@@ -3507,8 +3514,6 @@ mod tests {
         cx: &mut gpui_kit::TestAppContext,
     ) {
         let (view, window, seen) = view_reporting_running(cx);
-
-        // The title arrives after the row already shows the command.
         view.update(window, |v, cx| start_block(v, "cc", cx));
         window.executor().advance_clock(RUNNING_INDICATOR_DELAY * 2);
         window.run_until_parked();
@@ -3516,35 +3521,53 @@ mod tests {
             seen.lock_recover().as_ref().map(|p| p.command.as_str()),
             Some("cc")
         );
+        assert_eq!(reported_agent(&seen), None);
+
         view.update(window, |v, cx| v.process_pty_bytes(CLAUDE_TITLE, cx));
         window.run_until_parked();
         assert_eq!(
-            seen.lock_recover()
-                .as_ref()
-                .and_then(|p| p.agent)
-                .map(|a| a.id),
+            reported_agent(&seen),
             Some("claude"),
             "the row should show the agent once its output names it"
         );
 
         view.update(window, |v, cx| v.set_running(false, String::new(), cx));
-        assert_eq!(*seen.lock_recover(), None);
+        assert_eq!(
+            *seen.lock_recover(),
+            None,
+            "an ended command clears the row"
+        );
+    }
 
-        // The title arrives before the row shows the command.
+    #[gpui_kit::test]
+    async fn the_sidebar_shows_an_agent_recognised_before_the_row_appears(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, seen) = view_reporting_running(cx);
         view.update(window, |v, cx| {
-            start_block(v, "cc2", cx);
+            start_block(v, "cc", cx);
             v.process_pty_bytes(CLAUDE_TITLE, cx);
         });
         window.executor().advance_clock(RUNNING_INDICATOR_DELAY * 2);
         window.run_until_parked();
-        assert_eq!(
-            seen.lock_recover()
-                .as_ref()
-                .and_then(|p| p.agent)
-                .map(|a| a.id),
-            Some("claude"),
-            "the row should show an agent recognised before it appeared"
-        );
+        assert_eq!(reported_agent(&seen), Some("claude"));
+    }
+
+    #[gpui_kit::test]
+    async fn the_sidebar_recognises_a_title_split_across_two_reads(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, seen) = view_reporting_running(cx);
+        view.update(window, |v, cx| start_block(v, "cc", cx));
+        window.executor().advance_clock(RUNNING_INDICATOR_DELAY * 2);
+        window.run_until_parked();
+        let (first, second) = CLAUDE_TITLE.split_at(8);
+        view.update(window, |v, cx| {
+            v.process_pty_bytes(first, cx);
+            v.process_pty_bytes(second, cx);
+        });
+        window.run_until_parked();
+        assert_eq!(reported_agent(&seen), Some("claude"));
     }
 
     #[gpui_kit::test]
