@@ -1,8 +1,10 @@
-//! The main window's size, position and fullscreen state, kept across launches.
+//! The main window's size, position and maximized state, kept across launches.
 //!
-//! [`WorkspaceShell`](super::shell::WorkspaceShell) calls [`save`] every time the window's
-//! placement changes, and [`crate::run`] reopens the window where it was. A first launch, or a
-//! saved placement whose display is gone, opens the window maximized on the primary display.
+//! [`WorkspaceShell`](super::shell::WorkspaceShell) calls [`save`] once the window's placement
+//! has settled after a change, and [`crate::run`] reopens the window where it was. A first
+//! launch, or a saved placement whose display is gone, opens the window maximized on the primary
+//! display. A window left in fullscreen reopens maximized: Oxide fills the screen but never takes
+//! a fullscreen space of its own. These rules are the same on every OS.
 
 use gpui_kit::{App, Bounds, Pixels, PlatformDisplay, Size, Window, WindowBounds, point, px, size};
 use serde::{Deserialize, Serialize};
@@ -14,6 +16,9 @@ const DEFAULT_WIDTH: f32 = 1280.0;
 const DEFAULT_HEIGHT: f32 = 800.0;
 const MIN_WIDTH: f32 = 1064.0;
 const MIN_HEIGHT: f32 = 560.0;
+/// How close to the display's visible area a window must be to count as filling it: a frame or
+/// two of the zoom animation, well short of the default size's margin on any common display.
+const FILL_MARGIN: f32 = 64.0;
 
 /// The smallest size the main window can be resized to.
 pub fn min_size() -> Size<Pixels> {
@@ -23,9 +28,6 @@ pub fn min_size() -> Size<Pixels> {
 fn default_size() -> Size<Pixels> {
     size(px(DEFAULT_WIDTH), px(DEFAULT_HEIGHT))
 }
-
-/// How close to the display's visible area a window must be to count as filling it.
-const FILL_MARGIN: f32 = 64.0;
 
 /// The display a window is placed on.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,6 +72,7 @@ fn restore_rect(rect: Bounds<Pixels>, display: Option<DisplayArea>) -> Bounds<Pi
 pub enum WindowMode {
     Windowed,
     Maximized,
+    /// Read back as maximized; still written so the stored placement says what the window was.
     Fullscreen,
 }
 
@@ -121,7 +124,9 @@ impl SavedWindow {
     ) -> Self {
         match bounds {
             WindowBounds::Windowed(_) if maximized => {
-                let restore = previous.map_or_else(|| centred(area), SavedWindow::rect);
+                let restore = previous
+                    .filter(|p| p.display == display)
+                    .map_or_else(|| centred(area), SavedWindow::rect);
                 let restore = restore_rect(restore, area);
                 Self::capture(WindowBounds::Maximized(restore), display)
             }
@@ -136,7 +141,7 @@ impl SavedWindow {
         )
     }
 
-    /// The bounds to open with, no larger than `display`.
+    /// The bounds to open with, no larger than `display` and inside it.
     ///
     /// A window left in fullscreen reopens maximized: it fills the display without taking a
     /// fullscreen space of its own.
@@ -144,6 +149,16 @@ impl SavedWindow {
         let mut rect = self.rect();
         if let Some(display) = display {
             rect.size = rect.size.min(&display.size);
+            rect.origin.x = rect
+                .origin
+                .x
+                .min(display.size.width - rect.size.width)
+                .max(px(0.));
+            rect.origin.y = rect
+                .origin
+                .y
+                .min(display.size.height - rect.size.height)
+                .max(px(0.));
         }
         match self.mode {
             WindowMode::Windowed => WindowBounds::Windowed(rect),
@@ -359,21 +374,50 @@ mod tests {
 
     #[test]
     fn a_maximized_window_never_returns_to_bounds_that_fill_the_display() {
-        let centred = Bounds::new(point(px(224.), px(158.5)), default_size());
+        let expected = Bounds::new(point(px(224.), px(158.5)), default_size());
         // Saved mid-animation, a frame or two short of the zoomed one.
         let almost = saved(WindowMode::Windowed, 1., 38., 1726., 1080.);
         let zoomed = WindowBounds::Windowed(Bounds::new(point(px(0.), px(38.)), display().visible));
         let stored = SavedWindow::record(zoomed, true, None, Some(display()), Some(&almost));
         assert_eq!(
             initial_bounds(Some(&stored), Some(display()), true),
-            WindowBounds::Maximized(centred)
+            WindowBounds::Maximized(expected)
         );
 
         let full = saved(WindowMode::Maximized, 0., 38., 1728., 1079.);
         assert_eq!(
             initial_bounds(Some(&full), Some(display()), true),
-            WindowBounds::Maximized(centred),
+            WindowBounds::Maximized(expected),
             "a placement stored before this rule reopens maximized too"
+        );
+    }
+
+    #[test]
+    fn a_shrunk_placement_stays_on_its_display() {
+        let s = saved(WindowMode::Windowed, 500., 300., 3000., 900.);
+        assert_eq!(
+            initial_bounds(Some(&s), Some(display()), true),
+            WindowBounds::Windowed(Bounds::new(
+                point(px(0.), px(217.)),
+                size(px(1728.), px(900.))
+            ))
+        );
+    }
+
+    #[test]
+    fn a_window_maximized_on_another_display_returns_to_the_default_size() {
+        let before = saved(WindowMode::Windowed, 40., 30., 1200., 700.);
+        let zoomed = WindowBounds::Windowed(Bounds::new(point(px(0.), px(38.)), display().visible));
+        let stored = SavedWindow::record(
+            zoomed,
+            true,
+            Some("display-2".into()),
+            Some(display()),
+            Some(&before),
+        );
+        assert_eq!(
+            stored.window_bounds(Some(display())),
+            WindowBounds::Maximized(Bounds::new(point(px(224.), px(158.5)), default_size()))
         );
     }
 }
