@@ -35,7 +35,12 @@ pub fn complete(
     static SEQUENCE: AtomicU32 = AtomicU32::new(1);
     let token = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let Some(script) = oxide_platform::terminal::completion_script(token, line, cursor) else {
-        return Ok(path_completion(line, cursor, Path::new(cwd)));
+        return Ok(path_completion(
+            line,
+            cursor,
+            Path::new(cwd),
+            std::env::var_os("PATH").as_deref(),
+        ));
     };
     let prefix = format!("\x1b]633;Oxide;complete;{token};");
     let receiver = session.subscribe();
@@ -74,8 +79,14 @@ pub fn complete(
     ))
 }
 
-/// Files and PATH commands, without evaluating user input.
-fn path_completion(line: &str, cursor: usize, cwd: &Path) -> TerminalCompletion {
+/// Files and commands of `path_var` (Oxide's own `PATH`, not the shell's), without evaluating
+/// user input.
+fn path_completion(
+    line: &str,
+    cursor: usize,
+    cwd: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> TerminalCompletion {
     let mut units = 0;
     let end = line
         .char_indices()
@@ -149,12 +160,16 @@ fn path_completion(line: &str, cursor: usize, cwd: &Path) -> TerminalCompletion 
             }
         }
     }
-    if start == 0 {
-        for path in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+    // Only a first word without a folder names a command; `tools/` is a path.
+    if start == 0 && parent.is_empty() {
+        for path in std::env::split_paths(path_var.unwrap_or_default()) {
             if let Ok(entries) = std::fs::read_dir(path) {
                 for entry in entries.flatten() {
                     let name = entry.file_name().to_string_lossy().into_owned();
-                    if name.starts_with(prefix) && entry.file_type().is_ok_and(|t| t.is_file()) {
+                    if name.starts_with(prefix)
+                        && (prefix.starts_with('.') || !name.starts_with('.'))
+                        && entry.file_type().is_ok_and(|t| t.is_file())
+                    {
                         matches.push(TerminalMatch {
                             text: name.clone(),
                             label: name,
@@ -182,8 +197,34 @@ mod tests {
     fn paths_are_completed_without_executing_input_and_spaces_are_quoted() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("some file.txt"), "").unwrap();
-        let result = path_completion("cat so", 6, root.path());
+        let result = path_completion("cat so", 6, root.path(), None);
         assert_eq!(result.replacement_index, 4);
         assert_eq!(result.matches[0].text, "'some file.txt'");
+    }
+
+    #[test]
+    fn a_word_with_a_slash_completes_only_files_of_that_folder() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("tools")).unwrap();
+        std::fs::write(root.path().join("tools/lint.py"), "").unwrap();
+        std::fs::write(root.path().join("tools/.keepme"), "").unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        std::fs::write(bin.path().join("2to3-3.12"), "").unwrap();
+        std::fs::write(bin.path().join(".DS_Store"), "").unwrap();
+        let result = path_completion("tools/", 6, root.path(), Some(bin.path().as_os_str()));
+        let texts: Vec<&str> = result.matches.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["tools/lint.py"]);
+        assert_eq!(result.replacement_index, 0);
+    }
+
+    #[test]
+    fn a_command_word_completes_commands_but_not_hidden_entries() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        std::fs::write(bin.path().join("2to3-3.12"), "").unwrap();
+        std::fs::write(bin.path().join(".DS_Store"), "").unwrap();
+        let result = path_completion("", 0, root.path(), Some(bin.path().as_os_str()));
+        let texts: Vec<&str> = result.matches.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["2to3-3.12"]);
     }
 }
