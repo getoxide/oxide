@@ -34,12 +34,11 @@ use crate::pull_requests::surface::PullRequestsSurface;
 use crate::settings::view::SettingsView;
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
-    CloseTerminal, CloseWindow, NewTerminal, NewTerminalPicker as NewTerminalPickerAction,
-    NextTerminal, OpenFiles, OpenIssues, OpenPullRequests, OpenSettings, PreviousTerminal, Quit,
-    SaveAllFiles, SaveFile, ShortcutActionId, ShortcutsGlobal, TerminalZoomIn, TerminalZoomOut,
+    CloseTerminal, NewTerminal, NewTerminalPicker as NewTerminalPickerAction, NextTerminal,
+    OpenFiles, OpenIssues, OpenPullRequests, OpenSettings, PreviousTerminal, Quit, SaveAllFiles,
+    SaveFile, ShortcutActionId, ShortcutsGlobal, TerminalZoomIn, TerminalZoomOut,
     TerminalZoomReset, ToggleMaximizeHalf, ToggleSidebar, ToggleTools, WORKSPACE_CONTEXT,
 };
-use crate::terminal::agent_icons::detect_cli_agent;
 use crate::terminal::session_view::TerminalSessionView;
 use crate::terminal::sidebar_entries::{
     SidebarEntry, readable_path, sidebar_entries, sidebar_order, terminal_display_title,
@@ -74,6 +73,9 @@ impl Render for DragSidebarFiles {
         Empty
     }
 }
+
+/// How long the window placement must stay unchanged before it is saved.
+const WINDOW_SAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
 
 /// Neither sidebar pane shrinks below this, however small the window gets.
 const SIDEBAR_PANE_MIN_HEIGHT: f32 = 96.0;
@@ -114,6 +116,8 @@ pub struct WorkspaceShell {
     auto_start_terminals: bool,
     focus_handle: FocusHandle,
     _drop_task: Option<gpui_kit::Task<()>>,
+    /// Saves the window placement once it stops changing (see [`Self::schedule_window_save`]).
+    _window_save_task: Option<gpui_kit::Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -212,29 +216,23 @@ impl WorkspaceShell {
                     this.restore_terminal_focus_if_unfocused(window, cx);
                 }
             }),
+            cx.observe_window_bounds(window, |this, window, cx| {
+                this.schedule_window_save(window, cx);
+            }),
         ];
 
         let shell_weak_close = cx.entity().downgrade();
-        // Off macOS closing the last window quits Oxide, so it asks the way Quit does (unsaved
-        // files, programs still running in the Terminals) and quits itself once confirmed. On
-        // macOS the app outlives its window and the Terminals keep running, so only unsaved files
-        // stop the window from closing, as before.
+        // Closing the window quits Oxide (asking first about unsaved files and programs still
+        // running in the Terminals), like the titlebar's close button. Closing only the window
+        // would leave Oxide running with its shells alive and no window, and on macOS the Dock
+        // icon could not bring it back.
         window.on_window_should_close(cx, move |window, cx| {
-            if cfg!(target_os = "macos") {
-                let _updated = shell_weak_close.update(cx, |shell, cx| {
-                    shell.model.read(cx).flush_pending_layout(cx);
-                });
-                let dirty_count = crate::bridge::CoreGlobal::read(cx)
-                    .core
-                    .dirty_editor_count();
-                if dirty_count == 0 {
-                    return true;
-                }
-            }
-            let updated = shell_weak_close.update(cx, |shell, cx| {
-                shell.model.update(cx, |m, cx| m.request_quit(window, cx));
-            });
-            updated.is_err()
+            super::window_state::save(window, cx);
+            shell_weak_close
+                .update(cx, |shell, cx| {
+                    shell.model.update(cx, |m, cx| m.request_quit(window, cx));
+                })
+                .is_err()
         });
 
         let drop_task = auto_start_terminals.then(|| {
@@ -272,10 +270,20 @@ impl WorkspaceShell {
             auto_start_terminals,
             focus_handle,
             _drop_task: drop_task,
+            _window_save_task: None,
             _subscriptions,
         };
         shell.sync_children(window, cx);
         shell
+    }
+
+    /// Saves the window placement once it has stopped changing for [`WINDOW_SAVE_DELAY`], so a
+    /// drag, a resize or the zoom animation is saved once, at its end, and not frame by frame.
+    fn schedule_window_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._window_save_task = Some(cx.spawn_in(window, async move |_, cx| {
+            cx.background_executor().timer(WINDOW_SAVE_DELAY).await;
+            let _saved = cx.update(|window, cx| super::window_state::save(window, cx));
+        }));
     }
 
     pub fn model(&self) -> &Entity<WorkspaceModel> {
@@ -707,14 +715,6 @@ impl WorkspaceShell {
         self.model.update(cx, |m, cx| m.request_quit(window, cx));
     }
 
-    fn on_close_window(&mut self, _: &CloseWindow, window: &mut Window, cx: &mut Context<Self>) {
-        if cfg!(target_os = "macos") {
-            window.remove_window();
-        } else {
-            self.model.update(cx, |m, cx| m.request_quit(window, cx));
-        }
-    }
-
     fn on_terminal_zoom_in(&mut self, _: &TerminalZoomIn, _: &mut Window, cx: &mut Context<Self>) {
         crate::theme::zoom_terminal_font(Some(1), cx);
         cx.notify();
@@ -759,10 +759,7 @@ impl WorkspaceShell {
         let title = terminal_display_title(tab);
         let folder_for_copy = tab.folder.clone();
         let can_add_project = project_id.is_none() && tab.shell_id.is_some();
-        let agent = tab
-            .running
-            .as_deref()
-            .and_then(|cmd| detect_cli_agent(Some(cmd)));
+        let agent = tab.running.as_ref().and_then(|running| running.agent);
         let is_running = tab.running.is_some();
         let row_group: gpui_kit::SharedString = format!("sidebar-row-{tab_id}").into();
 
@@ -1726,7 +1723,6 @@ impl Render for WorkspaceShell {
             .on_action(cx.listener(Self::on_save_all_files))
             .on_action(cx.listener(Self::on_toggle_maximize_half))
             .on_action(cx.listener(Self::on_quit))
-            .on_action(cx.listener(Self::on_close_window))
             .on_action(cx.listener(Self::on_terminal_zoom_in))
             .on_action(cx.listener(Self::on_terminal_zoom_out))
             .on_action(cx.listener(Self::on_terminal_zoom_reset))

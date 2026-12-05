@@ -912,3 +912,157 @@ fn opening_terminal_and_activating_window_focuses_terminal_composer(cx: &mut Tes
         );
     });
 }
+
+#[gpui_kit::test]
+fn opening_rs_and_tsx_files_in_trusted_project_does_not_crash(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("trusted-rs");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+    std::fs::write(
+        repo_dir.join("app.tsx"),
+        "export const A = () => <div />;\n",
+    )
+    .expect("write app.tsx");
+    std::fs::write(repo_dir.join("tool.py"), "print('hi')\n").expect("write tool.py");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+    // Point the managed servers at a missing command, so the language server path runs without
+    // spawning a real rust-analyzer or typescript-language-server found on this machine's PATH.
+    std::fs::write(
+        temp.path().join("language-servers.json"),
+        r#"{
+            "rust": {"command": "oxide-test-missing-ls", "args": [], "interpreter": null},
+            "typescript": {"command": "oxide-test-missing-ls", "args": [], "interpreter": null},
+            "python": {"command": "oxide-test-missing-ls", "args": [], "interpreter": null}
+        }"#,
+    )
+    .expect("write language-servers.json");
+
+    let storage = UiStorage::in_memory();
+    let mut workbench_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                workbench_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = workbench_slot.expect("workbench created");
+
+    for path in ["main.rs", "app.tsx", "tool.py"] {
+        cx.update_window(handle, |_, window, cx| {
+            wb.update(cx, |view, cx| {
+                view.open_file(path.to_string(), true, window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let editor_state = wb
+                .read(cx)
+                .active_editor_state()
+                .expect("active editor state")
+                .clone();
+            assert!(
+                !editor_state.read(cx).value().to_string().is_empty(),
+                "{path} loaded"
+            );
+        })
+        .unwrap();
+    }
+    // The deferred LSP update ran: every server left Connecting for NotInstalled (stub command).
+    cx.update_window(handle, |_, _, cx| {
+        for language in ["rust", "typescript", "python"] {
+            assert_eq!(
+                wb.read(cx).language_server_status(language),
+                oxide_app_lib::editor::lsp::LanguageServerStatus::NotInstalled,
+                "{language} server state"
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn mod_w_bound_to_close_terminal_closes_the_terminal_not_the_window(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| {
+        init_app(&core, storage.clone(), cx);
+        let mut overrides = ShortcutsGlobal::load(&storage).overrides;
+        overrides.insert(ShortcutActionId::CloseTerminal, "Mod+W".to_string());
+        ShortcutsGlobal::save_and_apply(overrides, &storage, cx);
+    });
+
+    let (shell, window) = cx.add_window_view(WorkspaceShell::new_without_pty);
+    let tab_id = shell.update(window, |s, cx| {
+        s.model().update(cx, |m, cx| {
+            m.open_terminal(None, cx);
+            m.selected_tab_id.expect("active terminal tab")
+        })
+    });
+    window.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        window.click(("terminal-session", tab_id), cx);
+        window.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    window.simulate_keystrokes(&format!("{mod_key}-w"));
+    window.run_until_parked();
+
+    let open_windows = window.update(|_, cx| cx.windows().len());
+    assert_eq!(open_windows, 1, "Mod+W must not close the window");
+    window.read_entity(&shell, |s, cx| {
+        assert!(
+            s.model().read(cx).tabs.iter().all(|t| t.id != tab_id),
+            "Mod+W bound to Close terminal must close the selected terminal"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn closing_the_window_quits_instead_of_leaving_oxide_windowless(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+
+    let (_shell, window) = cx.add_window_view(WorkspaceShell::new_without_pty);
+    window.run_until_parked();
+
+    // The window must not simply close: Oxide would keep running with its shells alive and no
+    // window, and the Dock icon could not bring it back. Closing goes through the quit path.
+    assert!(
+        !window.simulate_close(),
+        "closing the window must quit Oxide, not just close the window"
+    );
+}

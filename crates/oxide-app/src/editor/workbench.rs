@@ -322,10 +322,16 @@ impl CodeWorkbenchView {
         let lsp = LspManager::new(
             project_id,
             root_path.clone(),
+            // Every caller of `on_update` runs while this view is already being updated (inside
+            // `did_open` or a `this.update` of an LSP task), so updating it again right away would
+            // panic with a double lease. Defer to the end of the current effect cycle instead.
             std::sync::Arc::new(move |cx| {
-                let _updated = weak.update(cx, |this, cx| {
-                    this.sync_lsp_to_tabs(cx);
-                    cx.notify();
+                let weak = weak.clone();
+                cx.defer(move |cx| {
+                    let _updated = weak.update(cx, |this, cx| {
+                        this.sync_lsp_to_tabs(cx);
+                        cx.notify();
+                    });
                 });
             }),
         );
@@ -365,6 +371,10 @@ impl CodeWorkbenchView {
 
     pub fn active_editor_state(&self) -> Option<&Entity<EditorState>> {
         self.active_tab().map(|t| &t.editor_state)
+    }
+
+    pub fn language_server_status(&self, language: &str) -> LanguageServerStatus {
+        self.lsp.state_for(language).status
     }
 
     pub fn is_active_dirty(&self) -> bool {
