@@ -199,6 +199,16 @@ pub fn force_interrupt_foreground(shell_pid: u32, master: &dyn MasterPty) -> io:
     imp::force_interrupt_foreground(shell_pid, master)
 }
 
+/// The names of the programs still running in the Terminal of the shell `shell_pid` besides the
+/// shell itself (a server, an editor, a background job), sorted and without duplicates; empty when
+/// only the shell is left. Closing the Terminal ends them, so the app asks first.
+pub fn running_programs(shell_pid: u32) -> Vec<String> {
+    let mut names = imp::running_programs(shell_pid);
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
 /// Ends a shell and everything it started, giving its group `grace` to stop the way
 /// [`crate::process::terminate_group`] does.
 pub fn close_session(group: Option<i32>, grace: Duration, shell: &mut dyn ShellProcess) {

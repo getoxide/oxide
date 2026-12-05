@@ -586,6 +586,37 @@ pub fn clean_up_session(group: Option<i32>) {
     diag::best_effort("signal_group", signal_group(session_id, libc::SIGKILL));
 }
 
+/// The programs in the shell's session other than the shell: the PTY child leads its session, so
+/// the session id is the shell's pid, and every job it started (foreground or background) is in it.
+pub fn running_programs(shell_pid: u32) -> Vec<String> {
+    let session_id = shell_pid as i32;
+    if session_id < 2 {
+        return Vec::new();
+    }
+    let Ok(output) = crate::command::os_command("ps")
+        .args(["-A", "-o", "pid=,comm="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (pid, command) = line.trim().split_once(char::is_whitespace)?;
+            let pid = pid.parse::<i32>().ok()?;
+            (pid != session_id && session_of(pid) == Some(session_id))
+                .then(|| program_name(command.trim()))
+        })
+        .collect()
+}
+
+/// The bare name of a `ps` command column: macOS prints the full path, Linux the name.
+fn program_name(command: &str) -> String {
+    let name = command.rsplit('/').next().unwrap_or(command);
+    // A login shell's `comm` starts with a dash (`-zsh`).
+    name.trim_start_matches('-').to_string()
+}
+
 fn interrupt_session_processes(session_id: i32) -> bool {
     let Ok(output) = crate::command::os_command("ps")
         .args(["-A", "-o", "pid="])
@@ -609,6 +640,21 @@ fn interrupt_session_processes(session_id: i32) -> bool {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_program_name_drops_its_folder_and_login_dash() {
+        assert_eq!(program_name("/usr/local/bin/node"), "node");
+        assert_eq!(program_name("-zsh"), "zsh");
+        assert_eq!(program_name("vim"), "vim");
+    }
+
+    #[test]
+    fn a_session_with_only_its_leader_runs_no_programs() {
+        // This test process is not a session leader running children in its own session, and pid
+        // 0 or 1 is refused outright.
+        assert!(running_programs(0).is_empty());
+        assert!(running_programs(1).is_empty());
+    }
 
     #[test]
     fn a_zsh_block_terminal_is_a_login_shell_reading_private_startup_files() {

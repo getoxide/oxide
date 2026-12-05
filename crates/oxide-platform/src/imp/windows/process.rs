@@ -81,6 +81,11 @@ pub(crate) fn terminate_descendants(root_pid: u32) -> io::Result<()> {
     job::terminate_descendants(root_pid)
 }
 
+/// The executable names of every descendant process of `root_pid`.
+pub(crate) fn descendant_programs(root_pid: u32) -> io::Result<Vec<String>> {
+    job::descendant_programs(root_pid)
+}
+
 /// The image a process runs and when it started, which tell a reused pid from the original.
 pub fn process_identity(pid: i32) -> Option<ProcessIdentity> {
     job::process_identity(pid)
@@ -190,7 +195,8 @@ mod job {
         }
     }
 
-    fn descendants_of(root_pid: u32) -> io::Result<HashSet<u32>> {
+    /// Every process as (pid, parent pid, executable name).
+    fn process_table() -> io::Result<Vec<(u32, u32, String)>> {
         // SAFETY: plain flags; the snapshot handle is checked before use and closed below.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == -1_isize as HANDLE {
@@ -199,21 +205,30 @@ mod job {
         // SAFETY: `PROCESSENTRY32W` is plain C data for which all-zero is valid.
         let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
         entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
-        let mut parents = Vec::new();
+        let mut table = Vec::new();
         // SAFETY: `snapshot` is a valid handle and `entry.dwSize` is set, as the API requires.
         let mut found = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
         while found {
-            parents.push((entry.th32ProcessID, entry.th32ParentProcessID));
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            table.push((entry.th32ProcessID, entry.th32ParentProcessID, name));
             // SAFETY: same as above.
             found = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
         }
         // SAFETY: `snapshot` is a valid handle that is closed exactly once.
         unsafe { CloseHandle(snapshot) };
+        Ok(table)
+    }
 
+    fn descendants_in(table: &[(u32, u32, String)], root_pid: u32) -> HashSet<u32> {
         let mut descendants = HashSet::new();
         loop {
             let before = descendants.len();
-            for &(pid, parent) in &parents {
+            for &(pid, parent, _) in table {
                 if pid != root_pid && (parent == root_pid || descendants.contains(&parent)) {
                     descendants.insert(pid);
                 }
@@ -222,7 +237,25 @@ mod job {
                 break;
             }
         }
-        Ok(descendants)
+        descendants
+    }
+
+    fn descendants_of(root_pid: u32) -> io::Result<HashSet<u32>> {
+        Ok(descendants_in(&process_table()?, root_pid))
+    }
+
+    pub(super) fn descendant_programs(root_pid: u32) -> io::Result<Vec<String>> {
+        let table = process_table()?;
+        let descendants = descendants_in(&table, root_pid);
+        Ok(table
+            .into_iter()
+            .filter(|(pid, _, _)| descendants.contains(pid))
+            .map(|(_, _, name)| {
+                name.strip_suffix(".exe")
+                    .map(str::to_string)
+                    .unwrap_or(name)
+            })
+            .collect())
     }
 
     pub(super) fn terminate_descendants(root_pid: u32) -> io::Result<()> {

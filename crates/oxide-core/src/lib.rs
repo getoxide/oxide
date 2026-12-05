@@ -641,6 +641,14 @@ impl Core {
             .mutate(&cwd, || github::create_pull_request(&self.gh, &cwd, input))
     }
 
+    /// The programs still running in a Terminal besides its shell (empty for an unknown one), so
+    /// the app can ask before closing it ends them. Lists processes, so call it off the UI thread.
+    pub fn terminal_running_programs(&self, terminal_id: u32) -> Vec<String> {
+        self.terminal(terminal_id)
+            .map(|session| session.running_programs())
+            .unwrap_or_default()
+    }
+
     pub fn close_terminal(&self, terminal_id: u32) -> Result<()> {
         let session = self
             .terminals

@@ -177,6 +177,15 @@ pub fn force_interrupt_foreground(shell_pid: u32, _master: &dyn MasterPty) -> io
     super::process::terminate_descendants(shell_pid)
 }
 
+/// The executables of every descendant of the shell, which closing the Terminal ends with its Job
+/// Object.
+pub fn running_programs(shell_pid: u32) -> Vec<String> {
+    if shell_pid == 0 {
+        return Vec::new();
+    }
+    super::process::descendant_programs(shell_pid).unwrap_or_default()
+}
+
 /// Ends a shell: killing the process ends its Job Object, and with it the rest.
 pub fn close_session(_group: Option<i32>, _grace: Duration, shell: &mut dyn ShellProcess) {
     shell.kill();
