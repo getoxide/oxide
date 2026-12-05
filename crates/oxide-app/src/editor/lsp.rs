@@ -13,15 +13,16 @@ use gpui_kit::component::input::{
 use gpui_kit::{App, AsyncApp, Context, Entity, SharedString, Task, Window};
 use lsp_types::{
     CodeAction, CodeActionOrCommand, CodeActionProviderCapability, ColorProviderCapability,
-    CompletionContext, CompletionItem, CompletionResponse, Diagnostic, Hover,
-    InlineCompletionContext, InlineCompletionResponse, Location, LocationLink, OneOf, Position,
-    Range as LspRange, SemanticTokensFullOptions, SemanticTokensLegend,
+    CompletionContext, CompletionItem, CompletionResponse, Diagnostic, DocumentSymbolResponse,
+    Hover, InlineCompletionContext, InlineCompletionResponse, Location, LocationLink, OneOf,
+    Position, Range as LspRange, SemanticTokensFullOptions, SemanticTokensLegend,
     SemanticTokensServerCapabilities, ServerCapabilities, WorkspaceEdit,
 };
 use oxide_core::{Core, LockExt as _};
 use serde_json::{Value, json};
 use url::Url;
 
+use super::navigation::{DocumentSymbolItem, flatten_document_symbols};
 use crate::bridge::{CoreGlobal, bridge_channel};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -998,6 +999,54 @@ impl LspManager {
             doc_sync: Arc::clone(&self.doc_sync),
             diagnostics: Arc::clone(&self.shared_diagnostics),
             apply_workspace_edit,
+        })
+    }
+
+    pub fn supports_document_symbols(&self, server_lang: &str) -> bool {
+        self.connections.contains_key(server_lang)
+            && self
+                .capabilities
+                .get(server_lang)
+                .is_some_and(|c| c.document_symbol_provider)
+    }
+
+    pub fn request_document_symbols(
+        &self,
+        server_lang: &str,
+        rel_path: &str,
+        current_text: Option<&str>,
+        cx: &App,
+    ) -> Task<Result<Vec<DocumentSymbolItem>, String>> {
+        let Some(conn) = self.connections.get(server_lang).cloned() else {
+            return Task::ready(Err("No active language server for this file.".to_string()));
+        };
+        let supports = self
+            .capabilities
+            .get(server_lang)
+            .is_some_and(|c| c.document_symbol_provider);
+        if !supports {
+            return Task::ready(Err(
+                "Active language server does not support document symbols.".to_string(),
+            ));
+        }
+
+        let uri = self.file_uri(rel_path);
+        let core = Arc::clone(&CoreGlobal::read(cx).core);
+        flush_doc_sync(&self.doc_sync, &uri, &conn, &core, current_text);
+        let slot = conn.request_async(
+            &core,
+            "textDocument/documentSymbol",
+            &json!({ "textDocument": { "uri": uri } }),
+        );
+        let executor = cx.background_executor().clone();
+        cx.background_executor().spawn(async move {
+            let val = await_response(slot, Duration::from_secs(5), executor).await?;
+            if val.is_null() {
+                return Ok(Vec::new());
+            }
+            let response: DocumentSymbolResponse =
+                serde_json::from_value(val).map_err(|e| e.to_string())?;
+            Ok(flatten_document_symbols(response))
         })
     }
 }

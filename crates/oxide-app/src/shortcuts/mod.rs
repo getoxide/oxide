@@ -51,6 +51,8 @@ actions!(
         ShowHover,
         NavigateBack,
         NavigateForward,
+        GoToLine,
+        GoToSymbol,
         CodeBackspace,
         CodeIndent,
         CodeOutdent,
@@ -113,6 +115,8 @@ pub enum ShortcutActionId {
     ShowHover,
     NavigateBack,
     NavigateForward,
+    GoToLine,
+    GoToSymbol,
     TerminalZoomIn,
     TerminalZoomOut,
     TerminalZoomReset,
@@ -459,6 +463,20 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         } else {
             "Alt+Right"
         },
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::GoToLine,
+        category: ShortcutCategory::Code,
+        label: "Go to line",
+        default_binding: "Ctrl+G",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::GoToSymbol,
+        category: ShortcutCategory::Code,
+        label: "Go to symbol in file",
+        default_binding: "Mod+Shift+O",
         scope: ShortcutScope::Code,
     },
 ];
@@ -816,6 +834,8 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
         ShortcutActionId::ShowHover => Box::new(ShowHover),
         ShortcutActionId::NavigateBack => Box::new(NavigateBack),
         ShortcutActionId::NavigateForward => Box::new(NavigateForward),
+        ShortcutActionId::GoToLine => Box::new(GoToLine),
+        ShortcutActionId::GoToSymbol => Box::new(GoToSymbol),
         ShortcutActionId::TerminalZoomIn => Box::new(TerminalZoomIn),
         ShortcutActionId::TerminalZoomOut => Box::new(TerminalZoomOut),
         ShortcutActionId::TerminalZoomReset => Box::new(TerminalZoomReset),
@@ -1119,6 +1139,30 @@ mod tests {
                 } else {
                     "alt-right"
                 },
+            ),
+        ];
+
+        for (id, binding, gpui_key) in expected {
+            let spec = SHORTCUT_SPECS
+                .iter()
+                .find(|s| s.id == id)
+                .expect("shortcut spec registered");
+            assert_eq!(spec.category, ShortcutCategory::Code);
+            assert_eq!(spec.scope, ShortcutScope::Code);
+            assert_eq!(spec.default_binding, binding);
+            let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid shortcut");
+            assert_eq!(parsed.to_gpui_keystroke(), gpui_key);
+        }
+    }
+
+    #[test]
+    fn goto_line_and_symbol_shortcuts_are_scoped_to_code() {
+        let expected = [
+            (ShortcutActionId::GoToLine, "Ctrl+G", "ctrl-g"),
+            (
+                ShortcutActionId::GoToSymbol,
+                "Mod+Shift+O",
+                "shift-secondary-o",
             ),
         ];
 
