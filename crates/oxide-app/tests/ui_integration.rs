@@ -2543,3 +2543,667 @@ fn untrusted_project_with_configured_lsp_never_spawns_server(cx: &mut TestAppCon
         "Undecided project must never spawn language server"
     );
 }
+
+fn write_nav_fixture_lsp(home_dir: &std::path::Path, repo_dir: &std::path::Path) {
+    let script_path = home_dir.join("nav_fixture_lsp.py");
+    let lib_uri = url::Url::from_file_path(repo_dir.join("lib.py"))
+        .expect("lib.py uri")
+        .to_string();
+    let main_uri = url::Url::from_file_path(repo_dir.join("main.py"))
+        .expect("main.py uri")
+        .to_string();
+    let outside_uri = "file:///etc/passwd";
+    let script = format!(
+        r#"import json
+import sys
+
+docs = {{}}
+LIB_URI = {lib_uri:?}
+MAIN_URI = {main_uri:?}
+OUTSIDE_URI = {outside_uri:?}
+
+def send(value):
+    payload = json.dumps(value, ensure_ascii=False).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {{len(payload)}}\r\n\r\n".encode() + payload)
+    sys.stdout.buffer.flush()
+
+while True:
+    length = None
+    while True:
+        header = sys.stdin.buffer.readline()
+        if not header:
+            sys.exit(0)
+        if header in (b"\r\n", b"\n"):
+            break
+        if header.lower().startswith(b"content-length:"):
+            length = int(header.split(b":", 1)[1])
+    request = json.loads(sys.stdin.buffer.read(length))
+    method = request.get("method")
+    if method == "initialize":
+        send({{
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": {{
+                "capabilities": {{
+                    "textDocumentSync": 1,
+                    "hoverProvider": True,
+                    "definitionProvider": True
+                }}
+            }}
+        }})
+    elif method == "textDocument/didOpen":
+        td = request["params"]["textDocument"]
+        docs[td["uri"]] = td["text"]
+    elif method == "textDocument/didChange":
+        uri = request["params"]["textDocument"]["uri"]
+        docs[uri] = request["params"]["contentChanges"][0]["text"]
+    elif method == "textDocument/definition":
+        uri = request["params"]["textDocument"]["uri"]
+        pos = request["params"]["position"]
+        line = pos["line"]
+        if uri == MAIN_URI and line == 1:
+            result = [{{
+                "uri": LIB_URI,
+                "range": {{"start": {{"line": 2, "character": 8}}, "end": {{"line": 2, "character": 14}}}}
+            }}]
+        elif uri == MAIN_URI and line == 2:
+            result = [{{
+                "uri": OUTSIDE_URI,
+                "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 1}}}}
+            }}]
+        elif uri == MAIN_URI and line == 3:
+            result = [{{
+                "uri": MAIN_URI,
+                "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 4}}}}
+            }}]
+        else:
+            result = []
+        send({{"jsonrpc": "2.0", "id": request["id"], "result": result}})
+    elif method == "textDocument/hover":
+        uri = request["params"]["textDocument"]["uri"]
+        pos = request["params"]["position"]
+        text = docs.get(uri, "")
+        lines = text.splitlines()
+        line_text = lines[pos["line"]] if pos["line"] < len(lines) else ""
+        send({{
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": {{
+                "contents": {{"kind": "markdown", "value": f"Hover: {{line_text.strip()}}"}}
+            }}
+        }})
+    elif "id" in request:
+        send({{"jsonrpc": "2.0", "id": request["id"], "result": None}})
+"#
+    );
+    std::fs::write(&script_path, script).expect("write nav_fixture_lsp.py");
+    let python = find_python_executable();
+    std::fs::write(
+        home_dir.join("language-servers.json"),
+        serde_json::json!({
+            "python": {
+                "command": python,
+                "args": [script_path],
+                "interpreter": null
+            }
+        })
+        .to_string(),
+    )
+    .expect("write language-servers.json");
+}
+
+#[gpui_kit::test]
+fn code_workbench_cross_file_go_to_definition_unfolds_and_rejects_outside_root(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::input::Position as EditorPosition;
+    use oxide_app_lib::editor::lsp::LanguageServerStatus;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("goto-def-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    write_nav_fixture_lsp(temp.path(), &repo_dir);
+
+    std::fs::write(
+        repo_dir.join("main.py"),
+        "from lib import helper\nhelper()\noutside()\nhelper()\n",
+    )
+    .expect("write main.py");
+    std::fs::write(
+        repo_dir.join("lib.py"),
+        "def wrapper():\n    x = 1\n    def helper():\n        return 42\n    return helper\n",
+    )
+    .expect("write lib.py");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    let storage = UiStorage::in_memory();
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench created");
+
+    // Open lib.py first and fold `def wrapper():` at line 0 so line 2 is hidden.
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("lib.py".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "lib.py loaded", |cx| {
+        wb.read_with(cx, |view, cx| {
+            view.active_editor_state()
+                .is_some_and(|s| !s.read(cx).value().is_empty())
+        })
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        wb.update(cx, |view, cx| {
+            let editor = view.active_editor_state().expect("lib.py editor").clone();
+            editor.update(cx, |s, cx| {
+                s.set_folded(0, true, cx);
+            });
+            view.open_file("main.py".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "python server ready & main.py loaded", |cx| {
+        wb.read_with(cx, |view, cx| {
+            view.language_server_status("python") == LanguageServerStatus::Ready
+                && view.active_path() == Some("main.py")
+                && view
+                    .active_editor_state()
+                    .is_some_and(|s| !s.read(cx).value().is_empty())
+        })
+    });
+
+    // Place cursor on `outside()` at line 2, col 1 and press F12 -> must be rejected.
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            let editor = view.active_editor_state().expect("main.py editor").clone();
+            editor.update(cx, |s, cx| {
+                s.set_cursor_position(EditorPosition::new(2, 1), window, cx);
+            });
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let mut win_cx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+    win_cx.simulate_keystrokes("f12");
+    win_cx.run_until_parked();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    win_cx.run_until_parked();
+
+    win_cx.read_entity(&wb, |view, _| {
+        assert_eq!(
+            view.active_path(),
+            Some("main.py"),
+            "file:// URI outside Project root must not open"
+        );
+    });
+
+    // Now place cursor on `helper()` at line 1, col 1 and press F12 -> jumps to lib.py (2, 8) and unfolds!
+    win_cx
+        .update_window(handle, |_, window, cx| {
+            wb.update(cx, |view, cx| {
+                let editor = view.active_editor_state().expect("main.py editor").clone();
+                editor.update(cx, |s, cx| {
+                    s.set_cursor_position(EditorPosition::new(1, 1), window, cx);
+                });
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+    win_cx.simulate_keystrokes("f12");
+    wait_until(cx, "cross-file go to definition switches to lib.py", |cx| {
+        wb.read_with(cx, |view, _| view.active_path() == Some("lib.py"))
+    });
+
+    cx.update_window(handle, |_, _, cx| {
+        wb.update(cx, |view, cx| {
+            let editor = view.active_editor_state().expect("lib.py editor").clone();
+            editor.update(cx, |s, cx| {
+                assert_eq!(s.cursor_position(), EditorPosition::new(2, 8));
+                assert!(
+                    !s.unfold_at(EditorPosition::new(2, 8), cx),
+                    "target line in lib.py must already be unfolded after Go to Definition"
+                );
+            });
+        });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn code_workbench_navigation_history_back_and_forward_across_files(cx: &mut TestAppContext) {
+    use gpui_kit::component::input::Position as EditorPosition;
+    use oxide_app_lib::editor::lsp::LanguageServerStatus;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("nav-history-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    write_nav_fixture_lsp(temp.path(), &repo_dir);
+
+    std::fs::write(
+        repo_dir.join("main.py"),
+        "def local_fn():\n    helper()\n    return 1\nlocal_fn()\n",
+    )
+    .expect("write main.py");
+    std::fs::write(
+        repo_dir.join("lib.py"),
+        "def wrapper():\n    x = 1\n    def helper():\n        return 42\n    return helper\n",
+    )
+    .expect("write lib.py");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    let storage = UiStorage::in_memory();
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench created");
+
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.py".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "python server ready & main.py loaded", |cx| {
+        wb.read_with(cx, |view, cx| {
+            view.language_server_status("python") == LanguageServerStatus::Ready
+                && view.active_path() == Some("main.py")
+                && view
+                    .active_editor_state()
+                    .is_some_and(|s| !s.read(cx).value().is_empty())
+        })
+    });
+
+    // 1. Same-file Go to Definition from main.py (3, 2) -> (0, 0).
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            let editor = view.active_editor_state().expect("main.py editor").clone();
+            editor.update(cx, |s, cx| {
+                s.set_cursor_position(EditorPosition::new(3, 2), window, cx);
+            });
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let mut win_cx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+    win_cx.simulate_keystrokes("f12");
+    wait_until(cx, "same-file go to definition moves to (0, 0)", |cx| {
+        wb.read_with(cx, |view, cx| {
+            view.active_path() == Some("main.py")
+                && view
+                    .active_editor_state()
+                    .is_some_and(|s| s.read(cx).cursor_position() == EditorPosition::new(0, 0))
+        })
+    });
+
+    // 2. Cross-file Go to Definition from main.py (1, 4) -> lib.py (2, 8).
+    win_cx
+        .update_window(handle, |_, window, cx| {
+            wb.update(cx, |view, cx| {
+                let editor = view.active_editor_state().expect("main.py editor").clone();
+                editor.update(cx, |s, cx| {
+                    s.set_cursor_position(EditorPosition::new(1, 4), window, cx);
+                });
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+    win_cx.simulate_keystrokes("f12");
+    wait_until(cx, "cross-file go to definition moves to lib.py", |cx| {
+        wb.read_with(cx, |view, cx| {
+            view.active_path() == Some("lib.py")
+                && view
+                    .active_editor_state()
+                    .is_some_and(|s| s.read(cx).cursor_position() == EditorPosition::new(2, 8))
+        })
+    });
+
+    let back_key = if cfg!(target_os = "macos") {
+        "ctrl--"
+    } else {
+        "alt-left"
+    };
+    let forward_key = if cfg!(target_os = "macos") {
+        "ctrl-shift--"
+    } else {
+        "alt-right"
+    };
+
+    // 3. Go Back -> main.py (1, 4).
+    win_cx.simulate_keystrokes(back_key);
+    win_cx.run_until_parked();
+    win_cx.read_entity(&wb, |view, cx| {
+        assert_eq!(view.active_path(), Some("main.py"));
+        let pos = view
+            .active_editor_state()
+            .expect("main.py editor")
+            .read(cx)
+            .cursor_position();
+        assert_eq!(pos, EditorPosition::new(1, 4));
+    });
+
+    // 4. Go Back again -> main.py (3, 2).
+    win_cx.simulate_keystrokes(back_key);
+    win_cx.run_until_parked();
+    win_cx.read_entity(&wb, |view, cx| {
+        assert_eq!(view.active_path(), Some("main.py"));
+        let pos = view
+            .active_editor_state()
+            .expect("main.py editor")
+            .read(cx)
+            .cursor_position();
+        assert_eq!(pos, EditorPosition::new(3, 2));
+    });
+
+    // 5. Go Forward -> main.py (1, 4).
+    win_cx.simulate_keystrokes(forward_key);
+    win_cx.run_until_parked();
+    win_cx.read_entity(&wb, |view, cx| {
+        assert_eq!(view.active_path(), Some("main.py"));
+        let pos = view
+            .active_editor_state()
+            .expect("main.py editor")
+            .read(cx)
+            .cursor_position();
+        assert_eq!(pos, EditorPosition::new(1, 4));
+    });
+
+    // 6. Go Forward again -> lib.py (2, 8).
+    win_cx.simulate_keystrokes(forward_key);
+    win_cx.run_until_parked();
+    win_cx.read_entity(&wb, |view, cx| {
+        assert_eq!(view.active_path(), Some("lib.py"));
+        let pos = view
+            .active_editor_state()
+            .expect("lib.py editor")
+            .read(cx)
+            .cursor_position();
+        assert_eq!(pos, EditorPosition::new(2, 8));
+    });
+
+    // 7. Problems jump_to records origin in navigation history.
+    win_cx
+        .update_window(handle, |_, window, cx| {
+            wb.update(cx, |view, cx| {
+                view.jump_to("main.py", 0, 4, window, cx);
+            });
+        })
+        .unwrap();
+    win_cx.run_until_parked();
+    win_cx.simulate_keystrokes(back_key);
+    win_cx.run_until_parked();
+    win_cx.read_entity(&wb, |view, cx| {
+        assert_eq!(view.active_path(), Some("lib.py"));
+        let pos = view
+            .active_editor_state()
+            .expect("lib.py editor")
+            .read(cx)
+            .cursor_position();
+        assert_eq!(pos, EditorPosition::new(2, 8));
+    });
+}
+
+#[gpui_kit::test]
+fn code_workbench_keyboard_show_hover_flushes_did_change(cx: &mut TestAppContext) {
+    use gpui_kit::component::input::Position as EditorPosition;
+    use oxide_app_lib::editor::lsp::LanguageServerStatus;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("hover-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    write_nav_fixture_lsp(temp.path(), &repo_dir);
+
+    std::fs::write(repo_dir.join("main.py"), "initial_symbol\n").expect("write main.py");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    let storage = UiStorage::in_memory();
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench created");
+
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.py".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "python server ready & main.py loaded", |cx| {
+        wb.read_with(cx, |view, cx| {
+            view.language_server_status("python") == LanguageServerStatus::Ready
+                && view.active_path() == Some("main.py")
+                && view
+                    .active_editor_state()
+                    .is_some_and(|s| !s.read(cx).value().is_empty())
+        })
+    });
+
+    // Mutate buffer without saving and immediately trigger keyboard Show Hover (Mod+Alt+I).
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            let editor = view.active_editor_state().expect("main.py editor").clone();
+            editor.update(cx, |s, cx| {
+                s.replace_all("unsaved_symbol_name\n", window, cx);
+                s.set_cursor_position(EditorPosition::new(0, 3), window, cx);
+            });
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let mut win_cx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+    win_cx.simulate_keystrokes("alt-secondary-i");
+
+    wait_until(cx, "hover popover opens with flushed buffer text", |cx| {
+        wb.read_with(cx, |view, cx| {
+            view.active_editor_state().is_some_and(|s| {
+                s.read(cx).hover_popover().is_some_and(|pop| {
+                    format!("{:?}", pop.hover.contents).contains("unsaved_symbol_name")
+                })
+            })
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn goto_def_hover_and_nav_history_respect_terminal_priority_in_workspace_shell(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::component::input::Position as EditorPosition;
+    use oxide_app_lib::editor::lsp::LanguageServerStatus;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("term-prio-nav-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    write_nav_fixture_lsp(temp.path(), &repo_dir);
+
+    std::fs::write(
+        repo_dir.join("main.py"),
+        "from lib import helper\nhelper()\n",
+    )
+    .expect("write main.py");
+    std::fs::write(
+        repo_dir.join("lib.py"),
+        "def wrapper():\n    x = 1\n    def helper():\n        return 42\n    return helper\n",
+    )
+    .expect("write lib.py");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (shell, window) = cx.add_window_view(WorkspaceShell::new_without_pty);
+    let tab_id = shell.update(window, |s, cx| {
+        s.model().update(cx, |m, cx| {
+            m.open_terminal(Some(project.id), cx);
+            m.selected_tab_id.expect("active terminal tab")
+        })
+    });
+    window.run_until_parked();
+
+    // Open main.py in Code, then jump to lib.py so nav_back is populated.
+    let code_view = window.read_entity(&shell, |s, _| {
+        s.code_view_for_project(project.id)
+            .expect("code view")
+            .clone()
+    });
+    window.update(|win, cx| {
+        code_view.update(cx, |view, cx| {
+            view.open_file("main.py".to_string(), true, win, cx);
+        });
+    });
+    wait_until(window, "python server ready in shell", |cx| {
+        code_view.read_with(cx, |view, cx| {
+            view.language_server_status("python") == LanguageServerStatus::Ready
+                && view
+                    .active_editor_state()
+                    .is_some_and(|s| !s.read(cx).value().is_empty())
+        })
+    });
+
+    window.update(|win, cx| {
+        code_view.update(cx, |view, cx| {
+            view.jump_to("lib.py", 2, 8, win, cx);
+        });
+    });
+    wait_until(window, "lib.py loaded in shell", |cx| {
+        code_view.read_with(cx, |view, cx| {
+            view.active_path() == Some("lib.py")
+                && view
+                    .active_editor_state()
+                    .is_some_and(|s| !s.read(cx).value().is_empty())
+        })
+    });
+
+    // Focus the Terminal.
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        win.click(("terminal-session", tab_id), cx);
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    let back_key = if cfg!(target_os = "macos") {
+        "ctrl--"
+    } else {
+        "alt-left"
+    };
+    let forward_key = if cfg!(target_os = "macos") {
+        "ctrl-shift--"
+    } else {
+        "alt-right"
+    };
+
+    window.simulate_keystrokes("f12");
+    window.simulate_keystrokes("alt-secondary-i");
+    window.simulate_keystrokes(back_key);
+    window.simulate_keystrokes(forward_key);
+    window.run_until_parked();
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    window.run_until_parked();
+
+    window.read_entity(&code_view, |view, cx| {
+        assert_eq!(
+            view.active_path(),
+            Some("lib.py"),
+            "Go Back / Go Forward / Go to Definition must not fire when Terminal has focus"
+        );
+        let editor = view.active_editor_state().expect("lib.py editor").read(cx);
+        assert_eq!(editor.cursor_position(), EditorPosition::new(2, 8));
+        assert!(
+            editor.hover_popover().is_none(),
+            "Show Hover must not open when Terminal has focus"
+        );
+    });
+}

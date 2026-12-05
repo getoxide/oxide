@@ -456,6 +456,34 @@ impl LspManager {
             .unwrap_or_else(|()| format!("file://{}", full.to_string_lossy()))
     }
 
+    /// Resolves a `file://` URI to a relative path inside `root_path`.
+    ///
+    /// Returns `None` for non-`file` URIs, unparseable URIs, missing paths, or
+    /// any path that resolves outside `root_path` (ADR-0016).
+    pub fn resolve_project_file_uri(root_path: &str, uri: &lsp_types::Uri) -> Option<String> {
+        let parsed = Url::parse(uri.as_str()).ok()?;
+        if parsed.scheme() != "file" {
+            return None;
+        }
+        let target = parsed.to_file_path().ok()?;
+        let canon_root = std::fs::canonicalize(root_path).ok()?;
+        let canon_target = std::fs::canonicalize(&target).ok()?;
+        if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
+            return None;
+        }
+        let rel = canon_target.strip_prefix(&canon_root).ok()?;
+        let rel_str = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        if rel_str.is_empty() {
+            None
+        } else {
+            Some(rel_str)
+        }
+    }
+
     fn next_generation(&mut self, language: &str) -> u64 {
         let next = self.generations.get(language).copied().unwrap_or(0) + 1;
         self.generations.insert(language.to_string(), next);
