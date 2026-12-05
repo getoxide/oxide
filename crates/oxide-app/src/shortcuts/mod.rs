@@ -45,6 +45,7 @@ actions!(
         FoldAll,
         UnfoldAll,
         TriggerCompletions,
+        TriggerSignatureHelp,
         CodeBackspace,
         CodeIndent,
         CodeOutdent,
@@ -101,6 +102,7 @@ pub enum ShortcutActionId {
     FoldAll,
     UnfoldAll,
     TriggerCompletions,
+    TriggerSignatureHelp,
     TerminalZoomIn,
     TerminalZoomOut,
     TerminalZoomReset,
@@ -397,6 +399,13 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         category: ShortcutCategory::Code,
         label: "Trigger completions",
         default_binding: "Ctrl+Space",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::TriggerSignatureHelp,
+        category: ShortcutCategory::Code,
+        label: "Trigger parameter hints",
+        default_binding: "Mod+Shift+Space",
         scope: ShortcutScope::Code,
     },
 ];
@@ -748,6 +757,7 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
         ShortcutActionId::FoldAll => Box::new(FoldAll),
         ShortcutActionId::UnfoldAll => Box::new(UnfoldAll),
         ShortcutActionId::TriggerCompletions => Box::new(TriggerCompletions),
+        ShortcutActionId::TriggerSignatureHelp => Box::new(TriggerSignatureHelp),
         ShortcutActionId::TerminalZoomIn => Box::new(TerminalZoomIn),
         ShortcutActionId::TerminalZoomOut => Box::new(TerminalZoomOut),
         ShortcutActionId::TerminalZoomReset => Box::new(TerminalZoomReset),
@@ -1006,5 +1016,18 @@ mod tests {
         assert_eq!(spec.default_binding, "Ctrl+Space");
         let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid Ctrl+Space");
         assert_eq!(parsed.to_gpui_keystroke(), "ctrl-space");
+    }
+
+    #[test]
+    fn trigger_signature_help_shortcut_is_mod_shift_space_scoped_to_code() {
+        let spec = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == ShortcutActionId::TriggerSignatureHelp)
+            .expect("TriggerSignatureHelp spec");
+        assert_eq!(spec.category, ShortcutCategory::Code);
+        assert_eq!(spec.scope, ShortcutScope::Code);
+        assert_eq!(spec.default_binding, "Mod+Shift+Space");
+        let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid Mod+Shift+Space");
+        assert_eq!(parsed.to_gpui_keystroke(), "shift-secondary-space");
     }
 }
