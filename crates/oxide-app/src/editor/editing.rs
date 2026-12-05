@@ -1,0 +1,672 @@
+//! Pure text-editing helpers for comments, line manipulation, and multi-cursor matching.
+
+use std::ops::Range;
+
+use super::indentation::LineEnding;
+
+/// A single atomic text replacement with the resulting byte selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextEdit {
+    pub byte_range: Range<usize>,
+    pub replacement: String,
+    pub new_selection: Range<usize>,
+}
+
+/// Comment delimiters for a language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommentDelimiters {
+    pub line: Option<&'static str>,
+    pub block: Option<(&'static str, &'static str)>,
+}
+
+/// Return the comment delimiters for an editor language ID.
+pub fn comment_delimiters(language: &str) -> CommentDelimiters {
+    match language {
+        "rust" | "c" | "cpp" | "typescript" | "javascript" | "go" | "java" | "scss" => {
+            CommentDelimiters {
+                line: Some("//"),
+                block: Some(("/*", "*/")),
+            }
+        }
+        "css" => CommentDelimiters {
+            line: None,
+            block: Some(("/*", "*/")),
+        },
+        "python" | "yaml" | "toml" | "bash" | "powershell" => CommentDelimiters {
+            line: Some("#"),
+            block: None,
+        },
+        "sql" => CommentDelimiters {
+            line: Some("--"),
+            block: Some(("/*", "*/")),
+        },
+        "html" | "markdown" => CommentDelimiters {
+            line: None,
+            block: Some(("<!--", "-->")),
+        },
+        _ => CommentDelimiters {
+            line: None,
+            block: None,
+        },
+    }
+}
+
+/// Return `(start, content_end)` byte offsets for each line in `text`,
+/// excluding `\r\n` or `\n` from `content_end`.
+fn line_bounds(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            let content_end = if i > start && bytes[i - 1] == b'\r' {
+                i - 1
+            } else {
+                i
+            };
+            lines.push((start, content_end));
+            start = i + 1;
+        }
+        i += 1;
+    }
+    lines.push((start, bytes.len()));
+    lines
+}
+
+/// Find the 0-based line index containing `offset`.
+fn line_index_at(bounds: &[(usize, usize)], offset: usize) -> usize {
+    let idx = bounds.partition_point(|&(start, _)| start <= offset);
+    idx.saturating_sub(1)
+}
+
+/// Return `(first_line, last_line)` inclusive for `selection`.
+/// When `selection` is non-empty and ends right after a newline (column 0 of the
+/// next line), that trailing line is excluded.
+fn selected_line_range(
+    text: &str,
+    bounds: &[(usize, usize)],
+    selection: Range<usize>,
+) -> (usize, usize) {
+    let first = line_index_at(bounds, selection.start);
+    let mut last = line_index_at(bounds, selection.end);
+    if !selection.is_empty()
+        && selection.end > selection.start
+        && text.as_bytes().get(selection.end - 1) == Some(&b'\n')
+        && last > first
+    {
+        last -= 1;
+    }
+    (first, last)
+}
+
+/// Byte offset of the first non-whitespace byte in `line`, or `line.len()` if blank.
+fn leading_ws_bytes(line: &str) -> usize {
+    line.bytes()
+        .take_while(|b| *b == b' ' || *b == b'\t')
+        .count()
+}
+
+/// Compute a single atomic edit that toggles line comments over the selected lines.
+pub fn compute_toggle_line_comment(
+    text: &str,
+    selection: Range<usize>,
+    language: &str,
+) -> Option<TextEdit> {
+    let delims = comment_delimiters(language);
+    let prefix = delims.line?;
+
+    let bounds = line_bounds(text);
+    let (first, last) = selected_line_range(text, &bounds, selection.clone());
+    let span_start = bounds[first].0;
+    let span_end = bounds[last].1;
+
+    let non_blank_indices: Vec<usize> = (first..=last)
+        .filter(|&i| {
+            let (s, e) = bounds[i];
+            !text[s..e].trim().is_empty()
+        })
+        .collect();
+
+    let all_commented = if non_blank_indices.is_empty() {
+        let (s, e) = bounds[first];
+        let line = &text[s..e];
+        let ws = leading_ws_bytes(line);
+        line[ws..].starts_with(prefix)
+    } else {
+        non_blank_indices.iter().all(|&i| {
+            let (s, e) = bounds[i];
+            let line = &text[s..e];
+            let ws = leading_ws_bytes(line);
+            line[ws..].starts_with(prefix)
+        })
+    };
+
+    let min_indent = if non_blank_indices.is_empty() {
+        0
+    } else {
+        non_blank_indices
+            .iter()
+            .map(|&i| {
+                let (s, e) = bounds[i];
+                leading_ws_bytes(&text[s..e])
+            })
+            .min()
+            .unwrap_or(0)
+    };
+
+    let mut replacement = String::with_capacity(span_end - span_start + (last - first + 1) * 4);
+    let mut new_start = selection.start;
+    let mut new_end = selection.end;
+
+    for i in first..=last {
+        let (s, e) = bounds[i];
+        if i > first {
+            let prev_end = bounds[i - 1].1;
+            replacement.push_str(&text[prev_end..s]);
+        }
+        let line = &text[s..e];
+        let is_blank = line.trim().is_empty();
+        let should_edit = !is_blank || non_blank_indices.is_empty();
+
+        if !should_edit {
+            replacement.push_str(line);
+            continue;
+        }
+
+        if all_commented {
+            let ws = leading_ws_bytes(line);
+            if line[ws..].starts_with(prefix) {
+                let after_prefix = ws + prefix.len();
+                let remove_end = if line.as_bytes().get(after_prefix) == Some(&b' ') {
+                    after_prefix + 1
+                } else {
+                    after_prefix
+                };
+                let removed = remove_end - ws;
+                replacement.push_str(&line[..ws]);
+                replacement.push_str(&line[remove_end..]);
+                adjust_offset_remove(&mut new_start, s + ws, removed);
+                adjust_offset_remove(&mut new_end, s + ws, removed);
+            } else {
+                replacement.push_str(line);
+            }
+        } else {
+            let insert_col = min_indent.min(line.len());
+            let inserted = format!("{prefix} ");
+            replacement.push_str(&line[..insert_col]);
+            replacement.push_str(&inserted);
+            replacement.push_str(&line[insert_col..]);
+            adjust_offset_insert(&mut new_start, s + insert_col, inserted.len());
+            adjust_offset_insert(&mut new_end, s + insert_col, inserted.len());
+        }
+    }
+
+    Some(TextEdit {
+        byte_range: span_start..span_end,
+        replacement,
+        new_selection: new_start..new_end.max(new_start),
+    })
+}
+
+/// Compute a single atomic edit that toggles block comments around `selection`.
+pub fn compute_toggle_block_comment(
+    text: &str,
+    selection: Range<usize>,
+    language: &str,
+) -> Option<TextEdit> {
+    let (open, close) = comment_delimiters(language).block?;
+
+    // Check if the selection itself is wrapped with `open` ... `close`.
+    let selected = &text[selection.clone()];
+    let trimmed = selected.trim();
+    if !selection.is_empty() && trimmed.starts_with(open) && trimmed.ends_with(close) {
+        let open_rel = selected.find(open)?;
+        let close_rel = selected.rfind(close)?;
+        if open_rel + open.len() <= close_rel {
+            let inner_start = open_rel + open.len();
+            let inner_end = close_rel;
+            let mut inner = &selected[inner_start..inner_end];
+            if inner.starts_with(' ') && inner.ends_with(' ') && inner.len() >= 2 {
+                inner = &inner[1..inner.len() - 1];
+            }
+            let replacement = format!(
+                "{}{}{}",
+                &selected[..open_rel],
+                inner,
+                &selected[close_rel + close.len()..]
+            );
+            let new_end = selection.start + replacement.len();
+            return Some(TextEdit {
+                byte_range: selection.clone(),
+                replacement,
+                new_selection: selection.start..new_end,
+            });
+        }
+    }
+
+    // Also check if `open` is immediately before `selection.start` and `close` is immediately after `selection.end`.
+    let before = &text[..selection.start];
+    let after = &text[selection.end..];
+    if before.ends_with(open) && after.starts_with(close) {
+        let byte_start = selection.start - open.len();
+        let byte_end = selection.end + close.len();
+        let replacement = selected.to_string();
+        let new_end = byte_start + replacement.len();
+        return Some(TextEdit {
+            byte_range: byte_start..byte_end,
+            replacement,
+            new_selection: byte_start..new_end,
+        });
+    }
+
+    if selection.is_empty() {
+        let replacement = format!("{open}  {close}");
+        let cursor = selection.start + open.len() + 1;
+        Some(TextEdit {
+            byte_range: selection,
+            replacement,
+            new_selection: cursor..cursor,
+        })
+    } else {
+        let replacement = format!("{open}{selected}{close}");
+        let new_start = selection.start + open.len();
+        let new_end = new_start + selected.len();
+        Some(TextEdit {
+            byte_range: selection,
+            replacement,
+            new_selection: new_start..new_end,
+        })
+    }
+}
+
+fn adjust_offset_insert(offset: &mut usize, edit_pos: usize, len: usize) {
+    if *offset >= edit_pos {
+        *offset += len;
+    }
+}
+
+fn adjust_offset_remove(offset: &mut usize, edit_pos: usize, len: usize) {
+    if *offset > edit_pos {
+        *offset = (*offset).saturating_sub(len).max(edit_pos);
+    }
+}
+
+/// Compute a single atomic edit that moves the selected lines up by one line.
+pub fn compute_move_lines_up(text: &str, selection: Range<usize>) -> Option<TextEdit> {
+    let bounds = line_bounds(text);
+    let (first, last) = selected_line_range(text, &bounds, selection.clone());
+    if first == 0 {
+        return None;
+    }
+
+    let (above_start, above_end) = bounds[first - 1];
+    let (block_start, _) = bounds[first];
+    let (_, block_end) = bounds[last];
+    let sep = &text[above_end..block_start];
+    let replacement = format!(
+        "{}{}{}",
+        &text[block_start..block_end],
+        sep,
+        &text[above_start..above_end]
+    );
+    let delta = block_start - above_start;
+    let new_start = selection.start.saturating_sub(delta);
+    let new_end = selection.end.saturating_sub(delta);
+
+    Some(TextEdit {
+        byte_range: above_start..block_end,
+        replacement,
+        new_selection: new_start..new_end.max(new_start),
+    })
+}
+
+/// Compute a single atomic edit that moves the selected lines down by one line.
+pub fn compute_move_lines_down(text: &str, selection: Range<usize>) -> Option<TextEdit> {
+    let bounds = line_bounds(text);
+    let (first, last) = selected_line_range(text, &bounds, selection.clone());
+    if last + 1 >= bounds.len() {
+        return None;
+    }
+
+    let (block_start, _) = bounds[first];
+    let (_, block_end) = bounds[last];
+    let (below_start, below_end) = bounds[last + 1];
+    let sep = &text[block_end..below_start];
+    let replacement = format!(
+        "{}{}{}",
+        &text[below_start..below_end],
+        sep,
+        &text[block_start..block_end]
+    );
+    let delta = below_end - block_end;
+
+    Some(TextEdit {
+        byte_range: block_start..below_end,
+        replacement,
+        new_selection: (selection.start + delta)..(selection.end + delta),
+    })
+}
+
+/// Compute a single atomic edit that duplicates the selected lines above (`down = false`)
+/// or below (`down = true`).
+pub fn compute_duplicate_lines(
+    text: &str,
+    selection: Range<usize>,
+    down: bool,
+) -> Option<TextEdit> {
+    let bounds = line_bounds(text);
+    let (first, last) = selected_line_range(text, &bounds, selection.clone());
+    let block_start = bounds[first].0;
+    let block_end = bounds[last].1;
+    let block = &text[block_start..block_end];
+    let eol = if last + 1 < bounds.len() {
+        &text[block_end..bounds[last + 1].0]
+    } else if first > 0 {
+        &text[bounds[first - 1].1..block_start]
+    } else {
+        match LineEnding::detect(text) {
+            LineEnding::Crlf => "\r\n",
+            LineEnding::Lf => "\n",
+        }
+    };
+
+    let replacement = format!("{block}{eol}{block}");
+    let delta = block.len() + eol.len();
+    let new_selection = if down {
+        (selection.start + delta)..(selection.end + delta)
+    } else {
+        selection
+    };
+
+    Some(TextEdit {
+        byte_range: block_start..block_end,
+        replacement,
+        new_selection,
+    })
+}
+
+/// Compute a single atomic edit that deletes the current or selected lines.
+pub fn compute_delete_lines(text: &str, selection: Range<usize>) -> Option<TextEdit> {
+    if text.is_empty() {
+        return None;
+    }
+    let bounds = line_bounds(text);
+    let (first, last) = selected_line_range(text, &bounds, selection);
+    if last + 1 < bounds.len() {
+        let del_start = bounds[first].0;
+        let del_end = bounds[last + 1].0;
+        Some(TextEdit {
+            byte_range: del_start..del_end,
+            replacement: String::new(),
+            new_selection: del_start..del_start,
+        })
+    } else if first > 0 {
+        let del_start = bounds[first - 1].1;
+        let del_end = bounds[last].1;
+        let cursor = bounds[first - 1].0;
+        Some(TextEdit {
+            byte_range: del_start..del_end,
+            replacement: String::new(),
+            new_selection: cursor..cursor,
+        })
+    } else {
+        Some(TextEdit {
+            byte_range: 0..text.len(),
+            replacement: String::new(),
+            new_selection: 0..0,
+        })
+    }
+}
+
+/// Compute a single atomic edit that inserts an indented new line below the cursor's line.
+pub fn compute_insert_line_below(
+    text: &str,
+    cursor: usize,
+    language: &str,
+    tab_size: usize,
+    insert_spaces: bool,
+    auto_indent: bool,
+) -> TextEdit {
+    let bounds = line_bounds(text);
+    let line_idx = line_index_at(&bounds, cursor.min(text.len()));
+    let (line_start, line_end) = bounds[line_idx];
+    let line = &text[line_start..line_end];
+    let base_indent = &line[..leading_ws_bytes(line)];
+
+    let extra = if auto_indent {
+        let trimmed = line.trim_end();
+        let opens_block = trimmed.ends_with('{')
+            || trimmed.ends_with('(')
+            || trimmed.ends_with('[')
+            || (matches!(language, "python" | "yaml") && trimmed.ends_with(':'));
+        if opens_block {
+            if insert_spaces {
+                " ".repeat(tab_size.max(1))
+            } else {
+                "\t".to_string()
+            }
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    let eol = match LineEnding::detect(text) {
+        LineEnding::Crlf => "\r\n",
+        LineEnding::Lf => "\n",
+    };
+    let replacement = format!("{eol}{base_indent}{extra}");
+    let new_cursor = line_end + replacement.len();
+    TextEdit {
+        byte_range: line_end..line_end,
+        replacement,
+        new_selection: new_cursor..new_cursor,
+    }
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Find the byte range of the identifier/word at or immediately before `offset`.
+pub fn word_range_at(text: &str, offset: usize) -> Option<Range<usize>> {
+    let offset = offset.min(text.len());
+    let anchor = if text[offset..].chars().next().is_some_and(is_word_char) {
+        offset
+    } else if let Some((idx, ch)) = text[..offset].char_indices().next_back()
+        && is_word_char(ch)
+    {
+        idx
+    } else {
+        return None;
+    };
+
+    let start = text[..anchor]
+        .char_indices()
+        .rev()
+        .take_while(|&(_, c)| is_word_char(c))
+        .last()
+        .map(|(idx, _)| idx)
+        .unwrap_or(anchor);
+
+    let end = anchor
+        + text[anchor..]
+            .char_indices()
+            .take_while(|&(_, c)| is_word_char(c))
+            .last()
+            .map(|(idx, c)| idx + c.len_utf8())
+            .unwrap_or(0);
+
+    (start < end).then_some(start..end)
+}
+
+/// Find the next occurrence of `needle` starting at `from_offset`, wrapping around to `0..from_offset`.
+pub fn next_occurrence(
+    text: &str,
+    needle: &str,
+    from_offset: usize,
+    exclude: Range<usize>,
+) -> Option<Range<usize>> {
+    if needle.is_empty() || from_offset > text.len() {
+        return None;
+    }
+    if let Some(rel) = text[from_offset..].find(needle) {
+        let start = from_offset + rel;
+        let range = start..start + needle.len();
+        if range != exclude {
+            return Some(range);
+        }
+    }
+    if let Some(start) = text[..from_offset].find(needle) {
+        let range = start..start + needle.len();
+        if range != exclude {
+            return Some(range);
+        }
+    }
+    None
+}
+
+/// Find all non-overlapping occurrences of `needle` in `text`.
+pub fn all_occurrences(text: &str, needle: &str) -> Vec<Range<usize>> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    text.match_indices(needle)
+        .map(|(start, _)| start..start + needle.len())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_line_comment_single_and_multiline_preserves_indent() {
+        let src = "fn main() {\n    let a = 1;\n    let b = 2;\n}\n";
+        let start = src.find("let a").unwrap();
+        let end = src.find("2;").unwrap() + 2;
+
+        let edit = compute_toggle_line_comment(src, start..end, "rust").unwrap();
+        let mut out = src.to_string();
+        out.replace_range(edit.byte_range.clone(), &edit.replacement);
+        assert_eq!(
+            out,
+            "fn main() {\n    // let a = 1;\n    // let b = 2;\n}\n"
+        );
+
+        // Toggling again uncomments cleanly.
+        let edit2 = compute_toggle_line_comment(&out, edit.new_selection.clone(), "rust").unwrap();
+        let mut out2 = out.clone();
+        out2.replace_range(edit2.byte_range, &edit2.replacement);
+        assert_eq!(out2, src);
+    }
+
+    #[test]
+    fn toggle_line_comment_uses_language_delimiters() {
+        let py = "  x = 1\n";
+        let e_py = compute_toggle_line_comment(py, 3..3, "python").unwrap();
+        assert_eq!(e_py.replacement, "  # x = 1");
+
+        let sql = "SELECT 1;\n";
+        let e_sql = compute_toggle_line_comment(sql, 0..0, "sql").unwrap();
+        assert_eq!(e_sql.replacement, "-- SELECT 1;");
+
+        assert_eq!(compute_toggle_line_comment("{}", 0..0, "json"), None);
+    }
+
+    #[test]
+    fn toggle_block_comment_wraps_and_unwraps() {
+        let src = "let x = foo + bar;";
+        let start = src.find("foo").unwrap();
+        let end = start + 3;
+
+        let edit = compute_toggle_block_comment(src, start..end, "rust").unwrap();
+        let mut out = src.to_string();
+        out.replace_range(edit.byte_range, &edit.replacement);
+        assert_eq!(out, "let x = /*foo*/ + bar;");
+
+        // Toggling with inner selection unwraps it.
+        let edit2 = compute_toggle_block_comment(&out, edit.new_selection, "rust").unwrap();
+        let mut out2 = out.clone();
+        out2.replace_range(edit2.byte_range, &edit2.replacement);
+        assert_eq!(out2, src);
+
+        // HTML uses <!-- -->
+        let html = "<div>hi</div>";
+        let e_html = compute_toggle_block_comment(html, 0..html.len(), "html").unwrap();
+        assert_eq!(e_html.replacement, "<!--<div>hi</div>-->");
+    }
+
+    #[test]
+    fn move_lines_up_and_down_preserves_selection() {
+        let src = "one\ntwo\nthree";
+        let edit_up = compute_move_lines_up(src, 4..7).unwrap();
+        let mut out = src.to_string();
+        out.replace_range(edit_up.byte_range, &edit_up.replacement);
+        assert_eq!(out, "two\none\nthree");
+        assert_eq!(&out[edit_up.new_selection.clone()], "two");
+
+        assert_eq!(compute_move_lines_up("one\ntwo", 1..1), None);
+
+        let edit_down = compute_move_lines_down(&out, edit_up.new_selection).unwrap();
+        let mut out2 = out.clone();
+        out2.replace_range(edit_down.byte_range, &edit_down.replacement);
+        assert_eq!(out2, src);
+        assert_eq!(&out2[edit_down.new_selection], "two");
+
+        assert_eq!(compute_move_lines_down("one\ntwo", 5..5), None);
+    }
+
+    #[test]
+    fn duplicate_lines_up_and_down() {
+        let src = "alpha\nbeta\ngamma";
+        let down = compute_duplicate_lines(src, 6..10, true).unwrap();
+        let mut out = src.to_string();
+        out.replace_range(down.byte_range, &down.replacement);
+        assert_eq!(out, "alpha\nbeta\nbeta\ngamma");
+        assert_eq!(down.new_selection, 11..15);
+
+        let up = compute_duplicate_lines(src, 6..10, false).unwrap();
+        let mut out_up = src.to_string();
+        out_up.replace_range(up.byte_range, &up.replacement);
+        assert_eq!(out_up, "alpha\nbeta\nbeta\ngamma");
+        assert_eq!(up.new_selection, 6..10);
+    }
+
+    #[test]
+    fn delete_lines_handles_middle_and_last_line() {
+        let src = "a\nb\nc";
+        let del_mid = compute_delete_lines(src, 2..2).unwrap();
+        let mut out = src.to_string();
+        out.replace_range(del_mid.byte_range, &del_mid.replacement);
+        assert_eq!(out, "a\nc");
+        assert_eq!(del_mid.new_selection, 2..2);
+
+        let del_last = compute_delete_lines(&out, 2..2).unwrap();
+        let mut out2 = out.clone();
+        out2.replace_range(del_last.byte_range, &del_last.replacement);
+        assert_eq!(out2, "a");
+        assert_eq!(del_last.new_selection, 0..0);
+    }
+
+    #[test]
+    fn insert_line_below_indents_from_anywhere_on_line() {
+        let src = "    if ok {\nlet x = 1;";
+        let edit = compute_insert_line_below(src, 6, "rust", 4, true, true);
+        let mut out = src.to_string();
+        out.replace_range(edit.byte_range, &edit.replacement);
+        assert_eq!(out, "    if ok {\n        \nlet x = 1;");
+        assert_eq!(edit.new_selection, 20..20);
+    }
+
+    #[test]
+    fn word_and_occurrence_helpers() {
+        let src = "let foo = foo + bar(foo);";
+        assert_eq!(word_range_at(src, 5), Some(4..7));
+        assert_eq!(next_occurrence(src, "foo", 7, 4..7), Some(10..13));
+        assert_eq!(next_occurrence(src, "foo", 23, 20..23), Some(4..7));
+        assert_eq!(all_occurrences(src, "foo"), vec![4..7, 10..13, 20..23]);
+    }
+}
