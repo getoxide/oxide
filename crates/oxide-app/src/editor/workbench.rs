@@ -19,24 +19,28 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
-    div, px,
+    App, AppContext as _, ClipboardItem, Context, Entity, EntityInputHandler as _, FocusHandle,
+    Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    TestSupportExt as _, Window, div, px,
 };
 use lsp_types::DiagnosticSeverity as LspSeverity;
 use oxide_core::{ProjectTrustState, diag};
 
+use super::indentation::{
+    LineEnding, aligned_tab_spaces, byte_range_to_utf16, compute_outdent, soft_tab_backspace_range,
+};
 use super::languages::{
     ALL_EDITOR_LANGUAGES, editor_language, language_display_label, server_language,
 };
 use super::lsp::{LanguageServerStatus, LspManager};
-use super::settings::{CodeEditorSettings, LineNumbersOption, WordWrapOption};
+use super::settings::{CodeEditorSettings, LineNumbersOption, TAB_SIZE_OPTIONS, WordWrapOption};
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core};
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
-    CODE_CONTEXT, FindInFile, QuickOpen, SaveAllFiles, SaveFile, TriggerCompletions,
+    CODE_CONTEXT, CodeBackspace, CodeIndent, CodeOutdent, FindInFile, QuickOpen, SaveAllFiles,
+    SaveFile, TriggerCompletions,
 };
 use crate::storage::keys;
 use crate::theme::OxideTheme;
@@ -50,6 +54,7 @@ struct EditorTab {
     binary: bool,
     truncated: bool,
     size: u64,
+    line_ending: LineEnding,
     language_override: Option<String>,
     editor_state: Entity<EditorState>,
     _sub: Subscription,
@@ -298,6 +303,7 @@ pub struct CodeWorkbenchView {
     active_path: Option<String>,
     problems_open: bool,
     language_popover_open: bool,
+    indentation_popover_open: bool,
     dismissed_notices: BTreeSet<String>,
     installing_language: Option<String>,
     install_progress: Option<String>,
@@ -349,6 +355,7 @@ impl CodeWorkbenchView {
             active_path: None,
             problems_open: false,
             language_popover_open: false,
+            indentation_popover_open: false,
             dismissed_notices: BTreeSet::new(),
             installing_language: None,
             install_progress: None,
@@ -386,6 +393,36 @@ impl CodeWorkbenchView {
 
     pub fn dirty_count(&self) -> usize {
         self.tabs.iter().filter(|t| t.dirty).count()
+    }
+
+    pub fn settings(&self) -> &CodeEditorSettings {
+        &self.settings
+    }
+
+    pub fn active_line_ending(&self) -> Option<LineEnding> {
+        self.active_tab().map(|t| t.line_ending)
+    }
+
+    pub fn apply_indentation_settings(
+        &mut self,
+        insert_spaces: bool,
+        tab_size: u16,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.insert_spaces = insert_spaces;
+        self.settings.tab_size = tab_size;
+        let storage = CoreGlobal::read(cx).storage.clone();
+        self.settings = self.settings.save(&storage);
+        let tab = TabSize {
+            tab_size: usize::from(self.settings.tab_size),
+            hard_tabs: !self.settings.insert_spaces,
+        };
+        for open_tab in &self.tabs {
+            open_tab.editor_state.update(cx, |s, cx| {
+                s.set_tab_size(tab, cx);
+            });
+        }
+        cx.notify();
     }
 
     pub fn set_maximized_code(&mut self, maximized: bool, cx: &mut Context<Self>) {
@@ -491,6 +528,7 @@ impl CodeWorkbenchView {
             binary: false,
             truncated: false,
             size: 0,
+            line_ending: LineEnding::Lf,
             language_override: None,
             editor_state,
             _sub: sub,
@@ -526,6 +564,7 @@ impl CodeWorkbenchView {
                         tab.binary = fc.binary;
                         tab.truncated = fc.truncated;
                         tab.size = fc.size;
+                        tab.line_ending = LineEnding::detect(&fc.content);
                         tab.saved_content = fc.content.clone();
                         tab.dirty = false;
                         let editor_state = tab.editor_state.clone();
@@ -1006,32 +1045,11 @@ impl CodeWorkbenchView {
         }
     }
 
-    fn on_capture_enter(&mut self, action: &Enter, window: &mut Window, cx: &mut Context<Self>) {
-        if !Enter::is_primary(action) {
-            return;
-        }
+    fn try_confirm_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if let Some(tab) = self.active_tab()
             && tab.editor_state.read(cx).completion_menu_state().open
         {
-            let handled = tab.editor_state.update(cx, |s, cx| {
-                s.route_overlay_action(Box::new(action.clone()), window, cx)
-            });
-            if handled {
-                cx.stop_propagation();
-            }
-        }
-    }
-
-    fn on_capture_indent_inline(
-        &mut self,
-        _: &IndentInline,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(tab) = self.active_tab()
-            && tab.editor_state.read(cx).completion_menu_state().open
-        {
-            let handled = tab.editor_state.update(cx, |s, cx| {
+            return tab.editor_state.update(cx, |s, cx| {
                 s.route_overlay_action(
                     Box::new(Enter {
                         secondary: false,
@@ -1041,10 +1059,162 @@ impl CodeWorkbenchView {
                     cx,
                 )
             });
-            if handled {
-                cx.stop_propagation();
-            }
         }
+        false
+    }
+
+    fn on_capture_enter(&mut self, action: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        if !Enter::is_primary(action) {
+            return;
+        }
+        if self.try_confirm_completion(window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_capture_indent_inline(
+        &mut self,
+        _: &IndentInline,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.try_confirm_completion(window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Returns the active tab's `EditorState` and `truncated` flag iff that editor
+    /// currently holds window focus (never matching Quick Open or search inputs).
+    fn active_focused_editor(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<(Entity<EditorState>, bool)> {
+        let tab = self.active_tab()?;
+        if !tab
+            .editor_state
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            return None;
+        }
+        Some((tab.editor_state.clone(), tab.truncated))
+    }
+
+    /// Runs `f` on the active focused editor when it is editable and not in IME
+    /// composition. If any guard fails or `f` returns `false`, propagates the action
+    /// so GPUI falls through to `gpui-kit`'s standard `Input` bindings.
+    fn with_intercepted_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(
+            &mut EditorState,
+            &CodeEditorSettings,
+            &mut Window,
+            &mut Context<EditorState>,
+        ) -> bool,
+    ) {
+        let Some((editor_state, truncated)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        if truncated {
+            cx.propagate();
+            return;
+        }
+        let settings = self.settings.clone();
+        let handled = editor_state.update(cx, |state, cx| {
+            if state.marked_text_range(window, cx).is_some() {
+                return false;
+            }
+            f(state, &settings, window, cx)
+        });
+        if !handled {
+            cx.propagate();
+        }
+    }
+
+    fn on_code_backspace_action(
+        &mut self,
+        _: &CodeBackspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_intercepted_editor(window, cx, |state, settings, window, cx| {
+            if !settings.insert_spaces || !state.selected_range().is_empty() {
+                return false;
+            }
+            let text = state.value().to_string();
+            let cursor = state.cursor();
+            let Some(range) =
+                soft_tab_backspace_range(&text, cursor, usize::from(settings.tab_size))
+            else {
+                return false;
+            };
+            // Break undo coalescing at the current cursor before deleting so this
+            // soft-tab Backspace is a single atomic undo step.
+            state.set_selected_range(cursor..cursor, cx);
+            let utf16 = byte_range_to_utf16(&text, range);
+            state.replace_text_in_range(Some(utf16), "", window, cx);
+            true
+        });
+    }
+
+    fn on_code_indent_action(
+        &mut self,
+        _: &CodeIndent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.try_confirm_completion(window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        self.with_intercepted_editor(window, cx, |state, settings, window, cx| {
+            if !settings.insert_spaces || !state.selected_range().is_empty() {
+                return false;
+            }
+            let text = state.value().to_string();
+            let cursor = state.cursor();
+            let Some(spaces) = aligned_tab_spaces(&text, cursor, usize::from(settings.tab_size))
+            else {
+                return false;
+            };
+            state.set_selected_range(cursor..cursor, cx);
+            let utf16 = byte_range_to_utf16(&text, cursor..cursor);
+            let indent = " ".repeat(spaces);
+            state.replace_text_in_range(Some(utf16), &indent, window, cx);
+            true
+        });
+    }
+
+    fn on_code_outdent_action(
+        &mut self,
+        _: &CodeOutdent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_intercepted_editor(window, cx, |state, settings, window, cx| {
+            let text = state.value().to_string();
+            let orig_sel = state.selected_range();
+            let was_reversed = state.is_selection_reversed();
+            let Some(edit) = compute_outdent(
+                &text,
+                orig_sel.clone(),
+                usize::from(settings.tab_size),
+                settings.insert_spaces,
+            ) else {
+                // Return true so we don't redundantly fall through to OutdentInline (also a no-op).
+                return true;
+            };
+            state.set_selected_range_with_direction(orig_sel, was_reversed, cx);
+            let utf16 = byte_range_to_utf16(&text, edit.byte_range);
+            state.replace_text_in_range(Some(utf16), &edit.replacement, window, cx);
+            state.set_selected_range_with_direction(edit.new_selection, was_reversed, cx);
+            true
+        });
     }
 
     fn install_language_support(&mut self, server_lang: String, cx: &mut Context<Self>) {
@@ -1088,6 +1258,7 @@ impl Render for CodeWorkbenchView {
         let theme = cx.theme();
         let palette = OxideTheme::read(cx).palette;
         let active_tab = self.active_tab();
+        let active_line_ending = active_tab.map(|t| t.line_ending);
         let active_lang = active_tab.map(EditorTab::effective_language);
         let active_server_lang = active_lang.as_deref().and_then(server_language);
         let server_state = active_server_lang.map(|s| self.lsp.state_for(s));
@@ -1130,6 +1301,9 @@ impl Render for CodeWorkbenchView {
             .on_action(cx.listener(Self::on_trigger_completions_action))
             .capture_action(cx.listener(Self::on_capture_enter))
             .capture_action(cx.listener(Self::on_capture_indent_inline))
+            .on_action(cx.listener(Self::on_code_backspace_action))
+            .on_action(cx.listener(Self::on_code_indent_action))
+            .on_action(cx.listener(Self::on_code_outdent_action))
             .size_full()
             .min_w_0()
             .min_h_0()
@@ -1624,7 +1798,15 @@ impl Render for CodeWorkbenchView {
                         .then_some(srv_opt.as_ref())
                         .flatten()
                         .map(|s| (s.clone(), self.lsp.state_for(s)));
-                let view_for_lang = entity;
+                let view_for_lang = entity.clone();
+                let view_for_indent = entity;
+                let indent_label = if self.settings.insert_spaces {
+                    format!("Spaces: {}", self.settings.tab_size)
+                } else {
+                    format!("Tabs: {}", self.settings.tab_size)
+                };
+                let insert_spaces = self.settings.insert_spaces;
+                let current_tab_size = self.settings.tab_size;
 
                 StatusBar::new()
                     .left(
@@ -1687,6 +1869,124 @@ impl Render for CodeWorkbenchView {
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
                                         .child(format!("Ln {}, Col {}", pos.line + 1, pos.character + 1)),
+                                )
+                            })
+                            .child({
+                                Popover::new("code-indentation-popover")
+                                    .open(self.indentation_popover_open)
+                                    .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                                        this.indentation_popover_open = *open;
+                                        cx.notify();
+                                    }))
+                                    .trigger(
+                                        Button::new("code-indentation-btn")
+                                            .ghost()
+                                            .xsmall()
+                                            .label(indent_label),
+                                    )
+                                    .content(move |_, _, cx| {
+                                        let v_spaces = view_for_indent.clone();
+                                        let v_tabs = view_for_indent.clone();
+                                        v_flex()
+                                            .w(px(210.))
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .child("Indentation"),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .child(
+                                                        Button::new("indent-mode-spaces")
+                                                            .outline()
+                                                            .xsmall()
+                                                            .flex_1()
+                                                            .selected(insert_spaces)
+                                                            .label("Spaces")
+                                                            .on_click(move |_, _, cx| {
+                                                                v_spaces.update(cx, |this, cx| {
+                                                                    this.apply_indentation_settings(
+                                                                        true,
+                                                                        current_tab_size,
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new("indent-mode-tabs")
+                                                            .outline()
+                                                            .xsmall()
+                                                            .flex_1()
+                                                            .selected(!insert_spaces)
+                                                            .label("Tabs")
+                                                            .on_click(move |_, _, cx| {
+                                                                v_tabs.update(cx, |this, cx| {
+                                                                    this.apply_indentation_settings(
+                                                                        false,
+                                                                        current_tab_size,
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("Tab size"),
+                                            )
+                                            .child(
+                                                h_flex().gap_1().children(
+                                                    TAB_SIZE_OPTIONS.iter().copied().map(|size| {
+                                                        let v_size = view_for_indent.clone();
+                                                        let id = match size {
+                                                            2 => "indent-size-2",
+                                                            4 => "indent-size-4",
+                                                            _ => "indent-size-8",
+                                                        };
+                                                        Button::new(id)
+                                                            .outline()
+                                                            .xsmall()
+                                                            .flex_1()
+                                                            .selected(current_tab_size == size)
+                                                            .label(size.to_string())
+                                                            .on_click(move |_, _, cx| {
+                                                                v_size.update(cx, |this, cx| {
+                                                                    this.indentation_popover_open =
+                                                                        false;
+                                                                    this.apply_indentation_settings(
+                                                                        insert_spaces,
+                                                                        size,
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            })
+                                                    }),
+                                                ),
+                                            )
+                                    })
+                            })
+                            .when_some(active_line_ending, |el, ending| {
+                                el.child(
+                                    div()
+                                        .id("code-encoding-label")
+                                        .test_support()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("UTF-8"),
+                                )
+                                .child(
+                                    div()
+                                        .id("code-line-ending-label")
+                                        .test_support()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(ending.label()),
                                 )
                             })
                             .child({
