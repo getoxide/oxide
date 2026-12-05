@@ -74,6 +74,9 @@ impl Render for DragSidebarFiles {
     }
 }
 
+/// How long the window placement must stay unchanged before it is saved.
+const WINDOW_SAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// Neither sidebar pane shrinks below this, however small the window gets.
 const SIDEBAR_PANE_MIN_HEIGHT: f32 = 96.0;
 
@@ -113,6 +116,8 @@ pub struct WorkspaceShell {
     auto_start_terminals: bool,
     focus_handle: FocusHandle,
     _drop_task: Option<gpui_kit::Task<()>>,
+    /// Saves the window placement once it stops changing (see [`Self::schedule_window_save`]).
+    _window_save_task: Option<gpui_kit::Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -211,6 +216,9 @@ impl WorkspaceShell {
                     this.restore_terminal_focus_if_unfocused(window, cx);
                 }
             }),
+            cx.observe_window_bounds(window, |this, window, cx| {
+                this.schedule_window_save(window, cx);
+            }),
         ];
 
         let shell_weak_close = cx.entity().downgrade();
@@ -218,6 +226,7 @@ impl WorkspaceShell {
         // close button. Closing only the window would leave Oxide running with its shells alive
         // and no window, and on macOS the Dock icon could not bring it back.
         window.on_window_should_close(cx, move |window, cx| {
+            super::window_state::save(window, cx);
             shell_weak_close
                 .update(cx, |shell, cx| {
                     shell.model.update(cx, |m, cx| m.request_quit(window, cx));
@@ -260,10 +269,20 @@ impl WorkspaceShell {
             auto_start_terminals,
             focus_handle,
             _drop_task: drop_task,
+            _window_save_task: None,
             _subscriptions,
         };
         shell.sync_children(window, cx);
         shell
+    }
+
+    /// Saves the window placement once it has stopped changing for [`WINDOW_SAVE_DELAY`], so a
+    /// drag, a resize or the zoom animation is saved once, at its end, and not frame by frame.
+    fn schedule_window_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._window_save_task = Some(cx.spawn_in(window, async move |_, cx| {
+            cx.background_executor().timer(WINDOW_SAVE_DELAY).await;
+            let _saved = cx.update(|window, cx| super::window_state::save(window, cx));
+        }));
     }
 
     pub fn model(&self) -> &Entity<WorkspaceModel> {
