@@ -5658,6 +5658,10 @@ fn lsp_diagnostics_populate_markers_hover_f8_unfold_and_problems_filters(cx: &mu
         window.render_frame(cx);
         assert_eq!(wb.read(cx).filtered_problems_diagnostics().len(), 1);
 
+        window.click("problems-filter-info", cx);
+        window.render_frame(cx);
+        assert_eq!(wb.read(cx).filtered_problems_diagnostics().len(), 0);
+
         window.click("problems-filter-all", cx);
         window.click("problems-scope-current", cx);
         window.render_frame(cx);
@@ -7186,4 +7190,130 @@ fn goto_line_and_symbol_respect_terminal_priority_in_workspace_shell(cx: &mut Te
     window.read_entity(&code_view, |view, _| {
         assert_eq!(view.active_path(), Some("main.rs"));
     });
+}
+
+#[gpui_kit::test]
+fn code_workbench_apply_workspace_edit_rolls_back_on_write_failure(cx: &mut TestAppContext) {
+    use std::str::FromStr;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&repo).expect("create repo");
+
+    let main_py = repo.join("main.py");
+    let a_py = repo.join("a.py");
+    let b_py = repo.join("b.py");
+    std::fs::write(&main_py, "main_old = 1\n").expect("write main.py");
+    std::fs::write(&a_py, "a_old = 1\n").expect("write a.py");
+    std::fs::write(&b_py, "b_old = 1\n").expect("write b.py");
+
+    // Make b.py read-only so writing it fails after a.py succeeds.
+    let mut perms = std::fs::metadata(&b_py)
+        .expect("metadata b.py")
+        .permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&b_py, perms).expect("set b.py readonly");
+
+    let core = Arc::new(Core::open(&home).expect("open core"));
+    let project = core
+        .add_project(repo.to_str().expect("utf8 repo"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(900.), px(600.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench captured");
+
+    cx.update_window(handle, |_, win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.py".to_string(), true, win, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "main.py loaded", |cx| {
+        wb.read_with(cx, |view, cx| {
+            view.active_editor_state()
+                .is_some_and(|s| s.read(cx).value().to_string() == "main_old = 1\n")
+        })
+    });
+
+    let uri_for = |p: &std::path::Path| {
+        let u = url::Url::from_file_path(p).expect("file url");
+        lsp_types::Uri::from_str(u.as_str()).expect("lsp uri")
+    };
+    let doc_edit = |p: &std::path::Path, new_text: &str| lsp_types::TextDocumentEdit {
+        text_document: lsp_types::OptionalVersionedTextDocumentIdentifier {
+            uri: uri_for(p),
+            version: None,
+        },
+        edits: vec![lsp_types::OneOf::Left(lsp_types::TextEdit {
+            range: lsp_types::Range::new(
+                lsp_types::Position::new(0, 0),
+                lsp_types::Position::new(0, 4),
+            ),
+            new_text: new_text.to_string(),
+        })],
+    };
+    let ws_edit = lsp_types::WorkspaceEdit {
+        document_changes: Some(lsp_types::DocumentChanges::Edits(vec![
+            doc_edit(&a_py, "a_new"),
+            doc_edit(&b_py, "b_new"),
+            doc_edit(&main_py, "main_new"),
+        ])),
+        ..Default::default()
+    };
+
+    cx.update_window(handle, |_, win, cx| {
+        wb.update(cx, |view, cx| {
+            view.apply_workspace_edit(ws_edit, win, cx).detach();
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "workspace edit error surfaced", |cx| {
+        wb.read_with(cx, |view, _| view.error_notice().is_some())
+    });
+
+    // Open tab must NOT be mutated, and a.py must be rolled back to its original content.
+    wb.read_with(cx, |view, cx| {
+        let editor = view.active_editor_state().expect("active editor");
+        assert_eq!(editor.read(cx).value().to_string(), "main_old = 1\n");
+        assert!(!view.is_active_dirty());
+        assert!(view.error_notice().is_some());
+    });
+    assert_eq!(
+        std::fs::read_to_string(&a_py).expect("read a.py"),
+        "a_old = 1\n",
+        "a.py must be rolled back when b.py write fails"
+    );
+
+    // Restore b.py permissions for tempdir cleanup.
+    let mut restore_perms = std::fs::metadata(&b_py)
+        .expect("metadata b.py")
+        .permissions();
+    restore_perms.set_readonly(false);
+    let _ = std::fs::set_permissions(&b_py, restore_perms);
 }

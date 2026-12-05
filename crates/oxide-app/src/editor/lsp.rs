@@ -585,30 +585,13 @@ impl LspManager {
 
     /// Resolves a `file://` URI to a relative path inside `root_path`.
     ///
-    /// Returns `None` for non-`file` URIs, unparseable URIs, missing paths, or
-    /// any path that resolves outside `root_path` (ADR-0016).
-    pub fn resolve_project_file_uri(root_path: &str, uri: &lsp_types::Uri) -> Option<String> {
-        let parsed = Url::parse(uri.as_str()).ok()?;
-        if parsed.scheme() != "file" {
-            return None;
-        }
-        let target = parsed.to_file_path().ok()?;
-        let canon_root = std::fs::canonicalize(root_path).ok()?;
-        let canon_target = std::fs::canonicalize(&target).ok()?;
-        if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
-            return None;
-        }
-        let rel = canon_target.strip_prefix(&canon_root).ok()?;
-        let rel_str = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("/");
-        if rel_str.is_empty() {
-            None
-        } else {
-            Some(rel_str)
-        }
+    /// Delegates to [`super::workspace_edit::resolve_project_uri`] so ADR-0016
+    /// path containment and regular-file checks live in one place.
+    pub fn resolve_project_file_uri(
+        root_path: &str,
+        uri: &lsp_types::Uri,
+    ) -> Result<String, String> {
+        super::workspace_edit::resolve_project_uri(root_path, uri)
     }
 
     fn next_generation(&mut self, language: &str) -> u64 {
@@ -1314,7 +1297,7 @@ impl LspManager {
 
 /// Callback that applies a `WorkspaceEdit` within the active Project's `CodeWorkbenchView`.
 pub type WorkspaceEditApplier =
-    Arc<dyn Fn(WorkspaceEdit, &mut Window, &mut App) -> Result<(), String>>;
+    Arc<dyn Fn(WorkspaceEdit, &mut Window, &mut App) -> Task<Result<(), String>>>;
 
 fn flush_doc_sync(
     doc_sync: &DocSyncMap,
@@ -1706,14 +1689,14 @@ impl CodeActionProvider for OxideLspProvider {
             }
 
             if let Some(edit) = resolved.edit {
-                cx.update(|window, cx| {
-                    if let Some(applier) = &apply_workspace_edit
-                        && let Err(err) = applier(edit, window, cx)
-                    {
-                        return Err(std::io::Error::other(err));
-                    }
-                    Ok(())
-                })??;
+                let task = cx.update(|window, cx| {
+                    apply_workspace_edit
+                        .as_ref()
+                        .map(|applier| applier(edit, window, cx))
+                })?;
+                if let Some(task) = task {
+                    task.await.map_err(std::io::Error::other)?;
+                }
             }
 
             if let Some(cmd) = resolved.command {

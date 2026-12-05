@@ -71,7 +71,7 @@ use super::visuals::{
 };
 use super::workspace_edit;
 use crate::assets::LucideIcon;
-use crate::bridge::{CoreGlobal, run_core};
+use crate::bridge::{CoreGlobal, run_core, run_core_in};
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
     CODE_CONTEXT, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine, DuplicateLineDown,
@@ -1552,15 +1552,28 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(rel_path) = LspManager::resolve_project_file_uri(&self.root_path, &params.uri)
-        else {
-            return;
-        };
+        let root_path = self.root_path.clone();
+        let uri = params.uri.clone();
         let pos = params
             .selection
             .map(|r| r.start)
             .unwrap_or_else(|| lsp_types::Position::new(0, 0));
-        self.jump_to(&rel_path, pos.line, pos.character, window, cx);
+        run_core_in(
+            window,
+            cx,
+            move |_core| LspManager::resolve_project_file_uri(&root_path, &uri),
+            move |this, result, window, cx| match result {
+                Ok(rel_path) => {
+                    this.jump_to(&rel_path, pos.line, pos.character, window, cx);
+                }
+                Err(err) => {
+                    diag::best_effort("show_document", Err::<(), _>(err.clone()));
+                    this.save_error = Some(err);
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
     }
 
     pub fn jump_to(
@@ -1898,7 +1911,7 @@ impl CodeWorkbenchView {
         let view_weak = cx.weak_entity();
         let applier: WorkspaceEditApplier = std::sync::Arc::new(move |edit, window, cx| {
             let Some(view) = view_weak.upgrade() else {
-                return Err("Code workbench is no longer open".to_string());
+                return Task::ready(Err("Code workbench is no longer open".to_string()));
             };
             view.update(cx, |this, cx| this.apply_workspace_edit(edit, window, cx))
         });
@@ -2057,129 +2070,132 @@ impl CodeWorkbenchView {
         edit: lsp_types::WorkspaceEdit,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<(), String> {
+    ) -> Task<Result<(), String>> {
         let raw_entries = match workspace_edit::extract_workspace_text_edits(&edit) {
             Ok(entries) => entries,
             Err(err) => {
                 self.save_error = Some(err.clone());
                 cx.notify();
-                return Err(err);
+                return Task::ready(Err(err));
             }
         };
+        if raw_entries.is_empty() {
+            self.save_error = None;
+            cx.notify();
+            return Task::ready(Ok(()));
+        }
 
-        // Validate ALL target URIs against the Project root before mutating anything (ADR-0016).
-        let mut validated: Vec<(String, Vec<lsp_types::TextEdit>)> =
-            Vec::with_capacity(raw_entries.len());
-        for (uri, edits) in raw_entries {
-            match workspace_edit::resolve_project_uri(&self.root_path, &uri) {
-                Ok(rel_path) => validated.push((rel_path, edits)),
+        let root_path = self.root_path.clone();
+        let project_id = self.project_id;
+        let core = std::sync::Arc::clone(&CoreGlobal::read(cx).core);
+
+        cx.spawn_in(window, async move |this, cx| {
+            // Phase 1 (off UI thread): validate ALL target URIs against the Project root (ADR-0016).
+            let validated = match cx
+                .background_executor()
+                .spawn(async move {
+                    let mut validated = Vec::with_capacity(raw_entries.len());
+                    for (uri, edits) in raw_entries {
+                        let rel_path = workspace_edit::resolve_project_uri(&root_path, &uri)?;
+                        validated.push((rel_path, edits));
+                    }
+                    Ok::<_, String>(validated)
+                })
+                .await
+            {
+                Ok(v) => v,
                 Err(err) => {
-                    self.save_error = Some(err.clone());
-                    cx.notify();
+                    let _ = this.update_in(cx, |this, _, cx| {
+                        this.save_error = Some(err.clone());
+                        cx.notify();
+                    });
+                    return Err(err);
+                }
+            };
+
+            // Phase 2 (foreground): partition open-tab vs unopened-file targets and validate open-tab edits.
+            struct OpenTabPlan {
+                editor_state: Entity<EditorState>,
+                expected_text: String,
+                single_edit: Option<lsp_types::TextEdit>,
+            }
+
+            let partitioned = this.update_in(cx, |this, _, cx| {
+                let mut open_plans = Vec::new();
+                let mut unopened_entries = Vec::new();
+
+                for (rel_path, edits) in validated {
+                    if let Some(tab) = this.tabs.iter().find(|t| t.path == rel_path) {
+                        let current_text = tab.editor_state.read(cx).value().to_string();
+                        let single_edit =
+                            workspace_edit::coalesce_edits_for_editor(&current_text, &edits)?;
+                        open_plans.push(OpenTabPlan {
+                            editor_state: tab.editor_state.clone(),
+                            expected_text: current_text,
+                            single_edit,
+                        });
+                    } else {
+                        unopened_entries.push((rel_path, edits));
+                    }
+                }
+
+                Ok::<_, String>((open_plans, unopened_entries))
+            });
+
+            let (open_plans, unopened_entries) = match partitioned {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => {
+                    let _ = this.update_in(cx, |this, _, cx| {
+                        this.save_error = Some(err.clone());
+                        cx.notify();
+                    });
+                    return Err(err);
+                }
+                Err(_) => return Err("Code workbench is no longer open".to_string()),
+            };
+
+            // Phase 3 (off UI thread): read all unopened files, compute edits, and write with rollback.
+            if !unopened_entries.is_empty() {
+                let write_res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        workspace_edit::apply_unopened_file_edits_with_rollback(
+                            &core,
+                            project_id,
+                            unopened_entries,
+                        )
+                    })
+                    .await;
+
+                if let Err(err) = write_res {
+                    let _ = this.update_in(cx, |this, _, cx| {
+                        this.save_error = Some(err.clone());
+                        cx.notify();
+                    });
                     return Err(err);
                 }
             }
-        }
 
-        enum PlannedTarget {
-            OpenTab {
-                editor_state: Entity<EditorState>,
-                single_edit: Option<lsp_types::TextEdit>,
-            },
-            UnopenedFile {
-                rel_path: String,
-                original: String,
-                updated: String,
-            },
-        }
-
-        let core = std::sync::Arc::clone(&CoreGlobal::read(cx).core);
-        let mut plan: Vec<PlannedTarget> = Vec::with_capacity(validated.len());
-
-        for (rel_path, edits) in validated {
-            if let Some(tab) = self.tabs.iter().find(|t| t.path == rel_path) {
-                let current_text = tab.editor_state.read(cx).value().to_string();
-                let single_edit =
-                    match workspace_edit::coalesce_edits_for_editor(&current_text, &edits) {
-                        Ok(edit) => edit,
-                        Err(err) => {
-                            self.save_error = Some(err.clone());
-                            cx.notify();
-                            return Err(err);
-                        }
-                    };
-                plan.push(PlannedTarget::OpenTab {
-                    editor_state: tab.editor_state.clone(),
-                    single_edit,
-                });
-            } else {
-                let fc = match core.read_file(self.project_id, &rel_path) {
-                    Ok(fc) => fc,
-                    Err(err) => {
-                        let msg = err.to_string();
-                        self.save_error = Some(msg.clone());
-                        cx.notify();
-                        return Err(msg);
-                    }
-                };
-                if fc.binary || fc.truncated {
-                    let msg = format!(
-                        "Cannot apply WorkspaceEdit to binary or truncated file '{rel_path}'"
-                    );
-                    self.save_error = Some(msg.clone());
-                    cx.notify();
-                    return Err(msg);
-                }
-                let updated = match workspace_edit::apply_text_edits_to_str(&fc.content, &edits) {
-                    Ok(u) => u,
-                    Err(err) => {
-                        self.save_error = Some(err.clone());
-                        cx.notify();
-                        return Err(err);
-                    }
-                };
-                plan.push(PlannedTarget::UnopenedFile {
-                    rel_path,
-                    original: fc.content,
-                    updated,
-                });
-            }
-        }
-
-        for target in plan {
-            match target {
-                PlannedTarget::OpenTab {
-                    editor_state,
-                    single_edit: Some(single_edit),
-                } => {
-                    editor_state.update(cx, |s, cx| {
-                        s.apply_lsp_edits(&vec![single_edit], window, cx);
-                    });
-                }
-                PlannedTarget::OpenTab {
-                    single_edit: None, ..
-                } => {}
-                PlannedTarget::UnopenedFile {
-                    rel_path,
-                    original,
-                    updated,
-                } => {
-                    if original != updated
-                        && let Err(err) =
-                            core.write_file(self.project_id, &rel_path, &original, &updated)
+            // Phase 4 (foreground): apply open-tab edits only after all unopened-file writes succeed.
+            let applied = this.update_in(cx, |this, window, cx| {
+                for plan in open_plans {
+                    if let Some(single_edit) = plan.single_edit
+                        && plan.editor_state.read(cx).value().to_string() == plan.expected_text
                     {
-                        let msg = err.to_string();
-                        self.save_error = Some(msg.clone());
-                        cx.notify();
-                        return Err(msg);
+                        plan.editor_state.update(cx, |s, cx| {
+                            s.apply_lsp_edits(&vec![single_edit], window, cx);
+                        });
                     }
                 }
+                this.save_error = None;
+                cx.notify();
+            });
+            if applied.is_err() {
+                return Err("Code workbench is no longer open".to_string());
             }
-        }
 
-        self.save_error = None;
-        cx.notify();
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2932,7 +2948,7 @@ impl CodeWorkbenchView {
             let res = task.await;
             let _ = this.update_in(cx, |this, window, cx| match res {
                 Ok(Some(edit)) => {
-                    let _ = this.apply_workspace_edit(edit, window, cx);
+                    this.apply_workspace_edit(edit, window, cx).detach();
                 }
                 Ok(None) => {
                     this.save_error = Some("Language server returned no rename edits".to_string());
@@ -4587,6 +4603,28 @@ impl Render for CodeWorkbenchView {
                                                                     cx.notify();
                                                                 },
                                                             )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("problems-filter-info")
+                                                        .test_support()
+                                                        .child(
+                                                            Button::new("problems-filter-info-btn")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .selected(
+                                                                    self.problems_severity_filter
+                                                                        == ProblemsSeverityFilter::Info,
+                                                                )
+                                                                .label("Info")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.problems_severity_filter =
+                                                                            ProblemsSeverityFilter::Info;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
                                                         ),
                                                 ),
                                         )

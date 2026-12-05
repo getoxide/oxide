@@ -23,6 +23,7 @@ pub enum ProblemsSeverityFilter {
     All,
     Errors,
     Warnings,
+    Info,
 }
 
 /// Scope filter for the Problems drawer.
@@ -88,6 +89,10 @@ pub fn filter_file_diagnostics(
             ProblemsSeverityFilter::Warnings => {
                 item.diagnostic.severity == Some(LspSeverity::WARNING)
             }
+            ProblemsSeverityFilter::Info => matches!(
+                item.diagnostic.severity,
+                Some(LspSeverity::INFORMATION) | Some(LspSeverity::HINT)
+            ),
         })
         .cloned()
         .collect()
@@ -350,7 +355,9 @@ mod tests {
         let items = vec![
             make_diag("a.rs", 0, 0, LspSeverity::ERROR, "e_a", None, None),
             make_diag("a.rs", 1, 0, LspSeverity::WARNING, "w_a", None, None),
+            make_diag("a.rs", 2, 0, LspSeverity::INFORMATION, "i_a", None, None),
             make_diag("b.rs", 0, 0, LspSeverity::ERROR, "e_b", None, None),
+            make_diag("b.rs", 1, 0, LspSeverity::HINT, "h_b", None, None),
         ];
 
         let only_errors = filter_file_diagnostics(
@@ -369,6 +376,18 @@ mod tests {
         );
         assert_eq!(current_warnings.len(), 1);
         assert_eq!(current_warnings[0].diagnostic.message, "w_a");
+
+        let only_info = filter_file_diagnostics(
+            &items,
+            ProblemsSeverityFilter::Info,
+            ProblemsScopeFilter::AllFiles,
+            Some("a.rs"),
+        );
+        let info_msgs: Vec<_> = only_info
+            .iter()
+            .map(|d| d.diagnostic.message.as_str())
+            .collect();
+        assert_eq!(info_msgs, vec!["i_a", "h_b"]);
     }
 
     #[test]

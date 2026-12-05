@@ -48,6 +48,32 @@ where
     })
 }
 
+/// Runs a blocking [`Core`] operation on GPUI's background executor and delivers the result to
+/// `cx`'s entity on the foreground window thread if the entity and window are still alive.
+pub fn run_core_in<V, T, F, G>(
+    window: &mut gpui_kit::Window,
+    cx: &mut Context<V>,
+    work: F,
+    apply: G,
+) -> Task<()>
+where
+    V: 'static,
+    T: Send + 'static,
+    F: FnOnce(Arc<Core>) -> T + Send + 'static,
+    G: FnOnce(&mut V, T, &mut gpui_kit::Window, &mut Context<V>) + 'static,
+{
+    let core = Arc::clone(&CoreGlobal::read(cx).core);
+    cx.spawn_in(window, async move |this, cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move { work(core) })
+            .await;
+        let _updated = this.update_in(cx, |view, window, cx| {
+            apply(view, result, window, cx);
+        });
+    })
+}
+
 struct BatchQueueState<T> {
     items: VecDeque<T>,
     closed: bool,

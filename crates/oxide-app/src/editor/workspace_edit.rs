@@ -284,6 +284,84 @@ pub fn coalesce_edits_for_editor(
     }))
 }
 
+/// Reads all unopened target files, computes their edited contents, and writes them sequentially
+/// via `core.write_file`. If any write fails (for example due to a concurrent on-disk
+/// modification), previously written files are rolled back to their original content.
+pub fn apply_unopened_file_edits_with_rollback(
+    core: &oxide_core::Core,
+    project_id: u32,
+    entries: Vec<(String, Vec<TextEdit>)>,
+) -> Result<(), String> {
+    apply_unopened_file_edits_with_hook(core, project_id, entries, |_| {})
+}
+
+fn apply_unopened_file_edits_with_hook(
+    core: &oxide_core::Core,
+    project_id: u32,
+    entries: Vec<(String, Vec<TextEdit>)>,
+    mut before_write: impl FnMut(&str),
+) -> Result<(), String> {
+    struct PlannedUnopened {
+        rel_path: String,
+        original: String,
+        updated: String,
+    }
+
+    let mut planned = Vec::with_capacity(entries.len());
+    for (rel_path, edits) in entries {
+        let fc = core
+            .read_file(project_id, &rel_path)
+            .map_err(|e| format!("Failed to read '{rel_path}': {e}"))?;
+        if fc.binary || fc.truncated {
+            return Err(format!(
+                "Cannot apply WorkspaceEdit to binary or truncated file '{rel_path}'"
+            ));
+        }
+        let updated = apply_text_edits_to_str(&fc.content, &edits)?;
+        planned.push(PlannedUnopened {
+            rel_path,
+            original: fc.content,
+            updated,
+        });
+    }
+
+    let mut written: Vec<(String, String, String)> = Vec::new();
+    for item in planned {
+        if item.original == item.updated {
+            continue;
+        }
+        before_write(&item.rel_path);
+        if let Err(err) = core.write_file(project_id, &item.rel_path, &item.original, &item.updated)
+        {
+            let mut rollback_failures = Vec::new();
+            let rolled_back = written.len();
+            for (prev_path, prev_original, prev_updated) in written.into_iter().rev() {
+                if let Err(rb_err) =
+                    core.write_file(project_id, &prev_path, &prev_updated, &prev_original)
+                {
+                    oxide_core::diag::best_effort("workspace_edit_rollback", Err::<(), _>(&rb_err));
+                    rollback_failures.push(format!("{prev_path}: {rb_err}"));
+                }
+            }
+            return if rollback_failures.is_empty() {
+                Err(format!(
+                    "Failed to write '{}' ({err}); rolled back {rolled_back} file(s)",
+                    item.rel_path
+                ))
+            } else {
+                Err(format!(
+                    "Failed to write '{}' ({err}); rollback failed for: {}",
+                    item.rel_path,
+                    rollback_failures.join("; ")
+                ))
+            };
+        }
+        written.push((item.rel_path, item.original, item.updated));
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,5 +423,64 @@ mod tests {
             .expect("some edit");
         let via_coalesced = apply_text_edits_to_str(src, &[coalesced]).expect("apply coalesced");
         assert_eq!(via_coalesced, direct);
+    }
+
+    #[test]
+    fn apply_unopened_file_edits_rolls_back_first_file_when_second_write_conflicts() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("home");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&home).expect("create home");
+        std::fs::create_dir_all(&repo).expect("create repo");
+
+        let file_a = repo.join("a.rs");
+        let file_b = repo.join("b.rs");
+        std::fs::write(&file_a, "let old_a = 1;\n").expect("write a.rs");
+        std::fs::write(&file_b, "let old_b = 2;\n").expect("write b.rs");
+
+        let core = oxide_core::Core::open(&home).expect("open core");
+        let project = core
+            .add_project(repo.to_str().expect("utf8 repo"))
+            .expect("add project");
+
+        let entries = vec![
+            (
+                "a.rs".to_string(),
+                vec![TextEdit {
+                    range: Range::new(Position::new(0, 4), Position::new(0, 9)),
+                    new_text: "new_a".to_string(),
+                }],
+            ),
+            (
+                "b.rs".to_string(),
+                vec![TextEdit {
+                    range: Range::new(Position::new(0, 4), Position::new(0, 9)),
+                    new_text: "new_b".to_string(),
+                }],
+            ),
+        ];
+
+        let err = apply_unopened_file_edits_with_hook(&core, project.id, entries, |rel_path| {
+            if rel_path == "b.rs" {
+                std::fs::write(&file_b, "let concurrent_b = 99;\n")
+                    .expect("simulate concurrent write");
+            }
+        })
+        .expect_err("second file write must fail on concurrent modification");
+
+        assert!(
+            err.contains("b.rs"),
+            "error should mention failing file b.rs: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file_a).expect("read a.rs"),
+            "let old_a = 1;\n",
+            "first file must be rolled back to its original content"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file_b).expect("read b.rs"),
+            "let concurrent_b = 99;\n",
+            "second file must preserve concurrent on-disk content"
+        );
     }
 }
