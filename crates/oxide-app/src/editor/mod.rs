@@ -3,6 +3,7 @@
 pub mod file_icons;
 pub mod files_view;
 pub mod indentation;
+pub mod language_rules;
 pub mod languages;
 pub mod lsp;
 pub mod settings;
