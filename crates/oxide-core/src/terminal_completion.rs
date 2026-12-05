@@ -79,7 +79,8 @@ pub fn complete(
     ))
 }
 
-/// Files and commands of `path_var` (the shell's `PATH`), without evaluating user input.
+/// Files and commands of `path_var` (Oxide's own `PATH`, not the shell's), without evaluating
+/// user input.
 fn path_completion(
     line: &str,
     cursor: usize,

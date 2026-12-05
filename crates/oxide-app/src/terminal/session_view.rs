@@ -16,8 +16,8 @@ use gpui_kit::component::input::{
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex,
-    scroll::ScrollableElement as _, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, InteractiveElementExt as _, Sizable as _,
+    StyledExt as _, h_flex, scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp, ClipboardEntry, ClipboardItem,
@@ -3347,7 +3347,10 @@ impl Render for TerminalSessionView {
                                             .id(("terminal-completion-list", self.tab_id))
                                             .max_h(px(264.))
                                             .overflow_y_scroll()
+                                            .lock_scroll_axis()
                                             .track_scroll(&self.completion_scroll)
+                                            // The wheel scrolls the menu, not the output behind it.
+                                            .on_scroll(|_, _, cx| cx.stop_propagation())
                                             .children(menu_rows),
                                     ),
                             )
@@ -3903,28 +3906,33 @@ mod tests {
                 "{when}: the chosen row {row:?} is outside the menu {menu:?}"
             );
         };
+        let selected = |window: &mut gpui_kit::VisualTestContext| {
+            view.update(window, |this, _| {
+                this.completion.as_ref().and_then(|m| m.selected)
+            })
+        };
+        view.update_in(window, |this, window, cx| this.focus_composer(window, cx));
+        window.run_until_parked();
         // Tab down past the rows the menu first shows.
         for _ in 0..30 {
-            view.update_in(window, |this, window, cx| this.on_tab(false, window, cx));
+            window.simulate_keystrokes("tab");
             window.run_until_parked();
         }
+        assert_eq!(selected(window), Some(29));
         assert_visible(window, "after Tab");
         // Shift+Tab wraps to the last row.
-        for _ in 0..31 {
-            view.update_in(window, |this, window, cx| this.on_tab(true, window, cx));
+        for _ in 0..30 {
+            window.simulate_keystrokes("shift-tab");
             window.run_until_parked();
         }
+        assert_eq!(selected(window), Some(39));
         assert_visible(window, "after Shift+Tab");
-        // The Up arrow (the same step) back to the top rows.
+        // The Up arrow back to the top rows.
         for _ in 0..38 {
-            view.update_in(window, |this, window, cx| {
-                if let Some(menu) = this.completion.as_mut() {
-                    menu.step(true);
-                }
-                this.show_completion(window, cx);
-            });
+            window.simulate_keystrokes("up");
             window.run_until_parked();
         }
+        assert_eq!(selected(window), Some(1));
         assert_visible(window, "after Up");
     }
 
