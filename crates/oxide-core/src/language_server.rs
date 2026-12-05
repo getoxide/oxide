@@ -293,15 +293,28 @@ impl LanguageServers {
         });
         let (sender, receiver) = bounded(128);
         let errors = sender.clone();
+        let last_stderr = Arc::new(Mutex::new(None::<String>));
+        let last_stderr_reader = Arc::clone(&last_stderr);
         std::thread::spawn(move || {
             let mut reader = BufReader::new(output);
-            while let Ok(Some(message)) = read_message(&mut reader) {
-                if sender.send(message).is_err() {
-                    return;
+            let exit_err = loop {
+                match read_message(&mut reader) {
+                    Ok(Some(message)) => {
+                        if sender.send(message).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(None) => break None,
+                    Err(err) => break Some(err.to_string()),
                 }
-            }
+            };
+            let reason = last_stderr_reader.lock_recover().clone().or(exit_err);
+            let params = match reason {
+                Some(message) => serde_json::json!({ "message": message }),
+                None => serde_json::json!({}),
+            };
             sender.tell(
-                serde_json::json!({"jsonrpc":"2.0", "method":"$/oxide/serverExited", "params":{}})
+                serde_json::json!({"jsonrpc":"2.0", "method":"$/oxide/serverExited", "params": params})
                     .to_string(),
             );
         });
@@ -310,6 +323,11 @@ impl LanguageServers {
             for line in
                 BoundedLines::new(&mut stderr, LOG_LINE_CAP).map_while(std::result::Result::ok)
             {
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    *last_stderr.lock_recover() =
+                        Some(trimmed.chars().take(300).collect::<String>());
+                }
                 if errors.send(serde_json::json!({"jsonrpc":"2.0", "method":"window/logMessage", "params":{"type":4,"message":line.chars().take(2000).collect::<String>()}}).to_string()).is_err() { break; }
             }
             // A line over the cap ends the log feed; keep emptying the pipe so the server never blocks.
