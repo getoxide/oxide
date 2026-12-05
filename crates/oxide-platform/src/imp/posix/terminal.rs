@@ -2,7 +2,7 @@
 //! process groups and sessions for interrupting and cleaning up.
 
 use super::process::terminate_group;
-use super::signal::{session_of, signal_group, signal_process};
+use super::signal::{ignore_gone, session_of, signal_group, signal_process};
 use crate::bounded_lines::BoundedLines;
 use crate::command::find_in;
 use crate::diag;
@@ -554,7 +554,10 @@ pub fn force_interrupt_foreground(shell_pid: u32, master: &dyn MasterPty) -> io:
         }
     }
     if !killed {
-        diag::best_effort("signal_process", signal_process(shell_pid, libc::SIGINT));
+        diag::best_effort(
+            "signal_process",
+            ignore_gone(signal_process(shell_pid, libc::SIGINT)),
+        );
     }
     Ok(())
 }
@@ -564,7 +567,10 @@ pub fn force_interrupt_foreground(shell_pid: u32, master: &dyn MasterPty) -> io:
 /// not keep the group looking alive.
 pub fn close_session(group: Option<i32>, grace: Duration, shell: &mut dyn ShellProcess) {
     let Some(group) = group else { return };
-    diag::best_effort("signal_group", signal_group(group, libc::SIGHUP));
+    diag::best_effort(
+        "signal_group",
+        ignore_gone(signal_group(group, libc::SIGHUP)),
+    );
     terminate_group(group, grace, || shell.reap());
     clean_up_session(Some(group));
 }
@@ -581,11 +587,17 @@ pub fn clean_up_session(group: Option<i32>) {
             if let Ok(pid) = line.trim().parse::<i32>()
                 && session_of(pid) == Some(session_id)
             {
-                diag::best_effort("signal_process", signal_process(pid, libc::SIGKILL));
+                diag::best_effort(
+                    "signal_process",
+                    ignore_gone(signal_process(pid, libc::SIGKILL)),
+                );
             }
         }
     }
-    diag::best_effort("signal_group", signal_group(session_id, libc::SIGKILL));
+    diag::best_effort(
+        "signal_group",
+        ignore_gone(signal_group(session_id, libc::SIGKILL)),
+    );
 }
 
 /// The programs of the foreground job of each shell in `shell_pids`: each PTY child leads its

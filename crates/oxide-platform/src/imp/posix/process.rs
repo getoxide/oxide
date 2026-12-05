@@ -1,6 +1,6 @@
 //! Process supervision on Unix: process groups, signals, liveness.
 
-use super::signal::{signal_group, signal_process};
+use super::signal::{ignore_gone, signal_group, signal_process};
 use crate::ProcessIdentity;
 use crate::diag;
 use std::io;
@@ -27,7 +27,10 @@ pub fn interrupt_group(pgid: i32) -> io::Result<()> {
 
 /// Ends group `pgid` at once without waiting for it; used when its stdout turned hostile.
 pub fn kill_group(pgid: i32) {
-    diag::best_effort("signal_group", signal_group(pgid, libc::SIGKILL));
+    diag::best_effort(
+        "signal_group",
+        ignore_gone(signal_group(pgid, libc::SIGKILL)),
+    );
 }
 
 /// Whether any process of group `pgid` still exists (zombies included).
@@ -59,7 +62,10 @@ pub fn terminate_group(pgid: i32, grace: Duration, mut reap: impl FnMut()) {
     if pgid <= 0 {
         return;
     }
-    diag::best_effort("signal_group", signal_group(pgid, libc::SIGTERM));
+    diag::best_effort(
+        "signal_group",
+        ignore_gone(signal_group(pgid, libc::SIGTERM)),
+    );
     let deadline = Instant::now() + grace;
     let mut killed = false;
     loop {
@@ -68,7 +74,10 @@ pub fn terminate_group(pgid: i32, grace: Duration, mut reap: impl FnMut()) {
             return;
         }
         if !killed && Instant::now() >= deadline {
-            diag::best_effort("signal_group", signal_group(pgid, libc::SIGKILL));
+            diag::best_effort(
+                "signal_group",
+                ignore_gone(signal_group(pgid, libc::SIGKILL)),
+            );
             killed = true;
         }
         // After SIGKILL the group dies at once; this bound only guards against uninterruptible
