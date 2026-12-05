@@ -953,7 +953,11 @@ impl Element for TerminalGridElement {
                     wavy: false,
                 });
 
-                if wide {
+                // Isolate wide and non-ASCII cells into their own single-cell spans so fallback
+                // glyphs with narrow or non-monospace advances (<= 0.5 * cell_width, e.g. `⬝` or
+                // `■`) are never misclassified as combining marks by GPUI's `force_width` layout
+                // and cannot shift subsequent columns in the row.
+                if wide || !ch_str.is_ascii() {
                     push_text_span(
                         &mut line_text,
                         &mut runs,
@@ -963,8 +967,8 @@ impl Element for TerminalGridElement {
                         window,
                         &mut text_spans,
                     );
-                    let mut wide_text = ch_str.to_string();
-                    let mut wide_runs = vec![TextRun {
+                    let mut cell_text = ch_str.to_string();
+                    let mut cell_runs = vec![TextRun {
                         len: ch_str.len(),
                         font: Font {
                             family: layout.font_family.clone(),
@@ -979,15 +983,15 @@ impl Element for TerminalGridElement {
                         strikethrough: None,
                     }];
                     push_text_span(
-                        &mut wide_text,
-                        &mut wide_runs,
+                        &mut cell_text,
+                        &mut cell_runs,
                         col,
                         layout.font_size,
                         None,
                         window,
                         &mut text_spans,
                     );
-                    span_start_col = col.saturating_add(2);
+                    span_start_col = col.saturating_add(if wide { 2 } else { 1 });
                     continue;
                 }
 
@@ -1655,5 +1659,79 @@ mod tests {
         // Click outside the URL ("Open:" at col 1, or "enter" on row 3).
         assert_eq!(url_at_cell(screen, 0, 1), None);
         assert_eq!(url_at_cell(screen, 3, 5), None);
+    }
+
+    #[gpui_kit::test]
+    async fn non_ascii_spinner_cells_do_not_shift_following_columns(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{IntoElement, Render};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply_theme(crate::theme::Appearance::default(), cx);
+        });
+
+        struct GridHarness {
+            screen: Rc<RefCell<vt100::Screen>>,
+            line_cache: LineShapeCache,
+        }
+
+        impl Render for GridHarness {
+            fn render(
+                &mut self,
+                _: &mut Window,
+                _: &mut gpui_kit::Context<Self>,
+            ) -> impl IntoElement {
+                TerminalGridElement::new("test-grid", Rc::clone(&self.screen))
+                    .fill_height(true)
+                    .line_cache(Rc::clone(&self.line_cache))
+            }
+        }
+
+        let mut parser = vt100::Parser::new(nz(4), nz(40), 0);
+        parser.process("⬝⬝■■■■■  esc interrupt".as_bytes());
+        let screen = Rc::new(RefCell::new(parser.screen().clone()));
+        let line_cache: LineShapeCache = Rc::new(RefCell::new(TerminalLineCache::default()));
+
+        let (view, window) = cx.add_window_view(|_, _| GridHarness {
+            screen: Rc::clone(&screen),
+            line_cache: Rc::clone(&line_cache),
+        });
+        window.run_until_parked();
+
+        let cols_frame1: Vec<u16> = {
+            let cache = line_cache.borrow();
+            cache
+                .rows
+                .get(&0)
+                .expect("row 0 should be cached")
+                .text_spans
+                .iter()
+                .map(|span| span.start_col)
+                .collect()
+        };
+        assert_eq!(cols_frame1, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+
+        // Advance the animation frame so the number of `⬝` cells before `esc interrupt` changes.
+        parser.process(b"\r");
+        parser.process("■■■■■⬝⬝  esc interrupt".as_bytes());
+        *screen.borrow_mut() = parser.screen().clone();
+        line_cache.borrow_mut().clear();
+        view.update(window, |_, cx| cx.notify());
+        window.run_until_parked();
+
+        let cols_frame2: Vec<u16> = {
+            let cache = line_cache.borrow();
+            cache
+                .rows
+                .get(&0)
+                .expect("row 0 should be cached")
+                .text_spans
+                .iter()
+                .map(|span| span.start_col)
+                .collect()
+        };
+        assert_eq!(cols_frame2, vec![0, 1, 2, 3, 4, 5, 6, 7]);
     }
 }
