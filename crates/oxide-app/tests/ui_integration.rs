@@ -6701,3 +6701,489 @@ fn rename_and_format_respect_terminal_priority_in_workspace_shell(cx: &mut TestA
         assert_eq!(editor.value().to_string(), "old_sym=1\n");
     });
 }
+#[gpui_kit::test]
+fn code_workbench_goto_line_and_quick_open_colon_line(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::component::input::Position as EditorPosition;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("goto-line-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    let mut content = String::new();
+    for i in 1..=25 {
+        if i == 12 {
+            content.push_str("fn foldable() {\n");
+        } else if i == 18 {
+            content.push_str("}\n");
+        } else {
+            content.push_str(&format!("    let line_{i} = {i};\n"));
+        }
+    }
+    std::fs::write(repo_dir.join("main.rs"), &content).expect("write main.rs");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+    let storage = UiStorage::in_memory();
+    let (wb, mut window) = open_code_workbench_window(&core, storage, project.id, &repo_dir, cx);
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, win, cx);
+        });
+    });
+
+    wait_until(&mut *window, "main.rs loaded for goto line", |cx| {
+        wb.read_with(cx, |view, cx| {
+            view.active_editor_state()
+                .is_some_and(|s| !s.read(cx).value().is_empty())
+        })
+    });
+
+    // Fold lines 12..18 (0-based 11..17) and place origin cursor at (1, 2).
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        wb.update(cx, |view, cx| {
+            let editor = view.active_editor_state().expect("editor").clone();
+            editor.update(cx, |s, cx| {
+                let folded = s.set_folded(11, true, cx);
+                assert!(folded, "expected fold at line 12");
+                s.set_cursor_position(EditorPosition::new(1, 2), win, cx);
+                s.focus(win, cx);
+            });
+        });
+        win.render_frame(cx);
+    });
+
+    // 1. Ctrl+G -> Go to Line modal -> enter 15:4.
+    window.simulate_keystrokes("ctrl-g");
+    window.run_until_parked();
+    window.update(|win, cx| {
+        assert!(
+            win.has_active_dialog(cx),
+            "Ctrl+G should open Go to Line dialog"
+        );
+    });
+
+    window.simulate_keystrokes("1 5 : 4 enter");
+    window.run_until_parked();
+
+    window.update(|_, cx| {
+        wb.update(cx, |view, cx| {
+            let editor = view.active_editor_state().expect("editor").clone();
+            editor.update(cx, |s, cx| {
+                assert_eq!(s.cursor_position(), EditorPosition::new(14, 3));
+                assert!(
+                    !s.unfold_at(EditorPosition::new(14, 0), cx),
+                    "Go to Line must have already unfolded the region hiding line 15"
+                );
+            });
+        });
+    });
+
+    let back_key = if cfg!(target_os = "macos") {
+        "ctrl--"
+    } else {
+        "alt-left"
+    };
+    window.simulate_keystrokes(back_key);
+    window.run_until_parked();
+    window.read_entity(&wb, |view, cx| {
+        let editor = view.active_editor_state().expect("editor").read(cx);
+        assert_eq!(editor.cursor_position(), EditorPosition::new(1, 2));
+    });
+
+    // 2. Quick Open (:8:2) jumps directly to line 8, col 2 (0-based 7, 1) and records nav history.
+    window.simulate_keystrokes("secondary-p");
+    window.run_until_parked();
+    window.simulate_keystrokes(": 8 : 2 enter");
+    window.run_until_parked();
+
+    window.read_entity(&wb, |view, cx| {
+        let editor = view.active_editor_state().expect("editor").read(cx);
+        assert_eq!(editor.cursor_position(), EditorPosition::new(7, 1));
+    });
+
+    window.simulate_keystrokes(back_key);
+    window.run_until_parked();
+    window.read_entity(&wb, |view, cx| {
+        let editor = view.active_editor_state().expect("editor").read(cx);
+        assert_eq!(editor.cursor_position(), EditorPosition::new(1, 2));
+    });
+}
+
+fn write_symbol_fixture_lsp(home_dir: &std::path::Path, repo_dir: &std::path::Path) {
+    let script_path = home_dir.join("symbol_fixture_lsp.py");
+    let main_uri = url::Url::from_file_path(repo_dir.join("src/nested/main.py"))
+        .expect("main.py uri")
+        .to_string();
+    let flat_uri = url::Url::from_file_path(repo_dir.join("flat.py"))
+        .expect("flat.py uri")
+        .to_string();
+    let script = format!(
+        r#"import json
+import sys
+
+docs = {{}}
+MAIN_URI = {main_uri:?}
+FLAT_URI = {flat_uri:?}
+
+def send(value):
+    payload = json.dumps(value, ensure_ascii=False).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {{len(payload)}}\r\n\r\n".encode() + payload)
+    sys.stdout.buffer.flush()
+
+while True:
+    length = None
+    while True:
+        header = sys.stdin.buffer.readline()
+        if not header:
+            sys.exit(0)
+        if header in (b"\r\n", b"\n"):
+            break
+        if header.lower().startswith(b"content-length:"):
+            length = int(header.split(b":", 1)[1])
+    request = json.loads(sys.stdin.buffer.read(length))
+    method = request.get("method")
+    if method == "initialize":
+        send({{
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": {{
+                "capabilities": {{
+                    "textDocumentSync": 1,
+                    "documentSymbolProvider": True
+                }}
+            }}
+        }})
+    elif method == "textDocument/didOpen":
+        td = request["params"]["textDocument"]
+        docs[td["uri"]] = td["text"]
+    elif method == "textDocument/didChange":
+        uri = request["params"]["textDocument"]["uri"]
+        docs[uri] = request["params"]["contentChanges"][0]["text"]
+    elif method == "textDocument/documentSymbol":
+        uri = request["params"]["textDocument"]["uri"]
+        text = docs.get(uri, "")
+        if uri == FLAT_URI:
+            result = [{{
+                "name": "flat_alpha",
+                "kind": 12,
+                "location": {{
+                    "uri": FLAT_URI,
+                    "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 1, "character": 15}}}}
+                }}
+            }}]
+        else:
+            children = [{{
+                "name": "helper",
+                "kind": 6,
+                "range": {{"start": {{"line": 1, "character": 4}}, "end": {{"line": 3, "character": 17}}}},
+                "selectionRange": {{"start": {{"line": 1, "character": 8}}, "end": {{"line": 1, "character": 14}}}}
+            }}]
+            if "def dynamic_sym" in text:
+                children.append({{
+                    "name": "dynamic_sym",
+                    "kind": 6,
+                    "range": {{"start": {{"line": 4, "character": 4}}, "end": {{"line": 5, "character": 12}}}},
+                    "selectionRange": {{"start": {{"line": 4, "character": 8}}, "end": {{"line": 4, "character": 19}}}}
+                }})
+            result = [{{
+                "name": "Service",
+                "kind": 5,
+                "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 6, "character": 0}}}},
+                "selectionRange": {{"start": {{"line": 0, "character": 6}}, "end": {{"line": 0, "character": 13}}}},
+                "children": children
+            }}]
+        send({{"jsonrpc": "2.0", "id": request["id"], "result": result}})
+    elif "id" in request:
+        send({{"jsonrpc": "2.0", "id": request["id"], "result": None}})
+"#
+    );
+    std::fs::write(&script_path, script).expect("write symbol_fixture_lsp.py");
+    let python = find_python_executable();
+    std::fs::write(
+        home_dir.join("language-servers.json"),
+        serde_json::json!({
+            "python": {
+                "command": python,
+                "args": [script_path],
+                "interpreter": null
+            }
+        })
+        .to_string(),
+    )
+    .expect("write language-servers.json");
+}
+
+#[gpui_kit::test]
+fn code_workbench_goto_symbol_and_breadcrumbs_with_fixture_lsp(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::component::input::Position as EditorPosition;
+    use oxide_app_lib::editor::lsp::LanguageServerStatus;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("symbol-repo");
+    std::fs::create_dir_all(repo_dir.join("src/nested")).expect("create nested dir");
+    write_symbol_fixture_lsp(temp.path(), &repo_dir);
+
+    std::fs::write(
+        repo_dir.join("src/nested/main.py"),
+        "class Service:\n    def helper(self):\n        x = 1\n        return x\n",
+    )
+    .expect("write main.py");
+    std::fs::write(
+        repo_dir.join("flat.py"),
+        "def flat_alpha():\n    return 1\n",
+    )
+    .expect("write flat.py");
+    std::fs::write(repo_dir.join("notes.txt"), "plain text\n").expect("write notes.txt");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+    let storage = UiStorage::in_memory();
+    let (wb, mut window) = open_code_workbench_window(&core, storage, project.id, &repo_dir, cx);
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("src/nested/main.py".to_string(), true, win, cx);
+        });
+    });
+
+    wait_until(
+        &mut *window,
+        "python symbol server ready and breadcrumbs populated",
+        |cx| {
+            wb.read_with(cx, |view, cx| {
+                view.language_server_status("python") == LanguageServerStatus::Ready
+                    && view
+                        .active_breadcrumb_parts(cx)
+                        .is_some_and(|(segs, syms)| {
+                            segs == vec!["src", "nested", "main.py"] && !syms.is_empty()
+                        })
+            })
+        },
+    );
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            let editor = view.active_editor_state().expect("editor").clone();
+            editor.update(cx, |s, cx| {
+                s.set_cursor_position(EditorPosition::new(2, 8), win, cx);
+                s.focus(win, cx);
+            });
+        });
+        win.render_frame(cx);
+    });
+
+    window.update(|win, cx| {
+        win.render_frame(cx);
+    });
+
+    window.read_entity(&wb, |view, cx| {
+        let (segs, syms) = view.active_breadcrumb_parts(cx).expect("breadcrumb parts");
+        assert_eq!(segs, vec!["src", "nested", "main.py"]);
+        let sym_names: Vec<&str> = syms.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(sym_names, vec!["Service", "helper"]);
+    });
+
+    // Move cursor to (0, 0), edit buffer without waiting for debounce, then invoke Mod+Shift+O.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            let editor = view.active_editor_state().expect("editor").clone();
+            editor.update(cx, |s, cx| {
+                s.replace_all(
+                    "class Service:\n    def helper(self):\n        x = 1\n        return x\n    def dynamic_sym(self):\n        pass\n",
+                    win,
+                    cx,
+                );
+                s.set_cursor_position(EditorPosition::new(0, 0), win, cx);
+                s.focus(win, cx);
+            });
+        });
+        win.render_frame(cx);
+    });
+
+    window.simulate_keystrokes("shift-secondary-o");
+    for _ in 0..40 {
+        window
+            .background_executor
+            .advance_clock(std::time::Duration::from_millis(15));
+        window.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    window.run_until_parked();
+    window.update(|win, cx| {
+        assert!(
+            win.has_active_dialog(cx),
+            "Mod+Shift+O should open Go to Symbol dialog"
+        );
+    });
+
+    // Filter to "dynamic" and confirm -> jumps to (4, 8) and records nav history.
+    window.simulate_keystrokes("d y n a m i c enter");
+    window.run_until_parked();
+    window.update(|win, cx| {
+        assert!(
+            !win.has_active_dialog(cx),
+            "Enter in Go to Symbol should confirm and close dialog"
+        );
+    });
+    window.read_entity(&wb, |view, cx| {
+        let editor = view.active_editor_state().expect("editor").read(cx);
+        assert_eq!(
+            editor.cursor_position(),
+            EditorPosition::new(4, 8),
+            "editor text={:?}, breadcrumbs={:?}",
+            editor.value(),
+            view.active_breadcrumb_parts(cx)
+        );
+    });
+
+    // Go Back returns to (0, 0).
+    let back_key = if cfg!(target_os = "macos") {
+        "ctrl--"
+    } else {
+        "alt-left"
+    };
+    window.simulate_keystrokes(back_key);
+    window.run_until_parked();
+    window.read_entity(&wb, |view, cx| {
+        let editor = view.active_editor_state().expect("editor").read(cx);
+        assert_eq!(editor.cursor_position(), EditorPosition::new(0, 0));
+    });
+
+    // Open flat.py (SymbolInformation[]) and verify Mod+Shift+O jumps to flat_alpha.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("flat.py".to_string(), true, win, cx);
+        });
+    });
+    wait_until(&mut *window, "flat.py loaded", |cx| {
+        wb.read_with(cx, |view, cx| {
+            view.active_path() == Some("flat.py")
+                && view
+                    .active_editor_state()
+                    .is_some_and(|s| !s.read(cx).value().is_empty())
+        })
+    });
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            let editor = view.active_editor_state().expect("editor").clone();
+            editor.update(cx, |s, cx| {
+                s.set_cursor_position(EditorPosition::new(1, 4), win, cx);
+                s.focus(win, cx);
+            });
+        });
+        win.render_frame(cx);
+    });
+    window.simulate_keystrokes("shift-secondary-o");
+    for _ in 0..40 {
+        window
+            .background_executor
+            .advance_clock(std::time::Duration::from_millis(15));
+        window.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    window.run_until_parked();
+    window.simulate_keystrokes("enter");
+    window.run_until_parked();
+    window.read_entity(&wb, |view, cx| {
+        let editor = view.active_editor_state().expect("editor").read(cx);
+        assert_eq!(editor.cursor_position(), EditorPosition::new(0, 0));
+    });
+
+    // Non-LSP file (notes.txt) opens dialog cleanly without crashing.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("notes.txt".to_string(), true, win, cx);
+        });
+    });
+    wait_until(&mut *window, "notes.txt loaded", |cx| {
+        wb.read_with(cx, |view, cx| {
+            view.active_path() == Some("notes.txt")
+                && view
+                    .active_editor_state()
+                    .is_some_and(|s| !s.read(cx).value().is_empty())
+        })
+    });
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.active_editor_state()
+                .expect("editor")
+                .update(cx, |s, cx| s.focus(win, cx));
+        });
+        win.render_frame(cx);
+    });
+    window.simulate_keystrokes("shift-secondary-o");
+    window.run_until_parked();
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(win.has_active_dialog(cx));
+    });
+}
+
+#[gpui_kit::test]
+fn goto_line_and_symbol_respect_terminal_priority_in_workspace_shell(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("term-prio-goto-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (shell, window) = cx.add_window_view(WorkspaceShell::new_without_pty);
+    let tab_id = shell.update(window, |s, cx| {
+        s.model().update(cx, |m, cx| {
+            m.open_terminal(Some(project.id), cx);
+            m.selected_tab_id.expect("active terminal tab")
+        })
+    });
+    window.run_until_parked();
+
+    let code_view = window.read_entity(&shell, |s, _| {
+        s.code_view_for_project(project.id)
+            .expect("code view")
+            .clone()
+    });
+    window.update(|win, cx| {
+        code_view.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+
+    // Focus Terminal.
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        win.click(("terminal-session", tab_id), cx);
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    window.simulate_keystrokes("ctrl-g");
+    window.simulate_keystrokes("shift-secondary-o");
+    window.run_until_parked();
+
+    // `WorkspaceShell::new_without_pty` is hosted without `Root`, so if either
+    // `Ctrl+G` or `Mod+Shift+O` had reached `CodeWorkbenchView`, `open_dialog`
+    // would have panicked; reaching here with `main.rs` still active proves
+    // Terminal priority prevented both Code modals from opening.
+    window.read_entity(&code_view, |view, _| {
+        assert_eq!(view.active_path(), Some("main.rs"));
+    });
+}

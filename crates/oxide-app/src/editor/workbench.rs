@@ -57,6 +57,10 @@ use super::lsp::{
     FileDiagnostic, LanguageServerStatus, LspManager, WorkspaceEditApplier,
     active_parameter_byte_range, should_trigger_signature_help,
 };
+use super::navigation::{
+    DocumentSymbolItem, clamp_line_col, enclosing_symbol_chain, filter_document_symbols,
+    parse_line_col_input, path_segments, symbol_kind_label,
+};
 use super::settings::{
     AutoIndentOption, CodeEditorSettings, LineNumbersOption, RenderWhitespaceOption,
     TAB_SIZE_OPTIONS, WordWrapOption,
@@ -72,10 +76,11 @@ use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
     CODE_CONTEXT, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine, DuplicateLineDown,
     DuplicateLineUp, FindAndReplace, FindInFile, Fold, FoldAll, FormatDocument, GoToDefinition,
-    InsertLineBelow, JumpToMatchingBracket, MoveLineDown, MoveLineUp, NavigateBack,
-    NavigateForward, NextProblem, PreviousProblem, QuickFix, QuickOpen, RenameSymbol, SaveAllFiles,
-    SaveFile, SelectAllOccurrences, SelectNextOccurrence, ShowHover, ToggleBlockComment,
-    ToggleLineComment, TriggerCompletions, TriggerSignatureHelp, Unfold, UnfoldAll,
+    GoToLine, GoToSymbol, InsertLineBelow, JumpToMatchingBracket, MoveLineDown, MoveLineUp,
+    NavigateBack, NavigateForward, NextProblem, PreviousProblem, QuickFix, QuickOpen, RenameSymbol,
+    SaveAllFiles, SaveFile, SelectAllOccurrences, SelectNextOccurrence, ShowHover,
+    ToggleBlockComment, ToggleLineComment, TriggerCompletions, TriggerSignatureHelp, Unfold,
+    UnfoldAll,
 };
 use crate::storage::keys;
 use crate::theme::OxideTheme;
@@ -105,6 +110,9 @@ struct EditorTab {
     last_selection: Range<usize>,
     last_bracket_match_ranges: Vec<Range<usize>>,
     last_word_occurrence_ranges: Vec<Range<usize>>,
+    symbols: Vec<DocumentSymbolItem>,
+    symbols_dirty: bool,
+    symbols_task: Option<Task<()>>,
     _sub: Subscription,
     _observe_sub: Subscription,
     _edits_sub: Subscription,
@@ -154,6 +162,8 @@ impl EditorTab {
 }
 
 type QuickOpenPickCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
+type GoToLineCallback = Rc<dyn Fn(u32, Option<u32>, &mut Window, &mut App)>;
+type GoToSymbolPickCallback = Rc<dyn Fn(DocumentSymbolItem, &mut Window, &mut App)>;
 
 const QUICK_OPEN_INDEX_LIMIT: usize = 50_000;
 const QUICK_OPEN_MAX_RESULTS: usize = 40;
@@ -179,12 +189,14 @@ fn filter_cached_files(files: &[(String, String)], query: &str, limit: usize) ->
 
 struct QuickOpenModal {
     project_id: u32,
+    active_path: Option<String>,
     input: Entity<InputState>,
     results: Vec<String>,
     selected: usize,
     search_generation: u64,
     cached_files: Option<Vec<(String, String)>>,
     on_pick: QuickOpenPickCallback,
+    on_goto_line: Option<GoToLineCallback>,
     _index_task: Option<Task<()>>,
     _search_task: Option<Task<()>>,
     _sub: Subscription,
@@ -193,26 +205,54 @@ struct QuickOpenModal {
 impl QuickOpenModal {
     fn new(
         project_id: u32,
+        active_path: Option<String>,
         on_pick: QuickOpenPickCallback,
+        on_goto_line: Option<GoToLineCallback>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find file by name…"));
-        let sub = cx.subscribe(&input, |this, state, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) {
-                let q = state.read(cx).value().to_string();
-                this.refresh(q, cx);
-            }
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Find file by name, or :line[:col]…")
         });
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, state, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    let q = state.read(cx).value().to_string();
+                    this.refresh(q, cx);
+                }
+                InputEvent::PressEnter { .. } => {
+                    let query = state.read(cx).value().to_string();
+                    if query.trim().starts_with(':') {
+                        if let Some((line, col)) = parse_line_col_input(&query)
+                            && this.active_path.is_some()
+                            && let Some(cb) = &this.on_goto_line
+                        {
+                            let cb = Rc::clone(cb);
+                            window.close_dialog(cx);
+                            cb(line, col, window, cx);
+                        }
+                    } else if let Some(path) = this.results.get(this.selected).cloned() {
+                        let on_pick = Rc::clone(&this.on_pick);
+                        window.close_dialog(cx);
+                        on_pick(path, window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
         input.update(cx, |s, cx| s.focus(window, cx));
         let mut modal = Self {
             project_id,
+            active_path,
             input,
             results: Vec::new(),
             selected: 0,
             search_generation: 0,
             cached_files: None,
             on_pick,
+            on_goto_line,
             _index_task: None,
             _search_task: None,
             _sub: sub,
@@ -282,6 +322,11 @@ impl QuickOpenModal {
         let generation = self.search_generation;
         self._search_task = None;
 
+        if query.trim().starts_with(':') {
+            cx.notify();
+            return;
+        }
+
         if let Some(files) = &self.cached_files {
             self.results = filter_cached_files(files, &query, QUICK_OPEN_MAX_RESULTS);
             self.selected = 0;
@@ -311,26 +356,48 @@ impl QuickOpenModal {
 impl Render for QuickOpenModal {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let query = self.input.read(cx).value().to_string();
+        let is_goto_line = query.trim().starts_with(':');
+        let parsed_line_col = if is_goto_line {
+            parse_line_col_input(&query)
+        } else {
+            None
+        };
+        let active_path = self.active_path.clone();
         let results = self.results.clone();
         let selected = self.selected;
         v_flex()
             .w_full()
             .gap_2()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let query = this.input.read(cx).value().to_string();
+                let is_goto_line = query.trim().starts_with(':');
                 match ev.keystroke.key.as_str() {
-                    "down" => {
+                    "down" if !is_goto_line => {
                         if !this.results.is_empty() {
                             this.selected = (this.selected + 1).min(this.results.len() - 1);
                             cx.notify();
                         }
                         cx.stop_propagation();
                     }
-                    "up" => {
+                    "up" if !is_goto_line => {
                         this.selected = this.selected.saturating_sub(1);
                         cx.notify();
                         cx.stop_propagation();
                     }
                     "enter" => {
+                        if is_goto_line {
+                            if let Some((line, col)) = parse_line_col_input(&query)
+                                && this.active_path.is_some()
+                                && let Some(cb) = &this.on_goto_line
+                            {
+                                let cb = Rc::clone(cb);
+                                window.close_dialog(cx);
+                                cb(line, col, window, cx);
+                            }
+                            cx.stop_propagation();
+                            return;
+                        }
                         if let Some(path) = this.results.get(this.selected).cloned() {
                             let on_pick = Rc::clone(&this.on_pick);
                             window.close_dialog(cx);
@@ -342,8 +409,58 @@ impl Render for QuickOpenModal {
                 }
             }))
             .child(Input::new(&self.input).small())
-            .child(
+            .child(if is_goto_line {
+                let palette = OxideTheme::read(cx).palette;
+                let (label, clickable) = match (&active_path, parsed_line_col) {
+                    (Some(p), Some((line, Some(col)))) => {
+                        (format!("Go to line {line}, column {col} in {p}"), true)
+                    }
+                    (Some(p), Some((line, None))) => (format!("Go to line {line} in {p}"), true),
+                    (None, _) => ("Open a file first to jump to a line".to_string(), false),
+                    (Some(_), None) => (
+                        "Type :line or :line:col (e.g. :42 or :42:10)".to_string(),
+                        false,
+                    ),
+                };
+                let on_goto_line = self.on_goto_line_cb();
                 v_flex()
+                    .child(
+                        h_flex()
+                            .id("qo-goto-line-row")
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(theme.radius)
+                            .when(clickable, |el| {
+                                el.cursor_pointer()
+                                    .bg(theme.list_active)
+                                    .hover(|h| h.bg(theme.list_hover))
+                                    .active(|h| h.bg(palette.element_active))
+                                    .on_click(move |_, window, cx| {
+                                        if let (Some((line, col)), Some(cb)) =
+                                            (parsed_line_col, on_goto_line.as_ref())
+                                        {
+                                            window.close_dialog(cx);
+                                            cb(line, col, window, cx);
+                                        }
+                                    })
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if clickable {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .truncate()
+                                    .child(label),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .id("symbol-list")
+                    .test_support()
                     .max_h(px(320.))
                     .overflow_y_scrollbar()
                     .gap_0p5()
@@ -371,8 +488,313 @@ impl Render for QuickOpenModal {
                                     .truncate()
                                     .child(path),
                             )
-                    })),
+                    }))
+                    .into_any_element()
+            })
+    }
+}
+
+impl QuickOpenModal {
+    fn on_goto_line_cb(&self) -> Option<GoToLineCallback> {
+        self.on_goto_line.clone()
+    }
+}
+
+struct GoToLineModal {
+    input: Entity<InputState>,
+    current_line: u32,
+    total_lines: u32,
+    on_submit: GoToLineCallback,
+    _sub: Subscription,
+}
+
+impl GoToLineModal {
+    fn new(
+        current_line: u32,
+        total_lines: u32,
+        on_submit: GoToLineCallback,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Line or line:col (1-based), e.g. 42 or 42:10")
+        });
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, state, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => {
+                    let raw = state.read(cx).value().to_string();
+                    if let Some((line, col)) = parse_line_col_input(&raw) {
+                        let on_submit = Rc::clone(&this.on_submit);
+                        window.close_dialog(cx);
+                        on_submit(line, col, window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+        input.update(cx, |s, cx| s.focus(window, cx));
+        Self {
+            input,
+            current_line,
+            total_lines,
+            on_submit,
+            _sub: sub,
+        }
+    }
+}
+
+impl Render for GoToLineModal {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let value = self.input.read(cx).value().to_string();
+        let hint = match parse_line_col_input(&value) {
+            Some((line, Some(col))) => format!("Jump to line {line}, column {col}"),
+            Some((line, None)) => format!("Jump to line {line}"),
+            None if value.trim().is_empty() => {
+                format!(
+                    "Current line {} of {} (enter line or line:col)",
+                    self.current_line, self.total_lines
+                )
+            }
+            None => "Enter a valid 1-based line number (e.g. 15 or 15:4)".to_string(),
+        };
+
+        v_flex()
+            .w_full()
+            .gap_2()
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key.as_str() == "enter" {
+                    let raw = this.input.read(cx).value().to_string();
+                    if let Some((line, col)) = parse_line_col_input(&raw) {
+                        let on_submit = Rc::clone(&this.on_submit);
+                        window.close_dialog(cx);
+                        on_submit(line, col, window, cx);
+                    }
+                    cx.stop_propagation();
+                }
+            }))
+            .child(Input::new(&self.input).small())
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(hint),
             )
+    }
+}
+
+struct GoToSymbolModal {
+    input: Entity<InputState>,
+    symbols: Vec<DocumentSymbolItem>,
+    filtered: Vec<DocumentSymbolItem>,
+    selected: usize,
+    loading: bool,
+    unavailable_message: Option<String>,
+    on_pick: GoToSymbolPickCallback,
+    _sub: Subscription,
+    _fetch_task: Option<Task<()>>,
+}
+
+impl GoToSymbolModal {
+    fn new(
+        fetch: Task<Result<Vec<DocumentSymbolItem>, String>>,
+        on_pick: GoToSymbolPickCallback,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Go to symbol in file…"));
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, state, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    let q = state.read(cx).value().to_string();
+                    this.filtered = filter_document_symbols(&this.symbols, &q);
+                    this.selected = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    if let Some(sym) = this.filtered.get(this.selected).cloned() {
+                        let on_pick = Rc::clone(&this.on_pick);
+                        window.close_dialog(cx);
+                        on_pick(sym, window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+        input.update(cx, |s, cx| s.focus(window, cx));
+        let fetch_task = cx.spawn(async move |this, cx| {
+            let result = fetch.await;
+            let _updated = this.update(cx, |this, cx| {
+                this.loading = false;
+                match result {
+                    Ok(symbols) => {
+                        let q = this.input.read(cx).value().to_string();
+                        this.symbols = symbols;
+                        this.filtered = filter_document_symbols(&this.symbols, &q);
+                        this.selected = 0;
+                        this.unavailable_message = None;
+                    }
+                    Err(msg) => {
+                        this.symbols.clear();
+                        this.filtered.clear();
+                        this.unavailable_message = Some(msg);
+                    }
+                }
+                cx.notify();
+            });
+        });
+
+        Self {
+            input,
+            symbols: Vec::new(),
+            filtered: Vec::new(),
+            selected: 0,
+            loading: true,
+            unavailable_message: None,
+            on_pick,
+            _sub: sub,
+            _fetch_task: Some(fetch_task),
+        }
+    }
+}
+
+impl Render for GoToSymbolModal {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let palette = OxideTheme::read(cx).palette;
+        let filtered = self.filtered.clone();
+        let selected = self.selected;
+
+        v_flex()
+            .w_full()
+            .gap_2()
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                match ev.keystroke.key.as_str() {
+                    "down" => {
+                        if !this.filtered.is_empty() {
+                            this.selected = (this.selected + 1).min(this.filtered.len() - 1);
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }
+                    "up" => {
+                        this.selected = this.selected.saturating_sub(1);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    "enter" => {
+                        if let Some(sym) = this.filtered.get(this.selected).cloned() {
+                            let on_pick = Rc::clone(&this.on_pick);
+                            window.close_dialog(cx);
+                            on_pick(sym, window, cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(Input::new(&self.input).small())
+            .child(if self.loading {
+                div()
+                    .id("symbol-loading")
+                    .px_2p5()
+                    .py_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Loading symbols…")
+                    .into_any_element()
+            } else if let Some(msg) = &self.unavailable_message {
+                div()
+                    .id("symbol-unavailable")
+                    .test_support()
+                    .px_2p5()
+                    .py_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(msg.clone())
+                    .into_any_element()
+            } else if filtered.is_empty() {
+                div()
+                    .id("symbol-empty")
+                    .px_2p5()
+                    .py_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(if self.symbols.is_empty() {
+                        "No symbols in this file"
+                    } else {
+                        "No matching symbols"
+                    })
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .id("symbol-list")
+                    .test_support()
+                    .max_h(px(320.))
+                    .overflow_y_scrollbar()
+                    .gap_0p5()
+                    .children(filtered.into_iter().enumerate().map(|(idx, sym)| {
+                        let s_click = sym.clone();
+                        let on_pick = Rc::clone(&self.on_pick);
+                        let kind = symbol_kind_label(sym.kind);
+                        let line_1based = sym.selection_range.start.line + 1;
+                        let indent = (sym.depth.min(4) as f32) * 12.0;
+                        h_flex()
+                            .id(("symbol-row", idx))
+                            .test_support()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(theme.radius)
+                            .cursor_pointer()
+                            .justify_between()
+                            .gap_2()
+                            .when(idx == selected, |el| el.bg(theme.list_active))
+                            .hover(|el| el.bg(theme.list_hover))
+                            .active(|el| el.bg(palette.element_active))
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                on_pick(s_click.clone(), window, cx);
+                            })
+                            .child(
+                                h_flex()
+                                    .pl(px(indent))
+                                    .gap_2()
+                                    .items_center()
+                                    .min_w_0()
+                                    .child(
+                                        div().text_xs().text_color(palette.text_accent).child(kind),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .truncate()
+                                            .child(sym.name),
+                                    )
+                                    .when_some(sym.container_name, |el, container| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .truncate()
+                                                .child(container),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!(":{line_1based}")),
+                            )
+                    }))
+                    .into_any_element()
+            })
     }
 }
 
@@ -771,8 +1193,12 @@ impl CodeWorkbenchView {
             if pin {
                 existing.preview = false;
             }
-            self.active_path = Some(rel_path);
+            let needs_symbols = existing.symbols_dirty || existing.symbols.is_empty();
+            self.active_path = Some(rel_path.clone());
             self.save_error = None;
+            if needs_symbols {
+                self.refresh_tab_symbols(&rel_path, cx);
+            }
             cx.notify();
             return;
         }
@@ -811,13 +1237,17 @@ impl CodeWorkbenchView {
         let path_for_obs = rel_path.clone();
         let observe_sub = cx.observe(&editor_state, move |this, state, cx| {
             let sel = state.read(cx).selected_range();
-            let changed = this
+            let (changed, has_symbols) = this
                 .tabs
                 .iter()
                 .find(|t| t.path == path_for_obs)
-                .is_some_and(|t| !t.loading && t.last_selection != sel);
+                .map(|t| (!t.loading && t.last_selection != sel, !t.symbols.is_empty()))
+                .unwrap_or((false, false));
             if changed {
                 this.sync_tab_visuals(&path_for_obs, false, false, cx);
+                if has_symbols {
+                    cx.notify();
+                }
             }
             if let Some(sig) = &this.signature_help
                 && sig.path == path_for_obs
@@ -857,6 +1287,9 @@ impl CodeWorkbenchView {
             last_selection: 0..0,
             last_bracket_match_ranges: Vec::new(),
             last_word_occurrence_ranges: Vec::new(),
+            symbols: Vec::new(),
+            symbols_dirty: true,
+            symbols_task: None,
             _sub: sub,
             _observe_sub: observe_sub,
             _edits_sub: edits_sub,
@@ -916,6 +1349,7 @@ impl CodeWorkbenchView {
                                     let pos = EditorPosition::new(jump.line, jump.col);
                                     s.unfold_at(pos, cx);
                                     s.set_cursor_position(pos, window, cx);
+                                    s.focus(window, cx);
                                 }
                             });
                         });
@@ -1172,6 +1606,7 @@ impl CodeWorkbenchView {
                 tab.editor_state.update(cx, |s, cx| {
                     s.unfold_at(pos, cx);
                     s.set_cursor_position(pos, window, cx);
+                    s.focus(window, cx);
                 });
             }
             cx.notify();
@@ -1215,6 +1650,7 @@ impl CodeWorkbenchView {
         }
         let dirty_changed = tab.dirty != dirty;
         tab.dirty = dirty;
+        tab.symbols_dirty = true;
         let srv = server_language(&tab.effective_language());
         if dirty_changed {
             CoreGlobal::read(cx).core.set_editor_dirty(key, dirty);
@@ -1222,6 +1658,7 @@ impl CodeWorkbenchView {
         self.lsp
             .did_change(rel_path, srv, current, cx, |v| &mut v.lsp);
         self.sync_tab_visuals(rel_path, true, false, cx);
+        self.refresh_tab_symbols_debounced(rel_path, cx);
         self.schedule_syntax_diagnostics(rel_path, cx);
         if dirty_changed || (dirty && was_preview) {
             cx.notify();
@@ -1520,6 +1957,85 @@ impl CodeWorkbenchView {
                 }
             });
         }
+
+        if let Some(active) = self.active_path.clone() {
+            let should_refresh = self
+                .tabs
+                .iter()
+                .find(|t| t.path == active)
+                .is_some_and(|t| {
+                    !t.loading
+                        && !t.binary
+                        && (t.symbols_dirty || t.symbols.is_empty())
+                        && t.symbols_task.is_none()
+                        && server_language(&t.effective_language())
+                            .is_some_and(|s| self.lsp.supports_document_symbols(s))
+                });
+            if should_refresh {
+                self.refresh_tab_symbols(&active, cx);
+            }
+        }
+    }
+
+    fn refresh_tab_symbols(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.path == rel_path) else {
+            return;
+        };
+        if self.tabs[tab_idx].loading || self.tabs[tab_idx].binary {
+            return;
+        }
+        let effective_lang = self.tabs[tab_idx].effective_language();
+        let Some(srv) = server_language(&effective_lang) else {
+            return;
+        };
+        if !self.lsp.supports_document_symbols(srv) {
+            return;
+        }
+        let current_text = self.tabs[tab_idx].editor_state.read(cx).value().to_string();
+        let req = self
+            .lsp
+            .request_document_symbols(srv, rel_path, Some(&current_text), cx);
+        let path = rel_path.to_string();
+        let task = cx.spawn(async move |this, cx| {
+            let res = req.await;
+            let _updated = this.update(cx, |this, cx| {
+                if let Some(tab) = this.tabs.iter_mut().find(|t| t.path == path) {
+                    tab.symbols_task = None;
+                    if let Ok(symbols) = res {
+                        tab.symbols = symbols;
+                        tab.symbols_dirty = false;
+                        cx.notify();
+                    }
+                }
+            });
+        });
+        self.tabs[tab_idx].symbols_task = Some(task);
+    }
+
+    fn refresh_tab_symbols_debounced(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.path == rel_path) else {
+            return;
+        };
+        let effective_lang = self.tabs[tab_idx].effective_language();
+        let Some(srv) = server_language(&effective_lang) else {
+            return;
+        };
+        if !self.lsp.supports_document_symbols(srv) {
+            return;
+        }
+        let path = rel_path.to_string();
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            let _updated = this.update(cx, |this, cx| {
+                if let Some(tab) = this.tabs.iter_mut().find(|t| t.path == path) {
+                    tab.symbols_task = None;
+                }
+                this.refresh_tab_symbols(&path, cx);
+            });
+        });
+        self.tabs[tab_idx].symbols_task = Some(task);
     }
 
     pub fn error_notice(&self) -> Option<&str> {
@@ -1896,20 +2412,45 @@ impl CodeWorkbenchView {
         }
     }
 
+    pub fn active_breadcrumb_parts(
+        &self,
+        cx: &App,
+    ) -> Option<(Vec<String>, Vec<(String, &'static str)>)> {
+        let tab = self.active_tab()?;
+        let segments = path_segments(&tab.path)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let pos = tab.editor_state.read(cx).cursor_position();
+        let symbol_chain = enclosing_symbol_chain(&tab.symbols, pos.line, pos.character)
+            .into_iter()
+            .map(|s| (s.name.clone(), symbol_kind_label(s.kind)))
+            .collect();
+        Some((segments, symbol_chain))
+    }
+
     pub fn toggle_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
             window.close_dialog(cx);
             return;
         }
-        let weak = cx.entity().downgrade();
+        let weak_pick = cx.entity().downgrade();
+        let weak_goto = cx.entity().downgrade();
+        let active_path = self.active_path.clone();
         let modal = cx.new(|cx| {
             QuickOpenModal::new(
                 self.project_id,
+                active_path,
                 Rc::new(move |path, window, cx| {
-                    let _updated = weak.update(cx, |this, cx| {
+                    let _updated = weak_pick.update(cx, |this, cx| {
                         this.open_file(path, true, window, cx);
                     });
                 }),
+                Some(Rc::new(move |line, col, window, cx| {
+                    let _updated = weak_goto.update(cx, |this, cx| {
+                        this.go_to_line_1based(line, col, window, cx);
+                    });
+                })),
                 window,
                 cx,
             )
@@ -1917,6 +2458,130 @@ impl CodeWorkbenchView {
         window.open_dialog(cx, move |dialog, _, _| {
             dialog.title("Quick Open").w(px(560.)).child(modal.clone())
         });
+    }
+
+    pub fn go_to_line_1based(
+        &mut self,
+        line_1based: u32,
+        col_1based: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        if tab.loading || tab.binary {
+            return;
+        }
+        let path = tab.path.clone();
+        let text = tab.editor_state.read(cx).value().to_string();
+        let (line, col) = clamp_line_col(&text, line_1based, col_1based);
+        self.jump_to(&path, line, col, window, cx);
+    }
+
+    pub fn toggle_go_to_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            window.close_dialog(cx);
+            return;
+        }
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        if tab.loading || tab.binary {
+            return;
+        }
+        let (current_line, total_lines) = {
+            let s = tab.editor_state.read(cx);
+            let pos = s.cursor_position();
+            let text = s.value();
+            let lines = text.split('\n').count().max(1) as u32;
+            (pos.line + 1, lines)
+        };
+        let weak = cx.entity().downgrade();
+        let modal = cx.new(|cx| {
+            GoToLineModal::new(
+                current_line,
+                total_lines,
+                Rc::new(move |line, col, window, cx| {
+                    let _updated = weak.update(cx, |this, cx| {
+                        this.go_to_line_1based(line, col, window, cx);
+                    });
+                }),
+                window,
+                cx,
+            )
+        });
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog.title("Go to Line").w(px(460.)).child(modal.clone())
+        });
+    }
+
+    pub fn toggle_go_to_symbol(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            window.close_dialog(cx);
+            return;
+        }
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        if tab.loading || tab.binary {
+            return;
+        }
+        let path = tab.path.clone();
+        let effective_lang = tab.effective_language();
+        let current_text = tab.editor_state.read(cx).value().to_string();
+        let fetch = match server_language(&effective_lang) {
+            Some(srv) => self
+                .lsp
+                .request_document_symbols(srv, &path, Some(&current_text), cx),
+            None => Task::ready(Err(
+                "No language server available for this file type.".to_string()
+            )),
+        };
+        let weak = cx.entity().downgrade();
+        let path_for_pick = path.clone();
+        let modal = cx.new(|cx| {
+            GoToSymbolModal::new(
+                fetch,
+                Rc::new(move |sym, window, cx| {
+                    let _updated = weak.update(cx, |this, cx| {
+                        let start = sym.selection_range.start;
+                        this.jump_to(&path_for_pick, start.line, start.character, window, cx);
+                    });
+                }),
+                window,
+                cx,
+            )
+        });
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title("Go to Symbol in File")
+                .w(px(560.))
+                .child(modal.clone())
+        });
+    }
+
+    fn on_go_to_line_action(&mut self, _: &GoToLine, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_focused_editor(window, cx).is_none() && !self.focus_handle.is_focused(window)
+        {
+            cx.propagate();
+            return;
+        }
+        self.toggle_go_to_line(window, cx);
+    }
+
+    fn on_go_to_symbol_action(
+        &mut self,
+        _: &GoToSymbol,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_focused_editor(window, cx).is_none() && !self.focus_handle.is_focused(window)
+        {
+            cx.propagate();
+            return;
+        }
+        self.toggle_go_to_symbol(window, cx);
     }
 
     fn on_save_file_action(&mut self, _: &SaveFile, window: &mut Window, cx: &mut Context<Self>) {
@@ -3299,6 +3964,8 @@ impl Render for CodeWorkbenchView {
             .on_action(cx.listener(Self::on_show_hover_action))
             .on_action(cx.listener(Self::on_navigate_back_action))
             .on_action(cx.listener(Self::on_navigate_forward_action))
+            .on_action(cx.listener(Self::on_go_to_line_action))
+            .on_action(cx.listener(Self::on_go_to_symbol_action))
             .on_action(cx.listener(Self::on_rename_symbol_action))
             .on_action(cx.listener(Self::on_format_document_action))
             .on_action(cx.listener(Self::on_trigger_signature_help_action))
@@ -3524,6 +4191,69 @@ impl Render for CodeWorkbenchView {
                             ),
                     ),
             )
+            // Breadcrumb bar
+            .when_some(self.active_breadcrumb_parts(cx), |this, (segments, symbol_chain)| {
+                let seg_count = segments.len();
+
+                this.child(
+                    h_flex()
+                        .id("code-breadcrumb-bar")
+                        .test_support()
+                        .w_full()
+                        .h(px(24.0))
+                        .px_3()
+                        .gap_1()
+                        .items_center()
+                        .overflow_hidden()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .children(segments.into_iter().enumerate().flat_map(|(idx, seg)| {
+                            let is_last = idx + 1 == seg_count;
+                            let mut items = Vec::new();
+                            if idx > 0 {
+                                items.push(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("›")
+                                        .into_any_element(),
+                                );
+                            }
+                            items.push(
+                                div()
+                                    .text_xs()
+                                    .text_color(if is_last && symbol_chain.is_empty() {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(seg)
+                                    .into_any_element(),
+                            );
+                            items
+                        }))
+                        .children(symbol_chain.into_iter().flat_map(|(name, kind)| {
+                            vec![
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("›")
+                                    .into_any_element(),
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_accent)
+                                    .child(kind)
+                                    .into_any_element(),
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .child(name)
+                                    .into_any_element(),
+                            ]
+                        })),
+                )
+            })
             // Language support install notice
             .when(show_install_notice, |this| {
                 let srv = active_server_lang.unwrap_or_default().to_string();
@@ -4658,7 +5388,7 @@ mod tests {
         });
 
         let (modal, window) = cx.add_window_view(|window, cx| {
-            QuickOpenModal::new(project.id, Rc::new(|_, _, _| {}), window, cx)
+            QuickOpenModal::new(project.id, None, Rc::new(|_, _, _| {}), None, window, cx)
         });
         window.run_until_parked();
 
