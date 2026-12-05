@@ -2244,7 +2244,7 @@ fn code_workbench_lsp_sync_did_change_before_identifier_and_trigger_completion(
     wait_until(cx, "completion menu open after typing pr", |cx| {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            let editor = wb.read(cx).active_editor_state().unwrap().clone();
+            let editor = wb.read(cx).active_editor_state().unwrap();
             editor.read(cx).completion_menu_state().open
         })
         .unwrap()
@@ -2285,7 +2285,7 @@ fn code_workbench_lsp_sync_did_change_before_identifier_and_trigger_completion(
         |cx| {
             cx.update_window(handle, |_, window, cx| {
                 window.render_frame(cx);
-                let editor = wb.read(cx).active_editor_state().unwrap().clone();
+                let editor = wb.read(cx).active_editor_state().unwrap();
                 editor
                     .read(cx)
                     .completion_menu_state()
@@ -2544,6 +2544,531 @@ fn untrusted_project_with_configured_lsp_never_spawns_server(cx: &mut TestAppCon
     );
 }
 
+fn open_code_workbench_window(
+    core: &Arc<Core>,
+    storage: UiStorage,
+    project_id: u32,
+    repo_dir: &std::path::Path,
+    cx: &mut TestAppContext,
+) -> (Entity<CodeWorkbenchView>, gpui_kit::VisualTestContext) {
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let root = repo_dir.to_string_lossy().into_owned();
+    let (handle, _) = cx.update(|cx| {
+        init_app(core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb =
+                    cx.new(|cx| CodeWorkbenchView::new(project_id, root, Rc::new(|_, _| {}), cx));
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open window")
+    });
+    let wb = wb_slot.expect("workbench created");
+    let window = gpui_kit::VisualTestContext::from_window(handle, cx);
+    (wb, window)
+}
+
+#[gpui_kit::test]
+fn code_workbench_auto_closing_rust_lifetimes_skip_over_backspace_and_enter_split(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "").expect("write rs");
+    std::fs::write(repo_dir.join("app.ts"), "").expect("write ts");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+    let window = &mut window;
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+    window.update(|win, cx| win.render_frame(cx));
+
+    let editor_state = window.read_entity(&wb, |view, _| {
+        view.active_editor_state().expect("active editor").clone()
+    });
+
+    // Basic brackets, quotes, and block comment in Rust.
+    for (typed, expected) in [
+        ("(", "()"),
+        ("[", "[]"),
+        ("{", "{}"),
+        ("\"", "\"\""),
+        ("/ *", "/**/"),
+    ] {
+        window.update(|win, cx| {
+            editor_state.update(cx, |s, cx| {
+                s.replace_all("", win, cx);
+                s.focus(win, cx);
+            });
+        });
+        window.simulate_keystrokes(typed);
+        window.run_until_parked();
+        window.read_entity(&editor_state, |s, _| {
+            assert_eq!(s.value(), expected, "auto-close failed for {typed}");
+        });
+    }
+
+    // Rust lifetimes `&'a` and `<'static>` must NOT insert a stray closing `'`,
+    // while char literal `let c = '` pairs `''`.
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("fn f(x: &", win, cx);
+            s.set_selected_range(9..9, cx);
+            s.focus(win, cx);
+        });
+    });
+    window.simulate_keystrokes("' a");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "fn f(x: &'a");
+    });
+
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("struct S<", win, cx);
+            s.set_selected_range(9..9, cx);
+            s.focus(win, cx);
+        });
+    });
+    window.simulate_keystrokes("' s t a t i c >");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "struct S<'static>");
+    });
+
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("let c = ", win, cx);
+            s.set_selected_range(8..8, cx);
+            s.focus(win, cx);
+        });
+    });
+    window.simulate_keystrokes("'");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "let c = ''");
+    });
+
+    // Skip-over when typing closer before same closer, and empty-pair Backspace.
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("", win, cx);
+            s.focus(win, cx);
+        });
+    });
+    window.simulate_keystrokes("( )");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "()");
+        assert_eq!(s.cursor(), 2);
+    });
+
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("", win, cx);
+            s.focus(win, cx);
+        });
+    });
+    window.simulate_keystrokes("( backspace");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "");
+    });
+
+    // Enter inside `{|}`, `(|)`, `[|]` splits onto three lines with proper indentation.
+    for (open, expected) in [
+        ("{", "{\n    \n}"),
+        ("(", "(\n    \n)"),
+        ("[", "[\n    \n]"),
+    ] {
+        window.update(|win, cx| {
+            editor_state.update(cx, |s, cx| {
+                s.replace_all("", win, cx);
+                s.focus(win, cx);
+            });
+        });
+        window.simulate_keystrokes(&format!("{open} enter"));
+        window.run_until_parked();
+        window.read_entity(&editor_state, |s, _| {
+            assert_eq!(s.value(), expected, "enter split failed for {open}");
+        });
+    }
+
+    // Skips auto-closing inside strings and comments.
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("let s = \"hello \"", win, cx);
+            s.set_selected_range(15..15, cx);
+            s.focus(win, cx);
+        });
+    });
+    window.simulate_keystrokes("(");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "let s = \"hello (\"");
+    });
+
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("// comment ", win, cx);
+            s.set_selected_range(11..11, cx);
+            s.focus(win, cx);
+        });
+    });
+    window.simulate_keystrokes("(");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "// comment (");
+    });
+
+    // TypeScript backtick pairing.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("app.ts".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+    window.update(|win, cx| win.render_frame(cx));
+    let ts_state = window.read_entity(&wb, |view, _| {
+        view.active_editor_state().expect("ts editor").clone()
+    });
+    window.update(|win, cx| {
+        ts_state.update(cx, |s, cx| s.focus(win, cx));
+    });
+    window.simulate_keystrokes("`");
+    window.run_until_parked();
+    window.read_entity(&ts_state, |s, _| {
+        assert_eq!(s.value(), "``");
+    });
+}
+
+#[gpui_kit::test]
+fn code_workbench_surround_selection_and_single_undo(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "hello").expect("write rs");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+    let window = &mut window;
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+    window.update(|win, cx| win.render_frame(cx));
+
+    let editor_state = window.read_entity(&wb, |view, _| {
+        view.active_editor_state().expect("active editor").clone()
+    });
+
+    for (typed, expected) in [
+        ("(", "(hello)"),
+        ("[", "[hello]"),
+        ("{", "{hello}"),
+        ("\"", "\"hello\""),
+        ("'", "'hello'"),
+        ("`", "`hello`"),
+    ] {
+        window.update(|win, cx| {
+            editor_state.update(cx, |s, cx| {
+                s.replace_all("hello", win, cx);
+                s.set_selected_range(0..5, cx);
+                s.focus(win, cx);
+            });
+        });
+        window.simulate_keystrokes(typed);
+        window.run_until_parked();
+        window.read_entity(&editor_state, |s, _| {
+            assert_eq!(s.value(), expected);
+            assert_eq!(s.selected_range(), 1..6, "inner text should stay selected");
+        });
+
+        let undo_stroke = if cfg!(target_os = "macos") {
+            "cmd-z"
+        } else {
+            "ctrl-z"
+        };
+        window.simulate_keystrokes(undo_stroke);
+        window.run_until_parked();
+        window.read_entity(&editor_state, |s, _| {
+            assert_eq!(s.value(), "hello", "one Mod+Z must undo surround");
+            assert_eq!(s.selected_range(), 0..5);
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn code_workbench_auto_indent_and_electric_outdent(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "").expect("write rs");
+    std::fs::write(repo_dir.join("app.py"), "").expect("write py");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+    let window = &mut window;
+
+    // Rust: Enter after `{` and `=>` auto-indents, typing `}` on indented blank line outdents.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+    window.update(|win, cx| win.render_frame(cx));
+
+    let rs_state = window.read_entity(&wb, |view, _| {
+        view.active_editor_state().expect("rs editor").clone()
+    });
+    window.update(|win, cx| {
+        rs_state.update(cx, |s, cx| {
+            s.replace_all("fn main() {\n    if true {", win, cx);
+            s.set_selected_range(25..25, cx);
+            s.focus(win, cx);
+        });
+    });
+    window.simulate_keystrokes("enter }");
+    window.run_until_parked();
+    window.read_entity(&rs_state, |s, _| {
+        assert_eq!(s.value(), "fn main() {\n    if true {\n    }");
+    });
+
+    // Rust `=>` auto-indent.
+    window.update(|win, cx| {
+        rs_state.update(cx, |s, cx| {
+            s.replace_all("match x {\n    Some(v) =>", win, cx);
+            s.set_selected_range(24..24, cx);
+            s.focus(win, cx);
+        });
+    });
+    window.simulate_keystrokes("enter");
+    window.run_until_parked();
+    window.read_entity(&rs_state, |s, _| {
+        assert_eq!(s.value(), "match x {\n    Some(v) =>\n        ");
+    });
+
+    // Python `:` auto-indent.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("app.py".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+    window.update(|win, cx| win.render_frame(cx));
+    let py_state = window.read_entity(&wb, |view, _| {
+        view.active_editor_state().expect("py editor").clone()
+    });
+    window.update(|win, cx| {
+        py_state.update(cx, |s, cx| {
+            s.replace_all("def hello():", win, cx);
+            s.set_selected_range(12..12, cx);
+            s.focus(win, cx);
+        });
+    });
+    window.simulate_keystrokes("enter");
+    window.run_until_parked();
+    window.read_entity(&py_state, |s, _| {
+        assert_eq!(s.value(), "def hello():\n    ");
+    });
+}
+
+#[gpui_kit::test]
+fn code_workbench_format_on_paste_aligns_or_pastes_verbatim(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {\n    \n}").expect("write rs");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+
+    let (wb, mut window) =
+        open_code_workbench_window(&core, storage.clone(), project.id, &repo_dir, cx);
+    let window = &mut window;
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+    window.update(|win, cx| win.render_frame(cx));
+
+    let editor_state = window.read_entity(&wb, |view, _| {
+        view.active_editor_state().expect("active editor").clone()
+    });
+    window.update(|win, cx| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+            "        if true {\n            work();\n        }".to_string(),
+        ));
+        editor_state.update(cx, |s, cx| {
+            s.set_selected_range(16..16, cx);
+            s.focus(win, cx);
+        });
+    });
+    let paste_stroke = if cfg!(target_os = "macos") {
+        "cmd-v"
+    } else {
+        "ctrl-v"
+    };
+    window.simulate_keystrokes(paste_stroke);
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(
+            s.value(),
+            "fn main() {\n    if true {\n        work();\n    }\n}"
+        );
+    });
+
+    // Disable format_on_paste and reload settings -> pastes verbatim.
+    let updated = oxide_app_lib::editor::settings::CodeEditorSettings {
+        format_on_paste: false,
+        ..oxide_app_lib::editor::settings::CodeEditorSettings::load(&storage)
+    };
+    updated.save(&storage);
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.reload_settings(win, cx);
+        });
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("fn main() {\n    \n}", win, cx);
+            s.set_selected_range(16..16, cx);
+            s.focus(win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.simulate_keystrokes(paste_stroke);
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(
+            s.value(),
+            "fn main() {\n            if true {\n            work();\n        }\n}"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn code_workbench_auto_closing_and_indent_settings_live_update_in_restricted_mode(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "").expect("write rs");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+    let storage = UiStorage::in_memory();
+
+    let (wb, mut window) =
+        open_code_workbench_window(&core, storage.clone(), project.id, &repo_dir, cx);
+    let window = &mut window;
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+    window.update(|win, cx| win.render_frame(cx));
+
+    let editor_state = window.read_entity(&wb, |view, _| {
+        view.active_editor_state().expect("active editor").clone()
+    });
+
+    // Disable auto_closing_brackets while keeping auto_closing_quotes enabled.
+    oxide_app_lib::editor::settings::CodeEditorSettings {
+        auto_closing_brackets: false,
+        auto_closing_quotes: true,
+        auto_indent: oxide_app_lib::editor::settings::AutoIndentOption::None,
+        ..Default::default()
+    }
+    .save(&storage);
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.reload_settings(win, cx);
+        });
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("", win, cx);
+            s.focus(win, cx);
+        });
+        win.render_frame(cx);
+    });
+
+    // Brackets do not auto-close, quotes still auto-close, Enter does not smart-indent.
+    window.simulate_keystrokes("(");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "(");
+    });
+
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("", win, cx);
+            s.focus(win, cx);
+        });
+    });
+    window.simulate_keystrokes("\"");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "\"\"");
+    });
+
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("fn main() {", win, cx);
+            s.set_selected_range(11..11, cx);
+            s.focus(win, cx);
+        });
+    });
+    window.simulate_keystrokes("enter");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "fn main() {\n");
+    });
+}
 fn write_code_action_fixture_lsp(home_dir: &std::path::Path, outside_uri: &str) {
     let script_path = home_dir.join("code_action_lsp.py");
     let script = format!(
