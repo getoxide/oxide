@@ -23,7 +23,7 @@ use std::sync::Arc;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
     App, AppContext as _, DisplayId, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowOptions, px, size,
+    WindowDecorations, WindowOptions,
 };
 use oxide_core::{Core, diag};
 
@@ -37,11 +37,6 @@ use crate::system::HostSystem;
 use crate::theme::{Appearance, apply_theme};
 use crate::workspace::shell::WorkspaceShell;
 use crate::workspace::window_state::{self, SavedWindow};
-
-const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
-const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
-const MIN_WINDOW_WIDTH: f32 = 1064.0;
-const MIN_WINDOW_HEIGHT: f32 = 560.0;
 
 /// The folder an installed Oxide keeps its data in.
 const INSTALLED_HOME: &str = ".oxide";
@@ -205,7 +200,7 @@ pub fn main_window_options(
     WindowOptions {
         window_bounds: Some(window_bounds),
         display_id,
-        window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
+        window_min_size: Some(window_state::min_size()),
         titlebar,
         window_decorations,
         window_background: WindowBackgroundAppearance::Opaque,
@@ -226,14 +221,14 @@ pub fn main_window_placement(cx: &App) -> (WindowBounds, Option<DisplayId>) {
                 .into_iter()
                 .find(|d| d.uuid().is_ok_and(|u| u.to_string() == uuid))
         });
-    let on_saved_display = saved_display.is_some();
+    // A placement saved without a display UUID belongs to the primary display.
+    let on_saved_display =
+        saved_display.is_some() || saved.as_ref().is_some_and(|s| s.display.is_none());
     let display = saved_display.or_else(|| cx.primary_display());
     let bounds = window_state::initial_bounds(
         saved.as_ref(),
         display.as_ref().map(|d| d.bounds().size),
         on_saved_display,
-        size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
-        size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT)),
     );
     (bounds, display.map(|d| d.id()))
 }
@@ -367,10 +362,7 @@ mod tests {
         let opts = main_window_options(bounds, None);
         assert_eq!(opts.window_bounds, Some(bounds));
         assert_eq!(opts.app_id.as_deref(), Some("com.getoxide.oxide"));
-        assert_eq!(
-            opts.window_min_size,
-            Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT)))
-        );
+        assert_eq!(opts.window_min_size, Some(window_state::min_size()));
         assert_eq!(opts.window_background, WindowBackgroundAppearance::Opaque);
         assert!(opts.app_owns_titlebar_drag);
 

@@ -213,7 +213,7 @@ impl WorkspaceShell {
                 }
             }),
             cx.observe_window_bounds(window, |_, window, cx| {
-                save_window_placement(window, cx);
+                super::window_state::save(window, cx);
             }),
         ];
 
@@ -1622,22 +1622,6 @@ impl WorkspaceShell {
                         model_reset_tools.update(cx, |m, cx| m.set_tools_width(None, cx));
                     }),
             )
-    }
-}
-
-/// Records where the main window is, so the next launch reopens it there (see
-/// [`super::window_state`]).
-fn save_window_placement(window: &Window, cx: &App) {
-    let display = window
-        .display(cx)
-        .and_then(|d| d.uuid().ok())
-        .map(|uuid| uuid.to_string());
-    let placement = super::window_state::SavedWindow::capture(window.window_bounds(), display);
-    let storage = &crate::bridge::CoreGlobal::read(cx).storage;
-    if storage.read::<super::window_state::SavedWindow>(crate::storage::keys::WINDOW)
-        != Some(placement.clone())
-    {
-        storage.write(crate::storage::keys::WINDOW, &placement);
     }
 }
 
