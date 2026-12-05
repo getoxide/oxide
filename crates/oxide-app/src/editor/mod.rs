@@ -11,3 +11,4 @@ pub mod lsp;
 pub mod settings;
 pub mod snippets;
 pub mod workbench;
+pub mod workspace_edit;
