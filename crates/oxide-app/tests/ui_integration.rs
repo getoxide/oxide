@@ -4224,10 +4224,11 @@ fn code_workbench_live_settings_reconciliation_and_backward_compat(cx: &mut Test
 
 fn write_nav_fixture_lsp(home_dir: &std::path::Path, repo_dir: &std::path::Path) {
     let script_path = home_dir.join("nav_fixture_lsp.py");
-    let lib_uri = url::Url::from_file_path(repo_dir.join("lib.py"))
+    let canonical_repo = std::fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
+    let lib_uri = url::Url::from_file_path(canonical_repo.join("lib.py"))
         .expect("lib.py uri")
         .to_string();
-    let main_uri = url::Url::from_file_path(repo_dir.join("main.py"))
+    let main_uri = url::Url::from_file_path(canonical_repo.join("main.py"))
         .expect("main.py uri")
         .to_string();
     let outside_uri = "file:///etc/passwd";
@@ -5876,6 +5877,7 @@ fn write_rename_format_fixture_lsp(
 import os
 import sys
 import urllib.parse
+import urllib.request
 
 OUTSIDE_URI = {outside_uri:?}
 FORMATTING_SUPPORTED = {formatting_supported}
@@ -5893,7 +5895,7 @@ def send(value):
 
 def uri_to_path(uri):
     parsed = urllib.parse.urlparse(uri)
-    return urllib.parse.unquote(parsed.path)
+    return urllib.request.url2pathname(parsed.path)
 
 def find_occurrences(text, needle):
     edits = []
@@ -6820,10 +6822,11 @@ fn code_workbench_goto_line_and_quick_open_colon_line(cx: &mut TestAppContext) {
 
 fn write_symbol_fixture_lsp(home_dir: &std::path::Path, repo_dir: &std::path::Path) {
     let script_path = home_dir.join("symbol_fixture_lsp.py");
-    let main_uri = url::Url::from_file_path(repo_dir.join("src/nested/main.py"))
+    let canonical_repo = std::fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
+    let main_uri = url::Url::from_file_path(canonical_repo.join("src/nested/main.py"))
         .expect("main.py uri")
         .to_string();
-    let flat_uri = url::Url::from_file_path(repo_dir.join("flat.py"))
+    let flat_uri = url::Url::from_file_path(canonical_repo.join("flat.py"))
         .expect("flat.py uri")
         .to_string();
     let script = format!(

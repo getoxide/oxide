@@ -569,17 +569,27 @@ impl LspManager {
 
     pub fn all_diagnostics(&self) -> Vec<FileDiagnostic> {
         let mut out = Vec::new();
+        let canonical_root = std::fs::canonicalize(&self.root_path);
         for (uri, list) in &self.diagnostics {
-            let path = Url::parse(uri)
+            let path = uri
+                .parse::<lsp_types::Uri>()
                 .ok()
-                .and_then(|u| u.to_file_path().ok())
-                .map(|p| {
-                    p.strip_prefix(&self.root_path)
-                        .unwrap_or(&p)
-                        .to_string_lossy()
-                        .to_string()
-                })
-                .unwrap_or_else(|| uri.clone());
+                .and_then(|parsed| Self::resolve_project_file_uri(&self.root_path, &parsed).ok())
+                .unwrap_or_else(|| {
+                    Url::parse(uri)
+                        .ok()
+                        .and_then(|u| u.to_file_path().ok())
+                        .map(|p| {
+                            let rel = canonical_root
+                                .as_ref()
+                                .ok()
+                                .and_then(|root| p.strip_prefix(root).ok())
+                                .or_else(|| p.strip_prefix(&self.root_path).ok())
+                                .unwrap_or(&p);
+                            rel.to_string_lossy().replace('\\', "/")
+                        })
+                        .unwrap_or_else(|| uri.clone())
+                });
             for diag in list {
                 out.push(FileDiagnostic {
                     path: path.clone(),
