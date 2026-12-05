@@ -141,6 +141,300 @@ pub fn byte_range_to_utf16(text: &str, range: Range<usize>) -> Range<usize> {
     start_utf16..(start_utf16 + mid_utf16)
 }
 
+/// Return the matching closing delimiter for surround-selection characters.
+pub fn surround_pair_for(open: &str) -> Option<(&'static str, &'static str)> {
+    match open {
+        "(" => Some(("(", ")")),
+        "[" => Some(("[", "]")),
+        "{" => Some(("{", "}")),
+        "\"" => Some(("\"", "\"")),
+        "'" => Some(("'", "'")),
+        "`" => Some(("`", "`")),
+        _ => None,
+    }
+}
+
+/// Return `true` when typing `'` at `cursor` in Rust is starting a lifetime
+/// (such as `&'a`, `&mut 'a`, `<'static>`, `T: 'a`, `fn f<'a, 'b>`) rather than
+/// a character literal.
+pub fn is_rust_lifetime_context(text: &str, cursor: usize) -> bool {
+    if cursor > text.len() || !text.is_char_boundary(cursor) {
+        return false;
+    }
+    let line_start = line_start_at(text, cursor);
+    let trimmed = text[line_start..cursor].trim_end_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.ends_with('&') || trimmed.ends_with('<') || trimmed.ends_with('+') {
+        return true;
+    }
+    if trimmed.ends_with(':') && !trimmed.ends_with("::") {
+        return true;
+    }
+    if let Some(before_mut) = trimmed.strip_suffix("mut") {
+        let before_mut = before_mut.trim_end_matches([' ', '\t']);
+        if before_mut.ends_with('&') {
+            return true;
+        }
+    }
+    if trimmed.ends_with(',') {
+        // Inside generic parameter lists like `fn f<'a, 'b>`, `,` is preceded by an
+        // unmatched `<` on the same line (not `['a', ...]` or `foo('a', ...)`).
+        let mut angle_depth = 0usize;
+        let mut paren_or_bracket_depth = 0usize;
+        let bytes = trimmed.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'<' if paren_or_bracket_depth == 0 => {
+                    // Ignore `<<` and `<=`.
+                    if bytes.get(i + 1) != Some(&b'=') && bytes.get(i + 1) != Some(&b'<') {
+                        angle_depth += 1;
+                    }
+                }
+                b'>' if paren_or_bracket_depth == 0 => {
+                    // Ignore `=>` and `->`.
+                    if i == 0 || (bytes[i - 1] != b'=' && bytes[i - 1] != b'-') {
+                        angle_depth = angle_depth.saturating_sub(1);
+                    }
+                }
+                b'(' | b'[' | b'{' => paren_or_bracket_depth += 1,
+                b')' | b']' | b'}' => {
+                    paren_or_bracket_depth = paren_or_bracket_depth.saturating_sub(1)
+                }
+                b'=' => {
+                    // `=` after generics (e.g. `let x: Vec<char> = ['a', `) resets angle context.
+                    if bytes.get(i + 1) != Some(&b'>') {
+                        angle_depth = 0;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        return angle_depth > 0 && paren_or_bracket_depth == 0;
+    }
+    false
+}
+
+/// Compute a surround-selection edit that wraps `sel` with `open` and `close`
+/// while keeping the inner text selected.
+pub fn compute_surround_edit(
+    text: &str,
+    sel: Range<usize>,
+    open: &str,
+    close: &str,
+) -> Option<OutdentEdit> {
+    if sel.start >= sel.end
+        || sel.end > text.len()
+        || !text.is_char_boundary(sel.start)
+        || !text.is_char_boundary(sel.end)
+    {
+        return None;
+    }
+    let inner = &text[sel.start..sel.end];
+    let replacement = format!("{open}{inner}{close}");
+    let new_start = sel.start + open.len();
+    let new_end = new_start + inner.len();
+    Some(OutdentEdit {
+        byte_range: sel,
+        replacement,
+        new_selection: new_start..new_end,
+    })
+}
+
+/// Compute an electric closing-delimiter outdent when `closer` (`}`, `]`, or `)`)
+/// is typed as the first non-whitespace character on an indented line.
+pub fn compute_electric_outdent(
+    text: &str,
+    cursor: usize,
+    closer: char,
+    tab_size: usize,
+) -> Option<OutdentEdit> {
+    let expected_opener = match closer {
+        '}' => '{',
+        ']' => '[',
+        ')' => '(',
+        _ => return None,
+    };
+    if cursor > text.len() || !text.is_char_boundary(cursor) {
+        return None;
+    }
+    let line_start = line_start_at(text, cursor);
+    let prefix = &text[line_start..cursor];
+    if prefix.is_empty() || !prefix.chars().all(|c| c == ' ' || c == '\t') {
+        return None;
+    }
+
+    let target_indent = find_matching_opener_indent(&text[..line_start], expected_opener)
+        .unwrap_or_else(|| {
+            let remove = removable_indent_bytes(prefix, tab_size.max(1), true);
+            &prefix[..prefix.len().saturating_sub(remove)]
+        });
+
+    if target_indent.len() >= prefix.len() {
+        return None;
+    }
+
+    let replacement = format!("{target_indent}{closer}");
+    let new_cursor = line_start + replacement.len();
+    Some(OutdentEdit {
+        byte_range: line_start..cursor,
+        replacement,
+        new_selection: new_cursor..new_cursor,
+    })
+}
+
+/// Re-indent multi-line `pasted` text to match the destination line's indentation
+/// at `sel.start`, returning `None` for single-line text.
+pub fn reindent_pasted_text(buffer: &str, sel: Range<usize>, pasted: &str) -> Option<String> {
+    if !pasted.contains('\n') || sel.start > buffer.len() || !buffer.is_char_boundary(sel.start) {
+        return None;
+    }
+    let line_ending = LineEnding::detect(buffer);
+    let eol = match line_ending {
+        LineEnding::Lf => "\n",
+        LineEnding::Crlf => "\r\n",
+    };
+
+    let line_start = line_start_at(buffer, sel.start);
+    let line_end = buffer[line_start..]
+        .find('\n')
+        .map_or(buffer.len(), |rel| line_start + rel);
+    let current_line = &buffer[line_start..line_end];
+    let target_indent = leading_whitespace(current_line);
+    let prefix_before_cursor = &buffer[line_start..sel.start];
+    let cursor_at_col_zero = prefix_before_cursor.is_empty();
+
+    let raw_lines: Vec<&str> = pasted
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+
+    let min_indent = raw_lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| leading_whitespace(l).len())
+        .min()
+        .unwrap_or(0);
+
+    let mut out_lines = Vec::with_capacity(raw_lines.len());
+    for (idx, line) in raw_lines.iter().enumerate() {
+        if line.trim().is_empty() {
+            out_lines.push(String::new());
+            continue;
+        }
+        let strip = min_indent.min(leading_whitespace(line).len());
+        let stripped = &line[strip..];
+        if idx == 0 && !cursor_at_col_zero {
+            out_lines.push(stripped.to_string());
+        } else {
+            out_lines.push(format!("{target_indent}{stripped}"));
+        }
+    }
+
+    Some(out_lines.join(eol))
+}
+
+fn leading_whitespace(line: &str) -> &str {
+    let len = line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    &line[..len]
+}
+
+fn find_matching_opener_indent(prefix: &str, expected_opener: char) -> Option<&str> {
+    let bytes = prefix.as_bytes();
+    let mut stack: Vec<(char, usize)> = Vec::new();
+    let mut line_start = 0usize;
+    let mut i = 0usize;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+    let mut in_string = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+                line_start = i + 1;
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                in_block_comment = false;
+                i += 2;
+                continue;
+            }
+            if b == b'\n' {
+                line_start = i + 1;
+            }
+            i += 1;
+            continue;
+        }
+        if in_string {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            } else if b == b'\n' {
+                line_start = i + 1;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                in_line_comment = true;
+                i += 2;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                in_block_comment = true;
+                i += 2;
+            }
+            b'"' => {
+                in_string = true;
+                i += 1;
+            }
+            b'\n' => {
+                line_start = i + 1;
+                i += 1;
+            }
+            b'{' | b'[' | b'(' => {
+                stack.push((b as char, line_start));
+                i += 1;
+            }
+            b'}' | b']' | b')' => {
+                let opener = match b {
+                    b'}' => '{',
+                    b']' => '[',
+                    _ => '(',
+                };
+                if let Some(pos) = stack.iter().rposition(|&(c, _)| c == opener) {
+                    stack.truncate(pos);
+                }
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    stack
+        .iter()
+        .rev()
+        .find(|&&(c, _)| c == expected_opener)
+        .map(|&(_, opener_line_start)| leading_whitespace(&prefix[opener_line_start..]))
+}
+
 fn line_start_at(text: &str, offset: usize) -> usize {
     text[..offset].rfind('\n').map_or(0, |idx| idx + 1)
 }
@@ -275,5 +569,64 @@ mod tests {
         let text = "🦀ab";
         // '🦀' is 4 UTF-8 bytes, 2 UTF-16 code units.
         assert_eq!(byte_range_to_utf16(text, 4..6), 2..4);
+    }
+
+    #[test]
+    fn rust_lifetime_context_distinguishes_lifetimes_from_char_literals() {
+        assert!(is_rust_lifetime_context("fn f(x: &", 9));
+        assert!(is_rust_lifetime_context("fn f(x: &mut ", 13));
+        assert!(is_rust_lifetime_context("struct S<", 9));
+        assert!(is_rust_lifetime_context("fn f<'a, ", 9));
+        assert!(is_rust_lifetime_context("fn f<T: ", 8));
+        assert!(is_rust_lifetime_context("fn f<T: Send + ", 15));
+
+        assert!(!is_rust_lifetime_context("let c = ", 8));
+        assert!(!is_rust_lifetime_context("foo(", 4));
+        assert!(!is_rust_lifetime_context("let a = [", 9));
+        assert!(!is_rust_lifetime_context("match x { 1 => ", 15));
+        assert!(!is_rust_lifetime_context("let x: Vec<char> = ['a', ", 25));
+    }
+
+    #[test]
+    fn surround_edit_wraps_selection_and_keeps_inner_selected() {
+        let text = "hello world";
+        let edit = compute_surround_edit(text, 6..11, "(", ")").expect("surround");
+        assert_eq!(edit.byte_range, 6..11);
+        assert_eq!(edit.replacement, "(world)");
+        assert_eq!(edit.new_selection, 7..12);
+
+        assert_eq!(compute_surround_edit(text, 6..6, "(", ")"), None);
+    }
+
+    #[test]
+    fn electric_outdent_aligns_closing_brace_to_opener_line() {
+        let text = "fn main() {\n    if true {\n        \n";
+        let cursor = text.len() - 1; // after 8 spaces on line 3
+        let edit = compute_electric_outdent(text, cursor, '}', 4).expect("electric outdent");
+        assert_eq!(edit.byte_range, 26..34);
+        assert_eq!(edit.replacement, "    }");
+        assert_eq!(edit.new_selection, 31..31);
+
+        // Non-blank prefix before cursor does not trigger electric outdent.
+        let non_blank = "fn main() {\n    foo ";
+        assert_eq!(
+            compute_electric_outdent(non_blank, non_blank.len(), '}', 4),
+            None
+        );
+    }
+
+    #[test]
+    fn reindent_pasted_text_aligns_multiline_to_target_indent() {
+        let buffer = "fn main() {\n    \n}";
+        let cursor = 16; // after "    " on line 2
+        let pasted = "        if true {\n            work();\n        }";
+        let result = reindent_pasted_text(buffer, cursor..cursor, pasted).expect("reindent");
+        assert_eq!(result, "if true {\n        work();\n    }");
+
+        // Single-line paste returns None (paste verbatim).
+        assert_eq!(
+            reindent_pasted_text(buffer, cursor..cursor, "work();"),
+            None
+        );
     }
 }
