@@ -6822,11 +6822,10 @@ fn code_workbench_goto_line_and_quick_open_colon_line(cx: &mut TestAppContext) {
 
 fn write_symbol_fixture_lsp(home_dir: &std::path::Path, repo_dir: &std::path::Path) {
     let script_path = home_dir.join("symbol_fixture_lsp.py");
-    let canonical_repo = std::fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
-    let main_uri = url::Url::from_file_path(canonical_repo.join("src/nested/main.py"))
+    let main_uri = url::Url::from_file_path(repo_dir.join("src/nested/main.py"))
         .expect("main.py uri")
         .to_string();
-    let flat_uri = url::Url::from_file_path(canonical_repo.join("flat.py"))
+    let flat_uri = url::Url::from_file_path(repo_dir.join("flat.py"))
         .expect("flat.py uri")
         .to_string();
     let script = format!(
