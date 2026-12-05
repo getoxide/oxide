@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
-    Editor, EditorState, Input, InputEvent, InputState, Position as EditorPosition, TabSize,
+    Editor, EditorState, Enter, IndentInline, Input, InputEvent, InputState,
+    Position as EditorPosition, TabSize, highlight_characters,
 };
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
@@ -48,7 +49,7 @@ use crate::shortcuts::{
     CODE_CONTEXT, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine, DuplicateLineDown,
     DuplicateLineUp, FindAndReplace, FindInFile, Fold, FoldAll, InsertLineBelow, MoveLineDown,
     MoveLineUp, QuickOpen, SaveAllFiles, SaveFile, SelectAllOccurrences, SelectNextOccurrence,
-    ToggleBlockComment, ToggleLineComment, Unfold, UnfoldAll,
+    ToggleBlockComment, ToggleLineComment, TriggerCompletions, Unfold, UnfoldAll,
 };
 use crate::storage::keys;
 use crate::theme::OxideTheme;
@@ -481,12 +482,17 @@ impl CodeWorkbenchView {
             hard_tabs: !self.settings.insert_spaces,
         };
         cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut state = EditorState::new(window, cx)
                 .language(lang.to_string())
                 .line_number(line_numbers)
                 .soft_wrap(soft_wrap)
                 .tab_size(tab_size)
-                .folding(true)
+                .folding(true);
+            state.lsp_mut().completion_menu.max_width = px(480.);
+            state
+                .lsp_mut()
+                .set_completion_highlighter(Rc::new(highlight_characters));
+            state
         })
     }
 
@@ -1050,6 +1056,56 @@ impl CodeWorkbenchView {
         }
     }
 
+    fn on_trigger_completions_action(
+        &mut self,
+        _: &TriggerCompletions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.active_tab() {
+            tab.editor_state
+                .update(cx, |s, cx| s.show_completions(window, cx));
+        }
+    }
+
+    fn try_confirm_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(tab) = self.active_tab()
+            && tab.editor_state.read(cx).completion_menu_state().open
+        {
+            return tab.editor_state.update(cx, |s, cx| {
+                s.route_overlay_action(
+                    Box::new(Enter {
+                        secondary: false,
+                        shift: false,
+                    }),
+                    window,
+                    cx,
+                )
+            });
+        }
+        false
+    }
+
+    fn on_capture_enter(&mut self, action: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        if !Enter::is_primary(action) {
+            return;
+        }
+        if self.try_confirm_completion(window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_capture_indent_inline(
+        &mut self,
+        _: &IndentInline,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.try_confirm_completion(window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
     /// Returns the active tab's `EditorState` and `truncated` flag iff that editor
     /// currently holds window focus (never matching Quick Open or search inputs).
     fn active_focused_editor(
@@ -1135,6 +1191,10 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.try_confirm_completion(window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         self.with_intercepted_editor(window, cx, |state, settings, window, cx| {
             if !settings.insert_spaces || !state.selected_range().is_empty() {
                 return false;
@@ -1553,6 +1613,9 @@ impl Render for CodeWorkbenchView {
             .on_action(cx.listener(Self::on_unfold_action))
             .on_action(cx.listener(Self::on_fold_all_action))
             .on_action(cx.listener(Self::on_unfold_all_action))
+            .on_action(cx.listener(Self::on_trigger_completions_action))
+            .capture_action(cx.listener(Self::on_capture_enter))
+            .capture_action(cx.listener(Self::on_capture_indent_inline))
             .on_action(cx.listener(Self::on_code_backspace_action))
             .on_action(cx.listener(Self::on_code_indent_action))
             .on_action(cx.listener(Self::on_code_outdent_action))

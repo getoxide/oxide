@@ -11,8 +11,10 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::{App, AsyncApp, Context, Task, Window};
 use lsp_types::{
-    CompletionContext, CompletionResponse, Diagnostic, Hover, InlineCompletionContext,
-    InlineCompletionResponse, Location, LocationLink, Position,
+    CodeActionProviderCapability, ColorProviderCapability, CompletionContext, CompletionItem,
+    CompletionResponse, Diagnostic, Hover, InlineCompletionContext, InlineCompletionResponse,
+    Location, LocationLink, OneOf, Position, SemanticTokensFullOptions, SemanticTokensLegend,
+    SemanticTokensServerCapabilities, ServerCapabilities,
 };
 use oxide_core::{Core, LockExt as _};
 use serde_json::{Value, json};
@@ -51,7 +53,275 @@ pub struct FileDiagnostic {
     pub diagnostic: Diagnostic,
 }
 
-type PendingMap = Arc<Mutex<HashMap<i64, crossbeam_channel::Sender<Result<Value, String>>>>>;
+#[derive(Debug, Clone, Default)]
+pub struct ServerCapabilitiesInfo {
+    pub raw: ServerCapabilities,
+    pub completion_trigger_characters: Vec<String>,
+    pub completion_resolve_provider: bool,
+    pub signature_help_trigger_characters: Vec<String>,
+    pub signature_help_retrigger_characters: Vec<String>,
+    pub semantic_tokens_legend: Option<SemanticTokensLegend>,
+    pub semantic_tokens_full: bool,
+    pub semantic_tokens_range: bool,
+    pub code_action_provider: bool,
+    pub document_color_provider: bool,
+    pub document_symbol_provider: bool,
+    pub rename_provider: bool,
+    pub rename_prepare_provider: bool,
+    pub document_formatting_provider: bool,
+    pub document_range_formatting_provider: bool,
+}
+
+impl ServerCapabilitiesInfo {
+    pub fn from_initialize_result(result: &Value) -> Self {
+        let raw = result
+            .get("capabilities")
+            .and_then(|caps| serde_json::from_value::<ServerCapabilities>(caps.clone()).ok())
+            .unwrap_or_default();
+
+        let completion_trigger_characters = raw
+            .completion_provider
+            .as_ref()
+            .and_then(|c| c.trigger_characters.clone())
+            .unwrap_or_default();
+        let completion_resolve_provider = raw
+            .completion_provider
+            .as_ref()
+            .and_then(|c| c.resolve_provider)
+            .unwrap_or(false);
+
+        let signature_help_trigger_characters = raw
+            .signature_help_provider
+            .as_ref()
+            .and_then(|s| s.trigger_characters.clone())
+            .unwrap_or_default();
+        let signature_help_retrigger_characters = raw
+            .signature_help_provider
+            .as_ref()
+            .and_then(|s| s.retrigger_characters.clone())
+            .unwrap_or_default();
+
+        let (semantic_tokens_legend, semantic_tokens_full, semantic_tokens_range) =
+            match raw.semantic_tokens_provider.as_ref() {
+                Some(SemanticTokensServerCapabilities::SemanticTokensOptions(opts)) => (
+                    Some(opts.legend.clone()),
+                    matches!(
+                        opts.full,
+                        Some(SemanticTokensFullOptions::Bool(true))
+                            | Some(SemanticTokensFullOptions::Delta { .. })
+                    ),
+                    opts.range.unwrap_or(false),
+                ),
+                Some(SemanticTokensServerCapabilities::SemanticTokensRegistrationOptions(opts)) => {
+                    let o = &opts.semantic_tokens_options;
+                    (
+                        Some(o.legend.clone()),
+                        matches!(
+                            o.full,
+                            Some(SemanticTokensFullOptions::Bool(true))
+                                | Some(SemanticTokensFullOptions::Delta { .. })
+                        ),
+                        o.range.unwrap_or(false),
+                    )
+                }
+                None => (None, false, false),
+            };
+
+        let code_action_provider = match raw.code_action_provider.as_ref() {
+            Some(CodeActionProviderCapability::Simple(enabled)) => *enabled,
+            Some(CodeActionProviderCapability::Options(_)) => true,
+            None => false,
+        };
+
+        let document_color_provider = match raw.color_provider.as_ref() {
+            Some(ColorProviderCapability::Simple(enabled)) => *enabled,
+            Some(_) => true,
+            None => false,
+        };
+
+        let document_symbol_provider = match raw.document_symbol_provider.as_ref() {
+            Some(OneOf::Left(enabled)) => *enabled,
+            Some(OneOf::Right(_)) => true,
+            None => false,
+        };
+
+        let (rename_provider, rename_prepare_provider) = match raw.rename_provider.as_ref() {
+            Some(OneOf::Left(enabled)) => (*enabled, false),
+            Some(OneOf::Right(opts)) => (true, opts.prepare_provider.unwrap_or(false)),
+            None => (false, false),
+        };
+
+        let document_formatting_provider = match raw.document_formatting_provider.as_ref() {
+            Some(OneOf::Left(enabled)) => *enabled,
+            Some(OneOf::Right(_)) => true,
+            None => false,
+        };
+
+        let document_range_formatting_provider =
+            match raw.document_range_formatting_provider.as_ref() {
+                Some(OneOf::Left(enabled)) => *enabled,
+                Some(OneOf::Right(_)) => true,
+                None => false,
+            };
+
+        Self {
+            raw,
+            completion_trigger_characters,
+            completion_resolve_provider,
+            signature_help_trigger_characters,
+            signature_help_retrigger_characters,
+            semantic_tokens_legend,
+            semantic_tokens_full,
+            semantic_tokens_range,
+            code_action_provider,
+            document_color_provider,
+            document_symbol_provider,
+            rename_provider,
+            rename_prepare_provider,
+            document_formatting_provider,
+            document_range_formatting_provider,
+        }
+    }
+}
+
+pub fn should_trigger_completion(new_text: &str, caps: &ServerCapabilitiesInfo) -> bool {
+    if new_text.is_empty() || new_text.chars().all(char::is_whitespace) {
+        return false;
+    }
+    if caps
+        .completion_trigger_characters
+        .iter()
+        .any(|trigger| trigger == new_text || trigger.ends_with(new_text))
+    {
+        return true;
+    }
+    !new_text.contains('\n')
+        && !new_text.contains('\r')
+        && new_text.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+pub fn client_capabilities() -> Value {
+    json!({
+        "textDocument": {
+            "completion": {
+                "completionItem": {
+                    "snippetSupport": true,
+                    "resolveSupport": {
+                        "properties": ["documentation", "detail", "additionalTextEdits"]
+                    }
+                }
+            },
+            "hover": { "contentFormat": ["markdown", "plaintext"] },
+            "definition": { "linkSupport": true },
+            "codeAction": {
+                "codeActionLiteralSupport": {
+                    "codeActionKind": {
+                        "valueSet": ["quickfix", "refactor", "source"]
+                    }
+                }
+            },
+            "signatureHelp": {
+                "signatureInformation": {
+                    "documentationFormat": ["markdown", "plaintext"],
+                    "parameterInformation": { "labelOffsetSupport": true }
+                }
+            },
+            "documentSymbol": {
+                "hierarchicalDocumentSymbolSupport": true
+            },
+            "semanticTokens": {
+                "requests": {
+                    "range": true,
+                    "full": { "delta": false }
+                },
+                "tokenTypes": [
+                    "namespace", "type", "class", "enum", "interface", "struct",
+                    "typeParameter", "parameter", "variable", "property", "enumMember",
+                    "event", "function", "method", "macro", "keyword", "modifier",
+                    "comment", "string", "number", "regexp", "operator", "decorator"
+                ],
+                "tokenModifiers": [
+                    "declaration", "definition", "readonly", "static", "deprecated",
+                    "abstract", "async", "modification", "documentation", "defaultLibrary"
+                ],
+                "formats": ["relative"]
+            },
+            "publishDiagnostics": { "relatedInformation": true }
+        }
+    })
+}
+
+#[derive(Debug, Clone)]
+struct DocSyncState {
+    version: i32,
+    last_sent_text: String,
+    pending_text: Option<String>,
+}
+
+type DocSyncMap = Arc<Mutex<HashMap<String, DocSyncState>>>;
+struct ResponseSlot {
+    value: Mutex<Option<Result<Value, String>>>,
+    waker: Mutex<Option<std::task::Waker>>,
+}
+
+impl ResponseSlot {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            value: Mutex::new(None),
+            waker: Mutex::new(None),
+        })
+    }
+
+    fn resolve(&self, res: Result<Value, String>) {
+        *self.value.lock_recover() = Some(res);
+        if let Some(waker) = self.waker.lock_recover().take() {
+            waker.wake();
+        }
+    }
+}
+
+struct ResponseFuture {
+    slot: Arc<ResponseSlot>,
+}
+
+impl Future for ResponseFuture {
+    type Output = Result<Value, String>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        if let Some(res) = self.slot.value.lock_recover().take() {
+            return std::task::Poll::Ready(res);
+        }
+        *self.slot.waker.lock_recover() = Some(cx.waker().clone());
+        if let Some(res) = self.slot.value.lock_recover().take() {
+            return std::task::Poll::Ready(res);
+        }
+        std::task::Poll::Pending
+    }
+}
+
+async fn await_response(
+    slot: Arc<ResponseSlot>,
+    timeout: Duration,
+    executor: gpui_kit::BackgroundExecutor,
+) -> Result<Value, String> {
+    let mut timer = std::pin::pin!(executor.timer(timeout));
+    let mut resp = std::pin::pin!(ResponseFuture { slot });
+    std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(res) = resp.as_mut().poll(cx) {
+            return std::task::Poll::Ready(res);
+        }
+        if timer.as_mut().poll(cx).is_ready() {
+            return std::task::Poll::Ready(Err("LSP request timed out".to_string()));
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+type PendingMap = Arc<Mutex<HashMap<i64, Arc<ResponseSlot>>>>;
 
 struct ServerConnection {
     server_id: u32,
@@ -78,15 +348,10 @@ impl ServerConnection {
         )
     }
 
-    fn request_async(
-        &self,
-        core: &Core,
-        method: &str,
-        params: &Value,
-    ) -> crossbeam_channel::Receiver<Result<Value, String>> {
+    fn request_async(&self, core: &Core, method: &str, params: &Value) -> Arc<ResponseSlot> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        self.pending.lock_recover().insert(id, tx);
+        let slot = ResponseSlot::new();
+        self.pending.lock_recover().insert(id, Arc::clone(&slot));
         let msg = json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -94,11 +359,11 @@ impl ServerConnection {
             "params": params,
         });
         if let Err(err) = self.send_raw(core, &msg)
-            && let Some(sender) = self.pending.lock_recover().remove(&id)
+            && let Some(slot) = self.pending.lock_recover().remove(&id)
         {
-            let _sent = sender.try_send(Err(err));
+            slot.resolve(Err(err));
         }
-        rx
+        slot
     }
 }
 
@@ -107,12 +372,13 @@ pub struct LspManager {
     project_id: u32,
     root_path: String,
     connections: HashMap<String, Arc<ServerConnection>>,
+    capabilities: HashMap<String, Arc<ServerCapabilitiesInfo>>,
     generations: HashMap<String, u64>,
     states: BTreeMap<String, LanguageServerState>,
     diagnostics: BTreeMap<String, Vec<Diagnostic>>,
     opened_uris: HashMap<String, String>,
-    doc_versions: HashMap<String, i32>,
     pending_opens: HashMap<String, Vec<(String, String, String)>>,
+    doc_sync: DocSyncMap,
     debounce_tasks: HashMap<String, Task<()>>,
     /// Called whenever server state or diagnostics change, always while the view that owns this
     /// `LspManager` is being updated, so it must not update that view synchronously: defer the
@@ -126,15 +392,20 @@ impl LspManager {
             project_id,
             root_path,
             connections: HashMap::new(),
+            capabilities: HashMap::new(),
             generations: HashMap::new(),
             states: BTreeMap::new(),
             diagnostics: BTreeMap::new(),
             opened_uris: HashMap::new(),
-            doc_versions: HashMap::new(),
             pending_opens: HashMap::new(),
+            doc_sync: Arc::new(Mutex::new(HashMap::new())),
             debounce_tasks: HashMap::new(),
             on_update,
         }
+    }
+
+    pub fn capabilities_for(&self, language: &str) -> Option<&ServerCapabilitiesInfo> {
+        self.capabilities.get(language).map(Arc::as_ref)
     }
 
     pub fn states(&self) -> &BTreeMap<String, LanguageServerState> {
@@ -213,7 +484,14 @@ impl LspManager {
         let uri = self.file_uri(rel_path);
         self.opened_uris
             .insert(uri.clone(), server_lang.to_string());
-        self.doc_versions.insert(uri.clone(), 1);
+        self.doc_sync.lock_recover().insert(
+            uri.clone(),
+            DocSyncState {
+                version: 1,
+                last_sent_text: text.clone(),
+                pending_text: None,
+            },
+        );
         let lsp_lang_id = if rel_path.ends_with(".tsx") {
             "typescriptreact"
         } else if rel_path.ends_with(".jsx") {
@@ -267,22 +545,31 @@ impl LspManager {
         cx: &mut Context<V>,
         get_mgr: impl Fn(&mut V) -> &mut LspManager + Copy + 'static,
     ) {
+        let Some(server_lang) = server_lang else {
+            return;
+        };
         let uri = self.file_uri(rel_path);
-        let version = self
-            .doc_versions
-            .entry(uri)
-            .and_modify(|v| *v += 1)
-            .or_insert(2);
-        let ver = *version;
-        self.did_change_debounced(rel_path, server_lang, ver, text, cx, get_mgr);
+        {
+            let mut guard = self.doc_sync.lock_recover();
+            let state = guard.entry(uri.clone()).or_insert_with(|| DocSyncState {
+                version: 1,
+                last_sent_text: String::new(),
+                pending_text: None,
+            });
+            if state.last_sent_text == text && state.pending_text.is_none() {
+                return;
+            }
+            state.pending_text = Some(text);
+        }
+        self.did_change_debounced(rel_path, Some(server_lang), 0, String::new(), cx, get_mgr);
     }
 
     pub fn did_change_debounced<V: 'static>(
         &mut self,
         rel_path: &str,
         server_lang: Option<&str>,
-        version: i32,
-        text: String,
+        _version: i32,
+        _text: String,
         cx: &mut Context<V>,
         get_mgr: impl Fn(&mut V) -> &mut LspManager + Copy + 'static,
     ) {
@@ -298,14 +585,7 @@ impl LspManager {
                 let core = Arc::clone(&CoreGlobal::read(cx).core);
                 let mgr = get_mgr(view);
                 if let Some(conn) = mgr.connections.get(&server_lang) {
-                    let _notified = conn.notify(
-                        &core,
-                        "textDocument/didChange",
-                        &json!({
-                            "textDocument": { "uri": uri, "version": version },
-                            "contentChanges": [{ "text": text }],
-                        }),
-                    );
+                    flush_doc_sync(&mgr.doc_sync, &uri, conn, &core, None);
                 }
             });
         });
@@ -321,6 +601,7 @@ impl LspManager {
         };
         let uri = self.file_uri(rel_path);
         let core = &CoreGlobal::read(cx).core;
+        flush_doc_sync(&self.doc_sync, &uri, conn, core, Some(text));
         let _notified = conn.notify(
             core,
             "textDocument/didSave",
@@ -334,8 +615,8 @@ impl LspManager {
     pub fn did_close(&mut self, rel_path: &str, server_lang: Option<&str>, cx: &App) {
         self.debounce_tasks.remove(rel_path);
         let uri = self.file_uri(rel_path);
+        self.doc_sync.lock_recover().remove(&uri);
         self.opened_uris.remove(&uri);
-        self.doc_versions.remove(&uri);
         self.diagnostics.remove(&uri);
         let Some(server_lang) = server_lang else {
             return;
@@ -387,10 +668,11 @@ impl LspManager {
             self.next_generation(&lang);
         }
         self.states.clear();
+        self.capabilities.clear();
         self.diagnostics.clear();
         self.opened_uris.clear();
-        self.doc_versions.clear();
         self.pending_opens.clear();
+        self.doc_sync.lock_recover().clear();
         self.debounce_tasks.clear();
         if ids.is_empty() {
             return;
@@ -487,12 +769,7 @@ impl LspManager {
                                 return;
                             }
                             for raw in messages {
-                                mgr.handle_server_message(
-                                    &lang_reader,
-                                    &raw,
-                                    &pending_reader,
-                                    cx,
-                                );
+                                mgr.handle_server_message(&lang_reader, &raw, &pending_reader, cx);
                             }
                         });
 
@@ -506,47 +783,38 @@ impl LspManager {
                         let mgr = get_mgr(view);
                         mgr.connections.insert(language.clone(), Arc::clone(&conn));
 
-                        let init_rx = conn.request_async(
+                        let init_slot = conn.request_async(
                             &core,
                             "initialize",
                             &json!({
                                 "processId": std::process::id(),
                                 "rootUri": root_uri,
                                 "initializationOptions": init_options,
-                                "capabilities": {
-                                    "textDocument": {
-                                        "completion": { "completionItem": { "snippetSupport": false } },
-                                        "hover": { "contentFormat": ["markdown", "plaintext"] },
-                                        "publishDiagnostics": {}
-                                    }
-                                }
+                                "capabilities": client_capabilities()
                             }),
                         );
                         let conn_init = Arc::clone(&conn);
                         let core_init = Arc::clone(&core);
                         let lang_init = language.clone();
                         cx.spawn(async move |this, cx: &mut AsyncApp| {
-                            let res = cx
-                                .background_executor()
-                                .spawn(async move {
-                                    init_rx
-                                        .recv_timeout(Duration::from_secs(15))
-                                        .map_err(|e| e.to_string())
-                                        .and_then(|r| r)
-                                })
-                                .await;
+                            let executor = cx.background_executor().clone();
+                            let res =
+                                await_response(init_slot, Duration::from_secs(15), executor).await;
                             let _updated = this.update(cx, |view, cx| {
                                 let mgr = get_mgr(view);
                                 if mgr.generations.get(&lang_init).copied() != Some(generation) {
                                     return;
                                 }
                                 match res {
-                                    Ok(_) => {
-                                        let _notified = conn_init.notify(
-                                            &core_init,
-                                            "initialized",
-                                            &json!({}),
+                                    Ok(init_result) => {
+                                        let caps = Arc::new(
+                                            ServerCapabilitiesInfo::from_initialize_result(
+                                                &init_result,
+                                            ),
                                         );
+                                        mgr.capabilities.insert(lang_init.clone(), caps);
+                                        let _notified =
+                                            conn_init.notify(&core_init, "initialized", &json!({}));
                                         mgr.states.insert(
                                             lang_init.clone(),
                                             LanguageServerState {
@@ -613,24 +881,24 @@ impl LspManager {
         &mut self,
         language: &str,
         raw: &str,
-        pending: &Mutex<HashMap<i64, crossbeam_channel::Sender<Result<Value, String>>>>,
+        pending: &PendingMap,
         cx: &mut App,
     ) {
         let Ok(value) = serde_json::from_str::<Value>(raw) else {
             return;
         };
         if let Some(id) = value.get("id").and_then(Value::as_i64) {
-            if let Some(tx) = pending.lock_recover().remove(&id) {
+            if let Some(slot) = pending.lock_recover().remove(&id) {
                 if let Some(err) = value.get("error") {
                     let msg = err
                         .get("message")
                         .and_then(Value::as_str)
                         .unwrap_or("LSP error")
                         .to_string();
-                    let _sent = tx.try_send(Err(msg));
+                    slot.resolve(Err(msg));
                 } else {
                     let result = value.get("result").cloned().unwrap_or(Value::Null);
-                    let _sent = tx.try_send(Ok(result));
+                    slot.resolve(Ok(result));
                 }
             }
             return;
@@ -668,17 +936,82 @@ impl LspManager {
 
     pub fn provider_for(&self, server_lang: &str, rel_path: &str) -> Option<OxideLspProvider> {
         let conn = self.connections.get(server_lang)?.clone();
+        let capabilities = self
+            .capabilities
+            .get(server_lang)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(ServerCapabilitiesInfo::default()));
         Some(OxideLspProvider {
             conn,
             uri: self.file_uri(rel_path),
+            capabilities,
+            doc_sync: Arc::clone(&self.doc_sync),
         })
     }
+}
+
+fn flush_doc_sync(
+    doc_sync: &DocSyncMap,
+    uri: &str,
+    conn: &ServerConnection,
+    core: &Core,
+    current_text: Option<&str>,
+) {
+    let mut guard = doc_sync.lock_recover();
+    let state = guard
+        .entry(uri.to_string())
+        .or_insert_with(|| DocSyncState {
+            version: 1,
+            last_sent_text: String::new(),
+            pending_text: None,
+        });
+    let next_text = match current_text {
+        Some(text) if text != state.last_sent_text => Some(text.to_string()),
+        _ => state
+            .pending_text
+            .take()
+            .filter(|t| t != &state.last_sent_text),
+    };
+    let Some(text) = next_text else {
+        state.pending_text = None;
+        return;
+    };
+    state.version += 1;
+    let version = state.version;
+    state.last_sent_text.clone_from(&text);
+    state.pending_text = None;
+    drop(guard);
+
+    let _notified = conn.notify(
+        core,
+        "textDocument/didChange",
+        &json!({
+            "textDocument": { "uri": uri, "version": version },
+            "contentChanges": [{ "text": text }],
+        }),
+    );
 }
 
 /// Bridges `gpui-kit` `EditorState` LSP traits to a live `ServerConnection`.
 pub struct OxideLspProvider {
     conn: Arc<ServerConnection>,
     uri: String,
+    capabilities: Arc<ServerCapabilitiesInfo>,
+    doc_sync: DocSyncMap,
+}
+
+impl OxideLspProvider {
+    fn flush_and_request(
+        &self,
+        core: &Core,
+        text: &Rope,
+        method: &str,
+        params: &Value,
+    ) -> Arc<ResponseSlot> {
+        let current = text.to_string();
+        flush_doc_sync(&self.doc_sync, &self.uri, &self.conn, core, Some(&current));
+        self.conn.request_async(core, method, params)
+    }
 }
 
 fn offset_to_lsp_position(text: &Rope, offset: usize) -> Position {
@@ -696,8 +1029,9 @@ impl CompletionProvider for OxideLspProvider {
     ) -> Task<gpui_kit::Result<CompletionResponse>> {
         let pos = offset_to_lsp_position(text, offset);
         let core = Arc::clone(&CoreGlobal::read(cx).core);
-        let rx = self.conn.request_async(
+        let slot = self.flush_and_request(
             &core,
+            text,
             "textDocument/completion",
             &json!({
                 "textDocument": { "uri": self.uri },
@@ -705,15 +1039,45 @@ impl CompletionProvider for OxideLspProvider {
                 "context": trigger,
             }),
         );
+        let conn = Arc::clone(&self.conn);
+        let resolve_provider = self.capabilities.completion_resolve_provider;
+        let executor = cx.background_executor().clone();
         cx.background_executor().spawn(async move {
-            let val = rx
-                .recv_timeout(Duration::from_secs(5))
-                .map_err(std::io::Error::other)?
+            let val = await_response(slot, Duration::from_secs(5), executor.clone())
+                .await
                 .map_err(std::io::Error::other)?;
             if val.is_null() {
                 return Ok(CompletionResponse::Array(vec![]));
             }
-            serde_json::from_value(val).map_err(|e| std::io::Error::other(e.to_string()).into())
+            let mut response: CompletionResponse =
+                serde_json::from_value(val).map_err(|e| std::io::Error::other(e.to_string()))?;
+            if resolve_provider {
+                let items = match &mut response {
+                    CompletionResponse::Array(items) => items,
+                    CompletionResponse::List(list) => &mut list.items,
+                };
+                for item in items.iter_mut().take(5) {
+                    if item.documentation.is_some() {
+                        continue;
+                    }
+                    if let Ok(item_val) = serde_json::to_value(&*item) {
+                        let resolve_slot =
+                            conn.request_async(&core, "completionItem/resolve", &item_val);
+                        if let Ok(resolved_val) = await_response(
+                            resolve_slot,
+                            Duration::from_millis(500),
+                            executor.clone(),
+                        )
+                        .await
+                            && let Ok(resolved) =
+                                serde_json::from_value::<CompletionItem>(resolved_val)
+                        {
+                            *item = resolved;
+                        }
+                    }
+                }
+            }
+            Ok(response)
         })
     }
 
@@ -729,7 +1093,7 @@ impl CompletionProvider for OxideLspProvider {
     }
 
     fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
-        matches!(new_text, "." | ":" | ">" | "\"" | "'" | "/")
+        should_trigger_completion(new_text, &self.capabilities)
     }
 }
 
@@ -743,18 +1107,19 @@ impl HoverProvider for OxideLspProvider {
     ) -> Task<gpui_kit::Result<Option<Hover>>> {
         let pos = offset_to_lsp_position(text, offset);
         let core = Arc::clone(&CoreGlobal::read(cx).core);
-        let rx = self.conn.request_async(
+        let slot = self.flush_and_request(
             &core,
+            text,
             "textDocument/hover",
             &json!({
                 "textDocument": { "uri": self.uri },
                 "position": pos,
             }),
         );
+        let executor = cx.background_executor().clone();
         cx.background_executor().spawn(async move {
-            let val = rx
-                .recv_timeout(Duration::from_secs(5))
-                .map_err(std::io::Error::other)?
+            let val = await_response(slot, Duration::from_secs(5), executor)
+                .await
                 .map_err(std::io::Error::other)?;
             if val.is_null() {
                 return Ok(None);
@@ -774,18 +1139,19 @@ impl DefinitionProvider for OxideLspProvider {
     ) -> Task<gpui_kit::Result<Vec<LocationLink>>> {
         let pos = offset_to_lsp_position(text, offset);
         let core = Arc::clone(&CoreGlobal::read(cx).core);
-        let rx = self.conn.request_async(
+        let slot = self.flush_and_request(
             &core,
+            text,
             "textDocument/definition",
             &json!({
                 "textDocument": { "uri": self.uri },
                 "position": pos,
             }),
         );
+        let executor = cx.background_executor().clone();
         cx.background_executor().spawn(async move {
-            let val = rx
-                .recv_timeout(Duration::from_secs(5))
-                .map_err(std::io::Error::other)?
+            let val = await_response(slot, Duration::from_secs(5), executor)
+                .await
                 .map_err(std::io::Error::other)?;
             if val.is_null() {
                 return Ok(vec![]);
@@ -814,5 +1180,75 @@ impl DefinitionProvider for OxideLspProvider {
             }
             Ok(vec![])
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_server_capabilities_from_initialize_result() {
+        let init_result = json!({
+            "capabilities": {
+                "completionProvider": {
+                    "triggerCharacters": [".", "::"],
+                    "resolveProvider": true
+                },
+                "signatureHelpProvider": {
+                    "triggerCharacters": ["(", ","],
+                    "retriggerCharacters": [","]
+                },
+                "semanticTokensProvider": {
+                    "legend": {
+                        "tokenTypes": ["function", "variable"],
+                        "tokenModifiers": ["declaration"]
+                    },
+                    "range": true,
+                    "full": { "delta": false }
+                },
+                "codeActionProvider": true,
+                "colorProvider": true,
+                "documentSymbolProvider": true,
+                "renameProvider": { "prepareProvider": true },
+                "documentFormattingProvider": true,
+                "documentRangeFormattingProvider": true
+            }
+        });
+
+        let caps = ServerCapabilitiesInfo::from_initialize_result(&init_result);
+        assert_eq!(caps.completion_trigger_characters, vec![".", "::"]);
+        assert!(caps.completion_resolve_provider);
+        assert_eq!(caps.signature_help_trigger_characters, vec!["(", ","]);
+        assert_eq!(caps.signature_help_retrigger_characters, vec![","]);
+        let legend = caps.semantic_tokens_legend.expect("semantic tokens legend");
+        assert_eq!(legend.token_types.len(), 2);
+        assert!(caps.semantic_tokens_range);
+        assert!(caps.semantic_tokens_full);
+        assert!(caps.code_action_provider);
+        assert!(caps.document_color_provider);
+        assert!(caps.document_symbol_provider);
+        assert!(caps.rename_provider);
+        assert!(caps.rename_prepare_provider);
+        assert!(caps.document_formatting_provider);
+        assert!(caps.document_range_formatting_provider);
+    }
+
+    #[test]
+    fn completion_trigger_matches_identifiers_and_server_triggers_not_whitespace() {
+        let caps = ServerCapabilitiesInfo {
+            completion_trigger_characters: vec![".".to_string(), ":".to_string()],
+            ..Default::default()
+        };
+        assert!(should_trigger_completion("p", &caps));
+        assert!(should_trigger_completion("_", &caps));
+        assert!(should_trigger_completion("3", &caps));
+        assert!(should_trigger_completion(".", &caps));
+        assert!(should_trigger_completion(":", &caps));
+        assert!(!should_trigger_completion(" ", &caps));
+        assert!(!should_trigger_completion("\n", &caps));
+        assert!(!should_trigger_completion("\t", &caps));
+        assert!(!should_trigger_completion("", &caps));
+        assert!(!should_trigger_completion(";", &caps));
     }
 }

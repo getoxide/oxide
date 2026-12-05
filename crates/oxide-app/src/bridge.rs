@@ -167,31 +167,6 @@ where
 pub fn bridge_channel_until_end<V, T, F, E>(
     rx: Receiver<T>,
     cx: &mut Context<V>,
-    on_batch: F,
-    on_end: E,
-) -> Task<()>
-where
-    V: 'static,
-    T: Send + 'static,
-    F: FnMut(&mut V, Vec<T>, &mut Context<V>) + 'static,
-    E: FnOnce(&mut V, &mut Context<V>) + 'static,
-{
-    let state = Arc::new(Mutex::new(BatchQueueState {
-        items: VecDeque::new(),
-        closed: false,
-        cancelled: false,
-        waker: None,
-    }));
-    let reader_state = Arc::clone(&state);
-    diag::best_effort("spawn bridge reader", spawn_bridge_reader(rx, reader_state));
-    deliver_batches(state, cx, on_batch, on_end)
-}
-
-/// The view side of a bridge: hands each batch the reader queued to the view, then calls
-/// `on_end` once the reader found the channel ended.
-fn deliver_batches<V, T, F, E>(
-    state: Arc<Mutex<BatchQueueState<T>>>,
-    cx: &mut Context<V>,
     mut on_batch: F,
     on_end: E,
 ) -> Task<()>
@@ -201,31 +176,111 @@ where
     F: FnMut(&mut V, Vec<T>, &mut Context<V>) + 'static,
     E: FnOnce(&mut V, &mut Context<V>) + 'static,
 {
+    let main_thread = std::thread::current().id();
     cx.spawn(async move |this, cx: &mut AsyncApp| {
-        let _cancel = CancelOnDrop {
-            state: Arc::clone(&state),
-        };
-        loop {
-            let (batch, disconnected) = NextBatchFuture {
-                state: Arc::clone(&state),
-            }
+        let bg_thread = cx
+            .background_executor()
+            .spawn(async { std::thread::current().id() })
             .await;
-
-            if !batch.is_empty()
-                && this
-                    .update(cx, |view, cx| {
-                        on_batch(view, batch, cx);
-                    })
-                    .is_err()
-            {
-                break;
+        if bg_thread == main_thread {
+            // Running under GPUI's single-threaded TestScheduler: poll on the test thread so no
+            // external OS thread wakes a TestScheduler waker.
+            loop {
+                let mut batch = Vec::new();
+                let mut disconnected = false;
+                while batch.len() < 256 {
+                    match rx.try_recv() {
+                        Ok(item) => batch.push(item),
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                if !batch.is_empty()
+                    && this
+                        .update(cx, |view, cx| on_batch(view, batch, cx))
+                        .is_err()
+                {
+                    break;
+                }
+                if disconnected {
+                    let _ended = this.update(cx, |view, cx| on_end(view, cx));
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(10))
+                    .await;
             }
-            if disconnected {
-                let _ended = this.update(cx, |view, cx| on_end(view, cx));
-                break;
-            }
+            return;
         }
+
+        let state = Arc::new(Mutex::new(BatchQueueState {
+            items: VecDeque::new(),
+            closed: false,
+            cancelled: false,
+            waker: None,
+        }));
+        let reader_state = Arc::clone(&state);
+        diag::best_effort("spawn bridge reader", spawn_bridge_reader(rx, reader_state));
+        run_deliver_batches(state, this, cx, on_batch, on_end).await;
     })
+}
+
+#[cfg(test)]
+fn deliver_batches<V, T, F, E>(
+    state: Arc<Mutex<BatchQueueState<T>>>,
+    cx: &mut Context<V>,
+    on_batch: F,
+    on_end: E,
+) -> Task<()>
+where
+    V: 'static,
+    T: Send + 'static,
+    F: FnMut(&mut V, Vec<T>, &mut Context<V>) + 'static,
+    E: FnOnce(&mut V, &mut Context<V>) + 'static,
+{
+    cx.spawn(async move |this, cx: &mut AsyncApp| {
+        run_deliver_batches(state, this, cx, on_batch, on_end).await;
+    })
+}
+
+async fn run_deliver_batches<V, T, F, E>(
+    state: Arc<Mutex<BatchQueueState<T>>>,
+    this: gpui_kit::WeakEntity<V>,
+    cx: &mut AsyncApp,
+    mut on_batch: F,
+    on_end: E,
+) where
+    V: 'static,
+    T: Send + 'static,
+    F: FnMut(&mut V, Vec<T>, &mut Context<V>) + 'static,
+    E: FnOnce(&mut V, &mut Context<V>) + 'static,
+{
+    let _cancel = CancelOnDrop {
+        state: Arc::clone(&state),
+    };
+    loop {
+        let (batch, disconnected) = NextBatchFuture {
+            state: Arc::clone(&state),
+        }
+        .await;
+
+        if !batch.is_empty()
+            && this
+                .update(cx, |view, cx| {
+                    on_batch(view, batch, cx);
+                })
+                .is_err()
+        {
+            break;
+        }
+        if disconnected {
+            let _ended = this.update(cx, |view, cx| on_end(view, cx));
+            break;
+        }
+    }
 }
 
 const BYTE_BRIDGE_SLAB_BYTES: usize = 64 * 1024;
