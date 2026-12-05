@@ -586,6 +586,39 @@ fn materialize_clipboard_image(img: &Image) -> Option<PathBuf> {
     Some(path)
 }
 
+/// Extracts file or image paths from clipboard entries before falling back to plain text,
+/// since OS file/image copies often include the filename as a companion string entry.
+fn clipboard_paths_from_entries(entries: &[ClipboardEntry]) -> Vec<PathBuf> {
+    let mut external_paths = Vec::new();
+    for entry in entries {
+        if let ClipboardEntry::ExternalPaths(external) = entry {
+            external_paths.extend(external.paths().iter().cloned());
+        }
+    }
+    if !external_paths.is_empty() {
+        return external_paths;
+    }
+
+    let mut image_paths = Vec::new();
+    for entry in entries {
+        if let ClipboardEntry::Image(img) = entry
+            && let Some(path) = materialize_clipboard_image(img)
+        {
+            image_paths.push(path);
+        }
+    }
+    image_paths
+}
+
+fn ended_agent_banner(
+    agent: Option<CliAgent>,
+    finished: bool,
+    agent_ran: bool,
+    has_visible_output: bool,
+) -> Option<CliAgent> {
+    agent.filter(|_| finished && agent_ran && !has_visible_output)
+}
+
 impl TerminalSessionView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -1742,6 +1775,11 @@ impl TerminalSessionView {
         let Some(item) = cx.read_from_clipboard() else {
             return false;
         };
+        let paths = clipboard_paths_from_entries(item.entries());
+        if !paths.is_empty() {
+            self.insert_dropped_paths(&paths, window, cx);
+            return true;
+        }
         let pty_active = self.running || self.fullscreen_parser.screen().alternate_screen();
         if let Some(text) = item.text() {
             if pty_active {
@@ -1756,25 +1794,7 @@ impl TerminalSessionView {
             }
             return false;
         }
-        let mut paths = Vec::new();
-        for entry in item.entries() {
-            match entry {
-                ClipboardEntry::ExternalPaths(external) => {
-                    paths.extend(external.paths().iter().cloned());
-                }
-                ClipboardEntry::Image(img) => {
-                    if let Some(path) = materialize_clipboard_image(img) {
-                        paths.push(path);
-                    }
-                }
-                _ => {}
-            }
-        }
-        if paths.is_empty() {
-            return false;
-        }
-        self.insert_dropped_paths(&paths, window, cx);
-        true
+        false
     }
 
     pub(crate) fn insert_dropped_paths(
@@ -2923,8 +2943,14 @@ impl Render for TerminalSessionView {
                                         || ctrl_c_exit
                                         || block.used_alt_screen);
                                 let quiet_exit = ctrl_c_exit || agent_ran;
-                                // A finished agent session shows one line, not its whole interface.
-                                let ended_agent = block.agent.filter(|_| finished && agent_ran);
+                                // A finished agent session that left no main-screen output shows
+                                // one line; if it printed output (e.g. a resume command), keep it visible.
+                                let ended_agent = ended_agent_banner(
+                                    block.agent,
+                                    finished,
+                                    agent_ran,
+                                    block.has_visible_output,
+                                );
                                 let failed = finished && block.exit_code != Some(0) && !quiet_exit;
                                 let screen = block.screen_cache.clone().unwrap_or_else(|| {
                                     let guard = oxide_core::LockExt::lock_recover(&*block.parser);
@@ -3121,7 +3147,7 @@ impl Render for TerminalSessionView {
                                                 )
                                             })
                                             .when(
-                                                block.has_visible_output && ended_agent.is_none(),
+                                                block.has_visible_output,
                                                 |el| {
                                                     let mouse_active = is_running
                                                         && self.active_mouse_protocol().0
@@ -4433,5 +4459,47 @@ mod tests {
         window.read_entity(&view, |v, cx| {
             assert_eq!(v.composer.read(cx).value(), "./start.sh q8-1m\necho next");
         });
+    }
+
+    #[test]
+    fn clipboard_paths_prefers_external_paths_and_images_over_companion_text() {
+        let png = Image::from_bytes(ImageFormat::Png, vec![0x89, b'P', b'N', b'G']);
+        let mut entries: Vec<_> = ClipboardItem::new_string("photo.png".to_string())
+            .into_entries()
+            .collect();
+        entries.push(ClipboardEntry::ExternalPaths(ExternalPaths(
+            vec![PathBuf::from("/tmp/photo.png")].into(),
+        )));
+        entries.push(ClipboardEntry::Image(png.clone()));
+        assert_eq!(
+            clipboard_paths_from_entries(&entries),
+            vec![PathBuf::from("/tmp/photo.png")]
+        );
+
+        let mut image_with_name: Vec<_> = ClipboardItem::new_string("image.png".to_string())
+            .into_entries()
+            .collect();
+        image_with_name.push(ClipboardEntry::Image(png));
+        let materialized = clipboard_paths_from_entries(&image_with_name);
+        assert_eq!(materialized.len(), 1);
+        assert!(materialized[0].extension().is_some_and(|e| e == "png"));
+        std::fs::remove_file(&materialized[0]).expect("remove materialized temp image");
+
+        let text_only: Vec<_> = ClipboardItem::new_string("just text".to_string())
+            .into_entries()
+            .collect();
+        assert!(clipboard_paths_from_entries(&text_only).is_empty());
+    }
+
+    #[test]
+    fn ended_agent_banner_only_replaces_empty_output() {
+        let agy = detect_cli_agent(Some("agy --dangerously-skip-permissions"));
+        assert!(agy.is_some());
+        // When the agent left no main-screen output, show the "session ended" line.
+        assert_eq!(ended_agent_banner(agy, true, true, false), agy);
+        // When the agent printed output (such as a resume command), keep the output visible.
+        assert_eq!(ended_agent_banner(agy, true, true, true), None);
+        // While running, no ended banner.
+        assert_eq!(ended_agent_banner(agy, false, true, false), None);
     }
 }
