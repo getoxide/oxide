@@ -26,6 +26,11 @@ use gpui_kit::{
 use lsp_types::DiagnosticSeverity as LspSeverity;
 use oxide_core::{ProjectTrustState, diag};
 
+use super::editing::{
+    TextEdit, all_occurrences, compute_delete_lines, compute_duplicate_lines,
+    compute_insert_line_below, compute_move_lines_down, compute_move_lines_up,
+    compute_toggle_block_comment, compute_toggle_line_comment, next_occurrence, word_range_at,
+};
 use super::indentation::{
     LineEnding, aligned_tab_spaces, byte_range_to_utf16, compute_electric_outdent, compute_outdent,
     compute_surround_edit, is_rust_lifetime_context, reindent_pasted_text,
@@ -42,8 +47,10 @@ use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core};
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
-    CODE_CONTEXT, CodeBackspace, CodeIndent, CodeOutdent, FindInFile, QuickOpen, SaveAllFiles,
-    SaveFile,
+    CODE_CONTEXT, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine, DuplicateLineDown,
+    DuplicateLineUp, FindAndReplace, FindInFile, Fold, FoldAll, InsertLineBelow, MoveLineDown,
+    MoveLineUp, QuickOpen, SaveAllFiles, SaveFile, SelectAllOccurrences, SelectNextOccurrence,
+    ToggleBlockComment, ToggleLineComment, Unfold, UnfoldAll,
 };
 use crate::storage::keys;
 use crate::theme::OxideTheme;
@@ -495,6 +502,7 @@ impl CodeWorkbenchView {
                 .tab_size(tab_size)
                 .auto_close(auto_close)
                 .smart_indent(smart_indent)
+                .folding(true)
         })
     }
 
@@ -756,8 +764,10 @@ impl CodeWorkbenchView {
     ) {
         self.open_file(rel_path.to_string(), true, window, cx);
         if let Some(tab) = self.tabs.iter().find(|t| t.path == rel_path) {
+            let pos = EditorPosition::new(line, col);
             tab.editor_state.update(cx, |s, cx| {
-                s.set_cursor_position(EditorPosition::new(line, col), window, cx);
+                s.unfold_at(pos, cx);
+                s.set_cursor_position(pos, window, cx);
             });
             cx.notify();
         }
@@ -1045,6 +1055,17 @@ impl CodeWorkbenchView {
         }
     }
 
+    fn on_find_and_replace_action(
+        &mut self,
+        _: &FindAndReplace,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.active_tab() {
+            tab.editor_state.update(cx, |s, cx| s.open_search(true, cx));
+        }
+    }
+
     /// Returns the active tab's `EditorState` and `truncated` flag iff that editor
     /// currently holds window focus (never matching Quick Open or search inputs).
     fn active_focused_editor(
@@ -1299,6 +1320,283 @@ impl CodeWorkbenchView {
         });
     }
 
+    fn apply_atomic_text_edit(
+        state: &mut EditorState,
+        text: &str,
+        edit: TextEdit,
+        was_reversed: bool,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        let orig_sel = state.selected_range();
+        state.set_selected_range_with_direction(orig_sel, was_reversed, cx);
+        let utf16 = byte_range_to_utf16(text, edit.byte_range);
+        state.replace_text_in_range(Some(utf16), &edit.replacement, window, cx);
+        state.set_selected_range_with_direction(edit.new_selection, was_reversed, cx);
+    }
+
+    fn with_focused_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut EditorState, &mut Window, &mut Context<EditorState>),
+    ) {
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        editor_state.update(cx, |state, cx| {
+            f(state, window, cx);
+        });
+    }
+
+    fn on_toggle_line_comment_action(
+        &mut self,
+        _: &ToggleLineComment,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lang) = self.active_tab().map(EditorTab::effective_language) else {
+            cx.propagate();
+            return;
+        };
+        self.with_intercepted_editor(window, cx, |state, _, window, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            let was_reversed = state.is_selection_reversed();
+            let Some(edit) = compute_toggle_line_comment(&text, sel, &lang) else {
+                return true;
+            };
+            Self::apply_atomic_text_edit(state, &text, edit, was_reversed, window, cx);
+            true
+        });
+    }
+
+    fn on_toggle_block_comment_action(
+        &mut self,
+        _: &ToggleBlockComment,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lang) = self.active_tab().map(EditorTab::effective_language) else {
+            cx.propagate();
+            return;
+        };
+        self.with_intercepted_editor(window, cx, |state, _, window, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            let was_reversed = state.is_selection_reversed();
+            let Some(edit) = compute_toggle_block_comment(&text, sel, &lang) else {
+                return true;
+            };
+            Self::apply_atomic_text_edit(state, &text, edit, was_reversed, window, cx);
+            true
+        });
+    }
+
+    fn on_move_line_up_action(
+        &mut self,
+        _: &MoveLineUp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_intercepted_editor(window, cx, |state, _, window, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            let was_reversed = state.is_selection_reversed();
+            if let Some(edit) = compute_move_lines_up(&text, sel) {
+                Self::apply_atomic_text_edit(state, &text, edit, was_reversed, window, cx);
+            }
+            true
+        });
+    }
+
+    fn on_move_line_down_action(
+        &mut self,
+        _: &MoveLineDown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_intercepted_editor(window, cx, |state, _, window, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            let was_reversed = state.is_selection_reversed();
+            if let Some(edit) = compute_move_lines_down(&text, sel) {
+                Self::apply_atomic_text_edit(state, &text, edit, was_reversed, window, cx);
+            }
+            true
+        });
+    }
+
+    fn on_duplicate_line_up_action(
+        &mut self,
+        _: &DuplicateLineUp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_intercepted_editor(window, cx, |state, _, window, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            let was_reversed = state.is_selection_reversed();
+            if let Some(edit) = compute_duplicate_lines(&text, sel, false) {
+                Self::apply_atomic_text_edit(state, &text, edit, was_reversed, window, cx);
+            }
+            true
+        });
+    }
+
+    fn on_duplicate_line_down_action(
+        &mut self,
+        _: &DuplicateLineDown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_intercepted_editor(window, cx, |state, _, window, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            let was_reversed = state.is_selection_reversed();
+            if let Some(edit) = compute_duplicate_lines(&text, sel, true) {
+                Self::apply_atomic_text_edit(state, &text, edit, was_reversed, window, cx);
+            }
+            true
+        });
+    }
+
+    fn on_delete_line_action(
+        &mut self,
+        _: &DeleteLine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_intercepted_editor(window, cx, |state, _, window, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            if let Some(edit) = compute_delete_lines(&text, sel) {
+                Self::apply_atomic_text_edit(state, &text, edit, false, window, cx);
+            }
+            true
+        });
+    }
+
+    fn on_insert_line_below_action(
+        &mut self,
+        _: &InsertLineBelow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lang) = self.active_tab().map(EditorTab::effective_language) else {
+            cx.propagate();
+            return;
+        };
+        self.with_intercepted_editor(window, cx, |state, settings, window, cx| {
+            let text = state.value().to_string();
+            let cursor = state.cursor();
+            let auto_indent = settings.auto_indent != AutoIndentOption::None;
+            let edit = compute_insert_line_below(
+                &text,
+                cursor,
+                &lang,
+                usize::from(settings.tab_size),
+                settings.insert_spaces,
+                auto_indent,
+            );
+            Self::apply_atomic_text_edit(state, &text, edit, false, window, cx);
+            true
+        });
+    }
+
+    fn on_select_next_occurrence_action(
+        &mut self,
+        _: &SelectNextOccurrence,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_focused_editor(window, cx, |state, _, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            if sel.is_empty() {
+                if let Some(range) = word_range_at(&text, state.cursor()) {
+                    state.set_selected_range(range, cx);
+                }
+            } else {
+                let needle = &text[sel.clone()];
+                if let Some(next) = next_occurrence(&text, needle, sel.end, sel) {
+                    state.add_selection(next, cx);
+                }
+            }
+        });
+    }
+
+    fn on_select_all_occurrences_action(
+        &mut self,
+        _: &SelectAllOccurrences,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_focused_editor(window, cx, |state, _, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            let target = if sel.is_empty() {
+                word_range_at(&text, state.cursor())
+            } else {
+                Some(sel)
+            };
+            let Some(range) = target else {
+                return;
+            };
+            let matches = all_occurrences(&text, &text[range]);
+            if let Some((first, rest)) = matches.split_first() {
+                state.set_selected_range(first.clone(), cx);
+                for m in rest {
+                    state.add_selection(m.clone(), cx);
+                }
+            }
+        });
+    }
+
+    fn on_fold_action(&mut self, _: &Fold, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_focused_editor(window, cx, |state, _, cx| {
+            let line = state.cursor_position().line as usize;
+            let candidate = state
+                .fold_candidates()
+                .iter()
+                .filter(|c| c.start_line <= line && line <= c.end_line)
+                .min_by_key(|c| c.end_line.saturating_sub(c.start_line))
+                .map(|c| c.start_line);
+            if let Some(start_line) = candidate {
+                state.set_folded(start_line, true, cx);
+            }
+        });
+    }
+
+    fn on_unfold_action(&mut self, _: &Unfold, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_focused_editor(window, cx, |state, _, cx| {
+            let line = state.cursor_position().line as usize;
+            state.unfold_at(EditorPosition::new(line as u32, 0), cx);
+            let boundary_starts: Vec<usize> = state
+                .fold_candidates()
+                .iter()
+                .filter(|c| c.start_line == line || c.end_line == line)
+                .map(|c| c.start_line)
+                .collect();
+            for start_line in boundary_starts {
+                state.set_folded(start_line, false, cx);
+            }
+        });
+    }
+
+    fn on_fold_all_action(&mut self, _: &FoldAll, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_focused_editor(window, cx, |state, _, cx| {
+            state.fold_all(cx);
+        });
+    }
+
+    fn on_unfold_all_action(&mut self, _: &UnfoldAll, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_focused_editor(window, cx, |state, _, cx| {
+            state.unfold_all(cx);
+        });
+    }
+
     fn install_language_support(&mut self, server_lang: String, cx: &mut Context<Self>) {
         if self.installing_language.is_some() {
             return;
@@ -1381,6 +1679,21 @@ impl Render for CodeWorkbenchView {
             .on_action(cx.listener(Self::on_save_all_action))
             .on_action(cx.listener(Self::on_quick_open_action))
             .on_action(cx.listener(Self::on_find_in_file_action))
+            .on_action(cx.listener(Self::on_find_and_replace_action))
+            .on_action(cx.listener(Self::on_toggle_line_comment_action))
+            .on_action(cx.listener(Self::on_toggle_block_comment_action))
+            .on_action(cx.listener(Self::on_move_line_up_action))
+            .on_action(cx.listener(Self::on_move_line_down_action))
+            .on_action(cx.listener(Self::on_duplicate_line_up_action))
+            .on_action(cx.listener(Self::on_duplicate_line_down_action))
+            .on_action(cx.listener(Self::on_delete_line_action))
+            .on_action(cx.listener(Self::on_insert_line_below_action))
+            .on_action(cx.listener(Self::on_select_next_occurrence_action))
+            .on_action(cx.listener(Self::on_select_all_occurrences_action))
+            .on_action(cx.listener(Self::on_fold_action))
+            .on_action(cx.listener(Self::on_unfold_action))
+            .on_action(cx.listener(Self::on_fold_all_action))
+            .on_action(cx.listener(Self::on_unfold_all_action))
             .on_action(cx.listener(Self::on_code_backspace_action))
             .on_action(cx.listener(Self::on_code_indent_action))
             .on_action(cx.listener(Self::on_code_outdent_action))

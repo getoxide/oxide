@@ -29,6 +29,21 @@ actions!(
         SaveAllFiles,
         QuickOpen,
         FindInFile,
+        FindAndReplace,
+        ToggleLineComment,
+        ToggleBlockComment,
+        MoveLineUp,
+        MoveLineDown,
+        DuplicateLineUp,
+        DuplicateLineDown,
+        DeleteLine,
+        InsertLineBelow,
+        SelectNextOccurrence,
+        SelectAllOccurrences,
+        Fold,
+        Unfold,
+        FoldAll,
+        UnfoldAll,
         CodeBackspace,
         CodeIndent,
         CodeOutdent,
@@ -68,6 +83,22 @@ pub enum ShortcutActionId {
     ToggleMaximizeHalf,
     SaveFile,
     SaveAllFiles,
+    FindInFile,
+    FindAndReplace,
+    ToggleLineComment,
+    ToggleBlockComment,
+    MoveLineUp,
+    MoveLineDown,
+    DuplicateLineUp,
+    DuplicateLineDown,
+    DeleteLine,
+    InsertLineBelow,
+    SelectNextOccurrence,
+    SelectAllOccurrences,
+    Fold,
+    Unfold,
+    FoldAll,
+    UnfoldAll,
     TerminalZoomIn,
     TerminalZoomOut,
     TerminalZoomReset,
@@ -233,6 +264,130 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         category: ShortcutCategory::Code,
         label: "Save all files",
         default_binding: "Mod+Shift+S",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FindInFile,
+        category: ShortcutCategory::Code,
+        label: "Find in file",
+        default_binding: "Mod+F",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FindAndReplace,
+        category: ShortcutCategory::Code,
+        label: "Find and replace",
+        default_binding: if cfg!(target_os = "macos") {
+            "Mod+Alt+F"
+        } else {
+            "Ctrl+H"
+        },
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::ToggleLineComment,
+        category: ShortcutCategory::Code,
+        label: "Toggle line comment",
+        default_binding: "Mod+/",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::ToggleBlockComment,
+        category: ShortcutCategory::Code,
+        label: "Toggle block comment",
+        default_binding: "Shift+Alt+A",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::MoveLineUp,
+        category: ShortcutCategory::Code,
+        label: "Move line up",
+        default_binding: "Alt+Up",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::MoveLineDown,
+        category: ShortcutCategory::Code,
+        label: "Move line down",
+        default_binding: "Alt+Down",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::DuplicateLineUp,
+        category: ShortcutCategory::Code,
+        label: "Duplicate line up",
+        default_binding: "Shift+Alt+Up",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::DuplicateLineDown,
+        category: ShortcutCategory::Code,
+        label: "Duplicate line down",
+        default_binding: "Shift+Alt+Down",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::DeleteLine,
+        category: ShortcutCategory::Code,
+        label: "Delete line",
+        default_binding: "Mod+Shift+K",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::InsertLineBelow,
+        category: ShortcutCategory::Code,
+        label: "Insert line below",
+        default_binding: "Mod+Enter",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectNextOccurrence,
+        category: ShortcutCategory::Code,
+        label: "Select next occurrence",
+        default_binding: "Mod+D",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectAllOccurrences,
+        category: ShortcutCategory::Code,
+        label: "Select all occurrences",
+        default_binding: "Mod+Shift+L",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::Fold,
+        category: ShortcutCategory::Code,
+        label: "Fold",
+        default_binding: if cfg!(target_os = "macos") {
+            "Mod+Alt+["
+        } else {
+            "Ctrl+Shift+["
+        },
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::Unfold,
+        category: ShortcutCategory::Code,
+        label: "Unfold",
+        default_binding: if cfg!(target_os = "macos") {
+            "Mod+Alt+]"
+        } else {
+            "Ctrl+Shift+]"
+        },
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FoldAll,
+        category: ShortcutCategory::Code,
+        label: "Fold all",
+        default_binding: "Mod+Shift+Alt+[",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::UnfoldAll,
+        category: ShortcutCategory::Code,
+        label: "Unfold all",
+        default_binding: "Mod+Shift+Alt+]",
         scope: ShortcutScope::Code,
     },
 ];
@@ -551,6 +706,44 @@ impl ShortcutsGlobal {
     }
 }
 
+fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
+    match id {
+        ShortcutActionId::OpenSettings => Box::new(OpenSettings),
+        ShortcutActionId::ToggleSidebar => Box::new(ToggleSidebar),
+        ShortcutActionId::ToggleTools => Box::new(ToggleTools),
+        ShortcutActionId::NewTerminalPicker => Box::new(NewTerminalPicker),
+        ShortcutActionId::NewTerminal => Box::new(NewTerminal),
+        ShortcutActionId::CloseTerminal => Box::new(CloseTerminal),
+        ShortcutActionId::PreviousTerminal => Box::new(PreviousTerminal),
+        ShortcutActionId::NextTerminal => Box::new(NextTerminal),
+        ShortcutActionId::OpenFiles => Box::new(OpenFiles),
+        ShortcutActionId::OpenIssues => Box::new(OpenIssues),
+        ShortcutActionId::OpenPullRequests => Box::new(OpenPullRequests),
+        ShortcutActionId::ToggleMaximizeHalf => Box::new(ToggleMaximizeHalf),
+        ShortcutActionId::SaveFile => Box::new(SaveFile),
+        ShortcutActionId::SaveAllFiles => Box::new(SaveAllFiles),
+        ShortcutActionId::FindInFile => Box::new(FindInFile),
+        ShortcutActionId::FindAndReplace => Box::new(FindAndReplace),
+        ShortcutActionId::ToggleLineComment => Box::new(ToggleLineComment),
+        ShortcutActionId::ToggleBlockComment => Box::new(ToggleBlockComment),
+        ShortcutActionId::MoveLineUp => Box::new(MoveLineUp),
+        ShortcutActionId::MoveLineDown => Box::new(MoveLineDown),
+        ShortcutActionId::DuplicateLineUp => Box::new(DuplicateLineUp),
+        ShortcutActionId::DuplicateLineDown => Box::new(DuplicateLineDown),
+        ShortcutActionId::DeleteLine => Box::new(DeleteLine),
+        ShortcutActionId::InsertLineBelow => Box::new(InsertLineBelow),
+        ShortcutActionId::SelectNextOccurrence => Box::new(SelectNextOccurrence),
+        ShortcutActionId::SelectAllOccurrences => Box::new(SelectAllOccurrences),
+        ShortcutActionId::Fold => Box::new(Fold),
+        ShortcutActionId::Unfold => Box::new(Unfold),
+        ShortcutActionId::FoldAll => Box::new(FoldAll),
+        ShortcutActionId::UnfoldAll => Box::new(UnfoldAll),
+        ShortcutActionId::TerminalZoomIn => Box::new(TerminalZoomIn),
+        ShortcutActionId::TerminalZoomOut => Box::new(TerminalZoomOut),
+        ShortcutActionId::TerminalZoomReset => Box::new(TerminalZoomReset),
+    }
+}
+
 /// Binds all active shortcuts and builds the native application menu bar.
 ///
 /// Keybindings MUST be registered before `cx.set_menus` so GPUI bakes shortcuts into menu items.
@@ -601,29 +794,29 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         let predicate = KeyBindingContextPredicate::parse(&context_expr)
             .ok()
             .map(Rc::new);
-        let action: Box<dyn Action> = match spec.id {
-            ShortcutActionId::OpenSettings => Box::new(OpenSettings),
-            ShortcutActionId::ToggleSidebar => Box::new(ToggleSidebar),
-            ShortcutActionId::ToggleTools => Box::new(ToggleTools),
-            ShortcutActionId::NewTerminalPicker => Box::new(NewTerminalPicker),
-            ShortcutActionId::NewTerminal => Box::new(NewTerminal),
-            ShortcutActionId::CloseTerminal => Box::new(CloseTerminal),
-            ShortcutActionId::PreviousTerminal => Box::new(PreviousTerminal),
-            ShortcutActionId::NextTerminal => Box::new(NextTerminal),
-            ShortcutActionId::OpenFiles => Box::new(OpenFiles),
-            ShortcutActionId::OpenIssues => Box::new(OpenIssues),
-            ShortcutActionId::OpenPullRequests => Box::new(OpenPullRequests),
-            ShortcutActionId::ToggleMaximizeHalf => Box::new(ToggleMaximizeHalf),
-            ShortcutActionId::SaveFile => Box::new(SaveFile),
-            ShortcutActionId::SaveAllFiles => Box::new(SaveAllFiles),
-            ShortcutActionId::TerminalZoomIn => Box::new(TerminalZoomIn),
-            ShortcutActionId::TerminalZoomOut => Box::new(TerminalZoomOut),
-            ShortcutActionId::TerminalZoomReset => Box::new(TerminalZoomReset),
-        };
+        let action_box = action_for_shortcut(spec.id);
         if let Ok(binding) =
-            KeyBinding::load(&keystroke, action, predicate.clone(), false, None, cx)
+            KeyBinding::load(&keystroke, action_box, predicate.clone(), false, None, cx)
         {
             bindings.push(binding);
+        }
+        // Code-scoped shortcuts also bind on `Input` after preserved `gpui-kit`
+        // bindings so they take precedence over `gpui-kit`'s default `Input`
+        // bindings (such as `shift-alt-up` / `ctrl-h` / `cmd-f`) when the Code
+        // editor has focus. `CodeWorkbenchView` propagates when its active
+        // `EditorState` is not focused, and `OxideTerminal` does not have `Input`.
+        if spec.scope == ShortcutScope::Code {
+            let input_predicate = KeyBindingContextPredicate::parse("Input").ok().map(Rc::new);
+            if let Ok(binding) = KeyBinding::load(
+                &keystroke,
+                action_for_shortcut(spec.id),
+                input_predicate,
+                false,
+                None,
+                cx,
+            ) {
+                bindings.push(binding);
+            }
         }
         // US keyboards send `=` (unshifted) or `+`/`=` (with Shift) for Cmd/Ctrl-+;
         // European keyboards send `+` (unshifted). Bind the `=` and shifted variants too.
@@ -652,16 +845,6 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
     if let Ok(binding) = KeyBinding::load(
         "secondary-p",
         Box::new(QuickOpen),
-        code_predicate.clone(),
-        false,
-        None,
-        cx,
-    ) {
-        bindings.push(binding);
-    }
-    if let Ok(binding) = KeyBinding::load(
-        "secondary-f",
-        Box::new(FindInFile),
         code_predicate,
         false,
         None,
