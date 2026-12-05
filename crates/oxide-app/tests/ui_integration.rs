@@ -4885,6 +4885,980 @@ fn goto_def_hover_and_nav_history_respect_terminal_priority_in_workspace_shell(
     });
 }
 
+fn write_intelligence_fixture_lsp(home_dir: &std::path::Path, advertise_capabilities: bool) {
+    let script_path = home_dir.join("intel_fixture_lsp.py");
+    let caps_json = if advertise_capabilities {
+        r#"{
+            "textDocumentSync": 1,
+            "signatureHelpProvider": {
+                "triggerCharacters": ["(", ","],
+                "retriggerCharacters": [","]
+            },
+            "semanticTokensProvider": {
+                "legend": {
+                    "tokenTypes": ["function", "parameter", "variable"],
+                    "tokenModifiers": ["declaration"]
+                },
+                "range": True,
+                "full": {"delta": False}
+            },
+            "colorProvider": True
+        }"#
+    } else {
+        r#"{
+            "textDocumentSync": 1
+        }"#
+    };
+
+    let script = format!(
+        r#"import json
+import sys
+
+docs = {{}}
+
+def send(value):
+    payload = json.dumps(value, ensure_ascii=False).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {{len(payload)}}\r\n\r\n".encode() + payload)
+    sys.stdout.buffer.flush()
+
+while True:
+    length = None
+    while True:
+        header = sys.stdin.buffer.readline()
+        if not header:
+            sys.exit(0)
+        if header in (b"\r\n", b"\n"):
+            break
+        if header.lower().startswith(b"content-length:"):
+            length = int(header.split(b":", 1)[1])
+    request = json.loads(sys.stdin.buffer.read(length))
+    method = request.get("method")
+    if method == "initialize":
+        send({{
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": {{"capabilities": {caps_json}}}
+        }})
+    elif method == "textDocument/didOpen":
+        td = request["params"]["textDocument"]
+        docs[td["uri"]] = td["text"]
+    elif method == "textDocument/didChange":
+        uri = request["params"]["textDocument"]["uri"]
+        docs[uri] = request["params"]["contentChanges"][0]["text"]
+    elif method == "textDocument/signatureHelp":
+        uri = request["params"]["textDocument"]["uri"]
+        pos = request["params"]["position"]
+        text = docs.get(uri, "")
+        lines = text.splitlines()
+        line_text = lines[pos["line"]] if pos["line"] < len(lines) else ""
+        before = line_text[:pos["character"]]
+        active_param = before.count(",")
+        send({{
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": {{
+                "signatures": [
+                    {{
+                        "label": "greet(name: str, count: int)",
+                        "documentation": "Greets a user.",
+                        "parameters": [
+                            {{"label": "name: str", "documentation": "User name"}},
+                            {{"label": "count: int", "documentation": "Repeat count"}}
+                        ]
+                    }},
+                    {{
+                        "label": "greet(name: str)",
+                        "documentation": "Single-arg overload.",
+                        "parameters": [
+                            {{"label": "name: str"}}
+                        ]
+                    }}
+                ],
+                "activeSignature": 0,
+                "activeParameter": min(active_param, 1)
+            }}
+        }})
+    elif method == "textDocument/semanticTokens/range":
+        send({{
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": {{
+                "data": [0, 4, 5, 0, 0]
+            }}
+        }})
+    elif method == "textDocument/documentColor":
+        send({{
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": [
+                {{
+                    "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 4}}}},
+                    "color": {{"red": 1.0, "green": 0.0, "blue": 0.0, "alpha": 1.0}}
+                }}
+            ]
+        }})
+    elif "id" in request:
+        send({{"jsonrpc": "2.0", "id": request["id"], "result": None}})
+"#
+    );
+    std::fs::write(&script_path, script).expect("write intel_fixture_lsp.py");
+    let python = find_python_executable();
+    std::fs::write(
+        home_dir.join("language-servers.json"),
+        serde_json::json!({
+            "python": {
+                "command": python,
+                "args": [script_path],
+                "interpreter": null
+            }
+        })
+        .to_string(),
+    )
+    .expect("write language-servers.json");
+}
+
+#[gpui_kit::test]
+fn code_workbench_signature_help_trigger_parameter_highlight_and_dismissal(
+    cx: &mut TestAppContext,
+) {
+    use oxide_app_lib::editor::lsp::LanguageServerStatus;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    write_intelligence_fixture_lsp(temp.path(), true);
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("sig-help-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.py"), "greet").expect("write main.py");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    let storage = UiStorage::in_memory();
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench created");
+
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.py".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "python server ready (sig help)", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx).language_server_status("python") == LanguageServerStatus::Ready
+        })
+        .unwrap()
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        editor.update(cx, |state, cx| {
+            state.set_cursor_position(gpui_kit::component::input::Position::new(0, 5), window, cx);
+            state.focus(window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // Typing '(' triggers signatureHelp with active parameter 0.
+    cx.simulate_keystrokes(handle, "(");
+    wait_until(cx, "signature help popover open on '('", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx).signature_help().is_some()
+        })
+        .unwrap()
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let sig = wb.read(cx).signature_help().expect("sig help");
+        assert_eq!(sig.help.signatures.len(), 2);
+        assert_eq!(sig.help.active_parameter, Some(0));
+    })
+    .unwrap();
+
+    // Typing ',' advances active parameter to 1.
+    cx.simulate_keystrokes(handle, "a ,");
+    wait_until(
+        cx,
+        "signature help activeParameter updates to 1 on ','",
+        |cx| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                wb.read(cx)
+                    .signature_help()
+                    .and_then(|s| s.help.active_parameter)
+                    == Some(1)
+            })
+            .unwrap()
+        },
+    );
+
+    // Escape dismisses signature help.
+    cx.simulate_keystrokes(handle, "escape");
+    wait_until(cx, "signature help dismissed on Escape", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx).signature_help().is_none()
+        })
+        .unwrap()
+    });
+
+    // Mod+Shift+Space manually re-triggers signature help.
+    cx.simulate_keystrokes(handle, "shift-secondary-space");
+    wait_until(cx, "signature help re-opens on Mod+Shift+Space", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx).signature_help().is_some()
+        })
+        .unwrap()
+    });
+
+    // Typing ')' dismisses signature help.
+    cx.simulate_keystrokes(handle, ")");
+    wait_until(cx, "signature help dismissed on ')'", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx).signature_help().is_none()
+        })
+        .unwrap()
+    });
+}
+
+#[gpui_kit::test]
+fn code_workbench_semantic_tokens_and_document_colors_with_theme_switch(cx: &mut TestAppContext) {
+    use oxide_app_lib::editor::lsp::LanguageServerStatus;
+    use oxide_app_lib::theme::{Appearance, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT, apply_theme};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    write_intelligence_fixture_lsp(temp.path(), true);
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("sem-color-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.py"), "def greet():\n    pass\n").expect("write main.py");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    let storage = UiStorage::in_memory();
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench created");
+
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.py".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "python server ready (sem+color)", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx).language_server_status("python") == LanguageServerStatus::Ready
+        })
+        .unwrap()
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap();
+        let state = editor.read(cx);
+        assert!(
+            state.lsp().semantic_tokens_provider.is_some(),
+            "semantic_tokens_provider must be wired when server advertises legend"
+        );
+        assert!(
+            state.lsp().document_color_provider.is_some(),
+            "document_color_provider must be wired when server advertises colorProvider"
+        );
+    })
+    .unwrap();
+
+    // Advance past gpui-base's 100ms debounce so semantic tokens and document colors resolve.
+    for _ in 0..10 {
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_millis(25));
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+
+    // Switch between Oxide Dark and Oxide Light themes and render without error.
+    cx.update_window(handle, |_, window, cx| {
+        apply_theme(
+            Appearance {
+                theme_name: THEME_OXIDE_LIGHT.to_string(),
+                ..Default::default()
+            },
+            cx,
+        );
+        window.render_frame(cx);
+        apply_theme(
+            Appearance {
+                theme_name: THEME_OXIDE_DARK.to_string(),
+                ..Default::default()
+            },
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn code_workbench_unsupported_lsp_capabilities_degrade_silently(cx: &mut TestAppContext) {
+    use oxide_app_lib::editor::lsp::LanguageServerStatus;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    write_intelligence_fixture_lsp(temp.path(), false);
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("unsupported-caps-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.py"), "foo").expect("write main.py");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    let storage = UiStorage::in_memory();
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench created");
+
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.py".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "python server ready (unsupported caps)", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx).language_server_status("python") == LanguageServerStatus::Ready
+        })
+        .unwrap()
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        editor.update(cx, |state, cx| {
+            assert!(state.lsp().semantic_tokens_provider.is_none());
+            assert!(state.lsp().document_color_provider.is_none());
+            state.set_cursor_position(gpui_kit::component::input::Position::new(0, 3), window, cx);
+            state.focus(window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "( x )");
+    cx.simulate_keystrokes(handle, "shift-secondary-space");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(wb.read(cx).signature_help().is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn mod_shift_space_respects_terminal_priority_in_workspace_shell(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    write_intelligence_fixture_lsp(temp.path(), true);
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("term-prio-sig-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.py"), "greet()").expect("write main.py");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (shell, window) = cx.add_window_view(WorkspaceShell::new_without_pty);
+    let tab_id = shell.update(window, |s, cx| {
+        s.model().update(cx, |m, cx| {
+            m.open_terminal(Some(project.id), cx);
+            m.selected_tab_id.expect("active terminal tab")
+        })
+    });
+    window.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        window.click(("terminal-session", tab_id), cx);
+        window.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    window.simulate_keystrokes("shift-secondary-space");
+    window.run_until_parked();
+    window.read_entity(&shell, |s, cx| {
+        if let Some(view) = s.code_view_for_project(project.id) {
+            assert!(
+                view.read(cx).signature_help().is_none(),
+                "Mod+Shift+Space must not trigger Signature Help when Terminal has focus"
+            );
+        }
+    });
+}
+
+fn write_diagnostics_fixture_lsp(home: &std::path::Path) {
+    let script_path = home.join("diag_fixture_lsp.py");
+    let script = r#"import json
+import sys
+
+def send(value):
+    payload = json.dumps(value, ensure_ascii=False).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload)
+    sys.stdout.buffer.flush()
+
+while True:
+    length = None
+    while True:
+        header = sys.stdin.buffer.readline()
+        if not header:
+            sys.exit(0)
+        if header in (b"\r\n", b"\n"):
+            break
+        if header.lower().startswith(b"content-length:"):
+            length = int(header.split(b":", 1)[1])
+    request = json.loads(sys.stdin.buffer.read(length))
+    method = request.get("method")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": {
+                "capabilities": {
+                    "textDocumentSync": 1,
+                    "completionProvider": {}
+                }
+            },
+        })
+    elif method in ("textDocument/didOpen", "textDocument/didChange"):
+        params = request["params"]
+        uri = params["textDocument"]["uri"]
+        text = params.get("textDocument", {}).get("text", "")
+        if method.endswith("didChange"):
+            text = params["contentChanges"][0]["text"]
+        diags = []
+        if uri.endswith("main.py") and "broken_err" in text:
+            diags = [
+                {
+                    "range": {"start": {"line": 6, "character": 0}, "end": {"line": 6, "character": 6}},
+                    "severity": 2,
+                    "source": "ruff",
+                    "code": "W002",
+                    "message": "unused warning",
+                },
+                {
+                    "range": {"start": {"line": 2, "character": 4}, "end": {"line": 2, "character": 14}},
+                    "severity": 1,
+                    "source": "pyright",
+                    "code": "E001",
+                    "message": "type error",
+                },
+            ]
+        elif uri.endswith("other.py"):
+            diags = [
+                {
+                    "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 3}},
+                    "severity": 1,
+                    "source": "pyright",
+                    "code": "E002",
+                    "message": "other error",
+                }
+            ]
+        send({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {"uri": uri, "diagnostics": diags},
+        })
+    elif "id" in request:
+        send({"jsonrpc": "2.0", "id": request["id"], "result": None})
+"#;
+    std::fs::write(&script_path, script).expect("write diag_fixture_lsp.py");
+    let config = serde_json::json!({
+        "python": {
+            "command": "python",
+            "args": [script_path.to_string_lossy()],
+            "interpreter": null
+        }
+    });
+    std::fs::write(
+        home.join("language-servers.json"),
+        serde_json::to_string_pretty(&config).expect("serialize lsp config"),
+    )
+    .expect("write language-servers.json");
+}
+
+#[gpui_kit::test]
+fn lsp_diagnostics_populate_markers_hover_f8_unfold_and_problems_filters(cx: &mut TestAppContext) {
+    use gpui_kit::component::input::Position as EditorPosition;
+    use lsp_types::DiagnosticSeverity as LspSeverity;
+    use oxide_app_lib::editor::lsp::LanguageServerStatus;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    write_diagnostics_fixture_lsp(temp.path());
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("diag-lsp-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(
+        repo_dir.join("main.py"),
+        "def foo():\n    x = 1\n    broken_err\n    return x\n\n\nunused\n",
+    )
+    .expect("write main.py");
+    std::fs::write(repo_dir.join("other.py"), "bad\n").expect("write other.py");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    let storage = UiStorage::in_memory();
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench created");
+
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("other.py".to_string(), true, window, cx);
+            view.open_file("main.py".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "python LSP ready and diagnostics published", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let view = wb.read(cx);
+            view.language_server_status("python") == LanguageServerStatus::Ready
+                && view.active_diagnostics().len() == 2
+                && view.all_problems_diagnostics().len() == 3
+        })
+        .unwrap()
+    });
+
+    // Verify gutter, overview-ruler markers, and hover metadata.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let view = wb.read(cx);
+        assert_eq!(view.active_gutter_ranges(cx).len(), 2);
+        assert_eq!(view.active_overview_ruler_ranges(cx).len(), 2);
+
+        let editor = view.active_editor_state().expect("active editor").read(cx);
+        let diag_set = editor.diagnostics().expect("diagnostic set");
+        assert_eq!(diag_set.len(), 2);
+        let first_msg = diag_set
+            .iter()
+            .next()
+            .expect("first diag")
+            .message
+            .to_string();
+        assert!(
+            first_msg.contains("pyright(E001)") || first_msg.contains("ruff(W002)"),
+            "hover diagnostic message should include source(code), got: {first_msg}"
+        );
+    })
+    .unwrap();
+
+    // Fold all and focus editor, then cycle F8 / Shift+F8.
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            let ed = view.active_editor_state().expect("active editor").clone();
+            ed.update(cx, |s, cx| {
+                s.fold_all(cx);
+                s.set_cursor_position(EditorPosition::new(0, 0), window, cx);
+                s.focus(window, cx);
+            });
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "f8");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let pos = wb
+            .read(cx)
+            .active_editor_state()
+            .unwrap()
+            .read(cx)
+            .cursor_position();
+        assert_eq!(
+            pos,
+            EditorPosition::new(2, 4),
+            "F8 should jump to line 2 and unfold"
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "f8");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let pos = wb
+            .read(cx)
+            .active_editor_state()
+            .unwrap()
+            .read(cx)
+            .cursor_position();
+        assert_eq!(
+            pos,
+            EditorPosition::new(6, 0),
+            "second F8 should jump to line 6"
+        );
+    })
+    .unwrap();
+
+    // Wrap around forward, then backward with Shift+F8.
+    cx.simulate_keystrokes(handle, "f8");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let pos = wb
+            .read(cx)
+            .active_editor_state()
+            .unwrap()
+            .read(cx)
+            .cursor_position();
+        assert_eq!(pos, EditorPosition::new(2, 4), "F8 should wrap to line 2");
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "shift-f8");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let pos = wb
+            .read(cx)
+            .active_editor_state()
+            .unwrap()
+            .read(cx)
+            .cursor_position();
+        assert_eq!(
+            pos,
+            EditorPosition::new(6, 0),
+            "Shift+F8 should wrap back to line 6"
+        );
+    })
+    .unwrap();
+
+    // Open Problems drawer and verify sorting + filters + click-to-jump.
+    cx.update_window(handle, |_, window, cx| {
+        window.click("code-problems-toggle", cx);
+        window.render_frame(cx);
+        let all = wb.read(cx).all_problems_diagnostics();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].diagnostic.severity, Some(LspSeverity::ERROR));
+        assert_eq!(all[1].diagnostic.severity, Some(LspSeverity::ERROR));
+        assert_eq!(all[2].diagnostic.severity, Some(LspSeverity::WARNING));
+
+        window.click("problems-filter-errors", cx);
+        window.render_frame(cx);
+        assert_eq!(wb.read(cx).filtered_problems_diagnostics().len(), 2);
+
+        window.click("problems-filter-warnings", cx);
+        window.render_frame(cx);
+        assert_eq!(wb.read(cx).filtered_problems_diagnostics().len(), 1);
+
+        window.click("problems-filter-all", cx);
+        window.click("problems-scope-current", cx);
+        window.render_frame(cx);
+        assert_eq!(wb.read(cx).filtered_problems_diagnostics().len(), 2);
+
+        window.click("problems-scope-all", cx);
+        window.render_frame(cx);
+        assert_eq!(wb.read(cx).filtered_problems_diagnostics().len(), 3);
+
+        // Click the second error row (other.py).
+        window.click(("problem-row", 1usize), cx);
+        window.render_frame(cx);
+        assert_eq!(wb.read(cx).active_path(), Some("other.py"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn treesitter_syntax_diagnostics_fallback_appears_clears_on_fix_and_suppresses_on_ready_lsp(
+    cx: &mut TestAppContext,
+) {
+    use oxide_app_lib::editor::lsp::LanguageServerStatus;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    write_diagnostics_fixture_lsp(temp.path());
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("ts-fallback-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("bad.json"), "{\"a\": }").expect("write bad.json");
+    std::fs::write(repo_dir.join("main.py"), "def broken(\n").expect("write main.py");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restrict project");
+
+    let storage = UiStorage::in_memory();
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench created");
+
+    // 1. Malformed JSON (no LSP) surfaces tree-sitter diagnostics after debounce.
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("bad.json".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "tree-sitter diagnostic appears on bad.json", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let view = wb.read(cx);
+            let diags = view.active_diagnostics();
+            !diags.is_empty()
+                && diags[0].source.as_deref() == Some("tree-sitter")
+                && !view.active_gutter_ranges(cx).is_empty()
+                && !view.active_overview_ruler_ranges(cx).is_empty()
+        })
+        .unwrap()
+    });
+
+    // Fixing bad.json clears the syntax diagnostic.
+    cx.update_window(handle, |_, window, cx| {
+        let ed = wb.read(cx).active_editor_state().unwrap().clone();
+        ed.update(cx, |s, cx| {
+            s.replace_all("{\"a\": 1}", window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        "tree-sitter diagnostic clears when JSON is valid",
+        |cx| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                wb.read(cx).active_diagnostics().is_empty()
+            })
+            .unwrap()
+        },
+    );
+
+    // 2. Restricted Mode Python file surfaces tree-sitter diagnostics, then clears once LSP is Ready.
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.py".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        "tree-sitter diagnostic appears on main.py in Restricted Mode",
+        |cx| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let diags = wb.read(cx).active_diagnostics();
+                !diags.is_empty() && diags[0].source.as_deref() == Some("tree-sitter")
+            })
+            .unwrap()
+        },
+    );
+
+    // Trust project -> fixture Python LSP starts -> Ready suppresses tree-sitter diagnostics.
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.trust_project(cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    wait_until(cx, "Ready LSP suppresses tree-sitter fallback", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let view = wb.read(cx);
+            view.language_server_status("python") == LanguageServerStatus::Ready
+                && view
+                    .active_diagnostics()
+                    .iter()
+                    .all(|d| d.source.as_deref() != Some("tree-sitter"))
+        })
+        .unwrap()
+    });
+}
+
+#[gpui_kit::test]
+fn f8_problem_navigation_respects_terminal_priority_in_workspace_shell(cx: &mut TestAppContext) {
+    use gpui_kit::component::input::Position as EditorPosition;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("f8-term-prio");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("bad.json"), "\n{\"a\": }").expect("write bad.json");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (shell, window) = cx.add_window_view(WorkspaceShell::new_without_pty);
+    let tab_id = shell.update(window, |s, cx| {
+        s.model().update(cx, |m, cx| {
+            m.open_terminal(Some(project.id), cx);
+            m.selected_tab_id.expect("active terminal tab")
+        })
+    });
+    window.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        let code_view = shell.read(cx).code_view_for_project(project.id).cloned();
+        if let Some(code_view) = code_view {
+            code_view.update(cx, |v, cx| {
+                v.open_file("bad.json".to_string(), true, window, cx);
+            });
+        }
+        window.click(("terminal-session", tab_id), cx);
+        window.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    window.simulate_keystrokes("f8");
+    window.simulate_keystrokes("shift-f8");
+    window.run_until_parked();
+
+    window.read_entity(&shell, |s, cx| {
+        if let Some(view) = s.code_view_for_project(project.id)
+            && let Some(editor) = view.read(cx).active_editor_state()
+        {
+            assert_eq!(
+                editor.read(cx).cursor_position(),
+                EditorPosition::new(0, 0),
+                "F8/Shift+F8 must not move Code cursor when Terminal has focus"
+            );
+        }
+    });
+}
+
 fn write_rename_format_fixture_lsp(
     home_dir: &std::path::Path,
     outside_uri: &str,
