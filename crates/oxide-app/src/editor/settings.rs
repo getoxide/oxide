@@ -65,6 +65,10 @@ pub enum CursorBlinkingOption {
     Solid,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodeEditorSettings {
@@ -78,6 +82,10 @@ pub struct CodeEditorSettings {
     pub bracket_pair_colorization: bool,
     pub font_ligatures: bool,
     pub auto_indent: AutoIndentOption,
+    #[serde(default = "default_true")]
+    pub auto_closing_brackets: bool,
+    #[serde(default = "default_true")]
+    pub auto_closing_quotes: bool,
     pub format_on_paste: bool,
     pub smooth_scrolling: bool,
     pub scroll_beyond_last_line: bool,
@@ -99,6 +107,8 @@ impl Default for CodeEditorSettings {
             bracket_pair_colorization: true,
             font_ligatures: false,
             auto_indent: AutoIndentOption::Full,
+            auto_closing_brackets: true,
+            auto_closing_quotes: true,
             format_on_paste: true,
             smooth_scrolling: true,
             scroll_beyond_last_line: false,
@@ -150,5 +160,31 @@ mod tests {
         .normalized();
         assert_eq!(settings.tab_size, 4);
         assert_eq!(settings.line_height, 0.0);
+    }
+
+    #[test]
+    fn legacy_settings_json_defaults_auto_closing_flags_to_true() {
+        let legacy_json = r#"{
+            "tabSize": 4,
+            "insertSpaces": true,
+            "wordWrap": "off",
+            "lineNumbers": "on",
+            "minimap": false,
+            "stickyScroll": true,
+            "renderWhitespace": "selection",
+            "bracketPairColorization": true,
+            "fontLigatures": false,
+            "autoIndent": "full",
+            "formatOnPaste": true,
+            "smoothScrolling": true,
+            "scrollBeyondLastLine": false,
+            "cursorStyle": "line",
+            "cursorBlinking": "blink",
+            "lineHeight": 0.0
+        }"#;
+        let parsed: CodeEditorSettings =
+            serde_json::from_str(legacy_json).expect("deserialize legacy settings");
+        assert!(parsed.auto_closing_brackets);
+        assert!(parsed.auto_closing_quotes);
     }
 }

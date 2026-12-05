@@ -5263,6 +5263,7 @@ dependencies = [
  "minisign-verify",
  "oxide-core",
  "oxide-platform",
+ "regex",
  "reqwest",
  "semver",
  "serde",
