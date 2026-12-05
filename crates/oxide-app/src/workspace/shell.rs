@@ -336,7 +336,7 @@ impl WorkspaceShell {
         true
     }
 
-    fn open_file_in_project(
+    pub fn open_file_in_project(
         &mut self,
         project_id: u32,
         path: String,

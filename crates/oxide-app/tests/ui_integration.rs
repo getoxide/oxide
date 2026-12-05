@@ -1066,3 +1066,472 @@ fn closing_the_window_quits_instead_of_leaving_oxide_windowless(cx: &mut TestApp
         "closing the window must quit Oxide, not just close the window"
     );
 }
+
+#[gpui_kit::test]
+fn code_workbench_soft_tab_backspace_aligned_tab_and_partial_outdent(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("indent.rs"), "").expect("write file");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench created");
+    let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let window = &mut window;
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("indent.rs".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+
+    let editor_state = window.read_entity(&wb, |view, _| {
+        view.active_editor_state().expect("active editor").clone()
+    });
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+
+    // Focus the editor.
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        editor_state.update(cx, |state, cx| state.focus(win, cx));
+    });
+    window.run_until_parked();
+
+    // 1. Tab on empty line inserts 4 spaces; Backspace deletes all 4 at once.
+    window.simulate_keystrokes("tab");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "    ");
+        assert_eq!(s.cursor(), 4);
+    });
+    window.simulate_keystrokes("backspace");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "");
+        assert_eq!(s.cursor(), 0);
+    });
+
+    // 2. At column 6 of leading spaces, Backspace deletes 2 spaces -> col 4, then 4 -> col 0.
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("      foo", win, cx);
+            s.set_selected_range(6..6, cx);
+        });
+    });
+    window.simulate_keystrokes("backspace");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "    foo");
+        assert_eq!(s.cursor(), 4);
+    });
+    window.simulate_keystrokes("backspace");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "foo");
+        assert_eq!(s.cursor(), 0);
+    });
+    // Single undo step per soft-tab Backspace.
+    window.simulate_keystrokes(&format!("{mod_key}-z"));
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "    foo");
+        assert_eq!(s.cursor(), 4);
+    });
+
+    // 3. Standard Backspace preserved: after non-whitespace, non-empty selection, empty auto-close pair, insert_spaces=false.
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("a  ", win, cx);
+            s.set_selected_range(3..3, cx);
+        });
+    });
+    window.simulate_keystrokes("backspace");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "a ");
+    });
+
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("    ", win, cx);
+            s.set_selected_range(1..3, cx);
+        });
+    });
+    window.simulate_keystrokes("backspace");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "  ");
+    });
+
+    // Empty auto-closed pair `()` -> Backspace deletes both `(` and `)`.
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("", win, cx);
+        });
+    });
+    window.simulate_keystrokes("(");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "()");
+        assert_eq!(s.cursor(), 1);
+    });
+    window.simulate_keystrokes("backspace");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "");
+    });
+
+    // 4. Aligned Tab at col 2 -> col 4; Shift+Tab on 2 leading spaces -> col 0.
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("  foo", win, cx);
+            s.set_selected_range(2..2, cx);
+        });
+    });
+    window.simulate_keystrokes("tab");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "    foo");
+        assert_eq!(s.cursor(), 4);
+    });
+
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("  foo", win, cx);
+            s.set_selected_range(2..2, cx);
+        });
+    });
+    window.simulate_keystrokes("shift-tab");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "foo");
+        assert_eq!(s.cursor(), 0);
+    });
+
+    // 5. With insert_spaces = false, Backspace deletes 1 space at a time.
+    window.update(|_, cx| {
+        wb.update(cx, |view, cx| {
+            view.apply_indentation_settings(false, 4, cx);
+        });
+    });
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("    ", win, cx);
+            s.set_selected_range(4..4, cx);
+        });
+    });
+    window.simulate_keystrokes("backspace");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "   ");
+        assert_eq!(s.cursor(), 3);
+    });
+}
+
+#[gpui_kit::test]
+fn code_workbench_multiline_indent_outdent_undo_atomicity(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("multi.rs"), "  one\n    two\nthree").expect("write file");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench created");
+    let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let window = &mut window;
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("multi.rs".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+
+    let editor_state = window.read_entity(&wb, |view, _| {
+        view.active_editor_state().expect("active editor").clone()
+    });
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        editor_state.update(cx, |s, cx| {
+            s.focus(win, cx);
+            // Select across line 0 ('ne') and line 1 ('    t').
+            s.set_selected_range(3..11, cx);
+        });
+    });
+    window.run_until_parked();
+
+    // Multi-line Tab indents both lines in one undo step, and Mod+Z restores text + selection.
+    window.simulate_keystrokes("tab");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "      one\n        two\nthree");
+    });
+    window.simulate_keystrokes(&format!("{mod_key}-z"));
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "  one\n    two\nthree");
+        assert_eq!(s.selected_range(), 3..11);
+    });
+
+    // Multi-line Shift+Tab outdents both full (4) and partial (2) lines in one undo step,
+    // and Mod+Z restores prior state + selection.
+    window.simulate_keystrokes("shift-tab");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "one\ntwo\nthree");
+        assert_eq!(s.selected_range(), 1..5);
+    });
+    window.simulate_keystrokes(&format!("{mod_key}-z"));
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "  one\n    two\nthree");
+        assert_eq!(s.selected_range(), 3..11);
+    });
+}
+
+#[gpui_kit::test]
+fn code_workbench_status_bar_indentation_popover_encoding_and_line_ending(cx: &mut TestAppContext) {
+    use oxide_app_lib::editor::indentation::LineEnding;
+    use oxide_app_lib::editor::settings::CodeEditorSettings;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("lf.txt"), "a\nb\n").expect("write lf");
+    std::fs::write(repo_dir.join("crlf.txt"), "a\r\nb\r\n").expect("write crlf");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage.clone(), cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench created");
+    let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let window = &mut window;
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("lf.txt".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(win.try_find("code-indentation-btn").is_some());
+        assert!(win.try_find("code-encoding-label").is_some());
+        assert!(win.try_find("code-line-ending-label").is_some());
+    });
+    window.read_entity(&wb, |view, _| {
+        assert_eq!(view.active_line_ending(), Some(LineEnding::Lf));
+        assert!(view.settings().insert_spaces);
+        assert_eq!(view.settings().tab_size, 4);
+    });
+
+    // Switch to CRLF file and verify detected line ending.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("crlf.txt".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+    window.read_entity(&wb, |view, _| {
+        assert_eq!(view.active_line_ending(), Some(LineEnding::Crlf));
+    });
+
+    // Open indentation popover, switch to Tabs and tab size 2.
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        win.click("code-indentation-btn", cx);
+        win.render_frame(cx);
+        win.click("indent-mode-tabs", cx);
+        win.render_frame(cx);
+        win.click("indent-size-2", cx);
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    window.read_entity(&wb, |view, _| {
+        assert!(!view.settings().insert_spaces);
+        assert_eq!(view.settings().tab_size, 2);
+    });
+    let persisted = CodeEditorSettings::load(&storage);
+    assert!(!persisted.insert_spaces);
+    assert_eq!(persisted.tab_size, 2);
+
+    // Verify open tab's EditorState was updated immediately (Tab inserts a hard tab).
+    let editor_state = window.read_entity(&wb, |view, _| {
+        view.active_editor_state().expect("active editor").clone()
+    });
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("", win, cx);
+            s.focus(win, cx);
+        });
+    });
+    window.simulate_keystrokes("tab");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "\t");
+    });
+}
+
+#[gpui_kit::test]
+fn terminal_priority_unaffected_by_code_indentation_bindings(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "    fn main() {}\n").expect("write file");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    let mut shell_slot: Option<Entity<WorkspaceShell>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, UiStorage::in_memory(), cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1200.), px(800.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |win, cx| {
+                let shell = cx.new(|cx| WorkspaceShell::new_without_pty(win, cx));
+                shell_slot = Some(shell.clone());
+                shell
+            },
+        )
+        .expect("open shell window")
+    });
+    let shell = shell_slot.expect("shell created");
+    let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let window = &mut window;
+
+    let tab_id = shell.update(window, |s, cx| {
+        s.model().update(cx, |m, cx| {
+            m.open_terminal(Some(project.id), cx);
+            m.selected_tab_id.expect("active terminal tab")
+        })
+    });
+    window.run_until_parked();
+
+    // Open a file in Code, then focus the Terminal.
+    window.update(|win, cx| {
+        shell.update(cx, |s, cx| {
+            s.open_file_in_project(project.id, "main.rs".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        win.click(("terminal-session", tab_id), cx);
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    window.simulate_keystrokes("tab");
+    window.simulate_keystrokes("shift-tab");
+    window.simulate_keystrokes("backspace");
+    window.run_until_parked();
+
+    // Code buffer must remain completely untouched when Terminal is focused.
+    let editor_state = window.read_entity(&shell, |s, cx| {
+        s.code_view_for_project(project.id)
+            .expect("code workbench")
+            .read(cx)
+            .active_editor_state()
+            .expect("active editor")
+            .clone()
+    });
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "    fn main() {}\n");
+    });
+}

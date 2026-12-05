@@ -29,6 +29,9 @@ actions!(
         SaveAllFiles,
         QuickOpen,
         FindInFile,
+        CodeBackspace,
+        CodeIndent,
+        CodeOutdent,
         Undo,
         Redo,
         Cut,
@@ -665,6 +668,24 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         cx,
     ) {
         bindings.push(binding);
+    }
+
+    // Code-context editing interceptions: bind on `Input` (after preserved `gpui-kit`
+    // bindings so these are evaluated first at `Input` depth). `CodeWorkbenchView` handles
+    // them only when its active Code `EditorState` is focused and not in IME composition,
+    // propagating otherwise so `gpui-kit`'s standard `Input` bindings run untouched and
+    // Terminal priority is preserved (`OxideTerminal` does not have `Input`).
+    let input_predicate = KeyBindingContextPredicate::parse("Input").ok().map(Rc::new);
+    for (keystroke, action) in [
+        ("backspace", Box::new(CodeBackspace) as Box<dyn Action>),
+        ("tab", Box::new(CodeIndent)),
+        ("shift-tab", Box::new(CodeOutdent)),
+    ] {
+        if let Ok(binding) =
+            KeyBinding::load(keystroke, action, input_predicate.clone(), false, None, cx)
+        {
+            bindings.push(binding);
+        }
     }
 
     if let Ok(binding) = KeyBinding::load("secondary-q", Box::new(Quit), None, false, None, cx) {
