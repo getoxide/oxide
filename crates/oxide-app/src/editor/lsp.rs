@@ -7,14 +7,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui_kit::component::input::{
-    CompletionProvider, DefinitionProvider, HoverProvider, Rope, RopeExt as _,
+    CodeActionProvider, CompletionProvider, DefinitionProvider, EditorState, HoverProvider, Rope,
+    RopeExt as _,
 };
-use gpui_kit::{App, AsyncApp, Context, Task, Window};
+use gpui_kit::{App, AsyncApp, Context, Entity, SharedString, Task, Window};
 use lsp_types::{
-    CodeActionProviderCapability, ColorProviderCapability, CompletionContext, CompletionItem,
-    CompletionResponse, Diagnostic, Hover, InlineCompletionContext, InlineCompletionResponse,
-    Location, LocationLink, OneOf, Position, SemanticTokensFullOptions, SemanticTokensLegend,
-    SemanticTokensServerCapabilities, ServerCapabilities,
+    CodeAction, CodeActionOrCommand, CodeActionProviderCapability, ColorProviderCapability,
+    CompletionContext, CompletionItem, CompletionResponse, Diagnostic, Hover,
+    InlineCompletionContext, InlineCompletionResponse, Location, LocationLink, OneOf, Position,
+    Range as LspRange, SemanticTokensFullOptions, SemanticTokensLegend,
+    SemanticTokensServerCapabilities, ServerCapabilities, WorkspaceEdit,
 };
 use oxide_core::{Core, LockExt as _};
 use serde_json::{Value, json};
@@ -64,6 +66,7 @@ pub struct ServerCapabilitiesInfo {
     pub semantic_tokens_full: bool,
     pub semantic_tokens_range: bool,
     pub code_action_provider: bool,
+    pub code_action_resolve_provider: bool,
     pub document_color_provider: bool,
     pub document_symbol_provider: bool,
     pub rename_provider: bool,
@@ -127,11 +130,14 @@ impl ServerCapabilitiesInfo {
                 None => (None, false, false),
             };
 
-        let code_action_provider = match raw.code_action_provider.as_ref() {
-            Some(CodeActionProviderCapability::Simple(enabled)) => *enabled,
-            Some(CodeActionProviderCapability::Options(_)) => true,
-            None => false,
-        };
+        let (code_action_provider, code_action_resolve_provider) =
+            match raw.code_action_provider.as_ref() {
+                Some(CodeActionProviderCapability::Simple(enabled)) => (*enabled, false),
+                Some(CodeActionProviderCapability::Options(opts)) => {
+                    (true, opts.resolve_provider.unwrap_or(false))
+                }
+                None => (false, false),
+            };
 
         let document_color_provider = match raw.color_provider.as_ref() {
             Some(ColorProviderCapability::Simple(enabled)) => *enabled,
@@ -174,6 +180,7 @@ impl ServerCapabilitiesInfo {
             semantic_tokens_full,
             semantic_tokens_range,
             code_action_provider,
+            code_action_resolve_provider,
             document_color_provider,
             document_symbol_provider,
             rename_provider,
@@ -218,6 +225,9 @@ pub fn client_capabilities() -> Value {
                     "codeActionKind": {
                         "valueSet": ["quickfix", "refactor", "source"]
                     }
+                },
+                "resolveSupport": {
+                    "properties": ["edit"]
                 }
             },
             "signatureHelp": {
@@ -376,6 +386,7 @@ pub struct LspManager {
     generations: HashMap<String, u64>,
     states: BTreeMap<String, LanguageServerState>,
     diagnostics: BTreeMap<String, Vec<Diagnostic>>,
+    shared_diagnostics: Arc<Mutex<BTreeMap<String, Vec<Diagnostic>>>>,
     opened_uris: HashMap<String, String>,
     pending_opens: HashMap<String, Vec<(String, String, String)>>,
     doc_sync: DocSyncMap,
@@ -396,6 +407,7 @@ impl LspManager {
             generations: HashMap::new(),
             states: BTreeMap::new(),
             diagnostics: BTreeMap::new(),
+            shared_diagnostics: Arc::new(Mutex::new(BTreeMap::new())),
             opened_uris: HashMap::new(),
             pending_opens: HashMap::new(),
             doc_sync: Arc::new(Mutex::new(HashMap::new())),
@@ -618,6 +630,7 @@ impl LspManager {
         self.doc_sync.lock_recover().remove(&uri);
         self.opened_uris.remove(&uri);
         self.diagnostics.remove(&uri);
+        self.shared_diagnostics.lock_recover().remove(&uri);
         let Some(server_lang) = server_lang else {
             return;
         };
@@ -670,6 +683,7 @@ impl LspManager {
         self.states.clear();
         self.capabilities.clear();
         self.diagnostics.clear();
+        self.shared_diagnostics.lock_recover().clear();
         self.opened_uris.clear();
         self.pending_opens.clear();
         self.doc_sync.lock_recover().clear();
@@ -929,12 +943,20 @@ impl LspManager {
             && let Some(diags_val) = params.get("diagnostics")
             && let Ok(diags) = serde_json::from_value::<Vec<Diagnostic>>(diags_val.clone())
         {
-            self.diagnostics.insert(uri.to_string(), diags);
+            self.diagnostics.insert(uri.to_string(), diags.clone());
+            self.shared_diagnostics
+                .lock_recover()
+                .insert(uri.to_string(), diags);
             (self.on_update)(cx);
         }
     }
 
-    pub fn provider_for(&self, server_lang: &str, rel_path: &str) -> Option<OxideLspProvider> {
+    pub fn provider_for(
+        &self,
+        server_lang: &str,
+        rel_path: &str,
+        apply_workspace_edit: Option<WorkspaceEditApplier>,
+    ) -> Option<OxideLspProvider> {
         let conn = self.connections.get(server_lang)?.clone();
         let capabilities = self
             .capabilities
@@ -946,9 +968,15 @@ impl LspManager {
             uri: self.file_uri(rel_path),
             capabilities,
             doc_sync: Arc::clone(&self.doc_sync),
+            diagnostics: Arc::clone(&self.shared_diagnostics),
+            apply_workspace_edit,
         })
     }
 }
+
+/// Callback that applies a `WorkspaceEdit` within the active Project's `CodeWorkbenchView`.
+pub type WorkspaceEditApplier =
+    Arc<dyn Fn(WorkspaceEdit, &mut Window, &mut App) -> Result<(), String>>;
 
 fn flush_doc_sync(
     doc_sync: &DocSyncMap,
@@ -998,6 +1026,8 @@ pub struct OxideLspProvider {
     uri: String,
     capabilities: Arc<ServerCapabilitiesInfo>,
     doc_sync: DocSyncMap,
+    diagnostics: Arc<Mutex<BTreeMap<String, Vec<Diagnostic>>>>,
+    apply_workspace_edit: Option<WorkspaceEditApplier>,
 }
 
 impl OxideLspProvider {
@@ -1179,6 +1209,140 @@ impl DefinitionProvider for OxideLspProvider {
                 }]);
             }
             Ok(vec![])
+        })
+    }
+}
+
+fn lsp_ranges_overlap(a: LspRange, b: LspRange) -> bool {
+    a.start <= b.end && b.start <= a.end
+}
+
+impl CodeActionProvider for OxideLspProvider {
+    fn id(&self) -> SharedString {
+        "oxide-lsp".into()
+    }
+
+    fn code_actions(
+        &self,
+        state: Entity<EditorState>,
+        range: std::ops::Range<usize>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<gpui_kit::Result<Vec<CodeAction>>> {
+        if !self.capabilities.code_action_provider {
+            return Task::ready(Ok(Vec::new()));
+        }
+
+        let text = state.read(cx).text().clone();
+        let lsp_range = LspRange::new(
+            offset_to_lsp_position(&text, range.start),
+            offset_to_lsp_position(&text, range.end),
+        );
+        let overlapping_diagnostics: Vec<Diagnostic> = self
+            .diagnostics
+            .lock_recover()
+            .get(&self.uri)
+            .map(|diags| {
+                diags
+                    .iter()
+                    .filter(|d| lsp_ranges_overlap(d.range, lsp_range))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let core = Arc::clone(&CoreGlobal::read(cx).core);
+        let slot = self.flush_and_request(
+            &core,
+            &text,
+            "textDocument/codeAction",
+            &json!({
+                "textDocument": { "uri": self.uri },
+                "range": lsp_range,
+                "context": {
+                    "diagnostics": overlapping_diagnostics,
+                },
+            }),
+        );
+        let executor = cx.background_executor().clone();
+        cx.background_executor().spawn(async move {
+            let val = await_response(slot, Duration::from_secs(5), executor)
+                .await
+                .map_err(std::io::Error::other)?;
+            if val.is_null() {
+                return Ok(Vec::new());
+            }
+            let items: Vec<CodeActionOrCommand> =
+                serde_json::from_value(val).map_err(|e| std::io::Error::other(e.to_string()))?;
+            let actions = items
+                .into_iter()
+                .map(|item| match item {
+                    CodeActionOrCommand::CodeAction(ca) => ca,
+                    CodeActionOrCommand::Command(cmd) => CodeAction {
+                        title: cmd.title.clone(),
+                        command: Some(cmd),
+                        ..Default::default()
+                    },
+                })
+                .collect();
+            Ok(actions)
+        })
+    }
+
+    fn perform_code_action(
+        &self,
+        _state: Entity<EditorState>,
+        action: CodeAction,
+        _push_to_history: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<gpui_kit::Result<()>> {
+        let conn = Arc::clone(&self.conn);
+        let resolve_provider = self.capabilities.code_action_resolve_provider;
+        let apply_workspace_edit = self.apply_workspace_edit.clone();
+        let core = Arc::clone(&CoreGlobal::read(cx).core);
+        let executor = cx.background_executor().clone();
+
+        window.spawn(cx, async move |cx| {
+            let mut resolved = action;
+            if resolved.edit.is_none() && resolved.command.is_none() && resolve_provider {
+                let Ok(params) = serde_json::to_value(&resolved) else {
+                    return Ok(());
+                };
+                let slot = conn.request_async(&core, "codeAction/resolve", &params);
+                if let Ok(val) =
+                    await_response(slot, Duration::from_secs(5), executor.clone()).await
+                    && !val.is_null()
+                    && let Ok(ca) = serde_json::from_value::<CodeAction>(val)
+                {
+                    resolved = ca;
+                }
+            }
+
+            if let Some(edit) = resolved.edit {
+                cx.update(|window, cx| {
+                    if let Some(applier) = &apply_workspace_edit
+                        && let Err(err) = applier(edit, window, cx)
+                    {
+                        return Err(std::io::Error::other(err));
+                    }
+                    Ok(())
+                })??;
+            }
+
+            if let Some(cmd) = resolved.command {
+                let slot = conn.request_async(
+                    &core,
+                    "workspace/executeCommand",
+                    &json!({
+                        "command": cmd.command,
+                        "arguments": cmd.arguments.unwrap_or_default(),
+                    }),
+                );
+                let _ = await_response(slot, Duration::from_secs(5), executor).await;
+            }
+
+            Ok(())
         })
     }
 }

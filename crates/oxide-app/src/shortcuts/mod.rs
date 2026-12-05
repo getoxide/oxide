@@ -45,6 +45,7 @@ actions!(
         FoldAll,
         UnfoldAll,
         TriggerCompletions,
+        QuickFix,
         CodeBackspace,
         CodeIndent,
         CodeOutdent,
@@ -101,6 +102,7 @@ pub enum ShortcutActionId {
     FoldAll,
     UnfoldAll,
     TriggerCompletions,
+    QuickFix,
     TerminalZoomIn,
     TerminalZoomOut,
     TerminalZoomReset,
@@ -397,6 +399,13 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         category: ShortcutCategory::Code,
         label: "Trigger completions",
         default_binding: "Ctrl+Space",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::QuickFix,
+        category: ShortcutCategory::Code,
+        label: "Quick Fix",
+        default_binding: "Mod+.",
         scope: ShortcutScope::Code,
     },
 ];
@@ -748,6 +757,7 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
         ShortcutActionId::FoldAll => Box::new(FoldAll),
         ShortcutActionId::UnfoldAll => Box::new(UnfoldAll),
         ShortcutActionId::TriggerCompletions => Box::new(TriggerCompletions),
+        ShortcutActionId::QuickFix => Box::new(QuickFix),
         ShortcutActionId::TerminalZoomIn => Box::new(TerminalZoomIn),
         ShortcutActionId::TerminalZoomOut => Box::new(TerminalZoomOut),
         ShortcutActionId::TerminalZoomReset => Box::new(TerminalZoomReset),
@@ -1006,5 +1016,18 @@ mod tests {
         assert_eq!(spec.default_binding, "Ctrl+Space");
         let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid Ctrl+Space");
         assert_eq!(parsed.to_gpui_keystroke(), "ctrl-space");
+    }
+
+    #[test]
+    fn quick_fix_shortcut_is_mod_dot_scoped_to_code() {
+        let spec = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == ShortcutActionId::QuickFix)
+            .expect("QuickFix spec");
+        assert_eq!(spec.category, ShortcutCategory::Code);
+        assert_eq!(spec.scope, ShortcutScope::Code);
+        assert_eq!(spec.default_binding, "Mod+.");
+        let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid Mod+.");
+        assert_eq!(parsed.to_gpui_keystroke(), "secondary-.");
     }
 }

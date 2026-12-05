@@ -8,3 +8,4 @@ pub mod languages;
 pub mod lsp;
 pub mod settings;
 pub mod workbench;
+pub mod workspace_edit;

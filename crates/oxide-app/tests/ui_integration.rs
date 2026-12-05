@@ -2244,7 +2244,7 @@ fn code_workbench_lsp_sync_did_change_before_identifier_and_trigger_completion(
     wait_until(cx, "completion menu open after typing pr", |cx| {
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            let editor = wb.read(cx).active_editor_state().unwrap();
+            let editor = wb.read(cx).active_editor_state().unwrap().clone();
             editor.read(cx).completion_menu_state().open
         })
         .unwrap()
@@ -2285,7 +2285,7 @@ fn code_workbench_lsp_sync_did_change_before_identifier_and_trigger_completion(
         |cx| {
             cx.update_window(handle, |_, window, cx| {
                 window.render_frame(cx);
-                let editor = wb.read(cx).active_editor_state().unwrap();
+                let editor = wb.read(cx).active_editor_state().unwrap().clone();
                 editor
                     .read(cx)
                     .completion_menu_state()
@@ -2542,4 +2542,474 @@ fn untrusted_project_with_configured_lsp_never_spawns_server(cx: &mut TestAppCon
         !marker.exists(),
         "Undecided project must never spawn language server"
     );
+}
+
+fn write_code_action_fixture_lsp(home_dir: &std::path::Path, outside_uri: &str) {
+    let script_path = home_dir.join("code_action_lsp.py");
+    let script = format!(
+        r#"import json
+import sys
+
+OUTSIDE_URI = {outside_uri:?}
+docs = {{}}
+
+def send(value):
+    payload = json.dumps(value, ensure_ascii=False).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {{len(payload)}}\r\n\r\n".encode() + payload)
+    sys.stdout.buffer.flush()
+
+def publish_diags(uri, text):
+    diags = []
+    if "broken" in text:
+        diags.append({{
+            "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 6}}}},
+            "severity": 1,
+            "code": "E001",
+            "source": "fixture",
+            "message": "broken identifier",
+        }})
+    send({{
+        "jsonrpc": "2.0",
+        "method": "textDocument/publishDiagnostics",
+        "params": {{"uri": uri, "diagnostics": diags}},
+    }})
+
+while True:
+    length = None
+    while True:
+        header = sys.stdin.buffer.readline()
+        if not header:
+            sys.exit(0)
+        if header in (b"\r\n", b"\n"):
+            break
+        if header.lower().startswith(b"content-length:"):
+            length = int(header.split(b":", 1)[1])
+    request = json.loads(sys.stdin.buffer.read(length))
+    method = request.get("method")
+    if method == "initialize":
+        send({{
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": {{
+                "capabilities": {{
+                    "textDocumentSync": 1,
+                    "codeActionProvider": {{"resolveProvider": True}},
+                }}
+            }},
+        }})
+    elif method == "textDocument/didOpen":
+        td = request["params"]["textDocument"]
+        docs[td["uri"]] = td["text"]
+        publish_diags(td["uri"], td["text"])
+    elif method == "textDocument/didChange":
+        uri = request["params"]["textDocument"]["uri"]
+        text = request["params"]["contentChanges"][0]["text"]
+        docs[uri] = text
+        publish_diags(uri, text)
+    elif method == "textDocument/codeAction":
+        params = request["params"]
+        uri = params["textDocument"]["uri"]
+        diags = params.get("context", {{}}).get("diagnostics", [])
+        has_e001 = any(d.get("code") == "E001" for d in diags)
+        helper_uri = uri.rsplit("/", 1)[0] + "/helper.py"
+        actions = []
+        if has_e001:
+            actions.append({{
+                "title": "Fix broken (direct)",
+                "kind": "quickfix",
+                "edit": {{
+                    "changes": {{
+                        uri: [{{
+                            "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 6}}}},
+                            "newText": "fixed",
+                        }}]
+                    }}
+                }},
+            }})
+            actions.append({{
+                "title": "Fix broken (resolved)",
+                "kind": "quickfix",
+                "data": {{"uri": uri, "kind": "resolve-fix"}},
+            }})
+        actions.append({{
+            "title": "Multi-file refactor",
+            "kind": "refactor",
+            "edit": {{
+                "documentChanges": [
+                    {{
+                        "textDocument": {{"uri": uri, "version": None}},
+                        "edits": [{{
+                            "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 6}}}},
+                            "newText": "clean",
+                        }}],
+                    }},
+                    {{
+                        "textDocument": {{"uri": helper_uri, "version": None}},
+                        "edits": [{{
+                            "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 3}}}},
+                            "newText": "def",
+                        }}],
+                    }},
+                ]
+            }},
+        }})
+        actions.append({{
+            "title": "Escape project",
+            "kind": "quickfix",
+            "edit": {{
+                "changes": {{
+                    uri: [{{
+                        "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 6}}}},
+                        "newText": "tampered",
+                    }}],
+                    OUTSIDE_URI: [{{
+                        "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 6}}}},
+                        "newText": "pwned",
+                    }}],
+                }}
+            }},
+        }})
+        send({{"jsonrpc": "2.0", "id": request["id"], "result": actions}})
+    elif method == "codeAction/resolve":
+        action = request["params"]
+        uri = action.get("data", {{}}).get("uri", "")
+        action["edit"] = {{
+            "changes": {{
+                uri: [{{
+                    "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 6}}}},
+                    "newText": "resolved_fix",
+                }}]
+            }}
+        }}
+        send({{"jsonrpc": "2.0", "id": request["id"], "result": action}})
+    elif "id" in request:
+        send({{"jsonrpc": "2.0", "id": request["id"], "result": None}})
+"#,
+    );
+    std::fs::write(&script_path, script).expect("write code_action_lsp.py");
+    std::fs::write(
+        home_dir.join("language-servers.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "python": {
+                "command": "python",
+                "args": [script_path],
+            }
+        }))
+        .expect("serialize language-servers.json"),
+    )
+    .expect("write language-servers.json");
+}
+
+fn mod_dot_keystroke() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "cmd-."
+    } else {
+        "ctrl-."
+    }
+}
+
+#[gpui_kit::test]
+fn code_workbench_quick_fix_single_file_resolve_multifile_and_security(cx: &mut TestAppContext) {
+    use oxide_app_lib::editor::lsp::LanguageServerStatus;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let outside_dir = temp.path().join("outside");
+    std::fs::create_dir_all(&outside_dir).expect("create outside dir");
+    let outside_file = outside_dir.join("secret.txt");
+    std::fs::write(&outside_file, "secret\n").expect("write outside file");
+    let outside_uri = url::Url::from_file_path(&outside_file)
+        .expect("outside url")
+        .to_string();
+
+    write_code_action_fixture_lsp(temp.path(), &outside_uri);
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("code-action-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.py"), "broken = 1\n").expect("write main.py");
+    std::fs::write(repo_dir.join("helper.py"), "old helper()\n").expect("write helper.py");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    let storage = UiStorage::in_memory();
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench created");
+
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.py".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "python server ready and diagnostics published", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let ready = wb.read(cx).language_server_status("python") == LanguageServerStatus::Ready;
+            let has_diag = wb
+                .read(cx)
+                .active_editor_state()
+                .and_then(|e| e.read(cx).diagnostics().map(|d| !d.is_empty()))
+                .unwrap_or(false);
+            ready && has_diag
+        })
+        .unwrap()
+    });
+
+    // 1. Focus editor and press Mod+. to open Code Actions menu (passing overlapping diagnostics).
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        editor.update(cx, |s, cx| {
+            s.set_selected_range(0..0, cx);
+            s.focus(window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, mod_dot_keystroke());
+    wait_until(cx, "code action menu opens", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let editor = wb.read(cx).active_editor_state().unwrap().clone();
+            editor.read(cx).code_action_menu_state().open
+        })
+        .unwrap()
+    });
+
+    // Perform single-file direct Quick Fix and verify single undo step.
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        let item = editor
+            .read(cx)
+            .code_action_menu_state()
+            .items
+            .iter()
+            .find(|i| i.action.title == "Fix broken (direct)")
+            .expect("direct quick fix present")
+            .clone();
+        editor.update(cx, |s, cx| {
+            s.perform_code_action(&item, window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "direct quick fix applied", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let editor = wb.read(cx).active_editor_state().unwrap().clone();
+            editor.read(cx).value().to_string() == "fixed = 1\n"
+        })
+        .unwrap()
+    });
+
+    // Undo in a single stroke.
+    let undo_key = if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    };
+    cx.simulate_keystrokes(handle, undo_key);
+    wait_until(cx, "single undo reverts quick fix", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let editor = wb.read(cx).active_editor_state().unwrap().clone();
+            editor.read(cx).value().to_string() == "broken = 1\n"
+        })
+        .unwrap()
+    });
+
+    // 2. Test codeAction/resolve when edit is deferred.
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        let item = editor
+            .read(cx)
+            .code_action_menu_state()
+            .items
+            .iter()
+            .find(|i| i.action.title == "Fix broken (resolved)")
+            .expect("resolved quick fix present")
+            .clone();
+        assert!(item.action.edit.is_none());
+        editor.update(cx, |s, cx| {
+            s.perform_code_action(&item, window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "resolved quick fix applied", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let editor = wb.read(cx).active_editor_state().unwrap().clone();
+            editor.read(cx).value().to_string() == "resolved_fix = 1\n"
+        })
+        .unwrap()
+    });
+
+    // Undo back to "broken = 1\n".
+    cx.simulate_keystrokes(handle, undo_key);
+    cx.run_until_parked();
+
+    // 3. Test out-of-Project WorkspaceEdit rejection (must be atomic: neither outside nor main.py modified).
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        let item = editor
+            .read(cx)
+            .code_action_menu_state()
+            .items
+            .iter()
+            .find(|i| i.action.title == "Escape project")
+            .expect("escape project action present")
+            .clone();
+        editor.update(cx, |s, cx| {
+            s.perform_code_action(&item, window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "out-of-project edit rejected with error notice", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx).error_notice().is_some()
+        })
+        .unwrap()
+    });
+    assert_eq!(
+        std::fs::read_to_string(&outside_file).expect("read outside"),
+        "secret\n"
+    );
+    cx.update_window(handle, |_, _, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        assert_eq!(editor.read(cx).value().to_string(), "broken = 1\n");
+    })
+    .unwrap();
+
+    // 4. Test multi-file WorkspaceEdit (updates open main.py in memory + unopened helper.py on disk).
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        let item = editor
+            .read(cx)
+            .code_action_menu_state()
+            .items
+            .iter()
+            .find(|i| i.action.title == "Multi-file refactor")
+            .expect("multi-file action present")
+            .clone();
+        editor.update(cx, |s, cx| {
+            s.perform_code_action(&item, window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        "multi-file edit updates open tab and unopened disk file",
+        |cx| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let editor = wb.read(cx).active_editor_state().unwrap().clone();
+                editor.read(cx).value().to_string() == "clean = 1\n"
+                    && wb.read(cx).is_active_dirty()
+            })
+            .unwrap()
+        },
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("helper.py")).expect("read helper.py"),
+        "def helper()\n"
+    );
+
+    // 5. Verify symlink escaping Project root is also rejected by resolve_project_uri.
+    if !cfg!(windows) {
+        use std::str::FromStr;
+        let escape_link = repo_dir.join("escape_link.txt");
+        let status = std::process::Command::new("ln")
+            .arg("-s")
+            .arg(&outside_file)
+            .arg(&escape_link)
+            .status()
+            .expect("ln -s");
+        assert!(status.success(), "ln -s must succeed");
+        let link_url = url::Url::from_file_path(&escape_link).expect("link url");
+        let link_uri = lsp_types::Uri::from_str(link_url.as_str()).expect("lsp uri");
+        let err = oxide_app_lib::editor::workspace_edit::resolve_project_uri(
+            repo_dir.to_str().expect("utf8 root"),
+            &link_uri,
+        )
+        .expect_err("symlink escaping project must be rejected");
+        assert!(
+            err.contains("outside Project root"),
+            "unexpected err: {err}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn terminal_priority_prevents_mod_dot_from_opening_code_actions(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let outside_uri = "file:///tmp/outside.py";
+    write_code_action_fixture_lsp(temp.path(), outside_uri);
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("term-priority-dot");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.py"), "broken = 1\n").expect("write main.py");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (shell, window) = cx.add_window_view(WorkspaceShell::new_without_pty);
+    let tab_id = shell.update(window, |s, cx| {
+        s.model().update(cx, |m, cx| {
+            m.open_terminal(Some(project.id), cx);
+            m.selected_tab_id.expect("active terminal tab")
+        })
+    });
+    window.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        window.click(("terminal-session", tab_id), cx);
+        window.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    window.simulate_keystrokes(mod_dot_keystroke());
+    window.run_until_parked();
+
+    window.read_entity(&shell, |s, cx| {
+        if let Some(view) = s.code_view_for_project(project.id)
+            && let Some(editor) = view.read(cx).active_editor_state()
+        {
+            assert!(
+                !editor.read(cx).code_action_menu_state().open,
+                "Mod+. must not open Code Actions when Terminal has focus"
+            );
+        }
+    });
 }
