@@ -227,7 +227,7 @@ pub fn main_window_placement(cx: &App) -> (WindowBounds, Option<DisplayId>) {
     let display = saved_display.or_else(|| cx.primary_display());
     let bounds = window_state::initial_bounds(
         saved.as_ref(),
-        display.as_ref().map(|d| d.bounds().size),
+        display.as_ref().map(|d| window_state::area(d.as_ref())),
         on_saved_display,
     );
     (bounds, display.map(|d| d.id()))
