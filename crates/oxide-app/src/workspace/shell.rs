@@ -34,9 +34,9 @@ use crate::pull_requests::surface::PullRequestsSurface;
 use crate::settings::view::SettingsView;
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
-    CloseTerminal, CloseWindow, NewTerminal, NewTerminalPicker as NewTerminalPickerAction,
-    NextTerminal, OpenFiles, OpenIssues, OpenPullRequests, OpenSettings, PreviousTerminal, Quit,
-    SaveAllFiles, SaveFile, ShortcutActionId, ShortcutsGlobal, TerminalZoomIn, TerminalZoomOut,
+    CloseTerminal, NewTerminal, NewTerminalPicker as NewTerminalPickerAction, NextTerminal,
+    OpenFiles, OpenIssues, OpenPullRequests, OpenSettings, PreviousTerminal, Quit, SaveAllFiles,
+    SaveFile, ShortcutActionId, ShortcutsGlobal, TerminalZoomIn, TerminalZoomOut,
     TerminalZoomReset, ToggleMaximizeHalf, ToggleSidebar, ToggleTools, WORKSPACE_CONTEXT,
 };
 use crate::terminal::agent_icons::detect_cli_agent;
@@ -215,20 +215,15 @@ impl WorkspaceShell {
         ];
 
         let shell_weak_close = cx.entity().downgrade();
+        // Closing the window quits Oxide (asking first about unsaved files), like the titlebar's
+        // close button. Closing only the window would leave Oxide running with its shells alive
+        // and no window, and on macOS the Dock icon could not bring it back.
         window.on_window_should_close(cx, move |window, cx| {
-            let _updated = shell_weak_close.update(cx, |shell, cx| {
-                shell.model.read(cx).flush_pending_layout(cx);
-            });
-            let dirty_count = crate::bridge::CoreGlobal::read(cx)
-                .core
-                .dirty_editor_count();
-            if dirty_count == 0 {
-                return true;
-            }
-            let _updated = shell_weak_close.update(cx, |shell, cx| {
-                shell.model.update(cx, |m, cx| m.request_quit(window, cx));
-            });
-            false
+            shell_weak_close
+                .update(cx, |shell, cx| {
+                    shell.model.update(cx, |m, cx| m.request_quit(window, cx));
+                })
+                .is_err()
         });
 
         let drop_task = auto_start_terminals.then(|| {
@@ -694,14 +689,6 @@ impl WorkspaceShell {
 
     fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
         self.model.update(cx, |m, cx| m.request_quit(window, cx));
-    }
-
-    fn on_close_window(&mut self, _: &CloseWindow, window: &mut Window, cx: &mut Context<Self>) {
-        if cfg!(target_os = "macos") {
-            window.remove_window();
-        } else {
-            self.model.update(cx, |m, cx| m.request_quit(window, cx));
-        }
     }
 
     fn on_terminal_zoom_in(&mut self, _: &TerminalZoomIn, _: &mut Window, cx: &mut Context<Self>) {
@@ -1710,7 +1697,6 @@ impl Render for WorkspaceShell {
             .on_action(cx.listener(Self::on_save_all_files))
             .on_action(cx.listener(Self::on_toggle_maximize_half))
             .on_action(cx.listener(Self::on_quit))
-            .on_action(cx.listener(Self::on_close_window))
             .on_action(cx.listener(Self::on_terminal_zoom_in))
             .on_action(cx.listener(Self::on_terminal_zoom_out))
             .on_action(cx.listener(Self::on_terminal_zoom_reset))
