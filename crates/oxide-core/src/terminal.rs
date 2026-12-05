@@ -309,15 +309,6 @@ impl TerminalSession {
         })
     }
 
-    /// The programs still running in this Terminal besides its shell, which closing it ends.
-    /// Runs `ps` on Unix, so call it off the UI thread.
-    pub fn running_programs(&self) -> Vec<String> {
-        if self.output_ended() {
-            return Vec::new();
-        }
-        os::running_programs(self.summary.pid)
-    }
-
     /// The shell's current folder, as its last block `end` marker reported it.
     pub fn live_cwd(&self) -> String {
         self.live_cwd.lock_recover().clone()

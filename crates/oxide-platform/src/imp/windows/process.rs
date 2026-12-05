@@ -81,9 +81,9 @@ pub(crate) fn terminate_descendants(root_pid: u32) -> io::Result<()> {
     job::terminate_descendants(root_pid)
 }
 
-/// The executable names of every descendant process of `root_pid`.
-pub(crate) fn descendant_programs(root_pid: u32) -> io::Result<Vec<String>> {
-    job::descendant_programs(root_pid)
+/// The executable names of every descendant process of `root_pids`, from one process snapshot.
+pub(crate) fn descendant_programs(root_pids: &[u32]) -> io::Result<Vec<String>> {
+    job::descendant_programs(root_pids)
 }
 
 /// The image a process runs and when it started, which tell a reused pid from the original.
@@ -244,9 +244,12 @@ mod job {
         Ok(descendants_in(&process_table()?, root_pid))
     }
 
-    pub(super) fn descendant_programs(root_pid: u32) -> io::Result<Vec<String>> {
+    pub(super) fn descendant_programs(root_pids: &[u32]) -> io::Result<Vec<String>> {
         let table = process_table()?;
-        let descendants = descendants_in(&table, root_pid);
+        let descendants: HashSet<u32> = root_pids
+            .iter()
+            .flat_map(|&root| descendants_in(&table, root))
+            .collect();
         Ok(table
             .into_iter()
             .filter(|(pid, _, _)| descendants.contains(pid))

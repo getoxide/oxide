@@ -177,13 +177,14 @@ pub fn force_interrupt_foreground(shell_pid: u32, _master: &dyn MasterPty) -> io
     super::process::terminate_descendants(shell_pid)
 }
 
-/// The executables of every descendant of the shell, which closing the Terminal ends with its Job
+/// The executables of every descendant of the shells, which closing a Terminal ends with its Job
 /// Object.
-pub fn running_programs(shell_pid: u32) -> Vec<String> {
-    if shell_pid == 0 {
+pub fn running_programs(shell_pids: &[u32]) -> Vec<String> {
+    let roots: Vec<u32> = shell_pids.iter().copied().filter(|&pid| pid != 0).collect();
+    if roots.is_empty() {
         return Vec::new();
     }
-    super::process::descendant_programs(shell_pid).unwrap_or_default()
+    super::process::descendant_programs(&roots).unwrap_or_default()
 }
 
 /// Ends a shell: killing the process ends its Job Object, and with it the rest.

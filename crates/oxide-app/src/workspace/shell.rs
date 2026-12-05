@@ -215,9 +215,22 @@ impl WorkspaceShell {
         ];
 
         let shell_weak_close = cx.entity().downgrade();
-        // Closing the window quits Oxide, so it asks the way Quit does (unsaved files, programs
-        // still running in the Terminals) and quits itself once confirmed.
+        // Off macOS closing the last window quits Oxide, so it asks the way Quit does (unsaved
+        // files, programs still running in the Terminals) and quits itself once confirmed. On
+        // macOS the app outlives its window and the Terminals keep running, so only unsaved files
+        // stop the window from closing, as before.
         window.on_window_should_close(cx, move |window, cx| {
+            if cfg!(target_os = "macos") {
+                let _updated = shell_weak_close.update(cx, |shell, cx| {
+                    shell.model.read(cx).flush_pending_layout(cx);
+                });
+                let dirty_count = crate::bridge::CoreGlobal::read(cx)
+                    .core
+                    .dirty_editor_count();
+                if dirty_count == 0 {
+                    return true;
+                }
+            }
             let updated = shell_weak_close.update(cx, |shell, cx| {
                 shell.model.update(cx, |m, cx| m.request_quit(window, cx));
             });

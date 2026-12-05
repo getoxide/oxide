@@ -71,6 +71,8 @@ pub struct WorkspaceModel {
     pub open_error: Option<String>,
     /// A native "Quit Oxide?" dialog is waiting for an answer, so another quit request waits.
     quit_prompt_open: bool,
+    /// Tabs whose "Close terminal?" check or dialog is still open, so a repeated request waits.
+    closing_tabs: BTreeSet<u32>,
     _layout_save_task: Option<Task<()>>,
 }
 
@@ -150,6 +152,7 @@ impl WorkspaceModel {
             last_half,
             open_error: None,
             quit_prompt_open: false,
+            closing_tabs: BTreeSet::new(),
             _layout_save_task: None,
         };
 
@@ -418,6 +421,14 @@ impl WorkspaceModel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A tab already waiting for its answer is not asked about twice.
+        let tab_ids: Vec<u32> = tab_ids
+            .into_iter()
+            .filter(|id| !self.closing_tabs.contains(id))
+            .collect();
+        if tab_ids.is_empty() {
+            return;
+        }
         let shells = self.shell_ids(|tab| tab_ids.contains(&tab.id));
         if shells.is_empty() {
             for id in tab_ids {
@@ -427,10 +438,11 @@ impl WorkspaceModel {
         }
         let core = Arc::clone(&CoreGlobal::read(cx).core);
         let count = tab_ids.len();
+        self.closing_tabs.extend(tab_ids.iter().copied());
         cx.spawn_in(window, async move |this, cx: &mut AsyncWindowContext| {
             let programs = cx
                 .background_executor()
-                .spawn(async move { running_programs(&core, &shells) })
+                .spawn(async move { core.terminal_running_programs(&shells) })
                 .await;
             if !programs.is_empty() {
                 let message = if count == 1 {
@@ -449,11 +461,17 @@ impl WorkspaceModel {
                     &["Close", "Cancel"],
                 );
                 if !matches!(answer.await, Ok(0)) {
+                    let _updated = this.update(cx, |m, _| {
+                        for id in &tab_ids {
+                            m.closing_tabs.remove(id);
+                        }
+                    });
                     return;
                 }
             }
             let _updated = this.update(cx, |m, cx| {
                 for id in tab_ids {
+                    m.closing_tabs.remove(&id);
                     m.close_terminal(id, cx);
                 }
             });
@@ -468,18 +486,6 @@ impl WorkspaceModel {
             .filter(|t| keep(t))
             .filter_map(|t| t.shell_id)
             .collect()
-    }
-
-    pub fn close_project_terminals(&mut self, project_id: u32, cx: &mut Context<Self>) {
-        let ids: Vec<u32> = self
-            .tabs
-            .iter()
-            .filter(|t| t.project_id == Some(project_id))
-            .map(|t| t.id)
-            .collect();
-        for id in ids {
-            self.close_terminal(id, cx);
-        }
     }
 
     pub fn toggle_project_fold(&mut self, project_id: u32, cx: &mut Context<Self>) {
@@ -719,7 +725,12 @@ impl WorkspaceModel {
         cx.spawn_in(window, async move |this, cx: &mut AsyncWindowContext| {
             let (dirty_count, programs) = cx
                 .background_executor()
-                .spawn(async move { (core.dirty_editor_count(), running_programs(&core, &shells)) })
+                .spawn(async move {
+                    (
+                        core.dirty_editor_count(),
+                        core.terminal_running_programs(&shells),
+                    )
+                })
                 .await;
             let confirmed = match quit_detail(dirty_count, &programs) {
                 None => true,
@@ -804,17 +815,6 @@ impl WorkspaceModel {
 }
 
 use std::sync::Arc;
-
-/// The programs still running in `shells`, sorted and without duplicates.
-fn running_programs(core: &oxide_core::Core, shells: &[u32]) -> Vec<String> {
-    let mut programs: Vec<String> = shells
-        .iter()
-        .flat_map(|&id| core.terminal_running_programs(id))
-        .collect();
-    programs.sort_unstable();
-    programs.dedup();
-    programs
-}
 
 /// `programs` as a dialog names them: the first few, then how many more.
 fn program_list(programs: &[String]) -> String {
