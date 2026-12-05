@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use gpui_kit::{App, Context, Task, Window};
+use gpui_kit::{App, AsyncWindowContext, Context, PromptLevel, Task, Window};
 use oxide_core::{ProjectSummary, TerminalPlace};
 
 use super::session::{
@@ -80,6 +80,10 @@ pub struct WorkspaceModel {
     pub layouts: ProjectLayouts,
     pub last_half: BTreeMap<u32, Half>,
     pub open_error: Option<String>,
+    /// A native "Quit Oxide?" dialog is waiting for an answer, so another quit request waits.
+    quit_prompt_open: bool,
+    /// Tabs whose "Close terminal?" check or dialog is still open, so a repeated request waits.
+    closing_tabs: BTreeSet<u32>,
     _layout_save_task: Option<Task<()>>,
 }
 
@@ -158,6 +162,8 @@ impl WorkspaceModel {
             layouts,
             last_half,
             open_error: None,
+            quit_prompt_open: false,
+            closing_tabs: BTreeSet::new(),
             _layout_save_task: None,
         };
 
@@ -393,16 +399,104 @@ impl WorkspaceModel {
         cx.notify();
     }
 
-    pub fn close_project_terminals(&mut self, project_id: u32, cx: &mut Context<Self>) {
-        let ids: Vec<u32> = self
+    /// Closes a Terminal, first asking with a native dialog when programs besides its shell still
+    /// run in it, since closing it ends them.
+    pub fn request_close_terminal(
+        &mut self,
+        tab_id: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.confirm_close_terminals(vec![tab_id], window, cx);
+    }
+
+    /// Closes every Terminal of a Project, asking first as [`Self::request_close_terminal`] does.
+    pub fn request_close_project_terminals(
+        &mut self,
+        project_id: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ids = self
             .tabs
             .iter()
             .filter(|t| t.project_id == Some(project_id))
             .map(|t| t.id)
             .collect();
-        for id in ids {
-            self.close_terminal(id, cx);
+        self.confirm_close_terminals(ids, window, cx);
+    }
+
+    fn confirm_close_terminals(
+        &mut self,
+        tab_ids: Vec<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A tab already waiting for its answer is not asked about twice.
+        let tab_ids: Vec<u32> = tab_ids
+            .into_iter()
+            .filter(|id| !self.closing_tabs.contains(id))
+            .collect();
+        if tab_ids.is_empty() {
+            return;
         }
+        let shells = self.shell_ids(|tab| tab_ids.contains(&tab.id));
+        if shells.is_empty() {
+            for id in tab_ids {
+                self.close_terminal(id, cx);
+            }
+            return;
+        }
+        let core = Arc::clone(&CoreGlobal::read(cx).core);
+        let count = tab_ids.len();
+        self.closing_tabs.extend(tab_ids.iter().copied());
+        cx.spawn_in(window, async move |this, cx: &mut AsyncWindowContext| {
+            let programs = cx
+                .background_executor()
+                .spawn(async move { core.terminal_running_programs(&shells) })
+                .await;
+            if !programs.is_empty() {
+                let message = if count == 1 {
+                    "Close this terminal?".to_string()
+                } else {
+                    format!("Close {count} terminals?")
+                };
+                let detail = format!(
+                    "Still running: {}.\nClosing stops these processes.",
+                    program_list(&programs)
+                );
+                let answer = cx.prompt(
+                    PromptLevel::Warning,
+                    &message,
+                    Some(&detail),
+                    &["Close", "Cancel"],
+                );
+                if !matches!(answer.await, Ok(0)) {
+                    let _updated = this.update(cx, |m, _| {
+                        for id in &tab_ids {
+                            m.closing_tabs.remove(id);
+                        }
+                    });
+                    return;
+                }
+            }
+            let _updated = this.update(cx, |m, cx| {
+                for id in tab_ids {
+                    m.closing_tabs.remove(&id);
+                    m.close_terminal(id, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The live shells of the tabs `keep` picks.
+    fn shell_ids(&self, keep: impl Fn(&TerminalTab) -> bool) -> Vec<u32> {
+        self.tabs
+            .iter()
+            .filter(|t| keep(t))
+            .filter_map(|t| t.shell_id)
+            .collect()
     }
 
     pub fn toggle_project_fold(&mut self, project_id: u32, cx: &mut Context<Self>) {
@@ -629,32 +723,51 @@ impl WorkspaceModel {
             .write(keys::SPLIT_LAYOUTS, &self.layouts);
     }
 
-    pub fn request_quit(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.flush_pending_layout(cx);
-        let dirty_count = CoreGlobal::read(cx).core.dirty_editor_count();
-        if dirty_count == 0 {
-            cx.quit();
+    /// Quits Oxide, first asking with a native dialog when files have unsaved changes or programs
+    /// besides the shells still run in the Terminals, since quitting ends them.
+    pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quit_prompt_open {
             return;
         }
-        let label = if dirty_count == 1 {
-            "1 file has unsaved changes.".to_string()
-        } else {
-            format!("{dirty_count} files have unsaved changes.")
-        };
-        use gpui_kit::component::WindowExt as _;
-        use gpui_kit::component::button::ButtonVariant;
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            alert
-                .title("Quit Oxide?")
-                .description(label.clone())
-                .confirm()
-                .ok_text("Quit without saving")
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(|_, _, cx| {
-                    cx.quit();
-                    true
+        self.flush_pending_layout(cx);
+        let shells = self.shell_ids(|_| true);
+        let core = Arc::clone(&CoreGlobal::read(cx).core);
+        self.quit_prompt_open = true;
+        cx.spawn_in(window, async move |this, cx: &mut AsyncWindowContext| {
+            let (dirty_count, programs) = cx
+                .background_executor()
+                .spawn(async move {
+                    (
+                        core.dirty_editor_count(),
+                        core.terminal_running_programs(&shells),
+                    )
                 })
-        });
+                .await;
+            let confirmed = match quit_detail(dirty_count, &programs) {
+                None => true,
+                Some(detail) => {
+                    let quit = if dirty_count == 0 {
+                        "Quit"
+                    } else {
+                        "Quit without saving"
+                    };
+                    let answer = cx.prompt(
+                        PromptLevel::Warning,
+                        "Quit Oxide?",
+                        Some(&detail),
+                        &[quit, "Cancel"],
+                    );
+                    matches!(answer.await, Ok(0))
+                }
+            };
+            let _updated = this.update(cx, |m, cx| {
+                m.quit_prompt_open = false;
+                if confirmed {
+                    cx.quit();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn open_external_link(&self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -713,3 +826,68 @@ impl WorkspaceModel {
 }
 
 use std::sync::Arc;
+
+/// `programs` as a dialog names them: the first few, then how many more.
+fn program_list(programs: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let mut list = programs
+        .iter()
+        .take(SHOWN)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if programs.len() > SHOWN {
+        list.push_str(&format!(" and {} more", programs.len() - SHOWN));
+    }
+    list
+}
+
+/// What the "Quit Oxide?" dialog says, or `None` when there is nothing to lose by quitting.
+fn quit_detail(dirty_count: u32, programs: &[String]) -> Option<String> {
+    let mut lines = Vec::new();
+    match dirty_count {
+        0 => {}
+        1 => lines.push("1 file has unsaved changes.".to_string()),
+        n => lines.push(format!("{n} files have unsaved changes.")),
+    }
+    if !programs.is_empty() {
+        lines.push(format!(
+            "Still running in your terminals: {}. Quitting stops these processes.",
+            program_list(programs)
+        ));
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_long_program_list_names_the_first_five_and_counts_the_rest() {
+        assert_eq!(program_list(&names(&["node"])), "node");
+        assert_eq!(
+            program_list(&names(&["a", "b", "c", "d", "e", "f", "g"])),
+            "a, b, c, d, e and 2 more"
+        );
+    }
+
+    #[test]
+    fn quitting_asks_only_when_files_or_programs_would_be_lost() {
+        assert_eq!(quit_detail(0, &[]), None);
+        assert_eq!(
+            quit_detail(2, &[]).as_deref(),
+            Some("2 files have unsaved changes.")
+        );
+        let both = quit_detail(1, &names(&["node"])).unwrap();
+        assert!(both.starts_with("1 file has unsaved changes.\n"), "{both}");
+        assert!(
+            both.contains("Still running in your terminals: node."),
+            "{both}"
+        );
+    }
+}

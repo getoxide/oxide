@@ -641,6 +641,23 @@ impl Core {
             .mutate(&cwd, || github::create_pull_request(&self.gh, &cwd, input))
     }
 
+    /// The programs still running in the Terminals `terminal_ids` besides their shells, sorted and
+    /// without duplicates (unknown and ended Terminals add none), so the app can ask before
+    /// closing them ends those programs. Reads the process table once (`ps` on Unix), so call it
+    /// off the UI thread.
+    pub fn terminal_running_programs(&self, terminal_ids: &[u32]) -> Vec<String> {
+        let shells: Vec<u32> = terminal_ids
+            .iter()
+            .filter_map(|&id| self.terminal(id).ok())
+            .filter(|session| !session.output_ended())
+            .map(|session| session.summary.pid)
+            .collect();
+        if shells.is_empty() {
+            return Vec::new();
+        }
+        oxide_platform::terminal::running_programs(&shells)
+    }
+
     pub fn close_terminal(&self, terminal_id: u32) -> Result<()> {
         let session = self
             .terminals

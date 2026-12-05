@@ -3,13 +3,15 @@
 
 use super::process::terminate_group;
 use super::signal::{session_of, signal_group, signal_process};
+use crate::bounded_lines::BoundedLines;
 use crate::command::find_in;
 use crate::diag;
 use crate::{AvailableShell, ShellKind, ShellLaunch, ShellProcess};
 use portable_pty::MasterPty;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Write};
+use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -586,6 +588,94 @@ pub fn clean_up_session(group: Option<i32>) {
     diag::best_effort("signal_group", signal_group(session_id, libc::SIGKILL));
 }
 
+/// The programs of the foreground job of each shell in `shell_pids`: each PTY child leads its
+/// session (its session id is the shell's pid), and while a command runs the terminal's
+/// foreground process group is that command's, not the shell's. Background helpers a prompt
+/// starts (`gitstatusd`, a prompt's `git`) are never in the foreground group, so an idle shell
+/// with a busy prompt counts as idle. Reads the process table once, through a bounded `ps`.
+pub fn running_programs(shell_pids: &[u32]) -> Vec<String> {
+    let sessions: Vec<i32> = shell_pids
+        .iter()
+        .map(|&pid| pid as i32)
+        .filter(|&pid| pid >= 2)
+        .collect();
+    if sessions.is_empty() {
+        return Vec::new();
+    }
+    let mut command = crate::command::os_command("ps");
+    command
+        .args(["-A", "-o", "pid=,pgid=,tpgid=,comm="])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok(mut child) = command.spawn() else {
+        return Vec::new();
+    };
+    let Some(stdout) = child.stdout.take() else {
+        diag::best_effort("ps wait", child.wait());
+        return Vec::new();
+    };
+    let programs = BoundedLines::new(BufReader::new(stdout), PS_LINE_CAP)
+        .take(PS_MAX_LINES)
+        .map_while(Result::ok)
+        .filter_map(|line| {
+            let row = PsRow::parse(&line)?;
+            let session = session_of(row.pid)?;
+            (sessions.contains(&session) && row.in_foreground_job(session))
+                .then(|| program_name(row.command))
+        })
+        .collect();
+    // A table past the cap was not read to its end: stop `ps` instead of waiting on its pipe.
+    diag::best_effort("ps kill", child.kill());
+    diag::best_effort("ps wait", child.wait());
+    programs
+}
+
+/// The longest `ps` line read: a pid and an executable path.
+const PS_LINE_CAP: usize = 4096;
+/// The most processes read from `ps`, far above what a desktop runs.
+const PS_MAX_LINES: usize = 65_536;
+
+/// One line of `ps -o pid=,pgid=,tpgid=,comm=`.
+struct PsRow<'a> {
+    pid: i32,
+    pgid: i32,
+    /// The foreground process group of the process's controlling terminal (0 or -1 without one).
+    tpgid: i32,
+    command: &'a str,
+}
+
+impl<'a> PsRow<'a> {
+    fn parse(line: &'a str) -> Option<Self> {
+        let mut rest = line.trim_start();
+        let mut number = || -> Option<i32> {
+            let (value, tail) = rest.split_once(char::is_whitespace)?;
+            rest = tail.trim_start();
+            value.parse().ok()
+        };
+        let (pid, pgid, tpgid) = (number()?, number()?, number()?);
+        Some(Self {
+            pid,
+            pgid,
+            tpgid,
+            command: rest.trim_end(),
+        })
+    }
+
+    /// Whether the process is in its terminal's foreground job and that job is not the shell's
+    /// own group, which the shell (the leader of `session`) leads.
+    fn in_foreground_job(&self, session: i32) -> bool {
+        self.tpgid > 1 && self.pgid == self.tpgid && self.pgid != session
+    }
+}
+
+/// The bare name of a `ps` command column: macOS prints the full path, Linux the name.
+fn program_name(command: &str) -> String {
+    let name = command.rsplit('/').next().unwrap_or(command);
+    // A login shell's `comm` starts with a dash (`-zsh`).
+    name.trim_start_matches('-').to_string()
+}
+
 fn interrupt_session_processes(session_id: i32) -> bool {
     let Ok(output) = crate::command::os_command("ps")
         .args(["-A", "-o", "pid="])
@@ -609,6 +699,29 @@ fn interrupt_session_processes(session_id: i32) -> bool {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_program_name_drops_its_folder_and_login_dash() {
+        assert_eq!(program_name("/usr/local/bin/node"), "node");
+        assert_eq!(program_name("-zsh"), "zsh");
+        assert_eq!(program_name("vim"), "vim");
+    }
+
+    #[test]
+    fn a_ps_row_reads_its_numbers_and_a_command_with_spaces() {
+        let row = PsRow::parse("  412   400   400 /Applications/My App.app/x").unwrap();
+        assert_eq!((row.pid, row.pgid, row.tpgid), (412, 400, 400));
+        assert_eq!(row.command, "/Applications/My App.app/x");
+        assert!(row.in_foreground_job(300));
+        assert!(!row.in_foreground_job(400), "the shell's own group is idle");
+        assert!(PsRow::parse("garbage").is_none());
+    }
+
+    #[test]
+    fn pids_below_two_are_refused() {
+        assert!(running_programs(&[0, 1]).is_empty());
+        assert!(running_programs(&[]).is_empty());
+    }
 
     #[test]
     fn a_zsh_block_terminal_is_a_login_shell_reading_private_startup_files() {

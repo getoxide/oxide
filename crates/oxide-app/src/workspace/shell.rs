@@ -222,9 +222,10 @@ impl WorkspaceShell {
         ];
 
         let shell_weak_close = cx.entity().downgrade();
-        // Closing the window quits Oxide (asking first about unsaved files), like the titlebar's
-        // close button. Closing only the window would leave Oxide running with its shells alive
-        // and no window, and on macOS the Dock icon could not bring it back.
+        // Closing the window quits Oxide (asking first about unsaved files and programs still
+        // running in the Terminals), like the titlebar's close button. Closing only the window
+        // would leave Oxide running with its shells alive and no window, and on macOS the Dock
+        // icon could not bring it back.
         window.on_window_should_close(cx, move |window, cx| {
             super::window_state::save(window, cx);
             shell_weak_close
@@ -620,10 +621,15 @@ impl WorkspaceShell {
         self.open_new_terminal_picker(window, cx);
     }
 
-    fn on_close_terminal(&mut self, _: &CloseTerminal, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_close_terminal(
+        &mut self,
+        _: &CloseTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.model.update(cx, |m, cx| {
             if let Some(id) = m.selected_tab_id {
-                m.close_terminal(id, cx);
+                m.request_close_terminal(id, window, cx);
             }
         });
     }
@@ -872,8 +878,10 @@ impl WorkspaceShell {
                     "Close terminal",
                     Some(IconName::Close),
                     true,
-                    move |_, _, cx| {
-                        m_close.update(cx, |model, cx| model.close_terminal(tab_id, cx));
+                    move |_, window, cx| {
+                        m_close.update(cx, |model, cx| {
+                            model.request_close_terminal(tab_id, window, cx)
+                        });
                     },
                 ))
             })
@@ -992,11 +1000,12 @@ impl WorkspaceShell {
                                     .xsmall()
                                     .icon(IconName::Close)
                                     .tooltip("Close terminal")
-                                    .on_click(move |_, _, cx| {
+                                    .on_click(move |_, window, cx| {
                                         cx.stop_propagation();
                                         let _ = &folder_for_copy;
-                                        model_close
-                                            .update(cx, |m, cx| m.close_terminal(tab_id, cx));
+                                        model_close.update(cx, |m, cx| {
+                                            m.request_close_terminal(tab_id, window, cx)
+                                        });
                                     }),
                             ),
                     ),
@@ -1141,9 +1150,11 @@ impl WorkspaceShell {
                                                 "Close all terminals",
                                                 Some(IconName::Close),
                                                 true,
-                                                move |_, _, cx| {
+                                                move |_, window, cx| {
                                                     m_close.update(cx, |m, cx| {
-                                                        m.close_project_terminals(pid, cx);
+                                                        m.request_close_project_terminals(
+                                                            pid, window, cx,
+                                                        );
                                                     });
                                                 },
                                             ),
