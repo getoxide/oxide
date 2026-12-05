@@ -44,27 +44,6 @@ pub enum AutoIndentOption {
     Full,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum CursorStyleOption {
-    Line,
-    Block,
-    Underline,
-    LineThin,
-    BlockOutline,
-    UnderlineThin,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum CursorBlinkingOption {
-    Blink,
-    Smooth,
-    Phase,
-    Expand,
-    Solid,
-}
-
 fn default_true() -> bool {
     true
 }
@@ -76,21 +55,17 @@ pub struct CodeEditorSettings {
     pub insert_spaces: bool,
     pub word_wrap: WordWrapOption,
     pub line_numbers: LineNumbersOption,
-    pub minimap: bool,
-    pub sticky_scroll: bool,
     pub render_whitespace: RenderWhitespaceOption,
     pub bracket_pair_colorization: bool,
-    pub font_ligatures: bool,
+    #[serde(default = "default_true")]
+    pub indent_guides: bool,
     pub auto_indent: AutoIndentOption,
     #[serde(default = "default_true")]
     pub auto_closing_brackets: bool,
     #[serde(default = "default_true")]
     pub auto_closing_quotes: bool,
     pub format_on_paste: bool,
-    pub smooth_scrolling: bool,
     pub scroll_beyond_last_line: bool,
-    pub cursor_style: CursorStyleOption,
-    pub cursor_blinking: CursorBlinkingOption,
     pub line_height: f32,
 }
 
@@ -101,19 +76,14 @@ impl Default for CodeEditorSettings {
             insert_spaces: true,
             word_wrap: WordWrapOption::Off,
             line_numbers: LineNumbersOption::On,
-            minimap: false,
-            sticky_scroll: true,
             render_whitespace: RenderWhitespaceOption::Selection,
             bracket_pair_colorization: true,
-            font_ligatures: false,
+            indent_guides: true,
             auto_indent: AutoIndentOption::Full,
             auto_closing_brackets: true,
             auto_closing_quotes: true,
             format_on_paste: true,
-            smooth_scrolling: true,
             scroll_beyond_last_line: false,
-            cursor_style: CursorStyleOption::Line,
-            cursor_blinking: CursorBlinkingOption::Blink,
             line_height: 0.0,
         }
     }
@@ -186,5 +156,11 @@ mod tests {
             serde_json::from_str(legacy_json).expect("deserialize legacy settings");
         assert!(parsed.auto_closing_brackets);
         assert!(parsed.auto_closing_quotes);
+        assert!(parsed.indent_guides);
+    }
+
+    #[test]
+    fn indent_guides_defaults_to_true() {
+        assert!(CodeEditorSettings::default().indent_guides);
     }
 }
