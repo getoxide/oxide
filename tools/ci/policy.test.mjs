@@ -1316,7 +1316,7 @@ describe("RELEASE_MANIFEST", () => {
     assert.deepEqual(matrix[0], {
       platform: "macos-aarch64",
       label: "macos",
-      runner: "macos-15",
+      runner: "macos-26",
       target: "aarch64-apple-darwin",
     });
   });

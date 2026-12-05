@@ -116,7 +116,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { label: macos, runner: macos-15, timeout: 45 }
+          - { label: macos, runner: macos-26, timeout: 45 }
           - { label: windows, runner: windows-2025, timeout: 60 }
           - { label: linux, runner: ubuntu-24.04, timeout: 45 }
     defaults:

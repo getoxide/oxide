@@ -282,7 +282,7 @@ export const RELEASE_MANIFEST = [
   {
     platform: "macos-aarch64",
     label: "macos",
-    runner: "macos-15",
+    runner: "macos-26",
     target: "aarch64-apple-darwin",
     launch: { executable: "Oxide.app/Contents/MacOS/oxide-app", binary: "oxide-app" },
     updater: { key: "darwin-aarch64", asset: "Oxide.app.tar.gz", r2Asset: () => "Oxide.app.tar.gz" },
