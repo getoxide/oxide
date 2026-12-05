@@ -321,10 +321,10 @@ fn extract_buffer_words(
             }
         }
     }
-    if let Some(s) = start {
-        if counts.len() < MAX_BUFFER_WORDS {
-            record_word(text, s..text.len(), active_word_range, &mut counts);
-        }
+    if let Some(s) = start
+        && counts.len() < MAX_BUFFER_WORDS
+    {
+        record_word(text, s..text.len(), active_word_range, &mut counts);
     }
 
     counts.into_iter().collect()

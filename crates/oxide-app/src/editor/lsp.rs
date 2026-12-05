@@ -58,6 +58,20 @@ pub struct FileDiagnostic {
     pub diagnostic: Diagnostic,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct FormatOptions {
+    pub tab_size: u32,
+    pub insert_spaces: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SignatureHelpRequest<'a> {
+    pub trigger_kind: SignatureHelpTriggerKind,
+    pub trigger_character: Option<&'a str>,
+    pub is_retrigger: bool,
+    pub active_signature_help: Option<&'a SignatureHelp>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ServerCapabilitiesInfo {
     pub raw: ServerCapabilities,
@@ -689,7 +703,7 @@ impl LspManager {
         let uri = self.file_uri(rel_path);
         {
             let mut guard = self.doc_sync.lock_recover();
-            let state = guard.entry(uri.clone()).or_insert_with(|| DocSyncState {
+            let state = guard.entry(uri).or_insert_with(|| DocSyncState {
                 version: 1,
                 last_sent_text: String::new(),
                 pending_text: None,
@@ -1183,8 +1197,7 @@ impl LspManager {
         server_lang: &str,
         rel_path: &str,
         current_text: &str,
-        tab_size: u32,
-        insert_spaces: bool,
+        options: FormatOptions,
         timeout: Duration,
         cx: &App,
     ) -> Option<Task<Result<Vec<TextEdit>, String>>> {
@@ -1201,8 +1214,8 @@ impl LspManager {
             &json!({
                 "textDocument": { "uri": uri },
                 "options": {
-                    "tabSize": tab_size,
-                    "insertSpaces": insert_spaces,
+                    "tabSize": options.tab_size,
+                    "insertSpaces": options.insert_spaces,
                 },
             }),
             &core,
@@ -1361,10 +1374,7 @@ impl OxideLspProvider {
         &self,
         text: &Rope,
         offset: usize,
-        trigger_kind: SignatureHelpTriggerKind,
-        trigger_character: Option<String>,
-        is_retrigger: bool,
-        active_signature_help: Option<SignatureHelp>,
+        request: &SignatureHelpRequest<'_>,
         cx: &App,
     ) -> Task<gpui_kit::Result<Option<SignatureHelp>>> {
         if !self.capabilities.signature_help_provider {
@@ -1373,10 +1383,10 @@ impl OxideLspProvider {
         let pos = offset_to_lsp_position(text, offset);
         let core = Arc::clone(&CoreGlobal::read(cx).core);
         let context = json!({
-            "triggerKind": trigger_kind,
-            "triggerCharacter": trigger_character,
-            "isRetrigger": is_retrigger,
-            "activeSignatureHelp": active_signature_help,
+            "triggerKind": request.trigger_kind,
+            "triggerCharacter": request.trigger_character,
+            "isRetrigger": request.is_retrigger,
+            "activeSignatureHelp": request.active_signature_help,
         });
         let slot = self.flush_and_request(
             &core,
@@ -1708,7 +1718,7 @@ impl CodeActionProvider for OxideLspProvider {
                         "arguments": cmd.arguments.unwrap_or_default(),
                     }),
                 );
-                let _ = await_response(slot, Duration::from_secs(5), executor).await;
+                let _resp = await_response(slot, Duration::from_secs(5), executor).await;
             }
 
             Ok(())

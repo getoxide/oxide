@@ -252,11 +252,11 @@ fn parse_segment(
                 continue;
             }
         }
-        if b == b'$' {
-            if let Some(consumed) = try_parse_dollar(bytes, *pos, out, tabstops) {
-                *pos = consumed;
-                continue;
-            }
+        if b == b'$'
+            && let Some(consumed) = try_parse_dollar(bytes, *pos, out, tabstops)
+        {
+            *pos = consumed;
+            continue;
         }
         // Copy a full UTF-8 character.
         let rest = std::str::from_utf8(&bytes[*pos..]).unwrap_or("");

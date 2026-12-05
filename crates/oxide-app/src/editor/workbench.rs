@@ -54,8 +54,8 @@ use super::languages::{
     ALL_EDITOR_LANGUAGES, editor_language, language_display_label, server_language,
 };
 use super::lsp::{
-    FileDiagnostic, LanguageServerStatus, LspManager, WorkspaceEditApplier,
-    active_parameter_byte_range, should_trigger_signature_help,
+    FileDiagnostic, FormatOptions, LanguageServerStatus, LspManager, SignatureHelpRequest,
+    WorkspaceEditApplier, active_parameter_byte_range, should_trigger_signature_help,
 };
 use super::navigation::{
     DocumentSymbolItem, clamp_line_col, enclosing_symbol_chain, filter_document_symbols,
@@ -799,6 +799,7 @@ impl Render for GoToSymbolModal {
 }
 
 type MaximizeCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+pub type BreadcrumbParts = (Vec<String>, Vec<(String, &'static str)>);
 
 const NAV_HISTORY_CAP: usize = 64;
 
@@ -1913,7 +1914,7 @@ impl CodeWorkbenchView {
             let Some(view) = view_weak.upgrade() else {
                 return Task::ready(Err("Code workbench is no longer open".to_string()));
             };
-            view.update(cx, |this, cx| this.apply_workspace_edit(edit, window, cx))
+            view.update(cx, |this, cx| this.apply_workspace_edit(&edit, window, cx))
         });
 
         for idx in 0..self.tabs.len() {
@@ -1957,7 +1958,7 @@ impl CodeWorkbenchView {
                     lsp_cfg.semantic_tokens_provider = want_semantic
                         .then(|| p.clone() as Rc<dyn DocumentRangeSemanticTokensProvider>);
                     lsp_cfg.document_color_provider =
-                        want_colors.then(|| p as Rc<dyn DocumentColorProvider>);
+                        want_colors.then_some(p as Rc<dyn DocumentColorProvider>);
                 } else {
                     lsp_cfg.hover_provider = None;
                     lsp_cfg.definition_provider = None;
@@ -2067,11 +2068,11 @@ impl CodeWorkbenchView {
 
     pub fn apply_workspace_edit(
         &mut self,
-        edit: lsp_types::WorkspaceEdit,
+        edit: &lsp_types::WorkspaceEdit,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<(), String>> {
-        let raw_entries = match workspace_edit::extract_workspace_text_edits(&edit) {
+        let raw_entries = match workspace_edit::extract_workspace_text_edits(edit) {
             Ok(entries) => entries,
             Err(err) => {
                 self.save_error = Some(err.clone());
@@ -2105,7 +2106,7 @@ impl CodeWorkbenchView {
             {
                 Ok(v) => v,
                 Err(err) => {
-                    let _ = this.update_in(cx, |this, _, cx| {
+                    let _updated = this.update_in(cx, |this, _, cx| {
                         this.save_error = Some(err.clone());
                         cx.notify();
                     });
@@ -2145,7 +2146,7 @@ impl CodeWorkbenchView {
             let (open_plans, unopened_entries) = match partitioned {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(err)) => {
-                    let _ = this.update_in(cx, |this, _, cx| {
+                    let _updated = this.update_in(cx, |this, _, cx| {
                         this.save_error = Some(err.clone());
                         cx.notify();
                     });
@@ -2168,7 +2169,7 @@ impl CodeWorkbenchView {
                     .await;
 
                 if let Err(err) = write_res {
-                    let _ = this.update_in(cx, |this, _, cx| {
+                    let _updated = this.update_in(cx, |this, _, cx| {
                         this.save_error = Some(err.clone());
                         cx.notify();
                     });
@@ -2180,7 +2181,7 @@ impl CodeWorkbenchView {
             let applied = this.update_in(cx, |this, window, cx| {
                 for plan in open_plans {
                     if let Some(single_edit) = plan.single_edit
-                        && plan.editor_state.read(cx).value().to_string() == plan.expected_text
+                        && plan.editor_state.read(cx).value() == plan.expected_text
                     {
                         plan.editor_state.update(cx, |s, cx| {
                             s.apply_lsp_edits(&vec![single_edit], window, cx);
@@ -2244,8 +2245,10 @@ impl CodeWorkbenchView {
                 srv,
                 rel_path,
                 &current,
-                u32::from(self.settings.tab_size),
-                self.settings.insert_spaces,
+                FormatOptions {
+                    tab_size: u32::from(self.settings.tab_size),
+                    insert_spaces: self.settings.insert_spaces,
+                },
                 Duration::from_secs(3),
                 cx,
             )
@@ -2253,10 +2256,10 @@ impl CodeWorkbenchView {
             let path_owned = rel_path.to_string();
             cx.spawn_in(window, async move |this, cx| {
                 let result = task.await;
-                let _ = this.update_in(cx, |this, window, cx| {
+                let _updated = this.update_in(cx, |this, window, cx| {
                     if let Ok(edits) = result
                         && !edits.is_empty()
-                        && editor_state.read(cx).value().to_string() == current
+                        && editor_state.read(cx).value() == current
                         && let Ok(Some(single_edit)) =
                             workspace_edit::coalesce_edits_for_editor(&current, &edits)
                     {
@@ -2428,10 +2431,7 @@ impl CodeWorkbenchView {
         }
     }
 
-    pub fn active_breadcrumb_parts(
-        &self,
-        cx: &App,
-    ) -> Option<(Vec<String>, Vec<(String, &'static str)>)> {
+    pub fn active_breadcrumb_parts(&self, cx: &App) -> Option<BreadcrumbParts> {
         let tab = self.active_tab()?;
         let segments = path_segments(&tab.path)
             .into_iter()
@@ -2555,7 +2555,7 @@ impl CodeWorkbenchView {
             )),
         };
         let weak = cx.entity().downgrade();
-        let path_for_pick = path.clone();
+        let path_for_pick = path;
         let modal = cx.new(|cx| {
             GoToSymbolModal::new(
                 fetch,
@@ -2821,7 +2821,7 @@ impl CodeWorkbenchView {
         {
             cx.spawn_in(window, async move |this, cx| {
                 let res = task.await;
-                let _ = this.update_in(cx, |this, window, cx| match res {
+                let _updated = this.update_in(cx, |this, window, cx| match res {
                     Ok(Some(lsp_types::PrepareRenameResponse::RangeWithPlaceholder {
                         placeholder,
                         ..
@@ -2946,9 +2946,9 @@ impl CodeWorkbenchView {
         };
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
-            let _ = this.update_in(cx, |this, window, cx| match res {
+            let _updated = this.update_in(cx, |this, window, cx| match res {
                 Ok(Some(edit)) => {
-                    this.apply_workspace_edit(edit, window, cx).detach();
+                    this.apply_workspace_edit(&edit, window, cx).detach();
                 }
                 Ok(None) => {
                     this.save_error = Some("Language server returned no rename edits".to_string());
@@ -3000,8 +3000,10 @@ impl CodeWorkbenchView {
             srv,
             &rel_path,
             &current_text,
-            u32::from(self.settings.tab_size),
-            self.settings.insert_spaces,
+            FormatOptions {
+                tab_size: u32::from(self.settings.tab_size),
+                insert_spaces: self.settings.insert_spaces,
+            },
             Duration::from_secs(5),
             cx,
         ) else {
@@ -3009,9 +3011,9 @@ impl CodeWorkbenchView {
         };
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
-            let _ = this.update_in(cx, |this, window, cx| match res {
+            let _updated = this.update_in(cx, |this, window, cx| match res {
                 Ok(edits) if !edits.is_empty() => {
-                    if editor_state.read(cx).value().to_string() != current_text {
+                    if editor_state.read(cx).value() != current_text {
                         return;
                     }
                     match workspace_edit::coalesce_edits_for_editor(&current_text, &edits) {
@@ -3116,7 +3118,7 @@ impl CodeWorkbenchView {
             self.request_signature_help(
                 rel_path,
                 SignatureHelpTriggerKind::TRIGGER_CHARACTER,
-                Some(char_before),
+                Some(&char_before),
                 is_retrigger,
                 cx,
             );
@@ -3131,7 +3133,7 @@ impl CodeWorkbenchView {
         &mut self,
         rel_path: &str,
         trigger_kind: SignatureHelpTriggerKind,
-        trigger_character: Option<String>,
+        trigger_character: Option<&str>,
         is_retrigger: bool,
         cx: &mut Context<Self>,
     ) {
@@ -3151,14 +3153,16 @@ impl CodeWorkbenchView {
             let s = tab.editor_state.read(cx);
             (s.text().clone(), s.cursor())
         };
-        let active_help = self.signature_help.as_ref().map(|s| s.help.clone());
+        let active_help = self.signature_help.as_ref().map(|s| &s.help);
         let task = provider.signature_help(
             &text,
             cursor,
-            trigger_kind,
-            trigger_character,
-            is_retrigger,
-            active_help,
+            &SignatureHelpRequest {
+                trigger_kind,
+                trigger_character,
+                is_retrigger,
+                active_signature_help: active_help,
+            },
             cx,
         );
         self.signature_help_seq = self.signature_help_seq.wrapping_add(1);
@@ -5319,7 +5323,7 @@ impl Render for CodeWorkbenchView {
                                             )
                                         })
                                         .child({
-                                            let label = active_sig.label.clone();
+                                            let label = &active_sig.label;
                                             let mono = theme.mono_font_family.clone();
                                             if let Some(range) = active_range {
                                                 let before = label[..range.start].to_string();
@@ -5352,7 +5356,7 @@ impl Render for CodeWorkbenchView {
                                                     .font_family(mono)
                                                     .text_xs()
                                                     .text_color(theme.foreground)
-                                                    .child(label)
+                                                    .child(label.clone())
                                                     .into_any_element()
                                             }
                                         }),

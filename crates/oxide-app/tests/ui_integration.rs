@@ -3783,7 +3783,7 @@ fn code_workbench_quick_fix_single_file_resolve_multifile_and_security(cx: &mut 
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             let editor = wb.read(cx).active_editor_state().unwrap().clone();
-            editor.read(cx).value().to_string() == "fixed = 1\n"
+            editor.read(cx).value() == "fixed = 1\n"
         })
         .unwrap()
     });
@@ -3799,7 +3799,7 @@ fn code_workbench_quick_fix_single_file_resolve_multifile_and_security(cx: &mut 
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             let editor = wb.read(cx).active_editor_state().unwrap().clone();
-            editor.read(cx).value().to_string() == "broken = 1\n"
+            editor.read(cx).value() == "broken = 1\n"
         })
         .unwrap()
     });
@@ -3826,7 +3826,7 @@ fn code_workbench_quick_fix_single_file_resolve_multifile_and_security(cx: &mut 
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             let editor = wb.read(cx).active_editor_state().unwrap().clone();
-            editor.read(cx).value().to_string() == "resolved_fix = 1\n"
+            editor.read(cx).value() == "resolved_fix = 1\n"
         })
         .unwrap()
     });
@@ -3893,8 +3893,7 @@ fn code_workbench_quick_fix_single_file_resolve_multifile_and_security(cx: &mut 
             cx.update_window(handle, |_, window, cx| {
                 window.render_frame(cx);
                 let editor = wb.read(cx).active_editor_state().unwrap().clone();
-                editor.read(cx).value().to_string() == "clean = 1\n"
-                    && wb.read(cx).is_active_dirty()
+                editor.read(cx).value() == "clean = 1\n" && wb.read(cx).is_active_dirty()
             })
             .unwrap()
         },
@@ -3908,7 +3907,7 @@ fn code_workbench_quick_fix_single_file_resolve_multifile_and_security(cx: &mut 
     if !cfg!(windows) {
         use std::str::FromStr;
         let escape_link = repo_dir.join("escape_link.txt");
-        let status = std::process::Command::new("ln")
+        let status = oxide_platform::command::os_command("ln")
             .arg("-s")
             .arg(&outside_file)
             .arg(&escape_link)
@@ -4122,8 +4121,10 @@ fn code_workbench_bracket_matching_jump_rainbow_colorization_and_word_occurrence
     .save(&storage);
     window.update(|win, cx| {
         wb.update(cx, |view, cx| view.reload_settings(win, cx));
-        let mut light = oxide_app_lib::theme::Appearance::default();
-        light.theme_name = THEME_OXIDE_LIGHT.to_string();
+        let light = oxide_app_lib::theme::Appearance {
+            theme_name: THEME_OXIDE_LIGHT.to_string(),
+            ..Default::default()
+        };
         oxide_app_lib::theme::apply_theme(light, cx);
         win.render_frame(cx);
     });
@@ -4433,7 +4434,7 @@ fn code_workbench_cross_file_go_to_definition_unfolds_and_rejects_outside_root(
     })
     .unwrap();
 
-    let mut win_cx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+    let mut win_cx = gpui_kit::VisualTestContext::from_window(handle, cx);
     win_cx.simulate_keystrokes("f12");
     win_cx.run_until_parked();
     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -4562,7 +4563,7 @@ fn code_workbench_navigation_history_back_and_forward_across_files(cx: &mut Test
     })
     .unwrap();
 
-    let mut win_cx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+    let mut win_cx = gpui_kit::VisualTestContext::from_window(handle, cx);
     win_cx.simulate_keystrokes("f12");
     wait_until(cx, "same-file go to definition moves to (0, 0)", |cx| {
         wb.read_with(cx, |view, cx| {
@@ -4755,7 +4756,7 @@ fn code_workbench_keyboard_show_hover_flushes_did_change(cx: &mut TestAppContext
     })
     .unwrap();
 
-    let mut win_cx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+    let mut win_cx = gpui_kit::VisualTestContext::from_window(handle, cx);
     win_cx.simulate_keystrokes("alt-secondary-i");
 
     wait_until(cx, "hover popover opens with flushed buffer text", |cx| {
@@ -6439,7 +6440,6 @@ fn code_workbench_format_document_and_format_on_save(cx: &mut TestAppContext) {
                 .expect("editor")
                 .read(cx)
                 .value()
-                .to_string()
                 == "x = 1\ny = 2\n"
         })
         .unwrap()
@@ -6450,8 +6450,7 @@ fn code_workbench_format_document_and_format_on_save(cx: &mut TestAppContext) {
     let last_fmt = log_text
         .lines()
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-        .filter(|v| v.get("method").and_then(|m| m.as_str()) == Some("textDocument/formatting"))
-        .last()
+        .rfind(|v| v.get("method").and_then(|m| m.as_str()) == Some("textDocument/formatting"))
         .expect("formatting request logged");
     assert_eq!(last_fmt["options"]["tabSize"], 4);
     assert_eq!(last_fmt["options"]["insertSpaces"], true);
@@ -6472,7 +6471,6 @@ fn code_workbench_format_document_and_format_on_save(cx: &mut TestAppContext) {
                 .expect("editor")
                 .read(cx)
                 .value()
-                .to_string()
                 == "x=1\ny=2\n"
         })
         .unwrap()
@@ -6741,7 +6739,7 @@ fn code_workbench_goto_line_and_quick_open_colon_line(cx: &mut TestAppContext) {
         });
     });
 
-    wait_until(&mut *window, "main.rs loaded for goto line", |cx| {
+    wait_until(&mut window, "main.rs loaded for goto line", |cx| {
         wb.read_with(cx, |view, cx| {
             view.active_editor_state()
                 .is_some_and(|s| !s.read(cx).value().is_empty())
@@ -6963,7 +6961,7 @@ fn code_workbench_goto_symbol_and_breadcrumbs_with_fixture_lsp(cx: &mut TestAppC
     });
 
     wait_until(
-        &mut *window,
+        &mut window,
         "python symbol server ready and breadcrumbs populated",
         |cx| {
             wb.read_with(cx, |view, cx| {
@@ -7071,7 +7069,7 @@ fn code_workbench_goto_symbol_and_breadcrumbs_with_fixture_lsp(cx: &mut TestAppC
             view.open_file("flat.py".to_string(), true, win, cx);
         });
     });
-    wait_until(&mut *window, "flat.py loaded", |cx| {
+    wait_until(&mut window, "flat.py loaded", |cx| {
         wb.read_with(cx, |view, cx| {
             view.active_path() == Some("flat.py")
                 && view
@@ -7111,7 +7109,7 @@ fn code_workbench_goto_symbol_and_breadcrumbs_with_fixture_lsp(cx: &mut TestAppC
             view.open_file("notes.txt".to_string(), true, win, cx);
         });
     });
-    wait_until(&mut *window, "notes.txt loaded", |cx| {
+    wait_until(&mut window, "notes.txt loaded", |cx| {
         wb.read_with(cx, |view, cx| {
             view.active_path() == Some("notes.txt")
                 && view
@@ -7210,9 +7208,10 @@ fn code_workbench_apply_workspace_edit_rolls_back_on_write_failure(cx: &mut Test
     std::fs::write(&b_py, "b_old = 1\n").expect("write b.py");
 
     // Make b.py read-only so writing it fails after a.py succeeds.
-    let mut perms = std::fs::metadata(&b_py)
+    let orig_perms = std::fs::metadata(&b_py)
         .expect("metadata b.py")
         .permissions();
+    let mut perms = orig_perms.clone();
     perms.set_readonly(true);
     std::fs::set_permissions(&b_py, perms).expect("set b.py readonly");
 
@@ -7256,7 +7255,7 @@ fn code_workbench_apply_workspace_edit_rolls_back_on_write_failure(cx: &mut Test
     wait_until(cx, "main.py loaded", |cx| {
         wb.read_with(cx, |view, cx| {
             view.active_editor_state()
-                .is_some_and(|s| s.read(cx).value().to_string() == "main_old = 1\n")
+                .is_some_and(|s| s.read(cx).value() == "main_old = 1\n")
         })
     });
 
@@ -7288,7 +7287,7 @@ fn code_workbench_apply_workspace_edit_rolls_back_on_write_failure(cx: &mut Test
 
     cx.update_window(handle, |_, win, cx| {
         wb.update(cx, |view, cx| {
-            view.apply_workspace_edit(ws_edit, win, cx).detach();
+            view.apply_workspace_edit(&ws_edit, win, cx).detach();
         });
     })
     .unwrap();
@@ -7311,9 +7310,5 @@ fn code_workbench_apply_workspace_edit_rolls_back_on_write_failure(cx: &mut Test
     );
 
     // Restore b.py permissions for tempdir cleanup.
-    let mut restore_perms = std::fs::metadata(&b_py)
-        .expect("metadata b.py")
-        .permissions();
-    restore_perms.set_readonly(false);
-    let _ = std::fs::set_permissions(&b_py, restore_perms);
+    let _res = std::fs::set_permissions(&b_py, orig_perms);
 }
