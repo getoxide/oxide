@@ -2119,6 +2119,28 @@ while True:
             items = [
                 {{"label": "method_alpha", "kind": 2, "detail": "() -> str", "data": {{"id": 3}}}}
             ]
+        elif prefix.endswith("snip"):
+            items = [
+                {{
+                    "label": "println!(...)",
+                    "kind": 15,
+                    "insertText": "println!($1)$0",
+                    "insertTextFormat": 2,
+                    "detail": "snippet",
+                    "data": {{"id": 5}}
+                }}
+            ]
+        elif prefix.endswith("fn_"):
+            items = [
+                {{
+                    "label": "fn_template",
+                    "kind": 15,
+                    "insertText": "fn ${{1:name}}(${{2:arg}})$0",
+                    "insertTextFormat": 2,
+                    "detail": "snippet",
+                    "data": {{"id": 6}}
+                }}
+            ]
         elif prefix == "" or prefix.endswith(" "):
             items = [
                 {{"label": "manual_item", "kind": 6, "detail": "manual", "data": {{"id": 4}}}}
@@ -2542,6 +2564,1415 @@ fn untrusted_project_with_configured_lsp_never_spawns_server(cx: &mut TestAppCon
         !marker.exists(),
         "Undecided project must never spawn language server"
     );
+}
+
+fn open_code_workbench_window(
+    core: &Arc<Core>,
+    storage: UiStorage,
+    project_id: u32,
+    repo_dir: &std::path::Path,
+    cx: &mut TestAppContext,
+) -> (Entity<CodeWorkbenchView>, gpui_kit::VisualTestContext) {
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let root = repo_dir.to_string_lossy().into_owned();
+    let (handle, _) = cx.update(|cx| {
+        init_app(core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb =
+                    cx.new(|cx| CodeWorkbenchView::new(project_id, root, Rc::new(|_, _| {}), cx));
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open window")
+    });
+    let wb = wb_slot.expect("workbench created");
+    let window = gpui_kit::VisualTestContext::from_window(handle, cx);
+    (wb, window)
+}
+
+#[gpui_kit::test]
+fn code_workbench_auto_closing_rust_lifetimes_skip_over_backspace_and_enter_split(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "").expect("write rs");
+    std::fs::write(repo_dir.join("app.ts"), "").expect("write ts");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+    let window = &mut window;
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+    window.update(|win, cx| win.render_frame(cx));
+
+    let editor_state = window.read_entity(&wb, |view, _| {
+        view.active_editor_state().expect("active editor").clone()
+    });
+
+    // Basic brackets, quotes, and block comment in Rust.
+    for (typed, expected) in [
+        ("(", "()"),
+        ("[", "[]"),
+        ("{", "{}"),
+        ("\"", "\"\""),
+        ("/ *", "/**/"),
+    ] {
+        window.update(|win, cx| {
+            editor_state.update(cx, |s, cx| {
+                s.replace_all("", win, cx);
+                s.focus(win, cx);
+            });
+        });
+        window.simulate_keystrokes(typed);
+        window.run_until_parked();
+        window.read_entity(&editor_state, |s, _| {
+            assert_eq!(s.value(), expected, "auto-close failed for {typed}");
+        });
+    }
+
+    // Rust lifetimes `&'a` and `<'static>` must NOT insert a stray closing `'`,
+    // while char literal `let c = '` pairs `''`.
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("fn f(x: &", win, cx);
+            s.set_selected_range(9..9, cx);
+            s.focus(win, cx);
+        });
+    });
+    window.simulate_keystrokes("' a");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "fn f(x: &'a");
+    });
+
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("struct S<", win, cx);
+            s.set_selected_range(9..9, cx);
+            s.focus(win, cx);
+        });
+    });
+    window.simulate_keystrokes("' s t a t i c >");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "struct S<'static>");
+    });
+
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("let c = ", win, cx);
+            s.set_selected_range(8..8, cx);
+            s.focus(win, cx);
+        });
+    });
+    window.simulate_keystrokes("'");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "let c = ''");
+    });
+
+    // Skip-over when typing closer before same closer, and empty-pair Backspace.
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("", win, cx);
+            s.focus(win, cx);
+        });
+    });
+    window.simulate_keystrokes("( )");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "()");
+        assert_eq!(s.cursor(), 2);
+    });
+
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("", win, cx);
+            s.focus(win, cx);
+        });
+    });
+    window.simulate_keystrokes("( backspace");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "");
+    });
+
+    // Enter inside `{|}`, `(|)`, `[|]` splits onto three lines with proper indentation.
+    for (open, expected) in [
+        ("{", "{\n    \n}"),
+        ("(", "(\n    \n)"),
+        ("[", "[\n    \n]"),
+    ] {
+        window.update(|win, cx| {
+            editor_state.update(cx, |s, cx| {
+                s.replace_all("", win, cx);
+                s.focus(win, cx);
+            });
+        });
+        window.simulate_keystrokes(&format!("{open} enter"));
+        window.run_until_parked();
+        window.read_entity(&editor_state, |s, _| {
+            assert_eq!(s.value(), expected, "enter split failed for {open}");
+        });
+    }
+
+    // Skips auto-closing inside strings and comments.
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("let s = \"hello \"", win, cx);
+            s.set_selected_range(15..15, cx);
+            s.focus(win, cx);
+        });
+    });
+    window.simulate_keystrokes("(");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "let s = \"hello (\"");
+    });
+
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("// comment ", win, cx);
+            s.set_selected_range(11..11, cx);
+            s.focus(win, cx);
+        });
+    });
+    window.simulate_keystrokes("(");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "// comment (");
+    });
+
+    // TypeScript backtick pairing.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("app.ts".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+    window.update(|win, cx| win.render_frame(cx));
+    let ts_state = window.read_entity(&wb, |view, _| {
+        view.active_editor_state().expect("ts editor").clone()
+    });
+    window.update(|win, cx| {
+        ts_state.update(cx, |s, cx| s.focus(win, cx));
+    });
+    window.simulate_keystrokes("`");
+    window.run_until_parked();
+    window.read_entity(&ts_state, |s, _| {
+        assert_eq!(s.value(), "``");
+    });
+}
+
+#[gpui_kit::test]
+fn code_workbench_surround_selection_and_single_undo(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "hello").expect("write rs");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+    let window = &mut window;
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+    window.update(|win, cx| win.render_frame(cx));
+
+    let editor_state = window.read_entity(&wb, |view, _| {
+        view.active_editor_state().expect("active editor").clone()
+    });
+
+    for (typed, expected) in [
+        ("(", "(hello)"),
+        ("[", "[hello]"),
+        ("{", "{hello}"),
+        ("\"", "\"hello\""),
+        ("'", "'hello'"),
+        ("`", "`hello`"),
+    ] {
+        window.update(|win, cx| {
+            editor_state.update(cx, |s, cx| {
+                s.replace_all("hello", win, cx);
+                s.set_selected_range(0..5, cx);
+                s.focus(win, cx);
+            });
+        });
+        window.simulate_keystrokes(typed);
+        window.run_until_parked();
+        window.read_entity(&editor_state, |s, _| {
+            assert_eq!(s.value(), expected);
+            assert_eq!(s.selected_range(), 1..6, "inner text should stay selected");
+        });
+
+        let undo_stroke = if cfg!(target_os = "macos") {
+            "cmd-z"
+        } else {
+            "ctrl-z"
+        };
+        window.simulate_keystrokes(undo_stroke);
+        window.run_until_parked();
+        window.read_entity(&editor_state, |s, _| {
+            assert_eq!(s.value(), "hello", "one Mod+Z must undo surround");
+            assert_eq!(s.selected_range(), 0..5);
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn code_workbench_auto_indent_and_electric_outdent(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "").expect("write rs");
+    std::fs::write(repo_dir.join("app.py"), "").expect("write py");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+    let window = &mut window;
+
+    // Rust: Enter after `{` and `=>` auto-indents, typing `}` on indented blank line outdents.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+    window.update(|win, cx| win.render_frame(cx));
+
+    let rs_state = window.read_entity(&wb, |view, _| {
+        view.active_editor_state().expect("rs editor").clone()
+    });
+    window.update(|win, cx| {
+        rs_state.update(cx, |s, cx| {
+            s.replace_all("fn main() {\n    if true {", win, cx);
+            s.set_selected_range(25..25, cx);
+            s.focus(win, cx);
+        });
+    });
+    window.simulate_keystrokes("enter }");
+    window.run_until_parked();
+    window.read_entity(&rs_state, |s, _| {
+        assert_eq!(s.value(), "fn main() {\n    if true {\n    }");
+    });
+
+    // Rust `=>` auto-indent.
+    window.update(|win, cx| {
+        rs_state.update(cx, |s, cx| {
+            s.replace_all("match x {\n    Some(v) =>", win, cx);
+            s.set_selected_range(24..24, cx);
+            s.focus(win, cx);
+        });
+    });
+    window.simulate_keystrokes("enter");
+    window.run_until_parked();
+    window.read_entity(&rs_state, |s, _| {
+        assert_eq!(s.value(), "match x {\n    Some(v) =>\n        ");
+    });
+
+    // Python `:` auto-indent.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("app.py".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+    window.update(|win, cx| win.render_frame(cx));
+    let py_state = window.read_entity(&wb, |view, _| {
+        view.active_editor_state().expect("py editor").clone()
+    });
+    window.update(|win, cx| {
+        py_state.update(cx, |s, cx| {
+            s.replace_all("def hello():", win, cx);
+            s.set_selected_range(12..12, cx);
+            s.focus(win, cx);
+        });
+    });
+    window.simulate_keystrokes("enter");
+    window.run_until_parked();
+    window.read_entity(&py_state, |s, _| {
+        assert_eq!(s.value(), "def hello():\n    ");
+    });
+}
+
+#[gpui_kit::test]
+fn code_workbench_format_on_paste_aligns_or_pastes_verbatim(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {\n    \n}").expect("write rs");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+
+    let (wb, mut window) =
+        open_code_workbench_window(&core, storage.clone(), project.id, &repo_dir, cx);
+    let window = &mut window;
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+    window.update(|win, cx| win.render_frame(cx));
+
+    let editor_state = window.read_entity(&wb, |view, _| {
+        view.active_editor_state().expect("active editor").clone()
+    });
+    window.update(|win, cx| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+            "        if true {\n            work();\n        }".to_string(),
+        ));
+        editor_state.update(cx, |s, cx| {
+            s.set_selected_range(16..16, cx);
+            s.focus(win, cx);
+        });
+    });
+    let paste_stroke = if cfg!(target_os = "macos") {
+        "cmd-v"
+    } else {
+        "ctrl-v"
+    };
+    window.simulate_keystrokes(paste_stroke);
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(
+            s.value(),
+            "fn main() {\n    if true {\n        work();\n    }\n}"
+        );
+    });
+
+    // Disable format_on_paste and reload settings -> pastes verbatim.
+    let updated = oxide_app_lib::editor::settings::CodeEditorSettings {
+        format_on_paste: false,
+        ..oxide_app_lib::editor::settings::CodeEditorSettings::load(&storage)
+    };
+    updated.save(&storage);
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.reload_settings(win, cx);
+        });
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("fn main() {\n    \n}", win, cx);
+            s.set_selected_range(16..16, cx);
+            s.focus(win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.simulate_keystrokes(paste_stroke);
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(
+            s.value(),
+            "fn main() {\n            if true {\n            work();\n        }\n}"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn code_workbench_auto_closing_and_indent_settings_live_update_in_restricted_mode(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "").expect("write rs");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+    let storage = UiStorage::in_memory();
+
+    let (wb, mut window) =
+        open_code_workbench_window(&core, storage.clone(), project.id, &repo_dir, cx);
+    let window = &mut window;
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+    window.update(|win, cx| win.render_frame(cx));
+
+    let editor_state = window.read_entity(&wb, |view, _| {
+        view.active_editor_state().expect("active editor").clone()
+    });
+
+    // Disable auto_closing_brackets while keeping auto_closing_quotes enabled.
+    oxide_app_lib::editor::settings::CodeEditorSettings {
+        auto_closing_brackets: false,
+        auto_closing_quotes: true,
+        auto_indent: oxide_app_lib::editor::settings::AutoIndentOption::None,
+        ..Default::default()
+    }
+    .save(&storage);
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.reload_settings(win, cx);
+        });
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("", win, cx);
+            s.focus(win, cx);
+        });
+        win.render_frame(cx);
+    });
+
+    // Brackets do not auto-close, quotes still auto-close, Enter does not smart-indent.
+    window.simulate_keystrokes("(");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "(");
+    });
+
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("", win, cx);
+            s.focus(win, cx);
+        });
+    });
+    window.simulate_keystrokes("\"");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "\"\"");
+    });
+
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.replace_all("fn main() {", win, cx);
+            s.set_selected_range(11..11, cx);
+            s.focus(win, cx);
+        });
+    });
+    window.simulate_keystrokes("enter");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "fn main() {\n");
+    });
+}
+
+#[gpui_kit::test]
+fn code_workbench_snippet_expansion_tabstop_navigation_and_single_undo(cx: &mut TestAppContext) {
+    use oxide_app_lib::editor::lsp::LanguageServerStatus;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    write_sync_fixture_lsp(temp.path(), None);
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("lsp-snippet-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.py"), "").expect("write main.py");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    let storage = UiStorage::in_memory();
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench created");
+
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.py".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "python server ready (snippet test)", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx).language_server_status("python") == LanguageServerStatus::Ready
+        })
+        .unwrap()
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        editor.update(cx, |s, cx| s.focus(window, cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // 1. Trigger snippet "fn_" -> "fn ${1:name}(${2:arg})$0"
+    cx.simulate_keystrokes(handle, "f n _");
+    wait_until(cx, "completion menu open for fn_", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx)
+                .active_editor_state()
+                .unwrap()
+                .read(cx)
+                .completion_menu_state()
+                .open
+        })
+        .unwrap()
+    });
+
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(editor.value().as_ref(), "fn name(arg)");
+        assert_eq!(editor.selected_range(), 3..7);
+    })
+    .unwrap();
+
+    // Replace tabstop 1 ("name" -> "greet"), Tab to tabstop 2 ("arg"), Shift+Tab back, Tab to 2, edit, Tab to $0.
+    cx.simulate_keystrokes(handle, "g r e e t");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "tab");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(editor.value().as_ref(), "fn greet(arg)");
+        assert_eq!(editor.selected_range(), 9..12);
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "shift-tab");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(editor.selected_range(), 3..8);
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "tab");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "m s g");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "tab");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(editor.value().as_ref(), "fn greet(msg)");
+        assert_eq!(editor.selected_range(), 13..13);
+    })
+    .unwrap();
+
+    // Session ended at $0: next Tab inserts normal indentation spaces.
+    cx.simulate_keystrokes(handle, "tab");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(editor.value().as_ref(), "fn greet(msg)    ");
+    })
+    .unwrap();
+
+    // 2. Test Escape ending snippet session + single undo on snippet expansion.
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        editor.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "s n i p");
+    wait_until(cx, "completion menu open for snip", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx)
+                .active_editor_state()
+                .unwrap()
+                .read(cx)
+                .completion_menu_state()
+                .open
+        })
+        .unwrap()
+    });
+    cx.simulate_keystrokes(handle, "tab");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(editor.value().as_ref(), "println!()");
+        assert_eq!(editor.selected_range(), 9..9);
+    })
+    .unwrap();
+
+    // Escape exits snippet session, so Tab inserts spaces instead of jumping to $0.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "tab");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(editor.value().as_ref(), "println!(    )");
+    })
+    .unwrap();
+
+    // 3. Single Mod+Z undo reverses the entire snippet expansion.
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        editor.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "s n i p");
+    wait_until(cx, "completion menu open for single-undo snippet", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx)
+                .active_editor_state()
+                .unwrap()
+                .read(cx)
+                .completion_menu_state()
+                .open
+        })
+        .unwrap()
+    });
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(editor.value().as_ref(), "println!()");
+    })
+    .unwrap();
+
+    let undo_key = if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    };
+    cx.simulate_keystrokes(handle, undo_key);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(editor.value().as_ref(), "snip");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn code_workbench_local_fallback_completions_non_lsp_and_restricted_mode(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let marker = temp.path().join("restricted_lsp_spawned.marker");
+    write_sync_fixture_lsp(temp.path(), Some(&marker));
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("fallback-completions-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(
+        repo_dir.join("main.go"),
+        "package main\nfunc helper_alpha() {}\n",
+    )
+    .expect("write main.go");
+    std::fs::write(
+        repo_dir.join("restricted.py"),
+        "def local_runner():\n    pass\n",
+    )
+    .expect("write restricted.py");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restrict project");
+
+    let storage = UiStorage::in_memory();
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench created");
+
+    // 1. Non-LSP language (.go): buffer words + keywords while typing and via Ctrl+Space.
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.go".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        editor.update(cx, |s, cx| {
+            s.focus(window, cx);
+            let end = s.value().len();
+            s.set_selected_range(end..end, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "h e l p");
+    wait_until(
+        cx,
+        "fallback completion menu open for Go buffer word",
+        |cx| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+                let menu = editor.completion_menu_state();
+                menu.open && menu.items.iter().any(|i| i.label == "helper_alpha")
+            })
+            .unwrap()
+        },
+    );
+
+    cx.simulate_keystrokes(handle, "tab");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(
+            editor.value().as_ref(),
+            "package main\nfunc helper_alpha() {}\nhelper_alpha"
+        );
+    })
+    .unwrap();
+
+    // Single undo reverts the confirmed fallback completion cleanly.
+    let undo_key = if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    };
+    cx.simulate_keystrokes(handle, undo_key);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(
+            editor.value().as_ref(),
+            "package main\nfunc helper_alpha() {}\nhelp"
+        );
+    })
+    .unwrap();
+
+    // Ctrl+Space on Go file offers Go keywords.
+    cx.simulate_keystrokes(handle, "enter f u");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "escape");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "ctrl-space");
+    wait_until(
+        cx,
+        "Ctrl+Space fallback completion menu open for Go keyword",
+        |cx| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+                let menu = editor.completion_menu_state();
+                menu.open && menu.items.iter().any(|i| i.label == "func")
+            })
+            .unwrap()
+        },
+    );
+
+    // 2. Restricted Mode (.py with configured fixture LSP): fallback works, LSP never spawned.
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("restricted.py".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        editor.update(cx, |s, cx| {
+            s.focus(window, cx);
+            let end = s.value().len();
+            s.set_selected_range(end..end, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "l o c");
+    wait_until(
+        cx,
+        "fallback completion menu open in Restricted Mode",
+        |cx| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+                let menu = editor.completion_menu_state();
+                menu.open && menu.items.iter().any(|i| i.label == "local_runner")
+            })
+            .unwrap()
+        },
+    );
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(
+            editor.value().as_ref(),
+            "def local_runner():\n    pass\nlocal_runner"
+        );
+    })
+    .unwrap();
+
+    assert!(
+        !marker.exists(),
+        "Restricted Mode must never spawn any language server process"
+    );
+}
+
+fn write_code_action_fixture_lsp(home_dir: &std::path::Path, outside_uri: &str) {
+    let script_path = home_dir.join("code_action_lsp.py");
+    let script = format!(
+        r#"import json
+import sys
+
+OUTSIDE_URI = {outside_uri:?}
+docs = {{}}
+
+def send(value):
+    payload = json.dumps(value, ensure_ascii=False).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {{len(payload)}}\r\n\r\n".encode() + payload)
+    sys.stdout.buffer.flush()
+
+def publish_diags(uri, text):
+    diags = []
+    if "broken" in text:
+        diags.append({{
+            "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 6}}}},
+            "severity": 1,
+            "code": "E001",
+            "source": "fixture",
+            "message": "broken identifier",
+        }})
+    send({{
+        "jsonrpc": "2.0",
+        "method": "textDocument/publishDiagnostics",
+        "params": {{"uri": uri, "diagnostics": diags}},
+    }})
+
+while True:
+    length = None
+    while True:
+        header = sys.stdin.buffer.readline()
+        if not header:
+            sys.exit(0)
+        if header in (b"\r\n", b"\n"):
+            break
+        if header.lower().startswith(b"content-length:"):
+            length = int(header.split(b":", 1)[1])
+    request = json.loads(sys.stdin.buffer.read(length))
+    method = request.get("method")
+    if method == "initialize":
+        send({{
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": {{
+                "capabilities": {{
+                    "textDocumentSync": 1,
+                    "codeActionProvider": {{"resolveProvider": True}},
+                }}
+            }},
+        }})
+    elif method == "textDocument/didOpen":
+        td = request["params"]["textDocument"]
+        docs[td["uri"]] = td["text"]
+        publish_diags(td["uri"], td["text"])
+    elif method == "textDocument/didChange":
+        uri = request["params"]["textDocument"]["uri"]
+        text = request["params"]["contentChanges"][0]["text"]
+        docs[uri] = text
+        publish_diags(uri, text)
+    elif method == "textDocument/codeAction":
+        params = request["params"]
+        uri = params["textDocument"]["uri"]
+        diags = params.get("context", {{}}).get("diagnostics", [])
+        has_e001 = any(d.get("code") == "E001" for d in diags)
+        helper_uri = uri.rsplit("/", 1)[0] + "/helper.py"
+        actions = []
+        if has_e001:
+            actions.append({{
+                "title": "Fix broken (direct)",
+                "kind": "quickfix",
+                "edit": {{
+                    "changes": {{
+                        uri: [{{
+                            "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 6}}}},
+                            "newText": "fixed",
+                        }}]
+                    }}
+                }},
+            }})
+            actions.append({{
+                "title": "Fix broken (resolved)",
+                "kind": "quickfix",
+                "data": {{"uri": uri, "kind": "resolve-fix"}},
+            }})
+        actions.append({{
+            "title": "Multi-file refactor",
+            "kind": "refactor",
+            "edit": {{
+                "documentChanges": [
+                    {{
+                        "textDocument": {{"uri": uri, "version": None}},
+                        "edits": [{{
+                            "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 6}}}},
+                            "newText": "clean",
+                        }}],
+                    }},
+                    {{
+                        "textDocument": {{"uri": helper_uri, "version": None}},
+                        "edits": [{{
+                            "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 3}}}},
+                            "newText": "def",
+                        }}],
+                    }},
+                ]
+            }},
+        }})
+        actions.append({{
+            "title": "Escape project",
+            "kind": "quickfix",
+            "edit": {{
+                "changes": {{
+                    uri: [{{
+                        "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 6}}}},
+                        "newText": "tampered",
+                    }}],
+                    OUTSIDE_URI: [{{
+                        "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 6}}}},
+                        "newText": "pwned",
+                    }}],
+                }}
+            }},
+        }})
+        send({{"jsonrpc": "2.0", "id": request["id"], "result": actions}})
+    elif method == "codeAction/resolve":
+        action = request["params"]
+        uri = action.get("data", {{}}).get("uri", "")
+        action["edit"] = {{
+            "changes": {{
+                uri: [{{
+                    "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 6}}}},
+                    "newText": "resolved_fix",
+                }}]
+            }}
+        }}
+        send({{"jsonrpc": "2.0", "id": request["id"], "result": action}})
+    elif "id" in request:
+        send({{"jsonrpc": "2.0", "id": request["id"], "result": None}})
+"#,
+    );
+    std::fs::write(&script_path, script).expect("write code_action_lsp.py");
+    std::fs::write(
+        home_dir.join("language-servers.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "python": {
+                "command": "python",
+                "args": [script_path],
+            }
+        }))
+        .expect("serialize language-servers.json"),
+    )
+    .expect("write language-servers.json");
+}
+
+fn mod_dot_keystroke() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "cmd-."
+    } else {
+        "ctrl-."
+    }
+}
+
+#[gpui_kit::test]
+fn code_workbench_quick_fix_single_file_resolve_multifile_and_security(cx: &mut TestAppContext) {
+    use oxide_app_lib::editor::lsp::LanguageServerStatus;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let outside_dir = temp.path().join("outside");
+    std::fs::create_dir_all(&outside_dir).expect("create outside dir");
+    let outside_file = outside_dir.join("secret.txt");
+    std::fs::write(&outside_file, "secret\n").expect("write outside file");
+    let outside_uri = url::Url::from_file_path(&outside_file)
+        .expect("outside url")
+        .to_string();
+
+    write_code_action_fixture_lsp(temp.path(), &outside_uri);
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("code-action-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.py"), "broken = 1\n").expect("write main.py");
+    std::fs::write(repo_dir.join("helper.py"), "old helper()\n").expect("write helper.py");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    let storage = UiStorage::in_memory();
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench created");
+
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.py".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "python server ready and diagnostics published", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let ready = wb.read(cx).language_server_status("python") == LanguageServerStatus::Ready;
+            let has_diag = wb
+                .read(cx)
+                .active_editor_state()
+                .and_then(|e| e.read(cx).diagnostics().map(|d| !d.is_empty()))
+                .unwrap_or(false);
+            ready && has_diag
+        })
+        .unwrap()
+    });
+
+    // 1. Focus editor and press Mod+. to open Code Actions menu (passing overlapping diagnostics).
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        editor.update(cx, |s, cx| {
+            s.set_selected_range(0..0, cx);
+            s.focus(window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, mod_dot_keystroke());
+    wait_until(cx, "code action menu opens", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let editor = wb.read(cx).active_editor_state().unwrap().clone();
+            editor.read(cx).code_action_menu_state().open
+        })
+        .unwrap()
+    });
+
+    // Perform single-file direct Quick Fix and verify single undo step.
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        let item = editor
+            .read(cx)
+            .code_action_menu_state()
+            .items
+            .iter()
+            .find(|i| i.action.title == "Fix broken (direct)")
+            .expect("direct quick fix present")
+            .clone();
+        editor.update(cx, |s, cx| {
+            s.perform_code_action(&item, window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "direct quick fix applied", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let editor = wb.read(cx).active_editor_state().unwrap().clone();
+            editor.read(cx).value().to_string() == "fixed = 1\n"
+        })
+        .unwrap()
+    });
+
+    // Undo in a single stroke.
+    let undo_key = if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    };
+    cx.simulate_keystrokes(handle, undo_key);
+    wait_until(cx, "single undo reverts quick fix", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let editor = wb.read(cx).active_editor_state().unwrap().clone();
+            editor.read(cx).value().to_string() == "broken = 1\n"
+        })
+        .unwrap()
+    });
+
+    // 2. Test codeAction/resolve when edit is deferred.
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        let item = editor
+            .read(cx)
+            .code_action_menu_state()
+            .items
+            .iter()
+            .find(|i| i.action.title == "Fix broken (resolved)")
+            .expect("resolved quick fix present")
+            .clone();
+        assert!(item.action.edit.is_none());
+        editor.update(cx, |s, cx| {
+            s.perform_code_action(&item, window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "resolved quick fix applied", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let editor = wb.read(cx).active_editor_state().unwrap().clone();
+            editor.read(cx).value().to_string() == "resolved_fix = 1\n"
+        })
+        .unwrap()
+    });
+
+    // Undo back to "broken = 1\n".
+    cx.simulate_keystrokes(handle, undo_key);
+    cx.run_until_parked();
+
+    // 3. Test out-of-Project WorkspaceEdit rejection (must be atomic: neither outside nor main.py modified).
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        let item = editor
+            .read(cx)
+            .code_action_menu_state()
+            .items
+            .iter()
+            .find(|i| i.action.title == "Escape project")
+            .expect("escape project action present")
+            .clone();
+        editor.update(cx, |s, cx| {
+            s.perform_code_action(&item, window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "out-of-project edit rejected with error notice", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx).error_notice().is_some()
+        })
+        .unwrap()
+    });
+    assert_eq!(
+        std::fs::read_to_string(&outside_file).expect("read outside"),
+        "secret\n"
+    );
+    cx.update_window(handle, |_, _, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        assert_eq!(editor.read(cx).value().to_string(), "broken = 1\n");
+    })
+    .unwrap();
+
+    // 4. Test multi-file WorkspaceEdit (updates open main.py in memory + unopened helper.py on disk).
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        let item = editor
+            .read(cx)
+            .code_action_menu_state()
+            .items
+            .iter()
+            .find(|i| i.action.title == "Multi-file refactor")
+            .expect("multi-file action present")
+            .clone();
+        editor.update(cx, |s, cx| {
+            s.perform_code_action(&item, window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(
+        cx,
+        "multi-file edit updates open tab and unopened disk file",
+        |cx| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let editor = wb.read(cx).active_editor_state().unwrap().clone();
+                editor.read(cx).value().to_string() == "clean = 1\n"
+                    && wb.read(cx).is_active_dirty()
+            })
+            .unwrap()
+        },
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo_dir.join("helper.py")).expect("read helper.py"),
+        "def helper()\n"
+    );
+
+    // 5. Verify symlink escaping Project root is also rejected by resolve_project_uri.
+    if !cfg!(windows) {
+        use std::str::FromStr;
+        let escape_link = repo_dir.join("escape_link.txt");
+        let status = std::process::Command::new("ln")
+            .arg("-s")
+            .arg(&outside_file)
+            .arg(&escape_link)
+            .status()
+            .expect("ln -s");
+        assert!(status.success(), "ln -s must succeed");
+        let link_url = url::Url::from_file_path(&escape_link).expect("link url");
+        let link_uri = lsp_types::Uri::from_str(link_url.as_str()).expect("lsp uri");
+        let err = oxide_app_lib::editor::workspace_edit::resolve_project_uri(
+            repo_dir.to_str().expect("utf8 root"),
+            &link_uri,
+        )
+        .expect_err("symlink escaping project must be rejected");
+        assert!(
+            err.contains("outside Project root"),
+            "unexpected err: {err}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn terminal_priority_prevents_mod_dot_from_opening_code_actions(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let outside_uri = "file:///tmp/outside.py";
+    write_code_action_fixture_lsp(temp.path(), outside_uri);
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("term-priority-dot");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.py"), "broken = 1\n").expect("write main.py");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (shell, window) = cx.add_window_view(WorkspaceShell::new_without_pty);
+    let tab_id = shell.update(window, |s, cx| {
+        s.model().update(cx, |m, cx| {
+            m.open_terminal(Some(project.id), cx);
+            m.selected_tab_id.expect("active terminal tab")
+        })
+    });
+    window.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        window.click(("terminal-session", tab_id), cx);
+        window.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    window.simulate_keystrokes(mod_dot_keystroke());
+    window.run_until_parked();
+
+    window.read_entity(&shell, |s, cx| {
+        if let Some(view) = s.code_view_for_project(project.id)
+            && let Some(editor) = view.read(cx).active_editor_state()
+        {
+            assert!(
+                !editor.read(cx).code_action_menu_state().open,
+                "Mod+. must not open Code Actions when Terminal has focus"
+            );
+        }
+    });
 }
 
 fn write_diagnostics_fixture_lsp(home: &std::path::Path) {
