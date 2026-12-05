@@ -15,6 +15,7 @@ use super::split_layout::{Half, ProjectLayouts};
 use crate::bridge::{CoreGlobal, run_core};
 use crate::shared::github_cache::GithubProjectCache;
 use crate::storage::{UiStorage, keys};
+use crate::terminal::agent_icons::CliAgent;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightTool {
@@ -40,7 +41,17 @@ pub struct TerminalTab {
     pub repository: Option<String>,
     pub name: String,
     pub custom_name: bool,
-    pub running: Option<String>,
+    pub running: Option<RunningProgram>,
+}
+
+/// The command a Terminal runs, as its sidebar row shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningProgram {
+    /// The command line as typed, an alias included.
+    pub command: String,
+    /// The agent CLI it is, from the command or from what it printed so far. Cosmetic: it only
+    /// picks the row icon, so a program that names an agent in its title gets that icon.
+    pub agent: Option<CliAgent>,
 }
 
 /// The storage name of the Files view's share of the sidebar.
@@ -479,7 +490,7 @@ impl WorkspaceModel {
     pub fn set_terminal_running(
         &mut self,
         tab_id: u32,
-        running: Option<String>,
+        running: Option<RunningProgram>,
         cx: &mut Context<Self>,
     ) {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)

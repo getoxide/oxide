@@ -39,7 +39,6 @@ use crate::shortcuts::{
     SaveFile, ShortcutActionId, ShortcutsGlobal, TerminalZoomIn, TerminalZoomOut,
     TerminalZoomReset, ToggleMaximizeHalf, ToggleSidebar, ToggleTools, WORKSPACE_CONTEXT,
 };
-use crate::terminal::agent_icons::detect_cli_agent;
 use crate::terminal::session_view::TerminalSessionView;
 use crate::terminal::sidebar_entries::{
     SidebarEntry, readable_path, sidebar_entries, sidebar_order, terminal_display_title,
@@ -735,10 +734,7 @@ impl WorkspaceShell {
         let title = terminal_display_title(tab);
         let folder_for_copy = tab.folder.clone();
         let can_add_project = project_id.is_none() && tab.shell_id.is_some();
-        let agent = tab
-            .running
-            .as_deref()
-            .and_then(|cmd| detect_cli_agent(Some(cmd)));
+        let agent = tab.running.as_ref().and_then(|running| running.agent);
         let is_running = tab.running.is_some();
         let row_group: gpui_kit::SharedString = format!("sidebar-row-{tab_id}").into();
 
