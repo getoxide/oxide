@@ -51,6 +51,7 @@ semver = "1.0.28"
 serde = { workspace = true }
 serde_json = { workspace = true }
 tar = "0.4"
+tree-sitter = "0.26"
 url = "2"
 vt100 = "0.18.1"
 

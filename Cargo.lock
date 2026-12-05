@@ -5270,6 +5270,7 @@ dependencies = [
  "serde_json",
  "tar",
  "tempfile",
+ "tree-sitter",
  "url",
  "vt100",
 ]
