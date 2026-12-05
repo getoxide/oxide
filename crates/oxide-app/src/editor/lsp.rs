@@ -993,6 +993,7 @@ fn flush_doc_sync(
 }
 
 /// Bridges `gpui-kit` `EditorState` LSP traits to a live `ServerConnection`.
+#[derive(Clone)]
 pub struct OxideLspProvider {
     conn: Arc<ServerConnection>,
     uri: String,

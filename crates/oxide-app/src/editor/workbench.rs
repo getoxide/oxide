@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
-    Editor, EditorState, Enter, IndentInline, Input, InputEvent, InputState,
-    Position as EditorPosition, TabSize, highlight_characters,
+    Editor, EditorState, Enter, Escape as InputEscape, IndentInline, Input, InputEvent, InputState,
+    OutdentInline, Position as EditorPosition, TabSize, highlight_characters,
 };
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
@@ -27,6 +27,7 @@ use gpui_kit::{
 use lsp_types::DiagnosticSeverity as LspSeverity;
 use oxide_core::{ProjectTrustState, diag};
 
+use super::completions::{OxideCompositeCompletionProvider, SnippetRegistry};
 use super::editing::{
     TextEdit, all_occurrences, compute_delete_lines, compute_duplicate_lines,
     compute_insert_line_below, compute_move_lines_down, compute_move_lines_up,
@@ -44,6 +45,7 @@ use super::lsp::{LanguageServerStatus, LspManager};
 use super::settings::{
     AutoIndentOption, CodeEditorSettings, LineNumbersOption, TAB_SIZE_OPTIONS, WordWrapOption,
 };
+use super::snippets::{SnippetSession, detect_inserted_snippet};
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core};
 use crate::shared::menu::context_menu_item;
@@ -68,6 +70,9 @@ struct EditorTab {
     line_ending: LineEnding,
     language_override: Option<String>,
     editor_state: Entity<EditorState>,
+    last_text: String,
+    snippets: SnippetRegistry,
+    snippet_session: Option<SnippetSession>,
     _sub: Subscription,
 }
 
@@ -557,6 +562,9 @@ impl CodeWorkbenchView {
             line_ending: LineEnding::Lf,
             language_override: None,
             editor_state,
+            last_text: String::new(),
+            snippets: SnippetRegistry::default(),
+            snippet_session: None,
             _sub: sub,
         };
 
@@ -592,6 +600,7 @@ impl CodeWorkbenchView {
                         tab.size = fc.size;
                         tab.line_ending = LineEnding::detect(&fc.content);
                         tab.saved_content = fc.content.clone();
+                        tab.last_text = fc.content.clone();
                         tab.dirty = false;
                         let editor_state = tab.editor_state.clone();
                         let content_for_editor = fc.content.clone();
@@ -630,6 +639,7 @@ impl CodeWorkbenchView {
                                     ProjectTrustState::Restricted => {}
                                 }
                             }
+                            this.sync_lsp_to_tabs(cx);
                         }
                     }
                     Err(err) => {
@@ -785,7 +795,10 @@ impl CodeWorkbenchView {
         state: &Entity<EditorState>,
         cx: &mut Context<Self>,
     ) {
-        let current = state.read(cx).value().to_string();
+        let (current, cursor) = {
+            let s = state.read(cx);
+            (s.value().to_string(), s.cursor())
+        };
         let key = self.dirty_key(rel_path);
         let Some(tab) = self.tabs.iter_mut().find(|t| t.path == rel_path) else {
             return;
@@ -793,6 +806,19 @@ impl CodeWorkbenchView {
         if tab.loading {
             return;
         }
+        let prev_text = std::mem::replace(&mut tab.last_text, current.clone());
+        if let Some(mut session) = tab.snippet_session.take() {
+            if session.apply_text_change(&prev_text, &current) {
+                tab.snippet_session = Some(session);
+            }
+        } else if let Some((insert_start, parsed)) =
+            detect_inserted_snippet(&prev_text, &current, cursor, &tab.snippets.snapshot())
+        {
+            let (session, initial_sel) = SnippetSession::start(&parsed, insert_start);
+            tab.snippet_session = session;
+            state.update(cx, |s, cx| s.set_selected_range(initial_sel, cx));
+        }
+
         let dirty = current != tab.saved_content;
         let was_preview = tab.preview;
         if dirty && tab.preview {
@@ -817,9 +843,15 @@ impl CodeWorkbenchView {
             let srv = server_language(&effective_lang);
             let uri = self.lsp.file_uri(&tab.path);
             let diags = self.lsp.diagnostics_for_uri(&uri).to_vec();
-            let provider = srv
-                .and_then(|s| self.lsp.provider_for(s, &tab.path))
-                .map(Rc::new);
+            let lsp_provider = srv.and_then(|s| self.lsp.provider_for(s, &tab.path));
+            let completion_provider = (!tab.binary).then(|| {
+                Rc::new(OxideCompositeCompletionProvider::new(
+                    lsp_provider.clone(),
+                    effective_lang.clone(),
+                    tab.snippets.clone(),
+                )) as Rc<dyn gpui_kit::component::input::CompletionProvider>
+            });
+            let provider = lsp_provider.map(Rc::new);
 
             tab.editor_state.update(cx, |s, _| {
                 let rope = s.text().clone();
@@ -830,12 +862,11 @@ impl CodeWorkbenchView {
                     }
                 }
                 let lsp_cfg = s.lsp_mut();
+                lsp_cfg.completion_provider = completion_provider;
                 if let Some(p) = provider {
-                    lsp_cfg.completion_provider = Some(p.clone());
                     lsp_cfg.hover_provider = Some(p.clone());
                     lsp_cfg.definition_provider = Some(p);
                 } else {
-                    lsp_cfg.completion_provider = None;
                     lsp_cfg.hover_provider = None;
                     lsp_cfg.definition_provider = None;
                 }
@@ -1111,13 +1142,99 @@ impl CodeWorkbenchView {
         }
     }
 
+    fn try_advance_snippet(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some((editor_state, truncated)) = self.active_focused_editor(window, cx) else {
+            return false;
+        };
+        if truncated {
+            return false;
+        }
+        let sel = editor_state.read(cx).selected_range();
+        let active_path = self.active_path.as_deref();
+        let Some(tab) = active_path.and_then(|p| self.tabs.iter_mut().find(|t| t.path == p)) else {
+            return false;
+        };
+        let Some(mut session) = tab.snippet_session.take() else {
+            return false;
+        };
+        if !session.contains_selection(&sel) {
+            return false;
+        }
+        let (next_sel, keep) = session.advance();
+        if keep {
+            tab.snippet_session = Some(session);
+        }
+        editor_state.update(cx, |s, cx| s.set_selected_range(next_sel, cx));
+        true
+    }
+
+    fn try_retreat_snippet(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some((editor_state, truncated)) = self.active_focused_editor(window, cx) else {
+            return false;
+        };
+        if truncated {
+            return false;
+        }
+        let sel = editor_state.read(cx).selected_range();
+        let active_path = self.active_path.as_deref();
+        let Some(tab) = active_path.and_then(|p| self.tabs.iter_mut().find(|t| t.path == p)) else {
+            return false;
+        };
+        let Some(session) = tab.snippet_session.as_mut() else {
+            return false;
+        };
+        if !session.contains_selection(&sel) {
+            tab.snippet_session = None;
+            return false;
+        }
+        let prev_sel = session.retreat();
+        editor_state.update(cx, |s, cx| s.set_selected_range(prev_sel, cx));
+        true
+    }
+
+    fn try_cancel_snippet(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            return false;
+        };
+        if editor_state.read(cx).completion_menu_state().open {
+            return false;
+        }
+        let active_path = self.active_path.as_deref();
+        let Some(tab) = active_path.and_then(|p| self.tabs.iter_mut().find(|t| t.path == p)) else {
+            return false;
+        };
+        if tab.snippet_session.take().is_some() {
+            let cursor = editor_state.read(cx).cursor();
+            editor_state.update(cx, |s, cx| s.set_selected_range(cursor..cursor, cx));
+            return true;
+        }
+        false
+    }
+
     fn on_capture_indent_inline(
         &mut self,
         _: &IndentInline,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.try_confirm_completion(window, cx) {
+        if self.try_confirm_completion(window, cx) || self.try_advance_snippet(window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_capture_outdent_inline(
+        &mut self,
+        _: &OutdentInline,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.try_retreat_snippet(window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_capture_escape(&mut self, _: &InputEscape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.try_cancel_snippet(window, cx) {
             cx.stop_propagation();
         }
     }
@@ -1331,7 +1448,7 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.try_confirm_completion(window, cx) {
+        if self.try_confirm_completion(window, cx) || self.try_advance_snippet(window, cx) {
             cx.stop_propagation();
             return;
         }
@@ -1359,6 +1476,10 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.try_retreat_snippet(window, cx) {
+            cx.stop_propagation();
+            return;
+        }
         self.with_intercepted_editor(window, cx, |state, settings, window, cx| {
             let text = state.value().to_string();
             let orig_sel = state.selected_range();
@@ -1757,6 +1878,8 @@ impl Render for CodeWorkbenchView {
             .on_action(cx.listener(Self::on_trigger_completions_action))
             .capture_action(cx.listener(Self::on_capture_enter))
             .capture_action(cx.listener(Self::on_capture_indent_inline))
+            .capture_action(cx.listener(Self::on_capture_outdent_inline))
+            .capture_action(cx.listener(Self::on_capture_escape))
             .on_action(cx.listener(Self::on_code_backspace_action))
             .on_action(cx.listener(Self::on_code_indent_action))
             .on_action(cx.listener(Self::on_code_outdent_action))
