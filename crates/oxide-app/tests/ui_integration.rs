@@ -2119,6 +2119,28 @@ while True:
             items = [
                 {{"label": "method_alpha", "kind": 2, "detail": "() -> str", "data": {{"id": 3}}}}
             ]
+        elif prefix.endswith("snip"):
+            items = [
+                {{
+                    "label": "println!(...)",
+                    "kind": 15,
+                    "insertText": "println!($1)$0",
+                    "insertTextFormat": 2,
+                    "detail": "snippet",
+                    "data": {{"id": 5}}
+                }}
+            ]
+        elif prefix.endswith("fn_"):
+            items = [
+                {{
+                    "label": "fn_template",
+                    "kind": 15,
+                    "insertText": "fn ${{1:name}}(${{2:arg}})$0",
+                    "insertTextFormat": 2,
+                    "detail": "snippet",
+                    "data": {{"id": 6}}
+                }}
+            ]
         elif prefix == "" or prefix.endswith(" "):
             items = [
                 {{"label": "manual_item", "kind": 6, "detail": "manual", "data": {{"id": 4}}}}
@@ -2541,5 +2563,418 @@ fn untrusted_project_with_configured_lsp_never_spawns_server(cx: &mut TestAppCon
     assert!(
         !marker.exists(),
         "Undecided project must never spawn language server"
+    );
+}
+
+#[gpui_kit::test]
+fn code_workbench_snippet_expansion_tabstop_navigation_and_single_undo(cx: &mut TestAppContext) {
+    use oxide_app_lib::editor::lsp::LanguageServerStatus;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    write_sync_fixture_lsp(temp.path(), None);
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("lsp-snippet-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.py"), "").expect("write main.py");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    let storage = UiStorage::in_memory();
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench created");
+
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.py".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "python server ready (snippet test)", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx).language_server_status("python") == LanguageServerStatus::Ready
+        })
+        .unwrap()
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        editor.update(cx, |s, cx| s.focus(window, cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // 1. Trigger snippet "fn_" -> "fn ${1:name}(${2:arg})$0"
+    cx.simulate_keystrokes(handle, "f n _");
+    wait_until(cx, "completion menu open for fn_", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx)
+                .active_editor_state()
+                .unwrap()
+                .read(cx)
+                .completion_menu_state()
+                .open
+        })
+        .unwrap()
+    });
+
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(editor.value().as_ref(), "fn name(arg)");
+        assert_eq!(editor.selected_range(), 3..7);
+    })
+    .unwrap();
+
+    // Replace tabstop 1 ("name" -> "greet"), Tab to tabstop 2 ("arg"), Shift+Tab back, Tab to 2, edit, Tab to $0.
+    cx.simulate_keystrokes(handle, "g r e e t");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "tab");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(editor.value().as_ref(), "fn greet(arg)");
+        assert_eq!(editor.selected_range(), 9..12);
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "shift-tab");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(editor.selected_range(), 3..8);
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "tab");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "m s g");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "tab");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(editor.value().as_ref(), "fn greet(msg)");
+        assert_eq!(editor.selected_range(), 13..13);
+    })
+    .unwrap();
+
+    // Session ended at $0: next Tab inserts normal indentation spaces.
+    cx.simulate_keystrokes(handle, "tab");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(editor.value().as_ref(), "fn greet(msg)    ");
+    })
+    .unwrap();
+
+    // 2. Test Escape ending snippet session + single undo on snippet expansion.
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        editor.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "s n i p");
+    wait_until(cx, "completion menu open for snip", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx)
+                .active_editor_state()
+                .unwrap()
+                .read(cx)
+                .completion_menu_state()
+                .open
+        })
+        .unwrap()
+    });
+    cx.simulate_keystrokes(handle, "tab");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(editor.value().as_ref(), "println!()");
+        assert_eq!(editor.selected_range(), 9..9);
+    })
+    .unwrap();
+
+    // Escape exits snippet session, so Tab inserts spaces instead of jumping to $0.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "tab");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(editor.value().as_ref(), "println!(    )");
+    })
+    .unwrap();
+
+    // 3. Single Mod+Z undo reverses the entire snippet expansion.
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        editor.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "s n i p");
+    wait_until(cx, "completion menu open for single-undo snippet", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx)
+                .active_editor_state()
+                .unwrap()
+                .read(cx)
+                .completion_menu_state()
+                .open
+        })
+        .unwrap()
+    });
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(editor.value().as_ref(), "println!()");
+    })
+    .unwrap();
+
+    let undo_key = if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    };
+    cx.simulate_keystrokes(handle, undo_key);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(editor.value().as_ref(), "snip");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn code_workbench_local_fallback_completions_non_lsp_and_restricted_mode(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let marker = temp.path().join("restricted_lsp_spawned.marker");
+    write_sync_fixture_lsp(temp.path(), Some(&marker));
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("fallback-completions-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(
+        repo_dir.join("main.go"),
+        "package main\nfunc helper_alpha() {}\n",
+    )
+    .expect("write main.go");
+    std::fs::write(
+        repo_dir.join("restricted.py"),
+        "def local_runner():\n    pass\n",
+    )
+    .expect("write restricted.py");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restrict project");
+
+    let storage = UiStorage::in_memory();
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench created");
+
+    // 1. Non-LSP language (.go): buffer words + keywords while typing and via Ctrl+Space.
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.go".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        editor.update(cx, |s, cx| {
+            s.focus(window, cx);
+            let end = s.value().len();
+            s.set_selected_range(end..end, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "h e l p");
+    wait_until(
+        cx,
+        "fallback completion menu open for Go buffer word",
+        |cx| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+                let menu = editor.completion_menu_state();
+                menu.open && menu.items.iter().any(|i| i.label == "helper_alpha")
+            })
+            .unwrap()
+        },
+    );
+
+    cx.simulate_keystrokes(handle, "tab");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(
+            editor.value().as_ref(),
+            "package main\nfunc helper_alpha() {}\nhelper_alpha"
+        );
+    })
+    .unwrap();
+
+    // Single undo reverts the confirmed fallback completion cleanly.
+    let undo_key = if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    };
+    cx.simulate_keystrokes(handle, undo_key);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(
+            editor.value().as_ref(),
+            "package main\nfunc helper_alpha() {}\nhelp"
+        );
+    })
+    .unwrap();
+
+    // Ctrl+Space on Go file offers Go keywords.
+    cx.simulate_keystrokes(handle, "enter f u");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "escape");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "ctrl-space");
+    wait_until(
+        cx,
+        "Ctrl+Space fallback completion menu open for Go keyword",
+        |cx| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+                let menu = editor.completion_menu_state();
+                menu.open && menu.items.iter().any(|i| i.label == "func")
+            })
+            .unwrap()
+        },
+    );
+
+    // 2. Restricted Mode (.py with configured fixture LSP): fallback works, LSP never spawned.
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("restricted.py".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        editor.update(cx, |s, cx| {
+            s.focus(window, cx);
+            let end = s.value().len();
+            s.set_selected_range(end..end, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "l o c");
+    wait_until(
+        cx,
+        "fallback completion menu open in Restricted Mode",
+        |cx| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+                let menu = editor.completion_menu_state();
+                menu.open && menu.items.iter().any(|i| i.label == "local_runner")
+            })
+            .unwrap()
+        },
+    );
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(
+            editor.value().as_ref(),
+            "def local_runner():\n    pass\nlocal_runner"
+        );
+    })
+    .unwrap();
+
+    assert!(
+        !marker.exists(),
+        "Restricted Mode must never spawn any language server process"
     );
 }

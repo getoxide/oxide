@@ -1,5 +1,6 @@
 //! Files view, multi-tab Code workbench, editor settings, and native LSP integration.
 
+pub mod completions;
 pub mod editing;
 pub mod file_icons;
 pub mod files_view;
@@ -7,4 +8,5 @@ pub mod indentation;
 pub mod languages;
 pub mod lsp;
 pub mod settings;
+pub mod snippets;
 pub mod workbench;
