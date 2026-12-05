@@ -225,11 +225,11 @@ fn code_workbench_open_edit_and_save_file(cx: &mut TestAppContext) {
 
     cx.run_until_parked();
 
-    cx.update_window(handle, |_, _, cx| {
+    cx.update_window(handle, |_, window, cx| {
         assert!(wb.read(cx).is_active_dirty());
 
         wb.update(cx, |view, cx| {
-            view.save_active(cx);
+            view.save_active(window, cx);
         });
     })
     .unwrap();
@@ -5856,5 +5856,848 @@ fn f8_problem_navigation_respects_terminal_priority_in_workspace_shell(cx: &mut 
                 "F8/Shift+F8 must not move Code cursor when Terminal has focus"
             );
         }
+    });
+}
+
+fn write_rename_format_fixture_lsp(
+    home_dir: &std::path::Path,
+    outside_uri: &str,
+    formatting_supported: bool,
+    log_path: &std::path::Path,
+) {
+    let script_path = home_dir.join("rename_format_lsp.py");
+    let script = format!(
+        r##"import json
+import os
+import sys
+import urllib.parse
+
+OUTSIDE_URI = {outside_uri:?}
+FORMATTING_SUPPORTED = {formatting_supported}
+LOG_PATH = {log_path:?}
+docs = {{}}
+
+def log(entry):
+    with open(LOG_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+
+def send(value):
+    payload = json.dumps(value, ensure_ascii=False).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {{len(payload)}}\r\n\r\n".encode() + payload)
+    sys.stdout.buffer.flush()
+
+def uri_to_path(uri):
+    parsed = urllib.parse.urlparse(uri)
+    return urllib.parse.unquote(parsed.path)
+
+def find_occurrences(text, needle):
+    edits = []
+    for line_idx, line in enumerate(text.splitlines()):
+        start = 0
+        while True:
+            col = line.find(needle, start)
+            if col == -1:
+                break
+            edits.append((line_idx, col, col + len(needle)))
+            start = col + len(needle)
+    return edits
+
+while True:
+    length = None
+    while True:
+        header = sys.stdin.buffer.readline()
+        if not header:
+            sys.exit(0)
+        if header in (b"\r\n", b"\n"):
+            break
+        if header.lower().startswith(b"content-length:"):
+            length = int(header.split(b":", 1)[1])
+    request = json.loads(sys.stdin.buffer.read(length))
+    method = request.get("method")
+    if method == "initialize":
+        send({{
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": {{
+                "capabilities": {{
+                    "textDocumentSync": 1,
+                    "renameProvider": {{"prepareProvider": True}},
+                    "documentFormattingProvider": FORMATTING_SUPPORTED,
+                }}
+            }},
+        }})
+    elif method == "textDocument/didOpen":
+        td = request["params"]["textDocument"]
+        docs[td["uri"]] = td["text"]
+    elif method == "textDocument/didChange":
+        uri = request["params"]["textDocument"]["uri"]
+        text = request["params"]["contentChanges"][0]["text"]
+        docs[uri] = text
+        log({{"method": method, "uri": uri, "text": text}})
+    elif method == "textDocument/prepareRename":
+        params = request["params"]
+        uri = params["textDocument"]["uri"]
+        pos = params["position"]
+        text = docs.get(uri, "")
+        log({{"method": method, "uri": uri, "text": text, "position": pos}})
+        lines = text.splitlines()
+        line = lines[pos["line"]] if pos["line"] < len(lines) else ""
+        if "cant_rename" in line:
+            send({{"jsonrpc": "2.0", "id": request["id"], "result": None}})
+        else:
+            col = line.find("old_sym")
+            if col != -1:
+                send({{
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": {{
+                        "range": {{
+                            "start": {{"line": pos["line"], "character": col}},
+                            "end": {{"line": pos["line"], "character": col + len("old_sym")}},
+                        }},
+                        "placeholder": "old_sym",
+                    }},
+                }})
+            else:
+                send({{
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": {{"defaultBehavior": True}},
+                }})
+    elif method == "textDocument/rename":
+        params = request["params"]
+        uri = params["textDocument"]["uri"]
+        new_name = params["newName"]
+        text = docs.get(uri, "")
+        log({{"method": method, "uri": uri, "newName": new_name, "text": text}})
+        if "OUTSIDE_TEST" in text:
+            send({{
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": {{
+                    "changes": {{
+                        uri: [{{
+                            "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 0}}}},
+                            "newText": "# touched\n",
+                        }}],
+                        OUTSIDE_URI: [{{
+                            "range": {{"start": {{"line": 0, "character": 0}}, "end": {{"line": 0, "character": 0}}}},
+                            "newText": "pwned\n",
+                        }}],
+                    }}
+                }},
+            }})
+        else:
+            changes = {{}}
+            main_edits = [
+                {{
+                    "range": {{"start": {{"line": l, "character": s}}, "end": {{"line": l, "character": e}}}},
+                    "newText": new_name,
+                }}
+                for (l, s, e) in find_occurrences(text, "old_sym")
+            ]
+            if main_edits:
+                changes[uri] = main_edits
+            helper_uri = uri.rsplit("/", 1)[0] + "/helper.py"
+            helper_path = uri_to_path(helper_uri)
+            if os.path.exists(helper_path):
+                with open(helper_path, "r", encoding="utf-8") as hf:
+                    helper_text = hf.read()
+                helper_edits = [
+                    {{
+                        "range": {{"start": {{"line": l, "character": s}}, "end": {{"line": l, "character": e}}}},
+                        "newText": new_name,
+                    }}
+                    for (l, s, e) in find_occurrences(helper_text, "old_sym")
+                ]
+                if helper_edits:
+                    changes[helper_uri] = helper_edits
+            send({{"jsonrpc": "2.0", "id": request["id"], "result": {{"changes": changes}}}})
+    elif method == "textDocument/formatting":
+        params = request["params"]
+        uri = params["textDocument"]["uri"]
+        options = params.get("options", {{}})
+        text = docs.get(uri, "")
+        log({{"method": method, "uri": uri, "options": options, "text": text}})
+        edits = []
+        for l_idx, line in enumerate(text.splitlines()):
+            if "x=1" in line:
+                col = line.find("x=1")
+                edits.append({{
+                    "range": {{"start": {{"line": l_idx, "character": col}}, "end": {{"line": l_idx, "character": col + 3}}}},
+                    "newText": "x = 1",
+                }})
+            if "y=2" in line:
+                col = line.find("y=2")
+                edits.append({{
+                    "range": {{"start": {{"line": l_idx, "character": col}}, "end": {{"line": l_idx, "character": col + 3}}}},
+                    "newText": "y = 2",
+                }})
+        send({{"jsonrpc": "2.0", "id": request["id"], "result": edits}})
+    elif "id" in request:
+        send({{"jsonrpc": "2.0", "id": request["id"], "result": None}})
+"##,
+        outside_uri = outside_uri,
+        formatting_supported = if formatting_supported {
+            "True"
+        } else {
+            "False"
+        },
+        log_path = log_path.to_str().expect("utf8 log path"),
+    );
+    std::fs::write(&script_path, script).expect("write rename_format_lsp.py");
+    let config = serde_json::json!({
+        "python": {
+            "command": "python",
+            "args": [script_path.to_string_lossy()]
+        }
+    });
+    std::fs::write(
+        home_dir.join("language-servers.json"),
+        serde_json::to_string_pretty(&config).expect("serialize lsp config"),
+    )
+    .expect("write language-servers.json");
+}
+
+#[gpui_kit::test]
+fn code_workbench_rename_symbol_multi_file_and_single_undo(cx: &mut TestAppContext) {
+    use gpui_kit::component::input::Position as EditorPosition;
+    use oxide_app_lib::editor::lsp::LanguageServerStatus;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    let outside = temp.path().join("outside");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&repo).expect("create repo");
+    std::fs::create_dir_all(&outside).expect("create outside");
+
+    let outside_file = outside.join("secret.txt");
+    std::fs::write(&outside_file, "secret\n").expect("write outside");
+    let outside_uri = url::Url::from_file_path(&outside_file)
+        .expect("outside uri")
+        .to_string();
+    let log_path = home.join("lsp_log.jsonl");
+    write_rename_format_fixture_lsp(&home, &outside_uri, true, &log_path);
+
+    let main_py = repo.join("main.py");
+    let helper_py = repo.join("helper.py");
+    std::fs::write(&main_py, "old_sym = 1\nval = old_sym + 2\n").expect("write main.py");
+    std::fs::write(&helper_py, "from main import old_sym\n").expect("write helper.py");
+
+    let core = Arc::new(Core::open(&home).expect("open core"));
+    let project = core
+        .add_project(repo.to_str().expect("utf8 repo"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    let storage = UiStorage::in_memory();
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench captured");
+
+    cx.update_window(handle, |_, win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.py".to_string(), true, win, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "python lsp ready for rename", |cx| {
+        wb.read_with(cx, |view, cx| {
+            view.language_server_status("python") == LanguageServerStatus::Ready
+                && view
+                    .active_editor_state()
+                    .is_some_and(|s| !s.read(cx).value().is_empty())
+        })
+    });
+
+    // Make an unsaved edit before invoking F2 so didChange flush is exercised.
+    cx.update_window(handle, |_, win, cx| {
+        let editor = wb.read(cx).active_editor_state().expect("editor").clone();
+        editor.update(cx, |s, cx| {
+            s.focus(win, cx);
+            s.set_cursor_position(EditorPosition::new(1, 17), win, cx);
+            s.insert(" + 3", win, cx);
+            s.set_cursor_position(EditorPosition::new(0, 2), win, cx);
+        });
+        win.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "f2");
+    wait_until(cx, "rename prompt opens pre-filled", |cx| {
+        cx.update_window(handle, |_, win, cx| {
+            win.render_frame(cx);
+            wb.read_with(cx, |view, cx| {
+                view.is_rename_prompt_open()
+                    && view.rename_prompt_value(cx).as_deref() == Some("old_sym")
+            })
+        })
+        .unwrap()
+    });
+
+    // Escape cancels without mutating.
+    cx.simulate_keystrokes(handle, "escape");
+    wait_until(cx, "escape closes rename prompt", |cx| {
+        !wb.read_with(cx, |v, _| v.is_rename_prompt_open())
+    });
+
+    // Re-open with F2, type new_sym, and confirm with Enter.
+    cx.simulate_keystrokes(handle, "f2");
+    wait_until(cx, "rename prompt reopens", |cx| {
+        cx.update_window(handle, |_, win, cx| {
+            win.render_frame(cx);
+            wb.read_with(cx, |v, _| v.is_rename_prompt_open())
+        })
+        .unwrap()
+    });
+    cx.simulate_keystrokes(handle, "n e w _ s y m enter");
+
+    wait_until(cx, "multi-file rename applied", |cx| {
+        cx.update_window(handle, |_, win, cx| {
+            win.render_frame(cx);
+            let editor_val = wb
+                .read(cx)
+                .active_editor_state()
+                .expect("editor")
+                .read(cx)
+                .value()
+                .to_string();
+            let helper_disk = std::fs::read_to_string(&helper_py).unwrap_or_default();
+            editor_val == "new_sym = 1\nval = new_sym + 2 + 3\n"
+                && helper_disk == "from main import new_sym\n"
+        })
+        .unwrap()
+    });
+
+    // Single Mod+Z reverses the entire rename in the open tab.
+    let undo_key = if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    };
+    cx.simulate_keystrokes(handle, undo_key);
+    wait_until(cx, "single undo reverts rename in open tab", |cx| {
+        cx.update_window(handle, |_, win, cx| {
+            win.render_frame(cx);
+            let editor_val = wb
+                .read(cx)
+                .active_editor_state()
+                .expect("editor")
+                .read(cx)
+                .value()
+                .to_string();
+            editor_val == "old_sym = 1\nval = old_sym + 2 + 3\n"
+        })
+        .unwrap()
+    });
+
+    // Verify prepareRename returning null surfaces clear feedback without opening prompt.
+    cx.update_window(handle, |_, win, cx| {
+        let editor = wb.read(cx).active_editor_state().expect("editor").clone();
+        editor.update(cx, |s, cx| {
+            s.replace_all("cant_rename = 1\n", win, cx);
+            s.set_cursor_position(EditorPosition::new(0, 2), win, cx);
+        });
+        win.render_frame(cx);
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "f2");
+    wait_until(cx, "prepareRename null surfaces feedback", |cx| {
+        wb.read_with(cx, |v, _| {
+            !v.is_rename_prompt_open()
+                && v.error_notice()
+                    .is_some_and(|m| m.contains("Cannot rename"))
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn code_workbench_rename_rejects_outside_project_root(cx: &mut TestAppContext) {
+    use gpui_kit::component::input::Position as EditorPosition;
+    use oxide_app_lib::editor::lsp::LanguageServerStatus;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    let outside = temp.path().join("outside");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&repo).expect("create repo");
+    std::fs::create_dir_all(&outside).expect("create outside");
+
+    let outside_file = outside.join("secret.txt");
+    std::fs::write(&outside_file, "secret\n").expect("write outside");
+    let outside_uri = url::Url::from_file_path(&outside_file)
+        .expect("outside uri")
+        .to_string();
+    let log_path = home.join("lsp_log.jsonl");
+    write_rename_format_fixture_lsp(&home, &outside_uri, true, &log_path);
+
+    let main_py = repo.join("main.py");
+    let initial = "OUTSIDE_TEST = 1\n";
+    std::fs::write(&main_py, initial).expect("write main.py");
+
+    let core = Arc::new(Core::open(&home).expect("open core"));
+    let project = core
+        .add_project(repo.to_str().expect("utf8 repo"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    let storage = UiStorage::in_memory();
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench captured");
+
+    cx.update_window(handle, |_, win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.py".to_string(), true, win, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "python lsp ready", |cx| {
+        wb.read_with(cx, |view, cx| {
+            view.language_server_status("python") == LanguageServerStatus::Ready
+                && view
+                    .active_editor_state()
+                    .is_some_and(|s| !s.read(cx).value().is_empty())
+        })
+    });
+
+    cx.update_window(handle, |_, win, cx| {
+        let editor = wb.read(cx).active_editor_state().expect("editor").clone();
+        editor.update(cx, |s, cx| {
+            s.focus(win, cx);
+            s.set_cursor_position(EditorPosition::new(0, 2), win, cx);
+        });
+        win.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "f2");
+    wait_until(cx, "rename prompt opens", |cx| {
+        cx.update_window(handle, |_, win, cx| {
+            win.render_frame(cx);
+            wb.read_with(cx, |v, _| v.is_rename_prompt_open())
+        })
+        .unwrap()
+    });
+    cx.simulate_keystrokes(handle, "r e n a m e d enter");
+
+    wait_until(cx, "outside-root rename rejected", |cx| {
+        wb.read_with(cx, |v, _| {
+            v.error_notice()
+                .is_some_and(|m| m.contains("outside Project root"))
+        })
+    });
+
+    assert_eq!(
+        std::fs::read_to_string(&outside_file).expect("read outside"),
+        "secret\n"
+    );
+    wb.read_with(cx, |view, cx| {
+        let val = view
+            .active_editor_state()
+            .expect("editor")
+            .read(cx)
+            .value()
+            .to_string();
+        assert_eq!(val, initial);
+    });
+}
+
+#[gpui_kit::test]
+fn code_workbench_format_document_and_format_on_save(cx: &mut TestAppContext) {
+    use oxide_app_lib::editor::lsp::LanguageServerStatus;
+    use oxide_app_lib::editor::settings::CodeEditorSettings;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&repo).expect("create repo");
+
+    let log_path = home.join("lsp_log.jsonl");
+    write_rename_format_fixture_lsp(&home, "file:///nonexistent", true, &log_path);
+
+    let main_py = repo.join("main.py");
+    std::fs::write(&main_py, "x=0\n").expect("write main.py");
+
+    let core = Arc::new(Core::open(&home).expect("open core"));
+    let project = core
+        .add_project(repo.to_str().expect("utf8 repo"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    let storage = UiStorage::in_memory();
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let storage_init = storage.clone();
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage_init, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench captured");
+
+    cx.update_window(handle, |_, win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.py".to_string(), true, win, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "python lsp ready for format", |cx| {
+        wb.read_with(cx, |view, cx| {
+            view.language_server_status("python") == LanguageServerStatus::Ready
+                && view
+                    .active_editor_state()
+                    .is_some_and(|s| !s.read(cx).value().is_empty())
+        })
+    });
+
+    // 1. Shift+Alt+F formats document in a single undo transaction.
+    cx.update_window(handle, |_, win, cx| {
+        let editor = wb.read(cx).active_editor_state().expect("editor").clone();
+        editor.update(cx, |s, cx| {
+            s.focus(win, cx);
+            s.replace_all("x=1\ny=2\n", win, cx);
+        });
+        win.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "alt-shift-f");
+    wait_until(cx, "Shift+Alt+F formats buffer", |cx| {
+        cx.update_window(handle, |_, win, cx| {
+            win.render_frame(cx);
+            wb.read(cx)
+                .active_editor_state()
+                .expect("editor")
+                .read(cx)
+                .value()
+                .to_string()
+                == "x = 1\ny = 2\n"
+        })
+        .unwrap()
+    });
+
+    // Verify formatting options & didChange flush in log.
+    let log_text = std::fs::read_to_string(&log_path).expect("read log");
+    let last_fmt = log_text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v.get("method").and_then(|m| m.as_str()) == Some("textDocument/formatting"))
+        .last()
+        .expect("formatting request logged");
+    assert_eq!(last_fmt["options"]["tabSize"], 4);
+    assert_eq!(last_fmt["options"]["insertSpaces"], true);
+    assert_eq!(last_fmt["text"], "x=1\ny=2\n");
+
+    // Single Mod+Z reverts formatting.
+    let undo_key = if cfg!(target_os = "macos") {
+        "cmd-z"
+    } else {
+        "ctrl-z"
+    };
+    cx.simulate_keystrokes(handle, undo_key);
+    wait_until(cx, "Mod+Z reverts formatting", |cx| {
+        cx.update_window(handle, |_, win, cx| {
+            win.render_frame(cx);
+            wb.read(cx)
+                .active_editor_state()
+                .expect("editor")
+                .read(cx)
+                .value()
+                .to_string()
+                == "x=1\ny=2\n"
+        })
+        .unwrap()
+    });
+
+    // 2. Save with format_on_save = false (default) writes unformatted text.
+    let fmt_count_before = std::fs::read_to_string(&log_path)
+        .expect("read log")
+        .lines()
+        .filter(|l| l.contains("textDocument/formatting"))
+        .count();
+
+    cx.update_window(handle, |_, win, cx| {
+        wb.update(cx, |view, cx| view.save_active(win, cx));
+    })
+    .unwrap();
+    wait_until(cx, "save finishes with format_on_save disabled", |cx| {
+        !wb.read_with(cx, |v, _| v.is_active_dirty())
+    });
+    assert_eq!(
+        std::fs::read_to_string(&main_py).expect("read main.py"),
+        "x=1\ny=2\n"
+    );
+    let fmt_count_after_disabled = std::fs::read_to_string(&log_path)
+        .expect("read log")
+        .lines()
+        .filter(|l| l.contains("textDocument/formatting"))
+        .count();
+    assert_eq!(fmt_count_before, fmt_count_after_disabled);
+
+    // 3. Enable format_on_save and reload settings, edit, save -> formats before writing to disk.
+    let updated_settings = CodeEditorSettings {
+        format_on_save: true,
+        ..Default::default()
+    };
+    updated_settings.save(&storage);
+    cx.update_window(handle, |_, win, cx| {
+        wb.update(cx, |view, cx| {
+            view.reload_settings(win, cx);
+            let editor = view.active_editor_state().expect("editor").clone();
+            editor.update(cx, |s, cx| {
+                s.replace_all("x=1\ny=2\n# edited\n", win, cx);
+            });
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        wb.update(cx, |view, cx| {
+            view.save_active(win, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "format_on_save formats and writes to disk", |cx| {
+        !wb.read_with(cx, |v, _| v.is_active_dirty())
+            && std::fs::read_to_string(&main_py).unwrap_or_default() == "x = 1\ny = 2\n# edited\n"
+    });
+}
+
+#[gpui_kit::test]
+fn code_workbench_format_on_save_unsupported_server_falls_back_cleanly(cx: &mut TestAppContext) {
+    use oxide_app_lib::editor::lsp::LanguageServerStatus;
+    use oxide_app_lib::editor::settings::CodeEditorSettings;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&repo).expect("create repo");
+
+    let log_path = home.join("lsp_log.jsonl");
+    write_rename_format_fixture_lsp(&home, "file:///nonexistent", false, &log_path);
+
+    let main_py = repo.join("main.py");
+    std::fs::write(&main_py, "x=0\n").expect("write main.py");
+
+    let core = Arc::new(Core::open(&home).expect("open core"));
+    let project = core
+        .add_project(repo.to_str().expect("utf8 repo"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    let storage = UiStorage::in_memory();
+    let settings = CodeEditorSettings {
+        format_on_save: true,
+        ..Default::default()
+    };
+    settings.save(&storage);
+
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench captured");
+
+    cx.update_window(handle, |_, win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.py".to_string(), true, win, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "python lsp ready", |cx| {
+        wb.read_with(cx, |view, cx| {
+            view.language_server_status("python") == LanguageServerStatus::Ready
+                && view
+                    .active_editor_state()
+                    .is_some_and(|s| !s.read(cx).value().is_empty())
+        })
+    });
+
+    cx.update_window(handle, |_, win, cx| {
+        wb.update(cx, |view, cx| {
+            let editor = view.active_editor_state().expect("editor").clone();
+            editor.update(cx, |s, cx| {
+                s.replace_all("x=1\n", win, cx);
+            });
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        wb.update(cx, |view, cx| {
+            view.save_active(win, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "save succeeds without formatting error", |cx| {
+        !wb.read_with(cx, |v, _| v.is_active_dirty())
+    });
+    assert_eq!(
+        std::fs::read_to_string(&main_py).expect("read main.py"),
+        "x=1\n"
+    );
+    wb.read_with(cx, |view, _| {
+        assert_eq!(view.error_notice(), None);
+    });
+}
+
+#[gpui_kit::test]
+fn rename_and_format_respect_terminal_priority_in_workspace_shell(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("home");
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&repo).expect("create repo");
+
+    let log_path = home.join("lsp_log.jsonl");
+    write_rename_format_fixture_lsp(&home, "file:///nonexistent", true, &log_path);
+    std::fs::write(repo.join("lib.py"), "old_sym=1\n").expect("write lib.py");
+
+    let core = Arc::new(Core::open(&home).expect("open core"));
+    let project = core
+        .add_project(repo.to_str().expect("utf8 repo"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (shell, window) = cx.add_window_view(WorkspaceShell::new_without_pty);
+    let tab_id = shell.update(window, |s, cx| {
+        s.model().update(cx, |m, cx| {
+            m.open_terminal(Some(project.id), cx);
+            m.selected_tab_id.expect("active terminal tab")
+        })
+    });
+    window.run_until_parked();
+
+    let code_view = window.read_entity(&shell, |s, _| {
+        s.code_view_for_project(project.id)
+            .expect("code view")
+            .clone()
+    });
+
+    window.update(|win, cx| {
+        code_view.update(cx, |view, cx| {
+            view.open_file("lib.py".to_string(), true, win, cx);
+        });
+    });
+    wait_until(window, "lib.py loaded", |cx| {
+        code_view.read_with(cx, |view, cx| {
+            view.active_path() == Some("lib.py")
+                && view
+                    .active_editor_state()
+                    .is_some_and(|s| !s.read(cx).value().is_empty())
+        })
+    });
+
+    // Focus the Terminal.
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        win.click(("terminal-session", tab_id), cx);
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    window.simulate_keystrokes("f2");
+    window.simulate_keystrokes("alt-shift-f");
+    window.run_until_parked();
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    window.run_until_parked();
+
+    window.read_entity(&code_view, |view, cx| {
+        assert!(
+            !view.is_rename_prompt_open(),
+            "F2 must not open Rename prompt when Terminal has focus"
+        );
+        let editor = view.active_editor_state().expect("lib.py editor").read(cx);
+        assert_eq!(editor.value().to_string(), "old_sym=1\n");
     });
 }

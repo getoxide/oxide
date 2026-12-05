@@ -53,6 +53,8 @@ actions!(
         ShowHover,
         NavigateBack,
         NavigateForward,
+        RenameSymbol,
+        FormatDocument,
         TriggerSignatureHelp,
         CodeBackspace,
         CodeIndent,
@@ -118,6 +120,8 @@ pub enum ShortcutActionId {
     ShowHover,
     NavigateBack,
     NavigateForward,
+    RenameSymbol,
+    FormatDocument,
     TriggerSignatureHelp,
     TerminalZoomIn,
     TerminalZoomOut,
@@ -479,6 +483,20 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         } else {
             "Alt+Right"
         },
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::RenameSymbol,
+        category: ShortcutCategory::Code,
+        label: "Rename symbol",
+        default_binding: "F2",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FormatDocument,
+        category: ShortcutCategory::Code,
+        label: "Format document",
+        default_binding: "Shift+Alt+F",
         scope: ShortcutScope::Code,
     },
     ShortcutSpec {
@@ -845,6 +863,8 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
         ShortcutActionId::ShowHover => Box::new(ShowHover),
         ShortcutActionId::NavigateBack => Box::new(NavigateBack),
         ShortcutActionId::NavigateForward => Box::new(NavigateForward),
+        ShortcutActionId::RenameSymbol => Box::new(RenameSymbol),
+        ShortcutActionId::FormatDocument => Box::new(FormatDocument),
         ShortcutActionId::TriggerSignatureHelp => Box::new(TriggerSignatureHelp),
         ShortcutActionId::TerminalZoomIn => Box::new(TerminalZoomIn),
         ShortcutActionId::TerminalZoomOut => Box::new(TerminalZoomOut),
@@ -1172,6 +1192,30 @@ mod tests {
                 } else {
                     "alt-right"
                 },
+            ),
+        ];
+
+        for (id, binding, gpui_key) in expected {
+            let spec = SHORTCUT_SPECS
+                .iter()
+                .find(|s| s.id == id)
+                .expect("shortcut spec registered");
+            assert_eq!(spec.category, ShortcutCategory::Code);
+            assert_eq!(spec.scope, ShortcutScope::Code);
+            assert_eq!(spec.default_binding, binding);
+            let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid shortcut");
+            assert_eq!(parsed.to_gpui_keystroke(), gpui_key);
+        }
+    }
+
+    #[test]
+    fn rename_and_format_shortcuts_are_scoped_to_code() {
+        let expected = [
+            (ShortcutActionId::RenameSymbol, "F2", "f2"),
+            (
+                ShortcutActionId::FormatDocument,
+                "Shift+Alt+F",
+                "alt-shift-f",
             ),
         ];
 

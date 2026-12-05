@@ -71,11 +71,11 @@ use crate::bridge::{CoreGlobal, run_core};
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
     CODE_CONTEXT, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine, DuplicateLineDown,
-    DuplicateLineUp, FindAndReplace, FindInFile, Fold, FoldAll, GoToDefinition, InsertLineBelow,
-    JumpToMatchingBracket, MoveLineDown, MoveLineUp, NavigateBack, NavigateForward, NextProblem,
-    PreviousProblem, QuickFix, QuickOpen, SaveAllFiles, SaveFile, SelectAllOccurrences,
-    SelectNextOccurrence, ShowHover, ToggleBlockComment, ToggleLineComment, TriggerCompletions,
-    TriggerSignatureHelp, Unfold, UnfoldAll,
+    DuplicateLineUp, FindAndReplace, FindInFile, Fold, FoldAll, FormatDocument, GoToDefinition,
+    InsertLineBelow, JumpToMatchingBracket, MoveLineDown, MoveLineUp, NavigateBack,
+    NavigateForward, NextProblem, PreviousProblem, QuickFix, QuickOpen, RenameSymbol, SaveAllFiles,
+    SaveFile, SelectAllOccurrences, SelectNextOccurrence, ShowHover, ToggleBlockComment,
+    ToggleLineComment, TriggerCompletions, TriggerSignatureHelp, Unfold, UnfoldAll,
 };
 use crate::storage::keys;
 use crate::theme::OxideTheme;
@@ -393,6 +393,13 @@ struct PendingJump {
     col: u32,
 }
 
+struct RenamePrompt {
+    rel_path: String,
+    position: lsp_types::Position,
+    input: Entity<InputState>,
+    _sub: Subscription,
+}
+
 /// Retained per-Project multi-tab Code workbench.
 pub struct CodeWorkbenchView {
     project_id: u32,
@@ -414,6 +421,7 @@ pub struct CodeWorkbenchView {
     installing_language: Option<String>,
     install_progress: Option<String>,
     save_error: Option<String>,
+    rename_prompt: Option<RenamePrompt>,
     settings: CodeEditorSettings,
     maximized_code: bool,
     focus_handle: FocusHandle,
@@ -480,6 +488,7 @@ impl CodeWorkbenchView {
             installing_language: None,
             install_progress: None,
             save_error: None,
+            rename_prompt: None,
             settings,
             maximized_code: false,
             focus_handle: cx.focus_handle(),
@@ -1517,6 +1526,16 @@ impl CodeWorkbenchView {
         self.save_error.as_deref()
     }
 
+    pub fn is_rename_prompt_open(&self) -> bool {
+        self.rename_prompt.is_some()
+    }
+
+    pub fn rename_prompt_value(&self, cx: &App) -> Option<String> {
+        self.rename_prompt
+            .as_ref()
+            .map(|p| p.input.read(cx).value().to_string())
+    }
+
     pub fn apply_workspace_edit(
         &mut self,
         edit: lsp_types::WorkspaceEdit,
@@ -1647,14 +1666,14 @@ impl CodeWorkbenchView {
         Ok(())
     }
 
-    pub fn save_active(&mut self, cx: &mut Context<Self>) {
+    pub fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(active) = self.active_path.clone() else {
             return;
         };
-        self.save_file(&active, false, cx);
+        self.save_file(&active, false, window, cx);
     }
 
-    pub fn save_all(&mut self, cx: &mut Context<Self>) {
+    pub fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dirty_paths: Vec<String> = self
             .tabs
             .iter()
@@ -1662,11 +1681,17 @@ impl CodeWorkbenchView {
             .map(|t| t.path.clone())
             .collect();
         for path in dirty_paths {
-            self.save_file(&path, false, cx);
+            self.save_file(&path, false, window, cx);
         }
     }
 
-    fn save_file(&mut self, rel_path: &str, close_after_save: bool, cx: &mut Context<Self>) {
+    fn save_file(
+        &mut self,
+        rel_path: &str,
+        close_after_save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = self.tabs.iter().find(|t| t.path == rel_path) else {
             return;
         };
@@ -1678,6 +1703,54 @@ impl CodeWorkbenchView {
         }
         let expected = tab.saved_content.clone();
         let current = tab.editor_state.read(cx).value().to_string();
+        let editor_state = tab.editor_state.clone();
+        let srv = server_language(&tab.effective_language());
+
+        if self.settings.format_on_save
+            && let Some(srv) = srv
+            && let Some(task) = self.lsp.format_document(
+                srv,
+                rel_path,
+                &current,
+                u32::from(self.settings.tab_size),
+                self.settings.insert_spaces,
+                Duration::from_secs(3),
+                cx,
+            )
+        {
+            let path_owned = rel_path.to_string();
+            cx.spawn_in(window, async move |this, cx| {
+                let result = task.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if let Ok(edits) = result
+                        && !edits.is_empty()
+                        && editor_state.read(cx).value().to_string() == current
+                        && let Ok(Some(single_edit)) =
+                            workspace_edit::coalesce_edits_for_editor(&current, &edits)
+                    {
+                        editor_state.update(cx, |s, cx| {
+                            s.apply_lsp_edits(&vec![single_edit], window, cx);
+                        });
+                    }
+                    let latest = editor_state.read(cx).value().to_string();
+                    this.write_file_to_disk(&path_owned, expected, latest, close_after_save, cx);
+                });
+            })
+            .detach();
+            return;
+        }
+
+        self.write_file_to_disk(rel_path, expected, current, close_after_save, cx);
+    }
+
+    fn write_file_to_disk(
+        &mut self,
+        rel_path: &str,
+        expected: String,
+        current: String,
+        close_after_save: bool,
+        cx: &mut Context<Self>,
+    ) {
         let project_id = self.project_id;
         let path_owned = rel_path.to_string();
         let path_for_work = path_owned.clone();
@@ -1768,7 +1841,7 @@ impl CodeWorkbenchView {
                                 .label("Save & Close")
                                 .on_click(move |_, window, cx| {
                                     es.update(cx, |this, cx| {
-                                        this.save_file(&ps, true, cx);
+                                        this.save_file(&ps, true, window, cx);
                                     });
                                     window.close_dialog(cx);
                                 }),
@@ -1846,12 +1919,17 @@ impl CodeWorkbenchView {
         });
     }
 
-    fn on_save_file_action(&mut self, _: &SaveFile, _: &mut Window, cx: &mut Context<Self>) {
-        self.save_active(cx);
+    fn on_save_file_action(&mut self, _: &SaveFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_active(window, cx);
     }
 
-    fn on_save_all_action(&mut self, _: &SaveAllFiles, _: &mut Window, cx: &mut Context<Self>) {
-        self.save_all(cx);
+    fn on_save_all_action(
+        &mut self,
+        _: &SaveAllFiles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_all(window, cx);
     }
 
     fn on_quick_open_action(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
@@ -2012,6 +2090,270 @@ impl CodeWorkbenchView {
             self.push_nav_back(current);
         }
         self.jump_to_internal(&target.path, target.line, target.col, window, cx);
+    }
+
+    fn on_rename_symbol_action(
+        &mut self,
+        _: &RenameSymbol,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((editor_state, truncated)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        if truncated {
+            self.save_error = Some("Cannot rename symbol in a truncated file".to_string());
+            cx.notify();
+            return;
+        }
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let rel_path = tab.path.clone();
+        let Some(srv) = server_language(&tab.effective_language()) else {
+            self.save_error = Some("Rename symbol is not supported for this file".to_string());
+            cx.notify();
+            return;
+        };
+        let Some((rename_ok, prepare_ok)) = self.lsp.rename_support(srv) else {
+            self.save_error = Some("Language server is not ready".to_string());
+            cx.notify();
+            return;
+        };
+        if !rename_ok {
+            self.save_error = Some("Language server does not support Rename Symbol".to_string());
+            cx.notify();
+            return;
+        }
+
+        let current_text = editor_state.read(cx).value().to_string();
+        let cursor = editor_state.read(cx).cursor();
+        let position = workspace_edit::byte_offset_to_utf16_position(&current_text, cursor);
+        let fallback_ident =
+            word_range_at(&current_text, cursor).map(|r| current_text[r].to_string());
+
+        if prepare_ok
+            && let Some(task) = self
+                .lsp
+                .prepare_rename(srv, &rel_path, &current_text, position, cx)
+        {
+            cx.spawn_in(window, async move |this, cx| {
+                let res = task.await;
+                let _ = this.update_in(cx, |this, window, cx| match res {
+                    Ok(Some(lsp_types::PrepareRenameResponse::RangeWithPlaceholder {
+                        placeholder,
+                        ..
+                    })) => {
+                        this.open_rename_prompt(rel_path, position, placeholder, window, cx);
+                    }
+                    Ok(Some(lsp_types::PrepareRenameResponse::Range(range))) => {
+                        let start = workspace_edit::utf16_position_to_byte_offset(
+                            &current_text,
+                            range.start,
+                        );
+                        let end =
+                            workspace_edit::utf16_position_to_byte_offset(&current_text, range.end);
+                        let name = current_text
+                            .get(start.min(end)..start.max(end))
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .or(fallback_ident)
+                            .unwrap_or_default();
+                        this.open_rename_prompt(rel_path, position, name, window, cx);
+                    }
+                    Ok(Some(lsp_types::PrepareRenameResponse::DefaultBehavior {
+                        default_behavior: true,
+                    })) => {
+                        this.open_rename_prompt(
+                            rel_path,
+                            position,
+                            fallback_ident.unwrap_or_default(),
+                            window,
+                            cx,
+                        );
+                    }
+                    Ok(Some(lsp_types::PrepareRenameResponse::DefaultBehavior {
+                        default_behavior: false,
+                    }))
+                    | Ok(None) => {
+                        this.save_error = Some("Cannot rename symbol at cursor".to_string());
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.save_error = Some(err);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let Some(initial) = fallback_ident else {
+            self.save_error = Some("No symbol at cursor to rename".to_string());
+            cx.notify();
+            return;
+        };
+        self.open_rename_prompt(rel_path, position, initial, window, cx);
+    }
+
+    fn open_rename_prompt(
+        &mut self,
+        rel_path: String,
+        position: lsp_types::Position,
+        initial_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_error = None;
+        let len = initial_name.len();
+        let input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("New symbol name");
+            s.set_value(initial_name, window, cx);
+            s.set_selected_range(0..len, cx);
+            s
+        });
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.commit_rename_prompt(window, cx);
+            }
+        });
+        input.update(cx, |s, cx| s.focus(window, cx));
+        self.rename_prompt = Some(RenamePrompt {
+            rel_path,
+            position,
+            input,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    fn commit_rename_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.rename_prompt.take() else {
+            return;
+        };
+        let new_name = prompt.input.read(cx).value().trim().to_string();
+        if let Some(tab) = self.tabs.iter().find(|t| t.path == prompt.rel_path) {
+            tab.editor_state.update(cx, |s, cx| s.focus(window, cx));
+        }
+        if new_name.is_empty() {
+            cx.notify();
+            return;
+        }
+        let Some(tab) = self.tabs.iter().find(|t| t.path == prompt.rel_path) else {
+            cx.notify();
+            return;
+        };
+        let Some(srv) = server_language(&tab.effective_language()) else {
+            self.save_error = Some("Rename symbol is not supported for this file".to_string());
+            cx.notify();
+            return;
+        };
+        let current_text = tab.editor_state.read(cx).value().to_string();
+        let Some(task) = self.lsp.rename(
+            srv,
+            &prompt.rel_path,
+            &current_text,
+            prompt.position,
+            &new_name,
+            cx,
+        ) else {
+            self.save_error = Some("Language server does not support Rename Symbol".to_string());
+            cx.notify();
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _ = this.update_in(cx, |this, window, cx| match res {
+                Ok(Some(edit)) => {
+                    let _ = this.apply_workspace_edit(edit, window, cx);
+                }
+                Ok(None) => {
+                    this.save_error = Some("Language server returned no rename edits".to_string());
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.save_error = Some(err);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn cancel_rename_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(prompt) = self.rename_prompt.take() else {
+            return false;
+        };
+        if let Some(tab) = self.tabs.iter().find(|t| t.path == prompt.rel_path) {
+            tab.editor_state.update(cx, |s, cx| s.focus(window, cx));
+        }
+        cx.notify();
+        true
+    }
+
+    fn on_format_document_action(
+        &mut self,
+        _: &FormatDocument,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((editor_state, truncated)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        if truncated {
+            return;
+        }
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let rel_path = tab.path.clone();
+        let Some(srv) = server_language(&tab.effective_language()) else {
+            return;
+        };
+        let current_text = editor_state.read(cx).value().to_string();
+        let Some(task) = self.lsp.format_document(
+            srv,
+            &rel_path,
+            &current_text,
+            u32::from(self.settings.tab_size),
+            self.settings.insert_spaces,
+            Duration::from_secs(5),
+            cx,
+        ) else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _ = this.update_in(cx, |this, window, cx| match res {
+                Ok(edits) if !edits.is_empty() => {
+                    if editor_state.read(cx).value().to_string() != current_text {
+                        return;
+                    }
+                    match workspace_edit::coalesce_edits_for_editor(&current_text, &edits) {
+                        Ok(Some(single_edit)) => {
+                            editor_state.update(cx, |s, cx| {
+                                s.apply_lsp_edits(&vec![single_edit], window, cx);
+                            });
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            this.save_error = Some(err);
+                            cx.notify();
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    this.save_error = Some(err);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn on_trigger_signature_help_action(
@@ -2301,7 +2643,7 @@ impl CodeWorkbenchView {
     }
 
     fn on_capture_escape(&mut self, _: &InputEscape, window: &mut Window, cx: &mut Context<Self>) {
-        if self.try_cancel_snippet(window, cx) {
+        if self.cancel_rename_prompt(window, cx) || self.try_cancel_snippet(window, cx) {
             cx.stop_propagation();
         }
     }
@@ -2957,6 +3299,8 @@ impl Render for CodeWorkbenchView {
             .on_action(cx.listener(Self::on_show_hover_action))
             .on_action(cx.listener(Self::on_navigate_back_action))
             .on_action(cx.listener(Self::on_navigate_forward_action))
+            .on_action(cx.listener(Self::on_rename_symbol_action))
+            .on_action(cx.listener(Self::on_format_document_action))
             .on_action(cx.listener(Self::on_trigger_signature_help_action))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" && this.signature_help.take().is_some() {
@@ -3141,8 +3485,8 @@ impl Render for CodeWorkbenchView {
                                             .primary()
                                             .xsmall()
                                             .label("Save")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.save_active(cx);
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.save_active(window, cx);
                                             })),
                                     ),
                                 )
@@ -3264,9 +3608,47 @@ impl Render for CodeWorkbenchView {
             // Editor body
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .when_some(self.rename_prompt.as_ref(), |this, prompt| {
+                        this.child(
+                            v_flex()
+                                .id("code-rename-prompt")
+                                .test_support()
+                                .absolute()
+                                .top_2()
+                                .right_4()
+                                .w(px(280.0))
+                                .p_2()
+                                .gap_1p5()
+                                .bg(theme.popover)
+                                .border_1()
+                                .border_color(theme.border)
+                                .rounded(theme.radius)
+                                .shadow_md()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme.foreground)
+                                                .child("Rename Symbol"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Enter to rename · Esc to cancel"),
+                                        ),
+                                )
+                                .child(Input::new(&prompt.input).small()),
+                        )
+                    })
                     .child(if let Some(tab) = self.active_tab() {
                         if tab.binary {
                             v_flex()
