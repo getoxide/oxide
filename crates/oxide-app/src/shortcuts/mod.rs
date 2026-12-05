@@ -45,6 +45,8 @@ actions!(
         FoldAll,
         UnfoldAll,
         TriggerCompletions,
+        NextProblem,
+        PreviousProblem,
         QuickFix,
         JumpToMatchingBracket,
         GoToDefinition,
@@ -53,6 +55,9 @@ actions!(
         NavigateForward,
         GoToLine,
         GoToSymbol,
+        RenameSymbol,
+        FormatDocument,
+        TriggerSignatureHelp,
         CodeBackspace,
         CodeIndent,
         CodeOutdent,
@@ -109,6 +114,8 @@ pub enum ShortcutActionId {
     FoldAll,
     UnfoldAll,
     TriggerCompletions,
+    NextProblem,
+    PreviousProblem,
     QuickFix,
     JumpToMatchingBracket,
     GoToDefinition,
@@ -117,6 +124,9 @@ pub enum ShortcutActionId {
     NavigateForward,
     GoToLine,
     GoToSymbol,
+    RenameSymbol,
+    FormatDocument,
+    TriggerSignatureHelp,
     TerminalZoomIn,
     TerminalZoomOut,
     TerminalZoomReset,
@@ -416,6 +426,20 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         scope: ShortcutScope::Code,
     },
     ShortcutSpec {
+        id: ShortcutActionId::NextProblem,
+        category: ShortcutCategory::Code,
+        label: "Next problem",
+        default_binding: "F8",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::PreviousProblem,
+        category: ShortcutCategory::Code,
+        label: "Previous problem",
+        default_binding: "Shift+F8",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
         id: ShortcutActionId::QuickFix,
         category: ShortcutCategory::Code,
         label: "Quick Fix",
@@ -477,6 +501,27 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         category: ShortcutCategory::Code,
         label: "Go to symbol in file",
         default_binding: "Mod+Shift+O",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::RenameSymbol,
+        category: ShortcutCategory::Code,
+        label: "Rename symbol",
+        default_binding: "F2",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FormatDocument,
+        category: ShortcutCategory::Code,
+        label: "Format document",
+        default_binding: "Shift+Alt+F",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::TriggerSignatureHelp,
+        category: ShortcutCategory::Code,
+        label: "Trigger parameter hints",
+        default_binding: "Mod+Shift+Space",
         scope: ShortcutScope::Code,
     },
 ];
@@ -828,6 +873,8 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
         ShortcutActionId::FoldAll => Box::new(FoldAll),
         ShortcutActionId::UnfoldAll => Box::new(UnfoldAll),
         ShortcutActionId::TriggerCompletions => Box::new(TriggerCompletions),
+        ShortcutActionId::NextProblem => Box::new(NextProblem),
+        ShortcutActionId::PreviousProblem => Box::new(PreviousProblem),
         ShortcutActionId::QuickFix => Box::new(QuickFix),
         ShortcutActionId::JumpToMatchingBracket => Box::new(JumpToMatchingBracket),
         ShortcutActionId::GoToDefinition => Box::new(GoToDefinition),
@@ -836,6 +883,9 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
         ShortcutActionId::NavigateForward => Box::new(NavigateForward),
         ShortcutActionId::GoToLine => Box::new(GoToLine),
         ShortcutActionId::GoToSymbol => Box::new(GoToSymbol),
+        ShortcutActionId::RenameSymbol => Box::new(RenameSymbol),
+        ShortcutActionId::FormatDocument => Box::new(FormatDocument),
+        ShortcutActionId::TriggerSignatureHelp => Box::new(TriggerSignatureHelp),
         ShortcutActionId::TerminalZoomIn => Box::new(TerminalZoomIn),
         ShortcutActionId::TerminalZoomOut => Box::new(TerminalZoomOut),
         ShortcutActionId::TerminalZoomReset => Box::new(TerminalZoomReset),
@@ -1097,6 +1147,29 @@ mod tests {
     }
 
     #[test]
+    fn problem_navigation_shortcuts_are_f8_and_shift_f8_scoped_to_code() {
+        let next = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == ShortcutActionId::NextProblem)
+            .expect("NextProblem spec");
+        assert_eq!(next.category, ShortcutCategory::Code);
+        assert_eq!(next.scope, ShortcutScope::Code);
+        assert_eq!(next.default_binding, "F8");
+        let parsed_next = ParsedShortcut::parse(next.default_binding).expect("valid F8");
+        assert_eq!(parsed_next.to_gpui_keystroke(), "f8");
+
+        let prev = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == ShortcutActionId::PreviousProblem)
+            .expect("PreviousProblem spec");
+        assert_eq!(prev.category, ShortcutCategory::Code);
+        assert_eq!(prev.scope, ShortcutScope::Code);
+        assert_eq!(prev.default_binding, "Shift+F8");
+        let parsed_prev = ParsedShortcut::parse(prev.default_binding).expect("valid Shift+F8");
+        assert_eq!(parsed_prev.to_gpui_keystroke(), "shift-f8");
+    }
+
+    #[test]
     fn quick_fix_shortcut_is_mod_dot_scoped_to_code() {
         let spec = SHORTCUT_SPECS
             .iter()
@@ -1177,5 +1250,42 @@ mod tests {
             let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid shortcut");
             assert_eq!(parsed.to_gpui_keystroke(), gpui_key);
         }
+    }
+
+    #[test]
+    fn rename_and_format_shortcuts_are_scoped_to_code() {
+        let expected = [
+            (ShortcutActionId::RenameSymbol, "F2", "f2"),
+            (
+                ShortcutActionId::FormatDocument,
+                "Shift+Alt+F",
+                "alt-shift-f",
+            ),
+        ];
+
+        for (id, binding, gpui_key) in expected {
+            let spec = SHORTCUT_SPECS
+                .iter()
+                .find(|s| s.id == id)
+                .expect("shortcut spec registered");
+            assert_eq!(spec.category, ShortcutCategory::Code);
+            assert_eq!(spec.scope, ShortcutScope::Code);
+            assert_eq!(spec.default_binding, binding);
+            let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid shortcut");
+            assert_eq!(parsed.to_gpui_keystroke(), gpui_key);
+        }
+    }
+
+    #[test]
+    fn trigger_signature_help_shortcut_is_mod_shift_space_scoped_to_code() {
+        let spec = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == ShortcutActionId::TriggerSignatureHelp)
+            .expect("TriggerSignatureHelp spec");
+        assert_eq!(spec.category, ShortcutCategory::Code);
+        assert_eq!(spec.scope, ShortcutScope::Code);
+        assert_eq!(spec.default_binding, "Mod+Shift+Space");
+        let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid Mod+Shift+Space");
+        assert_eq!(parsed.to_gpui_keystroke(), "shift-secondary-space");
     }
 }

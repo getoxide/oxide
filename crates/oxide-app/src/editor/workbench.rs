@@ -8,9 +8,11 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
-    Editor, EditorState, Enter, Escape as InputEscape, GoToDefinition as EditorGoToDefinition,
-    IndentInline, Input, InputEvent, InputState, OutdentInline, Position as EditorPosition,
-    RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, TabSize, TextDecoration,
+    DocumentColorProvider, DocumentRangeSemanticTokensProvider, Editor, EditorState, Enter,
+    Escape as InputEscape, GoToDefinition as EditorGoToDefinition, GutterDecorationCollection,
+    IndentInline, Input, InputEditsEvent, InputEvent, InputState, OutdentInline,
+    OverviewRulerDecorationCollection, Position as EditorPosition, RangeDecoration,
+    RangeDecorationCollection, RangeDecorationStyle, Rope, TabSize, TextDecoration,
     TextDecorationCollection, ToggleCodeActions, highlight_characters,
 };
 use gpui_kit::component::menu::ContextMenuExt as _;
@@ -23,14 +25,21 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, EntityInputHandler as _, FocusHandle,
-    Focusable as _, HighlightStyle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, TestSupportExt as _, Window, div, px, relative,
+    Focusable as _, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, TestSupportExt as _, Window, deferred, div, px, relative,
 };
-use lsp_types::DiagnosticSeverity as LspSeverity;
+use lsp_types::{
+    DiagnosticSeverity as LspSeverity, Documentation, SignatureHelp, SignatureHelpTriggerKind,
+};
 use oxide_core::{ProjectTrustState, diag};
 
 use super::completions::{OxideCompositeCompletionProvider, SnippetRegistry};
+use super::diagnostics::{
+    ProblemsScopeFilter, ProblemsSeverityFilter, build_line_decorations, filter_file_diagnostics,
+    format_diagnostic_metadata, format_hover_diagnostic_message, next_problem_target,
+    sort_file_diagnostics, syntax_diagnostics_for_text,
+};
 use super::editing::{
     TextEdit, all_occurrences, compute_delete_lines, compute_duplicate_lines,
     compute_insert_line_below, compute_move_lines_down, compute_move_lines_up,
@@ -44,7 +53,10 @@ use super::indentation::{
 use super::languages::{
     ALL_EDITOR_LANGUAGES, editor_language, language_display_label, server_language,
 };
-use super::lsp::{LanguageServerStatus, LspManager, WorkspaceEditApplier};
+use super::lsp::{
+    FileDiagnostic, LanguageServerStatus, LspManager, WorkspaceEditApplier,
+    active_parameter_byte_range, should_trigger_signature_help,
+};
 use super::navigation::{
     DocumentSymbolItem, clamp_line_col, enclosing_symbol_chain, filter_document_symbols,
     parse_line_col_input, path_segments, symbol_kind_label,
@@ -63,11 +75,12 @@ use crate::bridge::{CoreGlobal, run_core};
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
     CODE_CONTEXT, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine, DuplicateLineDown,
-    DuplicateLineUp, FindAndReplace, FindInFile, Fold, FoldAll, GoToDefinition, GoToLine,
-    GoToSymbol, InsertLineBelow, JumpToMatchingBracket, MoveLineDown, MoveLineUp, NavigateBack,
-    NavigateForward, QuickFix, QuickOpen, SaveAllFiles, SaveFile, SelectAllOccurrences,
-    SelectNextOccurrence, ShowHover, ToggleBlockComment, ToggleLineComment, TriggerCompletions,
-    Unfold, UnfoldAll,
+    DuplicateLineUp, FindAndReplace, FindInFile, Fold, FoldAll, FormatDocument, GoToDefinition,
+    GoToLine, GoToSymbol, InsertLineBelow, JumpToMatchingBracket, MoveLineDown, MoveLineUp,
+    NavigateBack, NavigateForward, NextProblem, PreviousProblem, QuickFix, QuickOpen, RenameSymbol,
+    SaveAllFiles, SaveFile, SelectAllOccurrences, SelectNextOccurrence, ShowHover,
+    ToggleBlockComment, ToggleLineComment, TriggerCompletions, TriggerSignatureHelp, Unfold,
+    UnfoldAll,
 };
 use crate::storage::keys;
 use crate::theme::OxideTheme;
@@ -84,6 +97,10 @@ struct EditorTab {
     line_ending: LineEnding,
     language_override: Option<String>,
     editor_state: Entity<EditorState>,
+    gutter_decorations: GutterDecorationCollection,
+    overview_decorations: OverviewRulerDecorationCollection,
+    syntax_diagnostics: Vec<lsp_types::Diagnostic>,
+    _syntax_diag_task: Option<Task<()>>,
     last_text: String,
     snippets: SnippetRegistry,
     snippet_session: Option<SnippetSession>,
@@ -98,6 +115,42 @@ struct EditorTab {
     symbols_task: Option<Task<()>>,
     _sub: Subscription,
     _observe_sub: Subscription,
+    _edits_sub: Subscription,
+}
+
+#[derive(Clone, Debug)]
+pub struct SignatureHelpState {
+    pub path: String,
+    pub cursor_offset: usize,
+    pub help: SignatureHelp,
+    pub active_signature: usize,
+}
+
+fn is_inside_call(text: &Rope, offset: usize) -> bool {
+    let end = offset.min(text.len());
+    let start = end.saturating_sub(4096);
+    let slice = text.slice(start..end).to_string();
+    let mut depth = 0i32;
+    for ch in slice.chars().rev() {
+        match ch {
+            ')' => depth += 1,
+            '(' => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn documentation_text(doc: &Documentation) -> &str {
+    match doc {
+        Documentation::String(s) => s.as_str(),
+        Documentation::MarkupContent(m) => m.value.as_str(),
+    }
 }
 
 impl EditorTab {
@@ -115,6 +168,7 @@ type GoToSymbolPickCallback = Rc<dyn Fn(DocumentSymbolItem, &mut Window, &mut Ap
 const QUICK_OPEN_INDEX_LIMIT: usize = 50_000;
 const QUICK_OPEN_MAX_RESULTS: usize = 40;
 const QUICK_OPEN_DEBOUNCE_MS: u64 = 50;
+const SYNTAX_DIAG_DEBOUNCE_MS: u64 = 400;
 
 fn filter_cached_files(files: &[(String, String)], query: &str, limit: usize) -> Vec<String> {
     let needle = query.to_lowercase();
@@ -761,6 +815,13 @@ struct PendingJump {
     col: u32,
 }
 
+struct RenamePrompt {
+    rel_path: String,
+    position: lsp_types::Position,
+    input: Entity<InputState>,
+    _sub: Subscription,
+}
+
 /// Retained per-Project multi-tab Code workbench.
 pub struct CodeWorkbenchView {
     project_id: u32,
@@ -774,17 +835,23 @@ pub struct CodeWorkbenchView {
     nav_back: VecDeque<NavLocation>,
     nav_forward: Vec<NavLocation>,
     problems_open: bool,
+    problems_severity_filter: ProblemsSeverityFilter,
+    problems_scope_filter: ProblemsScopeFilter,
     language_popover_open: bool,
     indentation_popover_open: bool,
     dismissed_notices: BTreeSet<String>,
     installing_language: Option<String>,
     install_progress: Option<String>,
     save_error: Option<String>,
+    rename_prompt: Option<RenamePrompt>,
     settings: CodeEditorSettings,
     maximized_code: bool,
     focus_handle: FocusHandle,
     on_toggle_maximize: MaximizeCallback,
     _theme_sub: Subscription,
+    signature_help: Option<SignatureHelpState>,
+    _signature_help_task: Task<()>,
+    signature_help_seq: u64,
 }
 
 impl CodeWorkbenchView {
@@ -835,18 +902,28 @@ impl CodeWorkbenchView {
             nav_back: VecDeque::new(),
             nav_forward: Vec::new(),
             problems_open: false,
+            problems_severity_filter: ProblemsSeverityFilter::default(),
+            problems_scope_filter: ProblemsScopeFilter::default(),
             language_popover_open: false,
             indentation_popover_open: false,
             dismissed_notices: BTreeSet::new(),
             installing_language: None,
             install_progress: None,
             save_error: None,
+            rename_prompt: None,
             settings,
             maximized_code: false,
             focus_handle: cx.focus_handle(),
             on_toggle_maximize,
             _theme_sub: theme_sub,
+            signature_help: None,
+            _signature_help_task: Task::ready(()),
+            signature_help_seq: 0,
         }
+    }
+
+    pub fn signature_help(&self) -> Option<&SignatureHelpState> {
+        self.signature_help.as_ref()
     }
 
     pub fn project_id(&self) -> u32 {
@@ -883,6 +960,65 @@ impl CodeWorkbenchView {
             .unwrap_or_default()
     }
 
+    /// Returns the gutter decoration byte ranges for the active tab.
+    pub fn active_gutter_ranges(&self, cx: &App) -> Vec<Range<usize>> {
+        self.active_tab()
+            .map(|t| t.gutter_decorations.get_ranges(cx))
+            .unwrap_or_default()
+    }
+
+    /// Returns the overview-ruler decoration byte ranges for the active tab.
+    pub fn active_overview_ruler_ranges(&self, cx: &App) -> Vec<Range<usize>> {
+        self.active_tab()
+            .map(|t| t.overview_decorations.get_ranges(cx))
+            .unwrap_or_default()
+    }
+
+    /// Returns the effective diagnostics (LSP or local tree-sitter fallback) for the active tab.
+    pub fn active_diagnostics(&self) -> Vec<lsp_types::Diagnostic> {
+        self.active_tab()
+            .map(|t| self.effective_diagnostics_for_tab(t))
+            .unwrap_or_default()
+    }
+
+    /// Returns all sorted diagnostics across the workspace (LSP + active fallback syntax
+    /// diagnostics).
+    pub fn all_problems_diagnostics(&self) -> Vec<FileDiagnostic> {
+        let mut out = self.lsp.all_diagnostics();
+        for tab in &self.tabs {
+            if self.should_suppress_syntax_fallback(tab) {
+                continue;
+            }
+            let uri = self.lsp.file_uri(&tab.path);
+            if !self.lsp.diagnostics_for_uri(&uri).is_empty() {
+                continue;
+            }
+            for diag in &tab.syntax_diagnostics {
+                out.push(FileDiagnostic {
+                    path: tab.path.clone(),
+                    diagnostic: diag.clone(),
+                });
+            }
+        }
+        sort_file_diagnostics(&mut out);
+        out
+    }
+
+    /// Returns diagnostics filtered by the current Problems drawer severity and scope filters.
+    pub fn filtered_problems_diagnostics(&self) -> Vec<FileDiagnostic> {
+        let all = self.all_problems_diagnostics();
+        filter_file_diagnostics(
+            &all,
+            self.problems_severity_filter,
+            self.problems_scope_filter,
+            self.active_path.as_deref(),
+        )
+    }
+
+    pub fn set_problems_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.problems_open = open;
+        cx.notify();
+    }
     pub fn language_server_status(&self, language: &str) -> LanguageServerStatus {
         self.lsp.state_for(language).status
     }
@@ -1069,20 +1205,35 @@ impl CodeWorkbenchView {
 
         let lang = editor_language(&rel_path).to_string();
         let editor_state = self.create_editor_state(&lang, window, cx);
-        let (bracket_match_decorations, bracket_color_decorations, word_occurrence_decorations) =
-            editor_state.update(cx, |s, cx| {
-                (
-                    s.create_range_decorations_collection(Vec::new(), cx),
-                    s.create_decorations_collection(Vec::new(), cx),
-                    s.create_range_decorations_collection(Vec::new(), cx),
-                )
-            });
+        let (
+            bracket_match_decorations,
+            bracket_color_decorations,
+            word_occurrence_decorations,
+            gutter_decorations,
+            overview_decorations,
+        ) = editor_state.update(cx, |s, cx| {
+            (
+                s.create_range_decorations_collection(Vec::new(), cx),
+                s.create_decorations_collection(Vec::new(), cx),
+                s.create_range_decorations_collection(Vec::new(), cx),
+                s.create_gutter_decorations_collection(Vec::new(), cx),
+                s.create_overview_ruler_decorations_collection(Vec::new(), cx),
+            )
+        });
         let path_for_sub = rel_path.clone();
         let sub = cx.subscribe(&editor_state, move |this, state, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.on_editor_changed(&path_for_sub, &state, cx);
             }
         });
+        let path_for_edits = rel_path.clone();
+        let edits_sub = cx.subscribe(
+            &editor_state,
+            move |this, state, ev: &InputEditsEvent, cx| {
+                this.on_editor_edits(&path_for_edits, &state, ev, cx);
+            },
+        );
+
         let path_for_obs = rel_path.clone();
         let observe_sub = cx.observe(&editor_state, move |this, state, cx| {
             let sel = state.read(cx).selected_range();
@@ -1095,6 +1246,17 @@ impl CodeWorkbenchView {
             if changed {
                 this.sync_tab_visuals(&path_for_obs, false, false, cx);
                 if has_symbols {
+                    cx.notify();
+                }
+            }
+            if let Some(sig) = &this.signature_help
+                && sig.path == path_for_obs
+                && this.active_path.as_deref() == Some(path_for_obs.as_str())
+            {
+                let s = state.read(cx);
+                let cursor = s.cursor();
+                if cursor != sig.cursor_offset && !is_inside_call(s.text(), cursor) {
+                    this.signature_help = None;
                     cx.notify();
                 }
             }
@@ -1112,6 +1274,10 @@ impl CodeWorkbenchView {
             line_ending: LineEnding::Lf,
             language_override: None,
             editor_state,
+            gutter_decorations,
+            overview_decorations,
+            syntax_diagnostics: Vec::new(),
+            _syntax_diag_task: None,
             last_text: String::new(),
             snippets: SnippetRegistry::default(),
             snippet_session: None,
@@ -1126,6 +1292,7 @@ impl CodeWorkbenchView {
             symbols_task: None,
             _sub: sub,
             _observe_sub: observe_sub,
+            _edits_sub: edits_sub,
         };
 
         if !pin && let Some(preview_idx) = self.tabs.iter().position(|t| t.preview && !t.dirty) {
@@ -1216,6 +1383,7 @@ impl CodeWorkbenchView {
                                 }
                             }
                             this.sync_lsp_to_tabs(cx);
+                            this.schedule_syntax_diagnostics(&rel_path, cx);
                         }
                     }
                     Err(err) => {
@@ -1279,6 +1447,7 @@ impl CodeWorkbenchView {
             Ok(state) => {
                 self.trust_state = state;
                 self.trust_prompt_open = false;
+                self.schedule_syntax_diagnostics_for_open_tabs(cx);
                 cx.notify();
             }
             Err(err) => {
@@ -1297,6 +1466,7 @@ impl CodeWorkbenchView {
                 self.trust_prompt_open = false;
                 self.lsp.stop_all(cx);
                 self.sync_lsp_to_tabs(cx);
+                self.schedule_syntax_diagnostics_for_open_tabs(cx);
                 cx.notify();
             }
             Err(err) => {
@@ -1489,6 +1659,7 @@ impl CodeWorkbenchView {
             .did_change(rel_path, srv, current, cx, |v| &mut v.lsp);
         self.sync_tab_visuals(rel_path, true, false, cx);
         self.refresh_tab_symbols_debounced(rel_path, cx);
+        self.schedule_syntax_diagnostics(rel_path, cx);
         if dirty_changed || (dirty && was_preview) {
             cx.notify();
         }
@@ -1601,6 +1772,128 @@ impl CodeWorkbenchView {
         self.tabs[tab_idx].last_selection = sel;
     }
 
+    fn should_suppress_syntax_fallback(&self, tab: &EditorTab) -> bool {
+        if tab.binary || tab.truncated || tab.loading {
+            return true;
+        }
+        if self.trust_state != ProjectTrustState::Trusted {
+            return false;
+        }
+        if let Some(srv) = server_language(&tab.effective_language()) {
+            if self.lsp.state_for(srv).status == LanguageServerStatus::Ready {
+                return true;
+            }
+            let uri = self.lsp.file_uri(&tab.path);
+            if !self.lsp.diagnostics_for_uri(&uri).is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn effective_diagnostics_for_tab(&self, tab: &EditorTab) -> Vec<lsp_types::Diagnostic> {
+        let uri = self.lsp.file_uri(&tab.path);
+        let lsp_diags = self.lsp.diagnostics_for_uri(&uri);
+        if !lsp_diags.is_empty() || self.should_suppress_syntax_fallback(tab) {
+            lsp_diags.to_vec()
+        } else {
+            tab.syntax_diagnostics.clone()
+        }
+    }
+
+    fn sync_tab_diagnostics(tab: &EditorTab, diags: &[lsp_types::Diagnostic], cx: &mut App) {
+        let danger = cx.theme().danger;
+        let warning = cx.theme().warning;
+        let info = cx.theme().info;
+
+        let rope = tab.editor_state.update(cx, |s, _| {
+            let rope = s.text().clone();
+            if let Some(diag_set) = s.diagnostics_mut() {
+                diag_set.reset(&rope);
+                for diag in diags {
+                    let mut gpui_diag: gpui_kit::component::highlighter::Diagnostic =
+                        diag.clone().into();
+                    gpui_diag.message = format_hover_diagnostic_message(diag).into();
+                    diag_set.push(gpui_diag);
+                }
+            }
+            rope
+        });
+
+        let (gutter, overview) = build_line_decorations(diags, &rope, |sev| match sev {
+            LspSeverity::ERROR => danger,
+            LspSeverity::WARNING => warning,
+            _ => info,
+        });
+        tab.gutter_decorations.set(gutter, cx);
+        tab.overview_decorations.set(overview, cx);
+    }
+
+    fn schedule_syntax_diagnostics_for_open_tabs(&mut self, cx: &mut Context<Self>) {
+        let paths: Vec<String> = self.tabs.iter().map(|t| t.path.clone()).collect();
+        for path in paths {
+            self.schedule_syntax_diagnostics(&path, cx);
+        }
+    }
+
+    fn schedule_syntax_diagnostics(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        let Some(idx) = self.tabs.iter().position(|t| t.path == rel_path) else {
+            return;
+        };
+        if self.should_suppress_syntax_fallback(&self.tabs[idx]) {
+            let had_syntax = !self.tabs[idx].syntax_diagnostics.is_empty();
+            self.tabs[idx].syntax_diagnostics.clear();
+            self.tabs[idx]._syntax_diag_task = None;
+            if had_syntax {
+                let diags = self.effective_diagnostics_for_tab(&self.tabs[idx]);
+                Self::sync_tab_diagnostics(&self.tabs[idx], &diags, cx);
+                cx.notify();
+            }
+            return;
+        }
+
+        let lang = self.tabs[idx].effective_language();
+        let text = self.tabs[idx].editor_state.read(cx).value().to_string();
+        let path_owned = rel_path.to_string();
+
+        let task = cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(SYNTAX_DIAG_DEBOUNCE_MS))
+                .await;
+
+            let lang_for_parse = lang.clone();
+            let text_for_parse = text.clone();
+            let diags = cx
+                .background_executor()
+                .spawn(async move { syntax_diagnostics_for_text(&lang_for_parse, &text_for_parse) })
+                .await;
+
+            let _updated = view.update(cx, |this, cx| {
+                let Some(idx) = this.tabs.iter().position(|t| t.path == path_owned) else {
+                    return;
+                };
+                if this.should_suppress_syntax_fallback(&this.tabs[idx]) {
+                    this.tabs[idx].syntax_diagnostics.clear();
+                    let effective = this.effective_diagnostics_for_tab(&this.tabs[idx]);
+                    Self::sync_tab_diagnostics(&this.tabs[idx], &effective, cx);
+                    cx.notify();
+                    return;
+                }
+                if this.tabs[idx].effective_language() != lang
+                    || this.tabs[idx].editor_state.read(cx).value() != text
+                {
+                    return;
+                }
+                this.tabs[idx].syntax_diagnostics = diags;
+                let effective = this.effective_diagnostics_for_tab(&this.tabs[idx]);
+                Self::sync_tab_diagnostics(&this.tabs[idx], &effective, cx);
+                cx.notify();
+            });
+        });
+
+        self.tabs[idx]._syntax_diag_task = Some(task);
+    }
+
     fn sync_lsp_to_tabs(&mut self, cx: &mut Context<Self>) {
         let view_weak = cx.weak_entity();
         let applier: WorkspaceEditApplier = std::sync::Arc::new(move |edit, window, cx| {
@@ -1610,40 +1903,57 @@ impl CodeWorkbenchView {
             view.update(cx, |this, cx| this.apply_workspace_edit(edit, window, cx))
         });
 
-        for tab in &self.tabs {
-            let effective_lang = tab.effective_language();
+        for idx in 0..self.tabs.len() {
+            let suppress = self.should_suppress_syntax_fallback(&self.tabs[idx]);
+            if suppress {
+                self.tabs[idx].syntax_diagnostics.clear();
+                self.tabs[idx]._syntax_diag_task = None;
+            }
+            let effective_lang = self.tabs[idx].effective_language();
             let srv = server_language(&effective_lang);
-            let uri = self.lsp.file_uri(&tab.path);
-            let diags = self.lsp.diagnostics_for_uri(&uri).to_vec();
-            let lsp_provider =
-                srv.and_then(|s| self.lsp.provider_for(s, &tab.path, Some(applier.clone())));
-            let completion_provider = (!tab.binary).then(|| {
+            let diags = self.effective_diagnostics_for_tab(&self.tabs[idx]);
+            let lsp_provider = srv.and_then(|s| {
+                self.lsp
+                    .provider_for(s, &self.tabs[idx].path, Some(applier.clone()))
+            });
+            let completion_provider = (!self.tabs[idx].binary).then(|| {
                 Rc::new(OxideCompositeCompletionProvider::new(
                     lsp_provider.clone(),
                     effective_lang.clone(),
-                    tab.snippets.clone(),
+                    self.tabs[idx].snippets.clone(),
                 )) as Rc<dyn gpui_kit::component::input::CompletionProvider>
             });
             let provider = lsp_provider.map(Rc::new);
 
-            tab.editor_state.update(cx, |s, _| {
-                let rope = s.text().clone();
-                if let Some(diag_set) = s.diagnostics_mut() {
-                    diag_set.reset(&rope);
-                    for diag in diags {
-                        diag_set.push(diag);
-                    }
-                }
+            Self::sync_tab_diagnostics(&self.tabs[idx], &diags, cx);
+            self.tabs[idx].editor_state.update(cx, |s, cx| {
                 let lsp_cfg = s.lsp_mut();
+                let had_semantic = lsp_cfg.semantic_tokens_provider.is_some();
+                let had_colors = lsp_cfg.document_color_provider.is_some();
+                let mut want_refresh = false;
                 lsp_cfg.completion_provider = completion_provider;
                 if let Some(p) = provider {
+                    let caps = p.capabilities();
+                    let want_semantic = caps.semantic_tokens_legend.is_some()
+                        && (caps.semantic_tokens_range || caps.semantic_tokens_full);
+                    let want_colors = caps.document_color_provider;
+                    want_refresh = (!had_semantic && want_semantic) || (!had_colors && want_colors);
                     lsp_cfg.hover_provider = Some(p.clone());
                     lsp_cfg.definition_provider = Some(p.clone());
-                    lsp_cfg.code_action_providers = vec![p];
+                    lsp_cfg.code_action_providers = vec![p.clone()];
+                    lsp_cfg.semantic_tokens_provider = want_semantic
+                        .then(|| p.clone() as Rc<dyn DocumentRangeSemanticTokensProvider>);
+                    lsp_cfg.document_color_provider =
+                        want_colors.then(|| p as Rc<dyn DocumentColorProvider>);
                 } else {
                     lsp_cfg.hover_provider = None;
                     lsp_cfg.definition_provider = None;
                     lsp_cfg.code_action_providers.clear();
+                    lsp_cfg.semantic_tokens_provider = None;
+                    lsp_cfg.document_color_provider = None;
+                }
+                if want_refresh {
+                    s.refresh(cx);
                 }
             });
         }
@@ -1730,6 +2040,16 @@ impl CodeWorkbenchView {
 
     pub fn error_notice(&self) -> Option<&str> {
         self.save_error.as_deref()
+    }
+
+    pub fn is_rename_prompt_open(&self) -> bool {
+        self.rename_prompt.is_some()
+    }
+
+    pub fn rename_prompt_value(&self, cx: &App) -> Option<String> {
+        self.rename_prompt
+            .as_ref()
+            .map(|p| p.input.read(cx).value().to_string())
     }
 
     pub fn apply_workspace_edit(
@@ -1862,14 +2182,14 @@ impl CodeWorkbenchView {
         Ok(())
     }
 
-    pub fn save_active(&mut self, cx: &mut Context<Self>) {
+    pub fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(active) = self.active_path.clone() else {
             return;
         };
-        self.save_file(&active, false, cx);
+        self.save_file(&active, false, window, cx);
     }
 
-    pub fn save_all(&mut self, cx: &mut Context<Self>) {
+    pub fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dirty_paths: Vec<String> = self
             .tabs
             .iter()
@@ -1877,11 +2197,17 @@ impl CodeWorkbenchView {
             .map(|t| t.path.clone())
             .collect();
         for path in dirty_paths {
-            self.save_file(&path, false, cx);
+            self.save_file(&path, false, window, cx);
         }
     }
 
-    fn save_file(&mut self, rel_path: &str, close_after_save: bool, cx: &mut Context<Self>) {
+    fn save_file(
+        &mut self,
+        rel_path: &str,
+        close_after_save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = self.tabs.iter().find(|t| t.path == rel_path) else {
             return;
         };
@@ -1893,6 +2219,54 @@ impl CodeWorkbenchView {
         }
         let expected = tab.saved_content.clone();
         let current = tab.editor_state.read(cx).value().to_string();
+        let editor_state = tab.editor_state.clone();
+        let srv = server_language(&tab.effective_language());
+
+        if self.settings.format_on_save
+            && let Some(srv) = srv
+            && let Some(task) = self.lsp.format_document(
+                srv,
+                rel_path,
+                &current,
+                u32::from(self.settings.tab_size),
+                self.settings.insert_spaces,
+                Duration::from_secs(3),
+                cx,
+            )
+        {
+            let path_owned = rel_path.to_string();
+            cx.spawn_in(window, async move |this, cx| {
+                let result = task.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if let Ok(edits) = result
+                        && !edits.is_empty()
+                        && editor_state.read(cx).value().to_string() == current
+                        && let Ok(Some(single_edit)) =
+                            workspace_edit::coalesce_edits_for_editor(&current, &edits)
+                    {
+                        editor_state.update(cx, |s, cx| {
+                            s.apply_lsp_edits(&vec![single_edit], window, cx);
+                        });
+                    }
+                    let latest = editor_state.read(cx).value().to_string();
+                    this.write_file_to_disk(&path_owned, expected, latest, close_after_save, cx);
+                });
+            })
+            .detach();
+            return;
+        }
+
+        self.write_file_to_disk(rel_path, expected, current, close_after_save, cx);
+    }
+
+    fn write_file_to_disk(
+        &mut self,
+        rel_path: &str,
+        expected: String,
+        current: String,
+        close_after_save: bool,
+        cx: &mut Context<Self>,
+    ) {
         let project_id = self.project_id;
         let path_owned = rel_path.to_string();
         let path_for_work = path_owned.clone();
@@ -1983,7 +2357,7 @@ impl CodeWorkbenchView {
                                 .label("Save & Close")
                                 .on_click(move |_, window, cx| {
                                     es.update(cx, |this, cx| {
-                                        this.save_file(&ps, true, cx);
+                                        this.save_file(&ps, true, window, cx);
                                     });
                                     window.close_dialog(cx);
                                 }),
@@ -2210,12 +2584,17 @@ impl CodeWorkbenchView {
         self.toggle_go_to_symbol(window, cx);
     }
 
-    fn on_save_file_action(&mut self, _: &SaveFile, _: &mut Window, cx: &mut Context<Self>) {
-        self.save_active(cx);
+    fn on_save_file_action(&mut self, _: &SaveFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_active(window, cx);
     }
 
-    fn on_save_all_action(&mut self, _: &SaveAllFiles, _: &mut Window, cx: &mut Context<Self>) {
-        self.save_all(cx);
+    fn on_save_all_action(
+        &mut self,
+        _: &SaveAllFiles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_all(window, cx);
     }
 
     fn on_quick_open_action(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
@@ -2250,6 +2629,40 @@ impl CodeWorkbenchView {
             tab.editor_state
                 .update(cx, |s, cx| s.show_completions(window, cx));
         }
+    }
+
+    fn navigate_problem(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let diags = self.effective_diagnostics_for_tab(tab);
+        let cursor = tab.editor_state.read(cx).cursor_position();
+        let Some(target) = next_problem_target(&diags, cursor, forward) else {
+            return;
+        };
+        tab.editor_state.update(cx, |s, cx| {
+            s.unfold_at(target, cx);
+            s.set_cursor_position(target, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn on_next_problem_action(
+        &mut self,
+        _: &NextProblem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_problem(true, window, cx);
+    }
+
+    fn on_previous_problem_action(
+        &mut self,
+        _: &PreviousProblem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_problem(false, window, cx);
     }
 
     fn on_quick_fix_action(&mut self, _: &QuickFix, window: &mut Window, cx: &mut Context<Self>) {
@@ -2342,6 +2755,439 @@ impl CodeWorkbenchView {
             self.push_nav_back(current);
         }
         self.jump_to_internal(&target.path, target.line, target.col, window, cx);
+    }
+
+    fn on_rename_symbol_action(
+        &mut self,
+        _: &RenameSymbol,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((editor_state, truncated)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        if truncated {
+            self.save_error = Some("Cannot rename symbol in a truncated file".to_string());
+            cx.notify();
+            return;
+        }
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let rel_path = tab.path.clone();
+        let Some(srv) = server_language(&tab.effective_language()) else {
+            self.save_error = Some("Rename symbol is not supported for this file".to_string());
+            cx.notify();
+            return;
+        };
+        let Some((rename_ok, prepare_ok)) = self.lsp.rename_support(srv) else {
+            self.save_error = Some("Language server is not ready".to_string());
+            cx.notify();
+            return;
+        };
+        if !rename_ok {
+            self.save_error = Some("Language server does not support Rename Symbol".to_string());
+            cx.notify();
+            return;
+        }
+
+        let current_text = editor_state.read(cx).value().to_string();
+        let cursor = editor_state.read(cx).cursor();
+        let position = workspace_edit::byte_offset_to_utf16_position(&current_text, cursor);
+        let fallback_ident =
+            word_range_at(&current_text, cursor).map(|r| current_text[r].to_string());
+
+        if prepare_ok
+            && let Some(task) = self
+                .lsp
+                .prepare_rename(srv, &rel_path, &current_text, position, cx)
+        {
+            cx.spawn_in(window, async move |this, cx| {
+                let res = task.await;
+                let _ = this.update_in(cx, |this, window, cx| match res {
+                    Ok(Some(lsp_types::PrepareRenameResponse::RangeWithPlaceholder {
+                        placeholder,
+                        ..
+                    })) => {
+                        this.open_rename_prompt(rel_path, position, placeholder, window, cx);
+                    }
+                    Ok(Some(lsp_types::PrepareRenameResponse::Range(range))) => {
+                        let start = workspace_edit::utf16_position_to_byte_offset(
+                            &current_text,
+                            range.start,
+                        );
+                        let end =
+                            workspace_edit::utf16_position_to_byte_offset(&current_text, range.end);
+                        let name = current_text
+                            .get(start.min(end)..start.max(end))
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .or(fallback_ident)
+                            .unwrap_or_default();
+                        this.open_rename_prompt(rel_path, position, name, window, cx);
+                    }
+                    Ok(Some(lsp_types::PrepareRenameResponse::DefaultBehavior {
+                        default_behavior: true,
+                    })) => {
+                        this.open_rename_prompt(
+                            rel_path,
+                            position,
+                            fallback_ident.unwrap_or_default(),
+                            window,
+                            cx,
+                        );
+                    }
+                    Ok(Some(lsp_types::PrepareRenameResponse::DefaultBehavior {
+                        default_behavior: false,
+                    }))
+                    | Ok(None) => {
+                        this.save_error = Some("Cannot rename symbol at cursor".to_string());
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.save_error = Some(err);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let Some(initial) = fallback_ident else {
+            self.save_error = Some("No symbol at cursor to rename".to_string());
+            cx.notify();
+            return;
+        };
+        self.open_rename_prompt(rel_path, position, initial, window, cx);
+    }
+
+    fn open_rename_prompt(
+        &mut self,
+        rel_path: String,
+        position: lsp_types::Position,
+        initial_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_error = None;
+        let len = initial_name.len();
+        let input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("New symbol name");
+            s.set_value(initial_name, window, cx);
+            s.set_selected_range(0..len, cx);
+            s
+        });
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.commit_rename_prompt(window, cx);
+            }
+        });
+        input.update(cx, |s, cx| s.focus(window, cx));
+        self.rename_prompt = Some(RenamePrompt {
+            rel_path,
+            position,
+            input,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    fn commit_rename_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.rename_prompt.take() else {
+            return;
+        };
+        let new_name = prompt.input.read(cx).value().trim().to_string();
+        if let Some(tab) = self.tabs.iter().find(|t| t.path == prompt.rel_path) {
+            tab.editor_state.update(cx, |s, cx| s.focus(window, cx));
+        }
+        if new_name.is_empty() {
+            cx.notify();
+            return;
+        }
+        let Some(tab) = self.tabs.iter().find(|t| t.path == prompt.rel_path) else {
+            cx.notify();
+            return;
+        };
+        let Some(srv) = server_language(&tab.effective_language()) else {
+            self.save_error = Some("Rename symbol is not supported for this file".to_string());
+            cx.notify();
+            return;
+        };
+        let current_text = tab.editor_state.read(cx).value().to_string();
+        let Some(task) = self.lsp.rename(
+            srv,
+            &prompt.rel_path,
+            &current_text,
+            prompt.position,
+            &new_name,
+            cx,
+        ) else {
+            self.save_error = Some("Language server does not support Rename Symbol".to_string());
+            cx.notify();
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _ = this.update_in(cx, |this, window, cx| match res {
+                Ok(Some(edit)) => {
+                    let _ = this.apply_workspace_edit(edit, window, cx);
+                }
+                Ok(None) => {
+                    this.save_error = Some("Language server returned no rename edits".to_string());
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.save_error = Some(err);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn cancel_rename_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(prompt) = self.rename_prompt.take() else {
+            return false;
+        };
+        if let Some(tab) = self.tabs.iter().find(|t| t.path == prompt.rel_path) {
+            tab.editor_state.update(cx, |s, cx| s.focus(window, cx));
+        }
+        cx.notify();
+        true
+    }
+
+    fn on_format_document_action(
+        &mut self,
+        _: &FormatDocument,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((editor_state, truncated)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        if truncated {
+            return;
+        }
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let rel_path = tab.path.clone();
+        let Some(srv) = server_language(&tab.effective_language()) else {
+            return;
+        };
+        let current_text = editor_state.read(cx).value().to_string();
+        let Some(task) = self.lsp.format_document(
+            srv,
+            &rel_path,
+            &current_text,
+            u32::from(self.settings.tab_size),
+            self.settings.insert_spaces,
+            Duration::from_secs(5),
+            cx,
+        ) else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _ = this.update_in(cx, |this, window, cx| match res {
+                Ok(edits) if !edits.is_empty() => {
+                    if editor_state.read(cx).value().to_string() != current_text {
+                        return;
+                    }
+                    match workspace_edit::coalesce_edits_for_editor(&current_text, &edits) {
+                        Ok(Some(single_edit)) => {
+                            editor_state.update(cx, |s, cx| {
+                                s.apply_lsp_edits(&vec![single_edit], window, cx);
+                            });
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            this.save_error = Some(err);
+                            cx.notify();
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    this.save_error = Some(err);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn on_trigger_signature_help_action(
+        &mut self,
+        _: &TriggerSignatureHelp,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.active_path.clone() else {
+            return;
+        };
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        if tab.loading || tab.binary || tab.truncated {
+            return;
+        }
+        let is_retrigger = self.signature_help.is_some();
+        self.request_signature_help(
+            &path,
+            SignatureHelpTriggerKind::INVOKED,
+            None,
+            is_retrigger,
+            cx,
+        );
+    }
+
+    fn on_editor_edits(
+        &mut self,
+        rel_path: &str,
+        state: &Entity<EditorState>,
+        ev: &InputEditsEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_path.as_deref() != Some(rel_path) {
+            return;
+        }
+        let Some(tab) = self.tabs.iter().find(|t| t.path == rel_path) else {
+            return;
+        };
+        if tab.loading || tab.binary || tab.truncated {
+            return;
+        }
+        let srv = server_language(&tab.effective_language());
+        let Some(provider) = srv.and_then(|s| self.lsp.provider_for(s, rel_path, None)) else {
+            return;
+        };
+        let caps = provider.capabilities();
+        let (cursor, inside_call, char_before) = {
+            let s = state.read(cx);
+            let cursor = s.cursor();
+            let text = s.text();
+            let inside = is_inside_call(text, cursor);
+            let ch = if cursor > 0 {
+                text.slice(0..cursor)
+                    .chars()
+                    .last()
+                    .map(|c| c.to_string())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            (cursor, inside, ch)
+        };
+
+        let typed_closer = ev.edits().iter().any(|(edit, after)| {
+            let inserted = after.slice(edit.start_byte..edit.new_end_byte).to_string();
+            inserted == ")"
+        });
+        if (typed_closer || self.signature_help.is_some()) && !inside_call {
+            if self.signature_help.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+
+        if should_trigger_signature_help(&char_before, caps) {
+            let is_retrigger = self.signature_help.is_some();
+            self.request_signature_help(
+                rel_path,
+                SignatureHelpTriggerKind::TRIGGER_CHARACTER,
+                Some(char_before),
+                is_retrigger,
+                cx,
+            );
+        } else if let Some(sig) = &mut self.signature_help
+            && sig.path == rel_path
+        {
+            sig.cursor_offset = cursor;
+        }
+    }
+
+    fn request_signature_help(
+        &mut self,
+        rel_path: &str,
+        trigger_kind: SignatureHelpTriggerKind,
+        trigger_character: Option<String>,
+        is_retrigger: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.iter().find(|t| t.path == rel_path) else {
+            return;
+        };
+        let Some(srv) = server_language(&tab.effective_language()) else {
+            return;
+        };
+        let Some(provider) = self.lsp.provider_for(srv, rel_path, None) else {
+            return;
+        };
+        if !provider.capabilities().signature_help_provider {
+            return;
+        }
+        let (text, cursor) = {
+            let s = tab.editor_state.read(cx);
+            (s.text().clone(), s.cursor())
+        };
+        let active_help = self.signature_help.as_ref().map(|s| s.help.clone());
+        let task = provider.signature_help(
+            &text,
+            cursor,
+            trigger_kind,
+            trigger_character,
+            is_retrigger,
+            active_help,
+            cx,
+        );
+        self.signature_help_seq = self.signature_help_seq.wrapping_add(1);
+        let seq = self.signature_help_seq;
+        let path = rel_path.to_string();
+        self._signature_help_task = cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _updated = this.update(cx, |view, cx| {
+                if view.signature_help_seq != seq || view.active_path.as_deref() != Some(&path) {
+                    return;
+                }
+                match result {
+                    Ok(Some(help)) if !help.signatures.is_empty() => {
+                        let active_sig = help
+                            .active_signature
+                            .unwrap_or(0)
+                            .min((help.signatures.len() - 1) as u32)
+                            as usize;
+                        view.signature_help = Some(SignatureHelpState {
+                            path,
+                            cursor_offset: cursor,
+                            help,
+                            active_signature: active_sig,
+                        });
+                        cx.notify();
+                    }
+                    _ => {
+                        if view.signature_help.take().is_some() {
+                            cx.notify();
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    fn cycle_signature_overload(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if let Some(sig) = &mut self.signature_help
+            && !sig.help.signatures.is_empty()
+        {
+            let len = sig.help.signatures.len() as isize;
+            sig.active_signature =
+                ((sig.active_signature as isize + delta).rem_euclid(len)) as usize;
+            cx.notify();
+        }
     }
     fn try_confirm_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if let Some(tab) = self.active_tab()
@@ -2462,7 +3308,7 @@ impl CodeWorkbenchView {
     }
 
     fn on_capture_escape(&mut self, _: &InputEscape, window: &mut Window, cx: &mut Context<Self>) {
-        if self.try_cancel_snippet(window, cx) {
+        if self.cancel_rename_prompt(window, cx) || self.try_cancel_snippet(window, cx) {
             cx.stop_propagation();
         }
     }
@@ -3052,8 +3898,7 @@ impl Render for CodeWorkbenchView {
         let active_server_lang = active_lang.as_deref().and_then(server_language);
         let server_state = active_server_lang.map(|s| self.lsp.state_for(s));
         let cursor_pos = active_tab.map(|t| t.editor_state.read(cx).cursor_position());
-        let all_diags = self.lsp.all_diagnostics();
-        let diag_count = all_diags.len();
+        let all_diags = self.all_problems_diagnostics();
         let error_count = all_diags
             .iter()
             .filter(|d| d.diagnostic.severity == Some(LspSeverity::ERROR))
@@ -3062,6 +3907,13 @@ impl Render for CodeWorkbenchView {
             .iter()
             .filter(|d| d.diagnostic.severity == Some(LspSeverity::WARNING))
             .count();
+        let filtered_diags = filter_file_diagnostics(
+            &all_diags,
+            self.problems_severity_filter,
+            self.problems_scope_filter,
+            self.active_path.as_deref(),
+        );
+        let diag_count = filtered_diags.len();
 
         let show_install_notice = self.trust_state == ProjectTrustState::Trusted
             && active_server_lang.is_some_and(|srv| {
@@ -3104,6 +3956,8 @@ impl Render for CodeWorkbenchView {
             .on_action(cx.listener(Self::on_fold_all_action))
             .on_action(cx.listener(Self::on_unfold_all_action))
             .on_action(cx.listener(Self::on_trigger_completions_action))
+            .on_action(cx.listener(Self::on_next_problem_action))
+            .on_action(cx.listener(Self::on_previous_problem_action))
             .on_action(cx.listener(Self::on_quick_fix_action))
             .on_action(cx.listener(Self::on_jump_to_matching_bracket_action))
             .on_action(cx.listener(Self::on_go_to_definition_action))
@@ -3112,6 +3966,14 @@ impl Render for CodeWorkbenchView {
             .on_action(cx.listener(Self::on_navigate_forward_action))
             .on_action(cx.listener(Self::on_go_to_line_action))
             .on_action(cx.listener(Self::on_go_to_symbol_action))
+            .on_action(cx.listener(Self::on_rename_symbol_action))
+            .on_action(cx.listener(Self::on_format_document_action))
+            .on_action(cx.listener(Self::on_trigger_signature_help_action))
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" && this.signature_help.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .capture_action(cx.listener(Self::on_capture_enter))
             .capture_action(cx.listener(Self::on_capture_indent_inline))
             .capture_action(cx.listener(Self::on_capture_outdent_inline))
@@ -3290,8 +4152,8 @@ impl Render for CodeWorkbenchView {
                                             .primary()
                                             .xsmall()
                                             .label("Save")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.save_active(cx);
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.save_active(window, cx);
                                             })),
                                     ),
                                 )
@@ -3476,9 +4338,47 @@ impl Render for CodeWorkbenchView {
             // Editor body
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .when_some(self.rename_prompt.as_ref(), |this, prompt| {
+                        this.child(
+                            v_flex()
+                                .id("code-rename-prompt")
+                                .test_support()
+                                .absolute()
+                                .top_2()
+                                .right_4()
+                                .w(px(280.0))
+                                .p_2()
+                                .gap_1p5()
+                                .bg(theme.popover)
+                                .border_1()
+                                .border_color(theme.border)
+                                .rounded(theme.radius)
+                                .shadow_md()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme.foreground)
+                                                .child("Rename Symbol"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Enter to rename · Esc to cancel"),
+                                        ),
+                                )
+                                .child(Input::new(&prompt.input).small()),
+                        )
+                    })
                     .child(if let Some(tab) = self.active_tab() {
                         if tab.binary {
                             v_flex()
@@ -3612,11 +4512,130 @@ impl Render for CodeWorkbenchView {
                                 .border_b_1()
                                 .border_color(theme.border)
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(theme.foreground)
-                                        .child(format!("Problems ({diag_count})")),
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme.foreground)
+                                                .child(format!("Problems ({diag_count})")),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .child(
+                                                    div().id("problems-filter-all").test_support().child(
+                                                        Button::new("problems-filter-all-btn")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .selected(
+                                                                self.problems_severity_filter
+                                                                    == ProblemsSeverityFilter::All,
+                                                            )
+                                                            .label("All")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.problems_severity_filter =
+                                                                    ProblemsSeverityFilter::All;
+                                                                cx.notify();
+                                                            })),
+                                                    ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("problems-filter-errors")
+                                                        .test_support()
+                                                        .child(
+                                                            Button::new("problems-filter-errors-btn")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .selected(
+                                                                    self.problems_severity_filter
+                                                                        == ProblemsSeverityFilter::Errors,
+                                                                )
+                                                                .label("Errors")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.problems_severity_filter =
+                                                                            ProblemsSeverityFilter::Errors;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("problems-filter-warnings")
+                                                        .test_support()
+                                                        .child(
+                                                            Button::new(
+                                                                "problems-filter-warnings-btn",
+                                                            )
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .selected(
+                                                                self.problems_severity_filter
+                                                                    == ProblemsSeverityFilter::Warnings,
+                                                            )
+                                                            .label("Warnings")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.problems_severity_filter =
+                                                                        ProblemsSeverityFilter::Warnings;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .child(
+                                                    div().id("problems-scope-all").test_support().child(
+                                                        Button::new("problems-scope-all-btn")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .selected(
+                                                                self.problems_scope_filter
+                                                                    == ProblemsScopeFilter::AllFiles,
+                                                            )
+                                                            .label("All files")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.problems_scope_filter =
+                                                                    ProblemsScopeFilter::AllFiles;
+                                                                cx.notify();
+                                                            })),
+                                                    ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("problems-scope-current")
+                                                        .test_support()
+                                                        .child(
+                                                            Button::new(
+                                                                "problems-scope-current-btn",
+                                                            )
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .selected(
+                                                                self.problems_scope_filter
+                                                                    == ProblemsScopeFilter::CurrentFile,
+                                                            )
+                                                            .label("Current file")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.problems_scope_filter =
+                                                                        ProblemsScopeFilter::CurrentFile;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        ),
+                                                ),
+                                        ),
                                 )
                                 .child(
                                     Button::new("problems-close")
@@ -3637,7 +4656,7 @@ impl Render for CodeWorkbenchView {
                                 .overflow_y_scrollbar()
                                 .p_1p5()
                                 .gap_0p5()
-                                .children(all_diags.into_iter().enumerate().map(|(idx, item)| {
+                                .children(filtered_diags.into_iter().enumerate().map(|(idx, item)| {
                                     let (sev_icon, sev_color) = match item.diagnostic.severity {
                                         Some(LspSeverity::ERROR) => {
                                             (IconName::CircleX, theme.danger)
@@ -3650,8 +4669,10 @@ impl Render for CodeWorkbenchView {
                                     let line = item.diagnostic.range.start.line;
                                     let col = item.diagnostic.range.start.character;
                                     let p = item.path.clone();
+                                    let meta = format_diagnostic_metadata(&item.diagnostic);
                                     h_flex()
                                         .id(("problem-row", idx))
+                                        .test_support()
                                         .px_2()
                                         .py_1()
                                         .gap_2()
@@ -3673,6 +4694,15 @@ impl Render for CodeWorkbenchView {
                                                 .text_color(theme.foreground)
                                                 .child(item.diagnostic.message),
                                         )
+                                        .when_some(meta, |el, meta| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_family(theme.mono_font_family.clone())
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(meta),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .text_xs()
@@ -4149,6 +5179,9 @@ impl Render for CodeWorkbenchView {
                                                                             }
                                                                         }
                                                                         this.sync_lsp_to_tabs(cx);
+                                                                        if let Some(active) = this.active_path.clone() {
+                                                                            this.schedule_syntax_diagnostics(&active, cx);
+                                                                        }
                                                                         cx.notify();
                                                                     });
                                                                 })
@@ -4160,6 +5193,145 @@ impl Render for CodeWorkbenchView {
                             }),
                     )
             })
+            .when_some(
+                self.signature_help
+                    .as_ref()
+                    .filter(|sig| self.active_path.as_deref() == Some(sig.path.as_str()))
+                    .and_then(|sig| {
+                        let tab = self.active_tab()?;
+                        let state = tab.editor_state.read(cx);
+                        let cursor = state.cursor();
+                        let bounds = state
+                            .range_to_bounds(&(cursor..cursor))
+                            .or_else(|| state.cursor_layout().map(|(b, _)| b))
+                            .unwrap_or_else(|| state.input_bounds());
+                        let active_sig = sig.help.signatures.get(sig.active_signature)?;
+                        Some((sig.clone(), active_sig.clone(), bounds))
+                    }),
+                |this, (sig_state, active_sig, caret_bounds)| {
+                    let total = sig_state.help.signatures.len();
+                    let active_idx = sig_state.active_signature + 1;
+                    let active_param = active_sig
+                        .active_parameter
+                        .or(sig_state.help.active_parameter);
+                    let active_range = active_parameter_byte_range(&active_sig, active_param);
+                    let doc_text = active_param
+                        .and_then(|idx| active_sig.parameters.as_ref()?.get(idx as usize))
+                        .and_then(|p| p.documentation.as_ref())
+                        .or(active_sig.documentation.as_ref())
+                        .map(|d| documentation_text(d).to_string());
+
+                    let pos_x = caret_bounds.left().max(px(8.0));
+                    let pos_y = if caret_bounds.top() > px(80.0) {
+                        caret_bounds.top() - px(44.0)
+                    } else {
+                        caret_bounds.bottom() + px(4.0)
+                    };
+
+                    this.child(
+                        deferred(
+                            v_flex()
+                                .id("signature-help-popover")
+                                .test_support()
+                                .occlude()
+                                .absolute()
+                                .left(pos_x)
+                                .top(pos_y)
+                                .max_w(px(520.0))
+                                .bg(theme.popover)
+                                .border_1()
+                                .border_color(theme.border)
+                                .rounded(theme.radius)
+                                .shadow_md()
+                                .px_2p5()
+                                .py_1p5()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .when(total > 1, |row| {
+                                            row.child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_0p5()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(
+                                                        div()
+                                                            .id("signature-help-prev")
+                                                            .cursor_pointer()
+                                                            .px_1()
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.cycle_signature_overload(-1, cx);
+                                                            }))
+                                                            .child("‹"),
+                                                    )
+                                                    .child(format!("{active_idx}/{total}"))
+                                                    .child(
+                                                        div()
+                                                            .id("signature-help-next")
+                                                            .cursor_pointer()
+                                                            .px_1()
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.cycle_signature_overload(1, cx);
+                                                            }))
+                                                            .child("›"),
+                                                    ),
+                                            )
+                                        })
+                                        .child({
+                                            let label = active_sig.label.clone();
+                                            let mono = theme.mono_font_family.clone();
+                                            if let Some(range) = active_range {
+                                                let before = label[..range.start].to_string();
+                                                let active_part = label[range.clone()].to_string();
+                                                let after = label[range.end..].to_string();
+                                                h_flex()
+                                                    .font_family(mono)
+                                                    .text_xs()
+                                                    .child(
+                                                        div()
+                                                            .text_color(theme.foreground)
+                                                            .child(before),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("signature-help-active-param")
+                                                            .test_support()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(theme.accent)
+                                                            .child(active_part),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_color(theme.foreground)
+                                                            .child(after),
+                                                    )
+                                                    .into_any_element()
+                                            } else {
+                                                div()
+                                                    .font_family(mono)
+                                                    .text_xs()
+                                                    .text_color(theme.foreground)
+                                                    .child(label)
+                                                    .into_any_element()
+                                            }
+                                        }),
+                                )
+                                .when_some(doc_text.filter(|d| !d.is_empty()), |col, doc| {
+                                    col.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(doc),
+                                    )
+                                }),
+                        )
+                        .with_priority(2),
+                    )
+                },
+            )
     }
 }
 

@@ -680,19 +680,19 @@ impl WorkspaceShell {
             .update(cx, |m, cx| m.select_tool(RightTool::PullRequests, cx));
     }
 
-    fn on_save_file(&mut self, _: &SaveFile, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_save_file(&mut self, _: &SaveFile, window: &mut Window, cx: &mut Context<Self>) {
         let pid = self.model.read(cx).selected_project().map(|p| p.id);
         if let Some(pid) = pid
             && let Some(cv) = self.code_views.get(&pid)
         {
-            cv.update(cx, |view, cx| view.save_active(cx));
+            cv.update(cx, |view, cx| view.save_active(window, cx));
         }
     }
 
-    fn on_save_all_files(&mut self, _: &SaveAllFiles, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_save_all_files(&mut self, _: &SaveAllFiles, window: &mut Window, cx: &mut Context<Self>) {
         let views: Vec<Entity<CodeWorkbenchView>> = self.code_views.values().cloned().collect();
         for cv in views {
-            cv.update(cx, |view, cx| view.save_all(cx));
+            cv.update(cx, |view, cx| view.save_all(window, cx));
         }
     }
 

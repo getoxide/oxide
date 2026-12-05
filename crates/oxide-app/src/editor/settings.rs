@@ -65,6 +65,8 @@ pub struct CodeEditorSettings {
     #[serde(default = "default_true")]
     pub auto_closing_quotes: bool,
     pub format_on_paste: bool,
+    #[serde(default)]
+    pub format_on_save: bool,
     pub scroll_beyond_last_line: bool,
     pub line_height: f32,
 }
@@ -83,6 +85,7 @@ impl Default for CodeEditorSettings {
             auto_closing_brackets: true,
             auto_closing_quotes: true,
             format_on_paste: true,
+            format_on_save: false,
             scroll_beyond_last_line: false,
             line_height: 0.0,
         }
@@ -162,5 +165,35 @@ mod tests {
     #[test]
     fn indent_guides_defaults_to_true() {
         assert!(CodeEditorSettings::default().indent_guides);
+    }
+
+    #[test]
+    fn format_on_save_defaults_to_false_and_deserializes_legacy_json() {
+        assert!(!CodeEditorSettings::default().format_on_save);
+
+        let legacy_json = r#"{
+            "tabSize": 4,
+            "insertSpaces": true,
+            "wordWrap": "off",
+            "lineNumbers": "on",
+            "renderWhitespace": "selection",
+            "bracketPairColorization": true,
+            "autoIndent": "full",
+            "formatOnPaste": true,
+            "scrollBeyondLastLine": false,
+            "lineHeight": 0.0
+        }"#;
+        let parsed: CodeEditorSettings =
+            serde_json::from_str(legacy_json).expect("deserialize legacy settings");
+        assert!(!parsed.format_on_save);
+
+        let enabled = CodeEditorSettings {
+            format_on_save: true,
+            ..Default::default()
+        };
+        let roundtrip: CodeEditorSettings =
+            serde_json::from_str(&serde_json::to_string(&enabled).expect("serialize"))
+                .expect("roundtrip");
+        assert!(roundtrip.format_on_save);
     }
 }
