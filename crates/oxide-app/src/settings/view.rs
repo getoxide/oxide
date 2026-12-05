@@ -31,9 +31,8 @@ use super::components::{
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core};
 use crate::editor::settings::{
-    AutoIndentOption, CodeEditorSettings, CursorBlinkingOption, CursorStyleOption,
-    LINE_HEIGHT_OPTIONS, LineNumbersOption, RenderWhitespaceOption, TAB_SIZE_OPTIONS,
-    WordWrapOption,
+    AutoIndentOption, CodeEditorSettings, LINE_HEIGHT_OPTIONS, LineNumbersOption,
+    RenderWhitespaceOption, TAB_SIZE_OPTIONS, WordWrapOption,
 };
 use crate::shortcuts::{
     ParsedShortcut, SHORTCUT_SPECS, ShortcutActionId, ShortcutCategory, ShortcutScope,
@@ -218,8 +217,6 @@ struct CodeSelects {
     line_numbers: SelectEntity,
     render_whitespace: SelectEntity,
     auto_indent: SelectEntity,
-    cursor_style: SelectEntity,
-    cursor_blinking: SelectEntity,
     line_height: SelectEntity,
 }
 
@@ -358,21 +355,6 @@ const AUTO_INDENT: &[(AutoIndentOption, &str)] = &[
     (AutoIndentOption::Brackets, "Brackets"),
     (AutoIndentOption::Advanced, "Advanced"),
     (AutoIndentOption::Full, "Full"),
-];
-const CURSOR_STYLE: &[(CursorStyleOption, &str)] = &[
-    (CursorStyleOption::Line, "Line"),
-    (CursorStyleOption::Block, "Block"),
-    (CursorStyleOption::Underline, "Underline"),
-    (CursorStyleOption::LineThin, "Thin line"),
-    (CursorStyleOption::BlockOutline, "Block outline"),
-    (CursorStyleOption::UnderlineThin, "Thin underline"),
-];
-const CURSOR_BLINKING: &[(CursorBlinkingOption, &str)] = &[
-    (CursorBlinkingOption::Blink, "Blink"),
-    (CursorBlinkingOption::Smooth, "Smooth"),
-    (CursorBlinkingOption::Phase, "Phase"),
-    (CursorBlinkingOption::Expand, "Expand"),
-    (CursorBlinkingOption::Solid, "Solid"),
 ];
 
 fn tab_size_options() -> Vec<SelectOption> {
@@ -522,20 +504,6 @@ impl SettingsView {
                 window,
                 cx,
             ),
-            cursor_style: new_select(
-                enum_options(CURSOR_STYLE),
-                &enum_value(&s.cursor_style),
-                false,
-                window,
-                cx,
-            ),
-            cursor_blinking: new_select(
-                enum_options(CURSOR_BLINKING),
-                &enum_value(&s.cursor_blinking),
-                false,
-                window,
-                cx,
-            ),
             line_height: new_select(
                 line_height_options(),
                 &line_height_value(s.line_height),
@@ -676,20 +644,6 @@ impl SettingsView {
             window,
             cx,
             |c, v| c.auto_indent = v,
-        );
-        Self::bind_code_select::<CursorStyleOption>(
-            &mut subscriptions,
-            &code_selects.cursor_style,
-            window,
-            cx,
-            |c, v| c.cursor_style = v,
-        );
-        Self::bind_code_select::<CursorBlinkingOption>(
-            &mut subscriptions,
-            &code_selects.cursor_blinking,
-            window,
-            cx,
-            |c, v| c.cursor_blinking = v,
         );
 
         Self {
@@ -989,13 +943,6 @@ impl SettingsView {
             cx,
         );
         set(&sel.auto_indent, enum_value(&s.auto_indent), window, cx);
-        set(&sel.cursor_style, enum_value(&s.cursor_style), window, cx);
-        set(
-            &sel.cursor_blinking,
-            enum_value(&s.cursor_blinking),
-            window,
-            cx,
-        );
         set(
             &sel.line_height,
             line_height_value(s.line_height),
@@ -1531,24 +1478,6 @@ impl SettingsView {
                     120.0,
                 ),
                 Self::select_row(p, "Line numbers", None, &sel.line_numbers, 120.0),
-                Self::code_toggle(
-                    p,
-                    "code-minimap",
-                    "Minimap",
-                    Some("Show a condensed code overview along the right edge."),
-                    s.minimap,
-                    |c, v| c.minimap = v,
-                    cx,
-                ),
-                Self::code_toggle(
-                    p,
-                    "code-sticky-scroll",
-                    "Sticky scroll",
-                    Some("Pin enclosing scopes at the top of the editor while scrolling."),
-                    s.sticky_scroll,
-                    |c, v| c.sticky_scroll = v,
-                    cx,
-                ),
                 Self::select_row(p, "Render whitespace", None, &sel.render_whitespace, 132.0),
                 Self::code_toggle(
                     p,
@@ -1561,11 +1490,11 @@ impl SettingsView {
                 ),
                 Self::code_toggle(
                     p,
-                    "code-ligatures",
-                    "Font ligatures",
-                    Some("Enable OpenType ligatures when supported by the code font."),
-                    s.font_ligatures,
-                    |c, v| c.font_ligatures = v,
+                    "code-indent-guides",
+                    "Indent guides",
+                    Some("Show vertical indentation guides in the editor."),
+                    s.indent_guides,
+                    |c, v| c.indent_guides = v,
                     cx,
                 ),
                 Self::select_row(p, "Line height", None, &sel.line_height, 120.0),
@@ -1577,6 +1506,24 @@ impl SettingsView {
                 Self::select_row(p, "Auto-indent", None, &sel.auto_indent, 128.0),
                 Self::code_toggle(
                     p,
+                    "code-auto-closing-brackets",
+                    "Auto-closing brackets",
+                    None,
+                    s.auto_closing_brackets,
+                    |c, v| c.auto_closing_brackets = v,
+                    cx,
+                ),
+                Self::code_toggle(
+                    p,
+                    "code-auto-closing-quotes",
+                    "Auto-closing quotes",
+                    None,
+                    s.auto_closing_quotes,
+                    |c, v| c.auto_closing_quotes = v,
+                    cx,
+                ),
+                Self::code_toggle(
+                    p,
                     "code-format-on-paste",
                     "Format on paste",
                     None,
@@ -1586,11 +1533,11 @@ impl SettingsView {
                 ),
                 Self::code_toggle(
                     p,
-                    "code-smooth-scrolling",
-                    "Smooth scrolling",
+                    "code-format-on-save",
+                    "Format on save",
                     None,
-                    s.smooth_scrolling,
-                    |c, v| c.smooth_scrolling = v,
+                    s.format_on_save,
+                    |c, v| c.format_on_save = v,
                     cx,
                 ),
                 Self::code_toggle(
@@ -1605,13 +1552,6 @@ impl SettingsView {
             ],
         );
         let is_default = s == CodeEditorSettings::default();
-        let cursor = card(
-            p,
-            vec![
-                Self::select_row(p, "Cursor style", None, &sel.cursor_style, 148.0),
-                Self::select_row(p, "Cursor blinking", None, &sel.cursor_blinking, 128.0),
-            ],
-        );
         v_flex()
             .w_full()
             .gap(px(6.0))
@@ -1621,8 +1561,6 @@ impl SettingsView {
             .child(display)
             .child(group_title(p, "Editing & scrolling"))
             .child(editing)
-            .child(group_title(p, "Cursor"))
-            .child(cursor)
             .child(
                 div()
                     .mt(px(6.0))
@@ -2473,10 +2411,6 @@ mod tests {
 
     #[test]
     fn enum_options_use_the_stored_names() {
-        assert_eq!(
-            enum_value(&CursorStyleOption::LineThin).as_ref(),
-            "line-thin"
-        );
         assert_eq!(
             enum_value(&WordWrapOption::WordWrapColumn).as_ref(),
             "wordWrapColumn"

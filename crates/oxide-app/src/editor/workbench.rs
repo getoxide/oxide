@@ -1,13 +1,19 @@
 //! Multi-tab Code workbench with `gpui-kit` `Editor`, optimistic saves, Quick Open,
 //! Problems drawer, Language popover, and native LSP integration.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
-    Editor, EditorState, Input, InputEvent, InputState, Position as EditorPosition, TabSize,
+    DocumentColorProvider, DocumentRangeSemanticTokensProvider, Editor, EditorState, Enter,
+    Escape as InputEscape, GoToDefinition as EditorGoToDefinition, GutterDecorationCollection,
+    IndentInline, Input, InputEditsEvent, InputEvent, InputState, OutdentInline,
+    OverviewRulerDecorationCollection, Position as EditorPosition, RangeDecoration,
+    RangeDecorationCollection, RangeDecorationStyle, Rope, TabSize, TextDecoration,
+    TextDecorationCollection, ToggleCodeActions, highlight_characters,
 };
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
@@ -18,23 +24,64 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
-    div, px,
+    App, AppContext as _, ClipboardItem, Context, Entity, EntityInputHandler as _, FocusHandle,
+    Focusable as _, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, TestSupportExt as _, Window, deferred, div, px, relative,
 };
-use lsp_types::DiagnosticSeverity as LspSeverity;
+use lsp_types::{
+    DiagnosticSeverity as LspSeverity, Documentation, SignatureHelp, SignatureHelpTriggerKind,
+};
 use oxide_core::{ProjectTrustState, diag};
 
+use super::completions::{OxideCompositeCompletionProvider, SnippetRegistry};
+use super::diagnostics::{
+    ProblemsScopeFilter, ProblemsSeverityFilter, build_line_decorations, filter_file_diagnostics,
+    format_diagnostic_metadata, format_hover_diagnostic_message, next_problem_target,
+    sort_file_diagnostics, syntax_diagnostics_for_text,
+};
+use super::editing::{
+    TextEdit, all_occurrences, compute_delete_lines, compute_duplicate_lines,
+    compute_insert_line_below, compute_move_lines_down, compute_move_lines_up,
+    compute_toggle_block_comment, compute_toggle_line_comment, next_occurrence, word_range_at,
+};
+use super::indentation::{
+    LineEnding, aligned_tab_spaces, byte_range_to_utf16, compute_electric_outdent, compute_outdent,
+    compute_surround_edit, is_rust_lifetime_context, reindent_pasted_text,
+    soft_tab_backspace_range, surround_pair_for,
+};
 use super::languages::{
     ALL_EDITOR_LANGUAGES, editor_language, language_display_label, server_language,
 };
-use super::lsp::{LanguageServerStatus, LspManager};
-use super::settings::{CodeEditorSettings, LineNumbersOption, WordWrapOption};
+use super::lsp::{
+    FileDiagnostic, FormatOptions, LanguageServerStatus, LspManager, SignatureHelpRequest,
+    WorkspaceEditApplier, active_parameter_byte_range, should_trigger_signature_help,
+};
+use super::navigation::{
+    DocumentSymbolItem, clamp_line_col, enclosing_symbol_chain, filter_document_symbols,
+    parse_line_col_input, path_segments, symbol_kind_label,
+};
+use super::settings::{
+    AutoIndentOption, CodeEditorSettings, LineNumbersOption, RenderWhitespaceOption,
+    TAB_SIZE_OPTIONS, WordWrapOption,
+};
+use super::snippets::{SnippetSession, detect_inserted_snippet};
+use super::visuals::{
+    bracket_pair_colors, find_matching_bracket, find_word_occurrences, scan_brackets,
+};
+use super::workspace_edit;
 use crate::assets::LucideIcon;
-use crate::bridge::{CoreGlobal, run_core};
+use crate::bridge::{CoreGlobal, run_core, run_core_in};
 use crate::shared::menu::context_menu_item;
-use crate::shortcuts::{CODE_CONTEXT, FindInFile, QuickOpen, SaveAllFiles, SaveFile};
+use crate::shortcuts::{
+    CODE_CONTEXT, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine, DuplicateLineDown,
+    DuplicateLineUp, FindAndReplace, FindInFile, Fold, FoldAll, FormatDocument, GoToDefinition,
+    GoToLine, GoToSymbol, InsertLineBelow, JumpToMatchingBracket, MoveLineDown, MoveLineUp,
+    NavigateBack, NavigateForward, NextProblem, PreviousProblem, QuickFix, QuickOpen, RenameSymbol,
+    SaveAllFiles, SaveFile, SelectAllOccurrences, SelectNextOccurrence, ShowHover,
+    ToggleBlockComment, ToggleLineComment, TriggerCompletions, TriggerSignatureHelp, Unfold,
+    UnfoldAll,
+};
 use crate::storage::keys;
 use crate::theme::OxideTheme;
 
@@ -47,9 +94,63 @@ struct EditorTab {
     binary: bool,
     truncated: bool,
     size: u64,
+    line_ending: LineEnding,
     language_override: Option<String>,
     editor_state: Entity<EditorState>,
+    gutter_decorations: GutterDecorationCollection,
+    overview_decorations: OverviewRulerDecorationCollection,
+    syntax_diagnostics: Vec<lsp_types::Diagnostic>,
+    _syntax_diag_task: Option<Task<()>>,
+    last_text: String,
+    snippets: SnippetRegistry,
+    snippet_session: Option<SnippetSession>,
+    bracket_match_decorations: RangeDecorationCollection,
+    bracket_color_decorations: TextDecorationCollection,
+    word_occurrence_decorations: RangeDecorationCollection,
+    last_selection: Range<usize>,
+    last_bracket_match_ranges: Vec<Range<usize>>,
+    last_word_occurrence_ranges: Vec<Range<usize>>,
+    symbols: Vec<DocumentSymbolItem>,
+    symbols_dirty: bool,
+    symbols_task: Option<Task<()>>,
     _sub: Subscription,
+    _observe_sub: Subscription,
+    _edits_sub: Subscription,
+}
+
+#[derive(Clone, Debug)]
+pub struct SignatureHelpState {
+    pub path: String,
+    pub cursor_offset: usize,
+    pub help: SignatureHelp,
+    pub active_signature: usize,
+}
+
+fn is_inside_call(text: &Rope, offset: usize) -> bool {
+    let end = offset.min(text.len());
+    let start = end.saturating_sub(4096);
+    let slice = text.slice(start..end).to_string();
+    let mut depth = 0i32;
+    for ch in slice.chars().rev() {
+        match ch {
+            ')' => depth += 1,
+            '(' => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn documentation_text(doc: &Documentation) -> &str {
+    match doc {
+        Documentation::String(s) => s.as_str(),
+        Documentation::MarkupContent(m) => m.value.as_str(),
+    }
 }
 
 impl EditorTab {
@@ -61,10 +162,13 @@ impl EditorTab {
 }
 
 type QuickOpenPickCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
+type GoToLineCallback = Rc<dyn Fn(u32, Option<u32>, &mut Window, &mut App)>;
+type GoToSymbolPickCallback = Rc<dyn Fn(DocumentSymbolItem, &mut Window, &mut App)>;
 
 const QUICK_OPEN_INDEX_LIMIT: usize = 50_000;
 const QUICK_OPEN_MAX_RESULTS: usize = 40;
 const QUICK_OPEN_DEBOUNCE_MS: u64 = 50;
+const SYNTAX_DIAG_DEBOUNCE_MS: u64 = 400;
 
 fn filter_cached_files(files: &[(String, String)], query: &str, limit: usize) -> Vec<String> {
     let needle = query.to_lowercase();
@@ -85,12 +189,14 @@ fn filter_cached_files(files: &[(String, String)], query: &str, limit: usize) ->
 
 struct QuickOpenModal {
     project_id: u32,
+    active_path: Option<String>,
     input: Entity<InputState>,
     results: Vec<String>,
     selected: usize,
     search_generation: u64,
     cached_files: Option<Vec<(String, String)>>,
     on_pick: QuickOpenPickCallback,
+    on_goto_line: Option<GoToLineCallback>,
     _index_task: Option<Task<()>>,
     _search_task: Option<Task<()>>,
     _sub: Subscription,
@@ -99,26 +205,54 @@ struct QuickOpenModal {
 impl QuickOpenModal {
     fn new(
         project_id: u32,
+        active_path: Option<String>,
         on_pick: QuickOpenPickCallback,
+        on_goto_line: Option<GoToLineCallback>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find file by name…"));
-        let sub = cx.subscribe(&input, |this, state, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) {
-                let q = state.read(cx).value().to_string();
-                this.refresh(q, cx);
-            }
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Find file by name, or :line[:col]…")
         });
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, state, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    let q = state.read(cx).value().to_string();
+                    this.refresh(q, cx);
+                }
+                InputEvent::PressEnter { .. } => {
+                    let query = state.read(cx).value().to_string();
+                    if query.trim().starts_with(':') {
+                        if let Some((line, col)) = parse_line_col_input(&query)
+                            && this.active_path.is_some()
+                            && let Some(cb) = &this.on_goto_line
+                        {
+                            let cb = Rc::clone(cb);
+                            window.close_dialog(cx);
+                            cb(line, col, window, cx);
+                        }
+                    } else if let Some(path) = this.results.get(this.selected).cloned() {
+                        let on_pick = Rc::clone(&this.on_pick);
+                        window.close_dialog(cx);
+                        on_pick(path, window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
         input.update(cx, |s, cx| s.focus(window, cx));
         let mut modal = Self {
             project_id,
+            active_path,
             input,
             results: Vec::new(),
             selected: 0,
             search_generation: 0,
             cached_files: None,
             on_pick,
+            on_goto_line,
             _index_task: None,
             _search_task: None,
             _sub: sub,
@@ -188,6 +322,11 @@ impl QuickOpenModal {
         let generation = self.search_generation;
         self._search_task = None;
 
+        if query.trim().starts_with(':') {
+            cx.notify();
+            return;
+        }
+
         if let Some(files) = &self.cached_files {
             self.results = filter_cached_files(files, &query, QUICK_OPEN_MAX_RESULTS);
             self.selected = 0;
@@ -217,26 +356,48 @@ impl QuickOpenModal {
 impl Render for QuickOpenModal {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let query = self.input.read(cx).value().to_string();
+        let is_goto_line = query.trim().starts_with(':');
+        let parsed_line_col = if is_goto_line {
+            parse_line_col_input(&query)
+        } else {
+            None
+        };
+        let active_path = self.active_path.clone();
         let results = self.results.clone();
         let selected = self.selected;
         v_flex()
             .w_full()
             .gap_2()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let query = this.input.read(cx).value().to_string();
+                let is_goto_line = query.trim().starts_with(':');
                 match ev.keystroke.key.as_str() {
-                    "down" => {
+                    "down" if !is_goto_line => {
                         if !this.results.is_empty() {
                             this.selected = (this.selected + 1).min(this.results.len() - 1);
                             cx.notify();
                         }
                         cx.stop_propagation();
                     }
-                    "up" => {
+                    "up" if !is_goto_line => {
                         this.selected = this.selected.saturating_sub(1);
                         cx.notify();
                         cx.stop_propagation();
                     }
                     "enter" => {
+                        if is_goto_line {
+                            if let Some((line, col)) = parse_line_col_input(&query)
+                                && this.active_path.is_some()
+                                && let Some(cb) = &this.on_goto_line
+                            {
+                                let cb = Rc::clone(cb);
+                                window.close_dialog(cx);
+                                cb(line, col, window, cx);
+                            }
+                            cx.stop_propagation();
+                            return;
+                        }
                         if let Some(path) = this.results.get(this.selected).cloned() {
                             let on_pick = Rc::clone(&this.on_pick);
                             window.close_dialog(cx);
@@ -248,8 +409,58 @@ impl Render for QuickOpenModal {
                 }
             }))
             .child(Input::new(&self.input).small())
-            .child(
+            .child(if is_goto_line {
+                let palette = OxideTheme::read(cx).palette;
+                let (label, clickable) = match (&active_path, parsed_line_col) {
+                    (Some(p), Some((line, Some(col)))) => {
+                        (format!("Go to line {line}, column {col} in {p}"), true)
+                    }
+                    (Some(p), Some((line, None))) => (format!("Go to line {line} in {p}"), true),
+                    (None, _) => ("Open a file first to jump to a line".to_string(), false),
+                    (Some(_), None) => (
+                        "Type :line or :line:col (e.g. :42 or :42:10)".to_string(),
+                        false,
+                    ),
+                };
+                let on_goto_line = self.on_goto_line_cb();
                 v_flex()
+                    .child(
+                        h_flex()
+                            .id("qo-goto-line-row")
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(theme.radius)
+                            .when(clickable, |el| {
+                                el.cursor_pointer()
+                                    .bg(theme.list_active)
+                                    .hover(|h| h.bg(theme.list_hover))
+                                    .active(|h| h.bg(palette.element_active))
+                                    .on_click(move |_, window, cx| {
+                                        if let (Some((line, col)), Some(cb)) =
+                                            (parsed_line_col, on_goto_line.as_ref())
+                                        {
+                                            window.close_dialog(cx);
+                                            cb(line, col, window, cx);
+                                        }
+                                    })
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if clickable {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .truncate()
+                                    .child(label),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .id("symbol-list")
+                    .test_support()
                     .max_h(px(320.))
                     .overflow_y_scrollbar()
                     .gap_0p5()
@@ -277,12 +488,340 @@ impl Render for QuickOpenModal {
                                     .truncate()
                                     .child(path),
                             )
-                    })),
+                    }))
+                    .into_any_element()
+            })
+    }
+}
+
+impl QuickOpenModal {
+    fn on_goto_line_cb(&self) -> Option<GoToLineCallback> {
+        self.on_goto_line.clone()
+    }
+}
+
+struct GoToLineModal {
+    input: Entity<InputState>,
+    current_line: u32,
+    total_lines: u32,
+    on_submit: GoToLineCallback,
+    _sub: Subscription,
+}
+
+impl GoToLineModal {
+    fn new(
+        current_line: u32,
+        total_lines: u32,
+        on_submit: GoToLineCallback,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Line or line:col (1-based), e.g. 42 or 42:10")
+        });
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, state, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => {
+                    let raw = state.read(cx).value().to_string();
+                    if let Some((line, col)) = parse_line_col_input(&raw) {
+                        let on_submit = Rc::clone(&this.on_submit);
+                        window.close_dialog(cx);
+                        on_submit(line, col, window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+        input.update(cx, |s, cx| s.focus(window, cx));
+        Self {
+            input,
+            current_line,
+            total_lines,
+            on_submit,
+            _sub: sub,
+        }
+    }
+}
+
+impl Render for GoToLineModal {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let value = self.input.read(cx).value().to_string();
+        let hint = match parse_line_col_input(&value) {
+            Some((line, Some(col))) => format!("Jump to line {line}, column {col}"),
+            Some((line, None)) => format!("Jump to line {line}"),
+            None if value.trim().is_empty() => {
+                format!(
+                    "Current line {} of {} (enter line or line:col)",
+                    self.current_line, self.total_lines
+                )
+            }
+            None => "Enter a valid 1-based line number (e.g. 15 or 15:4)".to_string(),
+        };
+
+        v_flex()
+            .w_full()
+            .gap_2()
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key.as_str() == "enter" {
+                    let raw = this.input.read(cx).value().to_string();
+                    if let Some((line, col)) = parse_line_col_input(&raw) {
+                        let on_submit = Rc::clone(&this.on_submit);
+                        window.close_dialog(cx);
+                        on_submit(line, col, window, cx);
+                    }
+                    cx.stop_propagation();
+                }
+            }))
+            .child(Input::new(&self.input).small())
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(hint),
             )
     }
 }
 
+struct GoToSymbolModal {
+    input: Entity<InputState>,
+    symbols: Vec<DocumentSymbolItem>,
+    filtered: Vec<DocumentSymbolItem>,
+    selected: usize,
+    loading: bool,
+    unavailable_message: Option<String>,
+    on_pick: GoToSymbolPickCallback,
+    _sub: Subscription,
+    _fetch_task: Option<Task<()>>,
+}
+
+impl GoToSymbolModal {
+    fn new(
+        fetch: Task<Result<Vec<DocumentSymbolItem>, String>>,
+        on_pick: GoToSymbolPickCallback,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Go to symbol in file…"));
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, state, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    let q = state.read(cx).value().to_string();
+                    this.filtered = filter_document_symbols(&this.symbols, &q);
+                    this.selected = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    if let Some(sym) = this.filtered.get(this.selected).cloned() {
+                        let on_pick = Rc::clone(&this.on_pick);
+                        window.close_dialog(cx);
+                        on_pick(sym, window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+        input.update(cx, |s, cx| s.focus(window, cx));
+        let fetch_task = cx.spawn(async move |this, cx| {
+            let result = fetch.await;
+            let _updated = this.update(cx, |this, cx| {
+                this.loading = false;
+                match result {
+                    Ok(symbols) => {
+                        let q = this.input.read(cx).value().to_string();
+                        this.symbols = symbols;
+                        this.filtered = filter_document_symbols(&this.symbols, &q);
+                        this.selected = 0;
+                        this.unavailable_message = None;
+                    }
+                    Err(msg) => {
+                        this.symbols.clear();
+                        this.filtered.clear();
+                        this.unavailable_message = Some(msg);
+                    }
+                }
+                cx.notify();
+            });
+        });
+
+        Self {
+            input,
+            symbols: Vec::new(),
+            filtered: Vec::new(),
+            selected: 0,
+            loading: true,
+            unavailable_message: None,
+            on_pick,
+            _sub: sub,
+            _fetch_task: Some(fetch_task),
+        }
+    }
+}
+
+impl Render for GoToSymbolModal {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let palette = OxideTheme::read(cx).palette;
+        let filtered = self.filtered.clone();
+        let selected = self.selected;
+
+        v_flex()
+            .w_full()
+            .gap_2()
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                match ev.keystroke.key.as_str() {
+                    "down" => {
+                        if !this.filtered.is_empty() {
+                            this.selected = (this.selected + 1).min(this.filtered.len() - 1);
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }
+                    "up" => {
+                        this.selected = this.selected.saturating_sub(1);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    "enter" => {
+                        if let Some(sym) = this.filtered.get(this.selected).cloned() {
+                            let on_pick = Rc::clone(&this.on_pick);
+                            window.close_dialog(cx);
+                            on_pick(sym, window, cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(Input::new(&self.input).small())
+            .child(if self.loading {
+                div()
+                    .id("symbol-loading")
+                    .px_2p5()
+                    .py_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Loading symbols…")
+                    .into_any_element()
+            } else if let Some(msg) = &self.unavailable_message {
+                div()
+                    .id("symbol-unavailable")
+                    .test_support()
+                    .px_2p5()
+                    .py_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(msg.clone())
+                    .into_any_element()
+            } else if filtered.is_empty() {
+                div()
+                    .id("symbol-empty")
+                    .px_2p5()
+                    .py_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(if self.symbols.is_empty() {
+                        "No symbols in this file"
+                    } else {
+                        "No matching symbols"
+                    })
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .id("symbol-list")
+                    .test_support()
+                    .max_h(px(320.))
+                    .overflow_y_scrollbar()
+                    .gap_0p5()
+                    .children(filtered.into_iter().enumerate().map(|(idx, sym)| {
+                        let s_click = sym.clone();
+                        let on_pick = Rc::clone(&self.on_pick);
+                        let kind = symbol_kind_label(sym.kind);
+                        let line_1based = sym.selection_range.start.line + 1;
+                        let indent = (sym.depth.min(4) as f32) * 12.0;
+                        h_flex()
+                            .id(("symbol-row", idx))
+                            .test_support()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(theme.radius)
+                            .cursor_pointer()
+                            .justify_between()
+                            .gap_2()
+                            .when(idx == selected, |el| el.bg(theme.list_active))
+                            .hover(|el| el.bg(theme.list_hover))
+                            .active(|el| el.bg(palette.element_active))
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                on_pick(s_click.clone(), window, cx);
+                            })
+                            .child(
+                                h_flex()
+                                    .pl(px(indent))
+                                    .gap_2()
+                                    .items_center()
+                                    .min_w_0()
+                                    .child(
+                                        div().text_xs().text_color(palette.text_accent).child(kind),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.foreground)
+                                            .truncate()
+                                            .child(sym.name),
+                                    )
+                                    .when_some(sym.container_name, |el, container| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .truncate()
+                                                .child(container),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(format!(":{line_1based}")),
+                            )
+                    }))
+                    .into_any_element()
+            })
+    }
+}
+
 type MaximizeCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+pub type BreadcrumbParts = (Vec<String>, Vec<(String, &'static str)>);
+
+const NAV_HISTORY_CAP: usize = 64;
+
+#[derive(Clone, PartialEq, Eq)]
+struct NavLocation {
+    path: String,
+    line: u32,
+    col: u32,
+}
+
+struct PendingJump {
+    path: String,
+    line: u32,
+    col: u32,
+}
+
+struct RenamePrompt {
+    rel_path: String,
+    position: lsp_types::Position,
+    input: Entity<InputState>,
+    _sub: Subscription,
+}
 
 /// Retained per-Project multi-tab Code workbench.
 pub struct CodeWorkbenchView {
@@ -293,16 +832,27 @@ pub struct CodeWorkbenchView {
     lsp: LspManager,
     tabs: Vec<EditorTab>,
     active_path: Option<String>,
+    pending_jump: Option<PendingJump>,
+    nav_back: VecDeque<NavLocation>,
+    nav_forward: Vec<NavLocation>,
     problems_open: bool,
+    problems_severity_filter: ProblemsSeverityFilter,
+    problems_scope_filter: ProblemsScopeFilter,
     language_popover_open: bool,
+    indentation_popover_open: bool,
     dismissed_notices: BTreeSet<String>,
     installing_language: Option<String>,
     install_progress: Option<String>,
     save_error: Option<String>,
+    rename_prompt: Option<RenamePrompt>,
     settings: CodeEditorSettings,
     maximized_code: bool,
     focus_handle: FocusHandle,
     on_toggle_maximize: MaximizeCallback,
+    _theme_sub: Subscription,
+    signature_help: Option<SignatureHelpState>,
+    _signature_help_task: Task<()>,
+    signature_help_seq: u64,
 }
 
 impl CodeWorkbenchView {
@@ -336,6 +886,11 @@ impl CodeWorkbenchView {
             }),
         );
 
+        let theme_sub = cx.observe_global::<OxideTheme>(|this, cx| {
+            this.sync_all_tabs_visuals(true, cx);
+            cx.notify();
+        });
+
         Self {
             project_id,
             root_path,
@@ -344,17 +899,32 @@ impl CodeWorkbenchView {
             lsp,
             tabs: Vec::new(),
             active_path: None,
+            pending_jump: None,
+            nav_back: VecDeque::new(),
+            nav_forward: Vec::new(),
             problems_open: false,
+            problems_severity_filter: ProblemsSeverityFilter::default(),
+            problems_scope_filter: ProblemsScopeFilter::default(),
             language_popover_open: false,
+            indentation_popover_open: false,
             dismissed_notices: BTreeSet::new(),
             installing_language: None,
             install_progress: None,
             save_error: None,
+            rename_prompt: None,
             settings,
             maximized_code: false,
             focus_handle: cx.focus_handle(),
             on_toggle_maximize,
+            _theme_sub: theme_sub,
+            signature_help: None,
+            _signature_help_task: Task::ready(()),
+            signature_help_seq: 0,
         }
+    }
+
+    pub fn signature_help(&self) -> Option<&SignatureHelpState> {
+        self.signature_help.as_ref()
     }
 
     pub fn project_id(&self) -> u32 {
@@ -373,6 +943,83 @@ impl CodeWorkbenchView {
         self.active_tab().map(|t| &t.editor_state)
     }
 
+    pub fn active_bracket_match_ranges(&self, cx: &App) -> Vec<Range<usize>> {
+        self.active_tab()
+            .map(|t| t.bracket_match_decorations.get_ranges(cx))
+            .unwrap_or_default()
+    }
+
+    pub fn active_bracket_color_ranges(&self, cx: &App) -> Vec<Range<usize>> {
+        self.active_tab()
+            .map(|t| t.bracket_color_decorations.get_ranges(cx))
+            .unwrap_or_default()
+    }
+
+    pub fn active_word_occurrence_ranges(&self, cx: &App) -> Vec<Range<usize>> {
+        self.active_tab()
+            .map(|t| t.word_occurrence_decorations.get_ranges(cx))
+            .unwrap_or_default()
+    }
+
+    /// Returns the gutter decoration byte ranges for the active tab.
+    pub fn active_gutter_ranges(&self, cx: &App) -> Vec<Range<usize>> {
+        self.active_tab()
+            .map(|t| t.gutter_decorations.get_ranges(cx))
+            .unwrap_or_default()
+    }
+
+    /// Returns the overview-ruler decoration byte ranges for the active tab.
+    pub fn active_overview_ruler_ranges(&self, cx: &App) -> Vec<Range<usize>> {
+        self.active_tab()
+            .map(|t| t.overview_decorations.get_ranges(cx))
+            .unwrap_or_default()
+    }
+
+    /// Returns the effective diagnostics (LSP or local tree-sitter fallback) for the active tab.
+    pub fn active_diagnostics(&self) -> Vec<lsp_types::Diagnostic> {
+        self.active_tab()
+            .map(|t| self.effective_diagnostics_for_tab(t))
+            .unwrap_or_default()
+    }
+
+    /// Returns all sorted diagnostics across the workspace (LSP + active fallback syntax
+    /// diagnostics).
+    pub fn all_problems_diagnostics(&self) -> Vec<FileDiagnostic> {
+        let mut out = self.lsp.all_diagnostics();
+        for tab in &self.tabs {
+            if self.should_suppress_syntax_fallback(tab) {
+                continue;
+            }
+            let uri = self.lsp.file_uri(&tab.path);
+            if !self.lsp.diagnostics_for_uri(&uri).is_empty() {
+                continue;
+            }
+            for diag in &tab.syntax_diagnostics {
+                out.push(FileDiagnostic {
+                    path: tab.path.clone(),
+                    diagnostic: diag.clone(),
+                });
+            }
+        }
+        sort_file_diagnostics(&mut out);
+        out
+    }
+
+    /// Returns diagnostics filtered by the current Problems drawer severity and scope filters.
+    pub fn filtered_problems_diagnostics(&self) -> Vec<FileDiagnostic> {
+        let all = self.all_problems_diagnostics();
+        filter_file_diagnostics(
+            &all,
+            self.problems_severity_filter,
+            self.problems_scope_filter,
+            self.active_path.as_deref(),
+        )
+    }
+
+    pub fn set_problems_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.problems_open = open;
+        cx.notify();
+    }
     pub fn language_server_status(&self, language: &str) -> LanguageServerStatus {
         self.lsp.state_for(language).status
     }
@@ -383,6 +1030,36 @@ impl CodeWorkbenchView {
 
     pub fn dirty_count(&self) -> usize {
         self.tabs.iter().filter(|t| t.dirty).count()
+    }
+
+    pub fn settings(&self) -> &CodeEditorSettings {
+        &self.settings
+    }
+
+    pub fn active_line_ending(&self) -> Option<LineEnding> {
+        self.active_tab().map(|t| t.line_ending)
+    }
+
+    pub fn apply_indentation_settings(
+        &mut self,
+        insert_spaces: bool,
+        tab_size: u16,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.insert_spaces = insert_spaces;
+        self.settings.tab_size = tab_size;
+        let storage = CoreGlobal::read(cx).storage.clone();
+        self.settings = self.settings.save(&storage);
+        let tab = TabSize {
+            tab_size: usize::from(self.settings.tab_size),
+            hard_tabs: !self.settings.insert_spaces,
+        };
+        for open_tab in &self.tabs {
+            open_tab.editor_state.update(cx, |s, cx| {
+                s.set_tab_size(tab, cx);
+            });
+        }
+        cx.notify();
     }
 
     pub fn set_maximized_code(&mut self, maximized: bool, cx: &mut Context<Self>) {
@@ -401,13 +1078,31 @@ impl CodeWorkbenchView {
             tab_size: usize::from(self.settings.tab_size),
             hard_tabs: !self.settings.insert_spaces,
         };
+        let auto_close = self.settings.auto_closing_brackets || self.settings.auto_closing_quotes;
+        let smart_indent = matches!(
+            self.settings.auto_indent,
+            AutoIndentOption::Brackets | AutoIndentOption::Advanced | AutoIndentOption::Full
+        );
+        let show_whitespaces = self.settings.render_whitespace != RenderWhitespaceOption::None;
+        let indent_guides = self.settings.indent_guides;
+        let scroll_beyond = if self.settings.scroll_beyond_last_line {
+            None
+        } else {
+            Some(0)
+        };
         for tab in &self.tabs {
             tab.editor_state.update(cx, |s, cx| {
                 s.set_soft_wrap(soft_wrap, window, cx);
                 s.set_line_number(line_numbers, window, cx);
                 s.set_tab_size(tab_size, cx);
+                s.set_auto_close(auto_close, window, cx);
+                s.set_smart_indent(smart_indent, window, cx);
+                s.set_indent_guides(indent_guides, window, cx);
+                s.set_show_whitespaces(show_whitespaces, window, cx);
+                s.set_scroll_beyond_last_line(scroll_beyond, window, cx);
             });
         }
+        self.sync_all_tabs_visuals(true, cx);
         cx.notify();
     }
 
@@ -432,12 +1127,52 @@ impl CodeWorkbenchView {
             tab_size: usize::from(self.settings.tab_size),
             hard_tabs: !self.settings.insert_spaces,
         };
+        let weak = cx.entity().downgrade();
+        let auto_close = self.settings.auto_closing_brackets || self.settings.auto_closing_quotes;
+        let smart_indent = matches!(
+            self.settings.auto_indent,
+            AutoIndentOption::Brackets | AutoIndentOption::Advanced | AutoIndentOption::Full
+        );
+        let show_whitespaces = self.settings.render_whitespace != RenderWhitespaceOption::None;
+        let indent_guides = self.settings.indent_guides;
+        let scroll_beyond = if self.settings.scroll_beyond_last_line {
+            None
+        } else {
+            Some(0)
+        };
         cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut state = EditorState::new(window, cx)
                 .language(lang.to_string())
                 .line_number(line_numbers)
                 .soft_wrap(soft_wrap)
                 .tab_size(tab_size)
+                .auto_close(auto_close)
+                .smart_indent(smart_indent)
+                .indent_guides(indent_guides)
+                .show_whitespaces(show_whitespaces)
+                .scroll_beyond_last_line(scroll_beyond)
+                .folding(true);
+            state.lsp_mut().completion_menu.max_width = px(480.);
+            state
+                .lsp_mut()
+                .set_completion_highlighter(Rc::new(highlight_characters));
+            state.lsp_mut().show_document = Some(Rc::new(move |params, window, cx| {
+                let external = params.external == Some(true)
+                    || url::Url::parse(params.uri.as_str())
+                        .is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
+                if external {
+                    return false;
+                }
+                let params = params.clone();
+                let weak = weak.clone();
+                window.defer(cx, move |window, cx| {
+                    let _updated = weak.update(cx, |this, cx| {
+                        this.handle_show_document(&params, window, cx);
+                    });
+                });
+                true
+            }));
+            state
         })
     }
 
@@ -459,18 +1194,72 @@ impl CodeWorkbenchView {
             if pin {
                 existing.preview = false;
             }
-            self.active_path = Some(rel_path);
+            let needs_symbols = existing.symbols_dirty || existing.symbols.is_empty();
+            self.active_path = Some(rel_path.clone());
             self.save_error = None;
+            if needs_symbols {
+                self.refresh_tab_symbols(&rel_path, cx);
+            }
             cx.notify();
             return;
         }
 
         let lang = editor_language(&rel_path).to_string();
         let editor_state = self.create_editor_state(&lang, window, cx);
+        let (
+            bracket_match_decorations,
+            bracket_color_decorations,
+            word_occurrence_decorations,
+            gutter_decorations,
+            overview_decorations,
+        ) = editor_state.update(cx, |s, cx| {
+            (
+                s.create_range_decorations_collection(Vec::new(), cx),
+                s.create_decorations_collection(Vec::new(), cx),
+                s.create_range_decorations_collection(Vec::new(), cx),
+                s.create_gutter_decorations_collection(Vec::new(), cx),
+                s.create_overview_ruler_decorations_collection(Vec::new(), cx),
+            )
+        });
         let path_for_sub = rel_path.clone();
         let sub = cx.subscribe(&editor_state, move |this, state, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.on_editor_changed(&path_for_sub, &state, cx);
+            }
+        });
+        let path_for_edits = rel_path.clone();
+        let edits_sub = cx.subscribe(
+            &editor_state,
+            move |this, state, ev: &InputEditsEvent, cx| {
+                this.on_editor_edits(&path_for_edits, &state, ev, cx);
+            },
+        );
+
+        let path_for_obs = rel_path.clone();
+        let observe_sub = cx.observe(&editor_state, move |this, state, cx| {
+            let sel = state.read(cx).selected_range();
+            let (changed, has_symbols) = this
+                .tabs
+                .iter()
+                .find(|t| t.path == path_for_obs)
+                .map(|t| (!t.loading && t.last_selection != sel, !t.symbols.is_empty()))
+                .unwrap_or((false, false));
+            if changed {
+                this.sync_tab_visuals(&path_for_obs, false, false, cx);
+                if has_symbols {
+                    cx.notify();
+                }
+            }
+            if let Some(sig) = &this.signature_help
+                && sig.path == path_for_obs
+                && this.active_path.as_deref() == Some(path_for_obs.as_str())
+            {
+                let s = state.read(cx);
+                let cursor = s.cursor();
+                if cursor != sig.cursor_offset && !is_inside_call(s.text(), cursor) {
+                    this.signature_help = None;
+                    cx.notify();
+                }
             }
         });
 
@@ -483,9 +1272,28 @@ impl CodeWorkbenchView {
             binary: false,
             truncated: false,
             size: 0,
+            line_ending: LineEnding::Lf,
             language_override: None,
             editor_state,
+            gutter_decorations,
+            overview_decorations,
+            syntax_diagnostics: Vec::new(),
+            _syntax_diag_task: None,
+            last_text: String::new(),
+            snippets: SnippetRegistry::default(),
+            snippet_session: None,
+            bracket_match_decorations,
+            bracket_color_decorations,
+            word_occurrence_decorations,
+            last_selection: 0..0,
+            last_bracket_match_ranges: Vec::new(),
+            last_word_occurrence_ranges: Vec::new(),
+            symbols: Vec::new(),
+            symbols_dirty: true,
+            symbols_task: None,
             _sub: sub,
+            _observe_sub: observe_sub,
+            _edits_sub: edits_sub,
         };
 
         if !pin && let Some(preview_idx) = self.tabs.iter().position(|t| t.preview && !t.dirty) {
@@ -518,17 +1326,35 @@ impl CodeWorkbenchView {
                         tab.binary = fc.binary;
                         tab.truncated = fc.truncated;
                         tab.size = fc.size;
+                        tab.line_ending = LineEnding::detect(&fc.content);
                         tab.saved_content = fc.content.clone();
+                        tab.last_text = fc.content.clone();
                         tab.dirty = false;
                         let editor_state = tab.editor_state.clone();
                         let content_for_editor = fc.content.clone();
                         let effective_lang = tab.effective_language();
                         let srv = server_language(&effective_lang);
+                        let pending = if this
+                            .pending_jump
+                            .as_ref()
+                            .is_some_and(|j| j.path == rel_path)
+                        {
+                            this.pending_jump.take()
+                        } else {
+                            None
+                        };
                         let _updated = window_handle.update(cx, |_, window, cx| {
                             editor_state.update(cx, |s, cx| {
                                 s.set_value(content_for_editor, window, cx);
+                                if let Some(jump) = pending {
+                                    let pos = EditorPosition::new(jump.line, jump.col);
+                                    s.unfold_at(pos, cx);
+                                    s.set_cursor_position(pos, window, cx);
+                                    s.focus(window, cx);
+                                }
                             });
                         });
+                        this.sync_tab_visuals(&rel_path, true, true, cx);
                         if !fc.binary {
                             this.trust_state = CoreGlobal::read(cx)
                                 .core
@@ -557,6 +1383,8 @@ impl CodeWorkbenchView {
                                     ProjectTrustState::Restricted => {}
                                 }
                             }
+                            this.sync_lsp_to_tabs(cx);
+                            this.schedule_syntax_diagnostics(&rel_path, cx);
                         }
                     }
                     Err(err) => {
@@ -620,6 +1448,7 @@ impl CodeWorkbenchView {
             Ok(state) => {
                 self.trust_state = state;
                 self.trust_prompt_open = false;
+                self.schedule_syntax_diagnostics_for_open_tabs(cx);
                 cx.notify();
             }
             Err(err) => {
@@ -638,6 +1467,7 @@ impl CodeWorkbenchView {
                 self.trust_prompt_open = false;
                 self.lsp.stop_all(cx);
                 self.sync_lsp_to_tabs(cx);
+                self.schedule_syntax_diagnostics_for_open_tabs(cx);
                 cx.notify();
             }
             Err(err) => {
@@ -687,7 +1517,89 @@ impl CodeWorkbenchView {
         });
     }
 
+    fn current_nav_location(&self, cx: &App) -> Option<NavLocation> {
+        let tab = self.active_tab()?;
+        let pos = tab.editor_state.read(cx).cursor_position();
+        Some(NavLocation {
+            path: tab.path.clone(),
+            line: pos.line,
+            col: pos.character,
+        })
+    }
+
+    fn push_nav_back(&mut self, loc: NavLocation) {
+        if self.nav_back.back() == Some(&loc) {
+            return;
+        }
+        if self.nav_back.len() >= NAV_HISTORY_CAP {
+            self.nav_back.pop_front();
+        }
+        self.nav_back.push_back(loc);
+    }
+
+    fn push_nav_forward(&mut self, loc: NavLocation) {
+        if self.nav_forward.last() == Some(&loc) {
+            return;
+        }
+        if self.nav_forward.len() >= NAV_HISTORY_CAP {
+            self.nav_forward.remove(0);
+        }
+        self.nav_forward.push(loc);
+    }
+
+    fn handle_show_document(
+        &mut self,
+        params: &lsp_types::ShowDocumentParams,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let root_path = self.root_path.clone();
+        let uri = params.uri.clone();
+        let pos = params
+            .selection
+            .map(|r| r.start)
+            .unwrap_or_else(|| lsp_types::Position::new(0, 0));
+        run_core_in(
+            window,
+            cx,
+            move |_core| LspManager::resolve_project_file_uri(&root_path, &uri),
+            move |this, result, window, cx| match result {
+                Ok(rel_path) => {
+                    this.jump_to(&rel_path, pos.line, pos.character, window, cx);
+                }
+                Err(err) => {
+                    diag::best_effort("show_document", Err::<(), _>(err.clone()));
+                    this.save_error = Some(err);
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+    }
+
     pub fn jump_to(
+        &mut self,
+        rel_path: &str,
+        line: u32,
+        col: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = NavLocation {
+            path: rel_path.to_string(),
+            line,
+            col,
+        };
+        if let Some(origin) = self.current_nav_location(cx)
+            && origin != target
+        {
+            self.push_nav_back(origin);
+            self.nav_forward.clear();
+        }
+        self.jump_to_internal(rel_path, line, col, window, cx);
+    }
+
+    fn jump_to_internal(
         &mut self,
         rel_path: &str,
         line: u32,
@@ -697,9 +1609,20 @@ impl CodeWorkbenchView {
     ) {
         self.open_file(rel_path.to_string(), true, window, cx);
         if let Some(tab) = self.tabs.iter().find(|t| t.path == rel_path) {
-            tab.editor_state.update(cx, |s, cx| {
-                s.set_cursor_position(EditorPosition::new(line, col), window, cx);
-            });
+            if tab.loading {
+                self.pending_jump = Some(PendingJump {
+                    path: rel_path.to_string(),
+                    line,
+                    col,
+                });
+            } else {
+                let pos = EditorPosition::new(line, col);
+                tab.editor_state.update(cx, |s, cx| {
+                    s.unfold_at(pos, cx);
+                    s.set_cursor_position(pos, window, cx);
+                    s.focus(window, cx);
+                });
+            }
             cx.notify();
         }
     }
@@ -710,7 +1633,10 @@ impl CodeWorkbenchView {
         state: &Entity<EditorState>,
         cx: &mut Context<Self>,
     ) {
-        let current = state.read(cx).value().to_string();
+        let (current, cursor) = {
+            let s = state.read(cx);
+            (s.value().to_string(), s.cursor())
+        };
         let key = self.dirty_key(rel_path);
         let Some(tab) = self.tabs.iter_mut().find(|t| t.path == rel_path) else {
             return;
@@ -718,6 +1644,19 @@ impl CodeWorkbenchView {
         if tab.loading {
             return;
         }
+        let prev_text = std::mem::replace(&mut tab.last_text, current.clone());
+        if let Some(mut session) = tab.snippet_session.take() {
+            if session.apply_text_change(&prev_text, &current) {
+                tab.snippet_session = Some(session);
+            }
+        } else if let Some((insert_start, parsed)) =
+            detect_inserted_snippet(&prev_text, &current, cursor, &tab.snippets.snapshot())
+        {
+            let (session, initial_sel) = SnippetSession::start(&parsed, insert_start);
+            tab.snippet_session = session;
+            state.update(cx, |s, cx| s.set_selected_range(initial_sel, cx));
+        }
+
         let dirty = current != tab.saved_content;
         let was_preview = tab.preview;
         if dirty && tab.preview {
@@ -725,57 +1664,549 @@ impl CodeWorkbenchView {
         }
         let dirty_changed = tab.dirty != dirty;
         tab.dirty = dirty;
+        tab.symbols_dirty = true;
         let srv = server_language(&tab.effective_language());
         if dirty_changed {
             CoreGlobal::read(cx).core.set_editor_dirty(key, dirty);
         }
         self.lsp
             .did_change(rel_path, srv, current, cx, |v| &mut v.lsp);
+        self.sync_tab_visuals(rel_path, true, false, cx);
+        self.refresh_tab_symbols_debounced(rel_path, cx);
+        self.schedule_syntax_diagnostics(rel_path, cx);
         if dirty_changed || (dirty && was_preview) {
             cx.notify();
         }
     }
 
-    fn sync_lsp_to_tabs(&mut self, cx: &mut Context<Self>) {
-        for tab in &self.tabs {
-            let effective_lang = tab.effective_language();
-            let srv = server_language(&effective_lang);
-            let uri = self.lsp.file_uri(&tab.path);
-            let diags = self.lsp.diagnostics_for_uri(&uri).to_vec();
-            let provider = srv
-                .and_then(|s| self.lsp.provider_for(s, &tab.path))
-                .map(Rc::new);
-
-            tab.editor_state.update(cx, |s, _| {
-                let rope = s.text().clone();
-                if let Some(diag_set) = s.diagnostics_mut() {
-                    diag_set.reset(&rope);
-                    for diag in diags {
-                        diag_set.push(diag);
-                    }
-                }
-                let lsp_cfg = s.lsp_mut();
-                if let Some(p) = provider {
-                    lsp_cfg.completion_provider = Some(p.clone());
-                    lsp_cfg.hover_provider = Some(p.clone());
-                    lsp_cfg.definition_provider = Some(p);
-                } else {
-                    lsp_cfg.completion_provider = None;
-                    lsp_cfg.hover_provider = None;
-                    lsp_cfg.definition_provider = None;
-                }
-            });
+    fn sync_all_tabs_visuals(&mut self, force_colors: bool, cx: &mut Context<Self>) {
+        let paths: Vec<String> = self.tabs.iter().map(|t| t.path.clone()).collect();
+        for path in paths {
+            self.sync_tab_visuals(&path, true, force_colors, cx);
         }
     }
 
-    pub fn save_active(&mut self, cx: &mut Context<Self>) {
+    fn sync_tab_visuals(
+        &mut self,
+        rel_path: &str,
+        full_rescan: bool,
+        force_colors: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let palette = OxideTheme::read(cx).palette;
+        let colorize = self.settings.bracket_pair_colorization;
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.path == rel_path) else {
+            return;
+        };
+        if self.tabs[tab_idx].loading || self.tabs[tab_idx].binary {
+            return;
+        }
+        let lang = self.tabs[tab_idx].effective_language();
+        let (text, sel) = {
+            let state = self.tabs[tab_idx].editor_state.read(cx);
+            (state.value().to_string(), state.selected_range())
+        };
+
+        let pairs = if full_rescan || sel.is_empty() {
+            Some(scan_brackets(&text, &lang))
+        } else {
+            None
+        };
+
+        if full_rescan {
+            let color_coll = self.tabs[tab_idx].bracket_color_decorations.clone();
+            if colorize {
+                let colors = bracket_pair_colors(&palette);
+                let mut decs = Vec::new();
+                if let Some(pairs) = &pairs {
+                    decs.reserve(pairs.len() * 2);
+                    for pair in pairs {
+                        let color = colors[pair.depth % colors.len()];
+                        let style = HighlightStyle {
+                            color: Some(color),
+                            ..Default::default()
+                        };
+                        decs.push(TextDecoration::new(pair.open.clone(), style));
+                        decs.push(TextDecoration::new(pair.close.clone(), style));
+                    }
+                }
+                color_coll.set(decs, cx);
+            } else {
+                color_coll.clear(cx);
+            }
+        }
+
+        let match_ranges = if sel.is_empty() {
+            pairs
+                .as_deref()
+                .and_then(|p| {
+                    super::visuals::find_matching_bracket_in_pairs(p, sel.start)
+                        .map(|m| vec![m.bracket, m.matching])
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        if force_colors || match_ranges != self.tabs[tab_idx].last_bracket_match_ranges {
+            let match_coll = self.tabs[tab_idx].bracket_match_decorations.clone();
+            let decs = match_ranges
+                .iter()
+                .cloned()
+                .map(|r| {
+                    RangeDecoration::new(r)
+                        .with_style(RangeDecorationStyle::Frame)
+                        .with_color(palette.text_accent)
+                })
+                .collect();
+            match_coll.set(decs, cx);
+            self.tabs[tab_idx].last_bracket_match_ranges = match_ranges;
+        }
+
+        let word_ranges = find_word_occurrences(&text, sel.clone());
+        if force_colors || word_ranges != self.tabs[tab_idx].last_word_occurrence_ranges {
+            let word_coll = self.tabs[tab_idx].word_occurrence_decorations.clone();
+            let fill = Hsla {
+                a: 0.16,
+                ..palette.text_accent
+            };
+            let decs = word_ranges
+                .iter()
+                .cloned()
+                .map(|r| {
+                    RangeDecoration::new(r)
+                        .with_style(RangeDecorationStyle::Fill)
+                        .with_color(fill)
+                })
+                .collect();
+            word_coll.set(decs, cx);
+            self.tabs[tab_idx].last_word_occurrence_ranges = word_ranges;
+        }
+
+        self.tabs[tab_idx].last_selection = sel;
+    }
+
+    fn should_suppress_syntax_fallback(&self, tab: &EditorTab) -> bool {
+        if tab.binary || tab.truncated || tab.loading {
+            return true;
+        }
+        if self.trust_state != ProjectTrustState::Trusted {
+            return false;
+        }
+        if let Some(srv) = server_language(&tab.effective_language()) {
+            if self.lsp.state_for(srv).status == LanguageServerStatus::Ready {
+                return true;
+            }
+            let uri = self.lsp.file_uri(&tab.path);
+            if !self.lsp.diagnostics_for_uri(&uri).is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn effective_diagnostics_for_tab(&self, tab: &EditorTab) -> Vec<lsp_types::Diagnostic> {
+        let uri = self.lsp.file_uri(&tab.path);
+        let lsp_diags = self.lsp.diagnostics_for_uri(&uri);
+        if !lsp_diags.is_empty() || self.should_suppress_syntax_fallback(tab) {
+            lsp_diags.to_vec()
+        } else {
+            tab.syntax_diagnostics.clone()
+        }
+    }
+
+    fn sync_tab_diagnostics(tab: &EditorTab, diags: &[lsp_types::Diagnostic], cx: &mut App) {
+        let danger = cx.theme().danger;
+        let warning = cx.theme().warning;
+        let info = cx.theme().info;
+
+        let rope = tab.editor_state.update(cx, |s, _| {
+            let rope = s.text().clone();
+            if let Some(diag_set) = s.diagnostics_mut() {
+                diag_set.reset(&rope);
+                for diag in diags {
+                    let mut gpui_diag: gpui_kit::component::highlighter::Diagnostic =
+                        diag.clone().into();
+                    gpui_diag.message = format_hover_diagnostic_message(diag).into();
+                    diag_set.push(gpui_diag);
+                }
+            }
+            rope
+        });
+
+        let (gutter, overview) = build_line_decorations(diags, &rope, |sev| match sev {
+            LspSeverity::ERROR => danger,
+            LspSeverity::WARNING => warning,
+            _ => info,
+        });
+        tab.gutter_decorations.set(gutter, cx);
+        tab.overview_decorations.set(overview, cx);
+    }
+
+    fn schedule_syntax_diagnostics_for_open_tabs(&mut self, cx: &mut Context<Self>) {
+        let paths: Vec<String> = self.tabs.iter().map(|t| t.path.clone()).collect();
+        for path in paths {
+            self.schedule_syntax_diagnostics(&path, cx);
+        }
+    }
+
+    fn schedule_syntax_diagnostics(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        let Some(idx) = self.tabs.iter().position(|t| t.path == rel_path) else {
+            return;
+        };
+        if self.should_suppress_syntax_fallback(&self.tabs[idx]) {
+            let had_syntax = !self.tabs[idx].syntax_diagnostics.is_empty();
+            self.tabs[idx].syntax_diagnostics.clear();
+            self.tabs[idx]._syntax_diag_task = None;
+            if had_syntax {
+                let diags = self.effective_diagnostics_for_tab(&self.tabs[idx]);
+                Self::sync_tab_diagnostics(&self.tabs[idx], &diags, cx);
+                cx.notify();
+            }
+            return;
+        }
+
+        let lang = self.tabs[idx].effective_language();
+        let text = self.tabs[idx].editor_state.read(cx).value().to_string();
+        let path_owned = rel_path.to_string();
+
+        let task = cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(SYNTAX_DIAG_DEBOUNCE_MS))
+                .await;
+
+            let lang_for_parse = lang.clone();
+            let text_for_parse = text.clone();
+            let diags = cx
+                .background_executor()
+                .spawn(async move { syntax_diagnostics_for_text(&lang_for_parse, &text_for_parse) })
+                .await;
+
+            let _updated = view.update(cx, |this, cx| {
+                let Some(idx) = this.tabs.iter().position(|t| t.path == path_owned) else {
+                    return;
+                };
+                if this.should_suppress_syntax_fallback(&this.tabs[idx]) {
+                    this.tabs[idx].syntax_diagnostics.clear();
+                    let effective = this.effective_diagnostics_for_tab(&this.tabs[idx]);
+                    Self::sync_tab_diagnostics(&this.tabs[idx], &effective, cx);
+                    cx.notify();
+                    return;
+                }
+                if this.tabs[idx].effective_language() != lang
+                    || this.tabs[idx].editor_state.read(cx).value() != text
+                {
+                    return;
+                }
+                this.tabs[idx].syntax_diagnostics = diags;
+                let effective = this.effective_diagnostics_for_tab(&this.tabs[idx]);
+                Self::sync_tab_diagnostics(&this.tabs[idx], &effective, cx);
+                cx.notify();
+            });
+        });
+
+        self.tabs[idx]._syntax_diag_task = Some(task);
+    }
+
+    fn sync_lsp_to_tabs(&mut self, cx: &mut Context<Self>) {
+        let view_weak = cx.weak_entity();
+        let applier: WorkspaceEditApplier = std::sync::Arc::new(move |edit, window, cx| {
+            let Some(view) = view_weak.upgrade() else {
+                return Task::ready(Err("Code workbench is no longer open".to_string()));
+            };
+            view.update(cx, |this, cx| this.apply_workspace_edit(&edit, window, cx))
+        });
+
+        for idx in 0..self.tabs.len() {
+            let suppress = self.should_suppress_syntax_fallback(&self.tabs[idx]);
+            if suppress {
+                self.tabs[idx].syntax_diagnostics.clear();
+                self.tabs[idx]._syntax_diag_task = None;
+            }
+            let effective_lang = self.tabs[idx].effective_language();
+            let srv = server_language(&effective_lang);
+            let diags = self.effective_diagnostics_for_tab(&self.tabs[idx]);
+            let lsp_provider = srv.and_then(|s| {
+                self.lsp
+                    .provider_for(s, &self.tabs[idx].path, Some(applier.clone()))
+            });
+            let completion_provider = (!self.tabs[idx].binary).then(|| {
+                Rc::new(OxideCompositeCompletionProvider::new(
+                    lsp_provider.clone(),
+                    effective_lang.clone(),
+                    self.tabs[idx].snippets.clone(),
+                )) as Rc<dyn gpui_kit::component::input::CompletionProvider>
+            });
+            let provider = lsp_provider.map(Rc::new);
+
+            Self::sync_tab_diagnostics(&self.tabs[idx], &diags, cx);
+            self.tabs[idx].editor_state.update(cx, |s, cx| {
+                let lsp_cfg = s.lsp_mut();
+                let had_semantic = lsp_cfg.semantic_tokens_provider.is_some();
+                let had_colors = lsp_cfg.document_color_provider.is_some();
+                let mut want_refresh = false;
+                lsp_cfg.completion_provider = completion_provider;
+                if let Some(p) = provider {
+                    let caps = p.capabilities();
+                    let want_semantic = caps.semantic_tokens_legend.is_some()
+                        && (caps.semantic_tokens_range || caps.semantic_tokens_full);
+                    let want_colors = caps.document_color_provider;
+                    want_refresh = (!had_semantic && want_semantic) || (!had_colors && want_colors);
+                    lsp_cfg.hover_provider = Some(p.clone());
+                    lsp_cfg.definition_provider = Some(p.clone());
+                    lsp_cfg.code_action_providers = vec![p.clone()];
+                    lsp_cfg.semantic_tokens_provider = want_semantic
+                        .then(|| p.clone() as Rc<dyn DocumentRangeSemanticTokensProvider>);
+                    lsp_cfg.document_color_provider =
+                        want_colors.then_some(p as Rc<dyn DocumentColorProvider>);
+                } else {
+                    lsp_cfg.hover_provider = None;
+                    lsp_cfg.definition_provider = None;
+                    lsp_cfg.code_action_providers.clear();
+                    lsp_cfg.semantic_tokens_provider = None;
+                    lsp_cfg.document_color_provider = None;
+                }
+                if want_refresh {
+                    s.refresh(cx);
+                }
+            });
+        }
+
+        if let Some(active) = self.active_path.clone() {
+            let should_refresh = self
+                .tabs
+                .iter()
+                .find(|t| t.path == active)
+                .is_some_and(|t| {
+                    !t.loading
+                        && !t.binary
+                        && (t.symbols_dirty || t.symbols.is_empty())
+                        && t.symbols_task.is_none()
+                        && server_language(&t.effective_language())
+                            .is_some_and(|s| self.lsp.supports_document_symbols(s))
+                });
+            if should_refresh {
+                self.refresh_tab_symbols(&active, cx);
+            }
+        }
+    }
+
+    fn refresh_tab_symbols(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.path == rel_path) else {
+            return;
+        };
+        if self.tabs[tab_idx].loading || self.tabs[tab_idx].binary {
+            return;
+        }
+        let effective_lang = self.tabs[tab_idx].effective_language();
+        let Some(srv) = server_language(&effective_lang) else {
+            return;
+        };
+        if !self.lsp.supports_document_symbols(srv) {
+            return;
+        }
+        let current_text = self.tabs[tab_idx].editor_state.read(cx).value().to_string();
+        let req = self
+            .lsp
+            .request_document_symbols(srv, rel_path, Some(&current_text), cx);
+        let path = rel_path.to_string();
+        let task = cx.spawn(async move |this, cx| {
+            let res = req.await;
+            let _updated = this.update(cx, |this, cx| {
+                if let Some(tab) = this.tabs.iter_mut().find(|t| t.path == path) {
+                    tab.symbols_task = None;
+                    if let Ok(symbols) = res {
+                        tab.symbols = symbols;
+                        tab.symbols_dirty = false;
+                        cx.notify();
+                    }
+                }
+            });
+        });
+        self.tabs[tab_idx].symbols_task = Some(task);
+    }
+
+    fn refresh_tab_symbols_debounced(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.path == rel_path) else {
+            return;
+        };
+        let effective_lang = self.tabs[tab_idx].effective_language();
+        let Some(srv) = server_language(&effective_lang) else {
+            return;
+        };
+        if !self.lsp.supports_document_symbols(srv) {
+            return;
+        }
+        let path = rel_path.to_string();
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            let _updated = this.update(cx, |this, cx| {
+                if let Some(tab) = this.tabs.iter_mut().find(|t| t.path == path) {
+                    tab.symbols_task = None;
+                }
+                this.refresh_tab_symbols(&path, cx);
+            });
+        });
+        self.tabs[tab_idx].symbols_task = Some(task);
+    }
+
+    pub fn error_notice(&self) -> Option<&str> {
+        self.save_error.as_deref()
+    }
+
+    pub fn is_rename_prompt_open(&self) -> bool {
+        self.rename_prompt.is_some()
+    }
+
+    pub fn rename_prompt_value(&self, cx: &App) -> Option<String> {
+        self.rename_prompt
+            .as_ref()
+            .map(|p| p.input.read(cx).value().to_string())
+    }
+
+    pub fn apply_workspace_edit(
+        &mut self,
+        edit: &lsp_types::WorkspaceEdit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), String>> {
+        let raw_entries = match workspace_edit::extract_workspace_text_edits(edit) {
+            Ok(entries) => entries,
+            Err(err) => {
+                self.save_error = Some(err.clone());
+                cx.notify();
+                return Task::ready(Err(err));
+            }
+        };
+        if raw_entries.is_empty() {
+            self.save_error = None;
+            cx.notify();
+            return Task::ready(Ok(()));
+        }
+
+        let root_path = self.root_path.clone();
+        let project_id = self.project_id;
+        let core = std::sync::Arc::clone(&CoreGlobal::read(cx).core);
+
+        cx.spawn_in(window, async move |this, cx| {
+            // Phase 1 (off UI thread): validate ALL target URIs against the Project root (ADR-0016).
+            let validated = match cx
+                .background_executor()
+                .spawn(async move {
+                    let mut validated = Vec::with_capacity(raw_entries.len());
+                    for (uri, edits) in raw_entries {
+                        let rel_path = workspace_edit::resolve_project_uri(&root_path, &uri)?;
+                        validated.push((rel_path, edits));
+                    }
+                    Ok::<_, String>(validated)
+                })
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    let _updated = this.update_in(cx, |this, _, cx| {
+                        this.save_error = Some(err.clone());
+                        cx.notify();
+                    });
+                    return Err(err);
+                }
+            };
+
+            // Phase 2 (foreground): partition open-tab vs unopened-file targets and validate open-tab edits.
+            struct OpenTabPlan {
+                editor_state: Entity<EditorState>,
+                expected_text: String,
+                single_edit: Option<lsp_types::TextEdit>,
+            }
+
+            let partitioned = this.update_in(cx, |this, _, cx| {
+                let mut open_plans = Vec::new();
+                let mut unopened_entries = Vec::new();
+
+                for (rel_path, edits) in validated {
+                    if let Some(tab) = this.tabs.iter().find(|t| t.path == rel_path) {
+                        let current_text = tab.editor_state.read(cx).value().to_string();
+                        let single_edit =
+                            workspace_edit::coalesce_edits_for_editor(&current_text, &edits)?;
+                        open_plans.push(OpenTabPlan {
+                            editor_state: tab.editor_state.clone(),
+                            expected_text: current_text,
+                            single_edit,
+                        });
+                    } else {
+                        unopened_entries.push((rel_path, edits));
+                    }
+                }
+
+                Ok::<_, String>((open_plans, unopened_entries))
+            });
+
+            let (open_plans, unopened_entries) = match partitioned {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(err)) => {
+                    let _updated = this.update_in(cx, |this, _, cx| {
+                        this.save_error = Some(err.clone());
+                        cx.notify();
+                    });
+                    return Err(err);
+                }
+                Err(_) => return Err("Code workbench is no longer open".to_string()),
+            };
+
+            // Phase 3 (off UI thread): read all unopened files, compute edits, and write with rollback.
+            if !unopened_entries.is_empty() {
+                let write_res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        workspace_edit::apply_unopened_file_edits_with_rollback(
+                            &core,
+                            project_id,
+                            unopened_entries,
+                        )
+                    })
+                    .await;
+
+                if let Err(err) = write_res {
+                    let _updated = this.update_in(cx, |this, _, cx| {
+                        this.save_error = Some(err.clone());
+                        cx.notify();
+                    });
+                    return Err(err);
+                }
+            }
+
+            // Phase 4 (foreground): apply open-tab edits only after all unopened-file writes succeed.
+            let applied = this.update_in(cx, |this, window, cx| {
+                for plan in open_plans {
+                    if let Some(single_edit) = plan.single_edit
+                        && plan.editor_state.read(cx).value() == plan.expected_text
+                    {
+                        plan.editor_state.update(cx, |s, cx| {
+                            s.apply_lsp_edits(&vec![single_edit], window, cx);
+                        });
+                    }
+                }
+                this.save_error = None;
+                cx.notify();
+            });
+            if applied.is_err() {
+                return Err("Code workbench is no longer open".to_string());
+            }
+
+            Ok(())
+        })
+    }
+
+    pub fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(active) = self.active_path.clone() else {
             return;
         };
-        self.save_file(&active, false, cx);
+        self.save_file(&active, false, window, cx);
     }
 
-    pub fn save_all(&mut self, cx: &mut Context<Self>) {
+    pub fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dirty_paths: Vec<String> = self
             .tabs
             .iter()
@@ -783,11 +2214,17 @@ impl CodeWorkbenchView {
             .map(|t| t.path.clone())
             .collect();
         for path in dirty_paths {
-            self.save_file(&path, false, cx);
+            self.save_file(&path, false, window, cx);
         }
     }
 
-    fn save_file(&mut self, rel_path: &str, close_after_save: bool, cx: &mut Context<Self>) {
+    fn save_file(
+        &mut self,
+        rel_path: &str,
+        close_after_save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = self.tabs.iter().find(|t| t.path == rel_path) else {
             return;
         };
@@ -799,6 +2236,56 @@ impl CodeWorkbenchView {
         }
         let expected = tab.saved_content.clone();
         let current = tab.editor_state.read(cx).value().to_string();
+        let editor_state = tab.editor_state.clone();
+        let srv = server_language(&tab.effective_language());
+
+        if self.settings.format_on_save
+            && let Some(srv) = srv
+            && let Some(task) = self.lsp.format_document(
+                srv,
+                rel_path,
+                &current,
+                FormatOptions {
+                    tab_size: u32::from(self.settings.tab_size),
+                    insert_spaces: self.settings.insert_spaces,
+                },
+                Duration::from_secs(3),
+                cx,
+            )
+        {
+            let path_owned = rel_path.to_string();
+            cx.spawn_in(window, async move |this, cx| {
+                let result = task.await;
+                let _updated = this.update_in(cx, |this, window, cx| {
+                    if let Ok(edits) = result
+                        && !edits.is_empty()
+                        && editor_state.read(cx).value() == current
+                        && let Ok(Some(single_edit)) =
+                            workspace_edit::coalesce_edits_for_editor(&current, &edits)
+                    {
+                        editor_state.update(cx, |s, cx| {
+                            s.apply_lsp_edits(&vec![single_edit], window, cx);
+                        });
+                    }
+                    let latest = editor_state.read(cx).value().to_string();
+                    this.write_file_to_disk(&path_owned, expected, latest, close_after_save, cx);
+                });
+            })
+            .detach();
+            return;
+        }
+
+        self.write_file_to_disk(rel_path, expected, current, close_after_save, cx);
+    }
+
+    fn write_file_to_disk(
+        &mut self,
+        rel_path: &str,
+        expected: String,
+        current: String,
+        close_after_save: bool,
+        cx: &mut Context<Self>,
+    ) {
         let project_id = self.project_id;
         let path_owned = rel_path.to_string();
         let path_for_work = path_owned.clone();
@@ -889,7 +2376,7 @@ impl CodeWorkbenchView {
                                 .label("Save & Close")
                                 .on_click(move |_, window, cx| {
                                     es.update(cx, |this, cx| {
-                                        this.save_file(&ps, true, cx);
+                                        this.save_file(&ps, true, window, cx);
                                     });
                                     window.close_dialog(cx);
                                 }),
@@ -944,20 +2431,42 @@ impl CodeWorkbenchView {
         }
     }
 
+    pub fn active_breadcrumb_parts(&self, cx: &App) -> Option<BreadcrumbParts> {
+        let tab = self.active_tab()?;
+        let segments = path_segments(&tab.path)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let pos = tab.editor_state.read(cx).cursor_position();
+        let symbol_chain = enclosing_symbol_chain(&tab.symbols, pos.line, pos.character)
+            .into_iter()
+            .map(|s| (s.name.clone(), symbol_kind_label(s.kind)))
+            .collect();
+        Some((segments, symbol_chain))
+    }
+
     pub fn toggle_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if window.has_active_dialog(cx) {
             window.close_dialog(cx);
             return;
         }
-        let weak = cx.entity().downgrade();
+        let weak_pick = cx.entity().downgrade();
+        let weak_goto = cx.entity().downgrade();
+        let active_path = self.active_path.clone();
         let modal = cx.new(|cx| {
             QuickOpenModal::new(
                 self.project_id,
+                active_path,
                 Rc::new(move |path, window, cx| {
-                    let _updated = weak.update(cx, |this, cx| {
+                    let _updated = weak_pick.update(cx, |this, cx| {
                         this.open_file(path, true, window, cx);
                     });
                 }),
+                Some(Rc::new(move |line, col, window, cx| {
+                    let _updated = weak_goto.update(cx, |this, cx| {
+                        this.go_to_line_1based(line, col, window, cx);
+                    });
+                })),
                 window,
                 cx,
             )
@@ -967,12 +2476,141 @@ impl CodeWorkbenchView {
         });
     }
 
-    fn on_save_file_action(&mut self, _: &SaveFile, _: &mut Window, cx: &mut Context<Self>) {
-        self.save_active(cx);
+    pub fn go_to_line_1based(
+        &mut self,
+        line_1based: u32,
+        col_1based: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        if tab.loading || tab.binary {
+            return;
+        }
+        let path = tab.path.clone();
+        let text = tab.editor_state.read(cx).value().to_string();
+        let (line, col) = clamp_line_col(&text, line_1based, col_1based);
+        self.jump_to(&path, line, col, window, cx);
     }
 
-    fn on_save_all_action(&mut self, _: &SaveAllFiles, _: &mut Window, cx: &mut Context<Self>) {
-        self.save_all(cx);
+    pub fn toggle_go_to_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            window.close_dialog(cx);
+            return;
+        }
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        if tab.loading || tab.binary {
+            return;
+        }
+        let (current_line, total_lines) = {
+            let s = tab.editor_state.read(cx);
+            let pos = s.cursor_position();
+            let text = s.value();
+            let lines = text.split('\n').count().max(1) as u32;
+            (pos.line + 1, lines)
+        };
+        let weak = cx.entity().downgrade();
+        let modal = cx.new(|cx| {
+            GoToLineModal::new(
+                current_line,
+                total_lines,
+                Rc::new(move |line, col, window, cx| {
+                    let _updated = weak.update(cx, |this, cx| {
+                        this.go_to_line_1based(line, col, window, cx);
+                    });
+                }),
+                window,
+                cx,
+            )
+        });
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog.title("Go to Line").w(px(460.)).child(modal.clone())
+        });
+    }
+
+    pub fn toggle_go_to_symbol(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            window.close_dialog(cx);
+            return;
+        }
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        if tab.loading || tab.binary {
+            return;
+        }
+        let path = tab.path.clone();
+        let effective_lang = tab.effective_language();
+        let current_text = tab.editor_state.read(cx).value().to_string();
+        let fetch = match server_language(&effective_lang) {
+            Some(srv) => self
+                .lsp
+                .request_document_symbols(srv, &path, Some(&current_text), cx),
+            None => Task::ready(Err(
+                "No language server available for this file type.".to_string()
+            )),
+        };
+        let weak = cx.entity().downgrade();
+        let path_for_pick = path;
+        let modal = cx.new(|cx| {
+            GoToSymbolModal::new(
+                fetch,
+                Rc::new(move |sym, window, cx| {
+                    let _updated = weak.update(cx, |this, cx| {
+                        let start = sym.selection_range.start;
+                        this.jump_to(&path_for_pick, start.line, start.character, window, cx);
+                    });
+                }),
+                window,
+                cx,
+            )
+        });
+        window.open_dialog(cx, move |dialog, _, _| {
+            dialog
+                .title("Go to Symbol in File")
+                .w(px(560.))
+                .child(modal.clone())
+        });
+    }
+
+    fn on_go_to_line_action(&mut self, _: &GoToLine, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_focused_editor(window, cx).is_none() && !self.focus_handle.is_focused(window)
+        {
+            cx.propagate();
+            return;
+        }
+        self.toggle_go_to_line(window, cx);
+    }
+
+    fn on_go_to_symbol_action(
+        &mut self,
+        _: &GoToSymbol,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_focused_editor(window, cx).is_none() && !self.focus_handle.is_focused(window)
+        {
+            cx.propagate();
+            return;
+        }
+        self.toggle_go_to_symbol(window, cx);
+    }
+
+    fn on_save_file_action(&mut self, _: &SaveFile, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_active(window, cx);
+    }
+
+    fn on_save_all_action(
+        &mut self,
+        _: &SaveAllFiles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_all(window, cx);
     }
 
     fn on_quick_open_action(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
@@ -984,6 +2622,1254 @@ impl CodeWorkbenchView {
             tab.editor_state
                 .update(cx, |s, cx| s.open_search(false, cx));
         }
+    }
+
+    fn on_find_and_replace_action(
+        &mut self,
+        _: &FindAndReplace,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.active_tab() {
+            tab.editor_state.update(cx, |s, cx| s.open_search(true, cx));
+        }
+    }
+
+    fn on_trigger_completions_action(
+        &mut self,
+        _: &TriggerCompletions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.active_tab() {
+            tab.editor_state
+                .update(cx, |s, cx| s.show_completions(window, cx));
+        }
+    }
+
+    fn navigate_problem(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let diags = self.effective_diagnostics_for_tab(tab);
+        let cursor = tab.editor_state.read(cx).cursor_position();
+        let Some(target) = next_problem_target(&diags, cursor, forward) else {
+            return;
+        };
+        tab.editor_state.update(cx, |s, cx| {
+            s.unfold_at(target, cx);
+            s.set_cursor_position(target, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn on_next_problem_action(
+        &mut self,
+        _: &NextProblem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_problem(true, window, cx);
+    }
+
+    fn on_previous_problem_action(
+        &mut self,
+        _: &PreviousProblem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_problem(false, window, cx);
+    }
+
+    fn on_quick_fix_action(&mut self, _: &QuickFix, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab() {
+            tab.editor_state.update(cx, |s, cx| s.focus(window, cx));
+            window.dispatch_action(Box::new(ToggleCodeActions), cx);
+        }
+    }
+
+    fn on_jump_to_matching_bracket_action(
+        &mut self,
+        _: &JumpToMatchingBracket,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lang) = self.active_tab().map(EditorTab::effective_language) else {
+            cx.propagate();
+            return;
+        };
+        self.with_focused_editor(window, cx, |state, _window, cx| {
+            let text = state.value().to_string();
+            let cursor = state.cursor();
+            if let Some(m) = find_matching_bracket(&text, cursor, &lang) {
+                state.set_selected_range(m.jump_target..m.jump_target, cx);
+            }
+        });
+    }
+
+    fn on_go_to_definition_action(
+        &mut self,
+        _: &GoToDefinition,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        editor_state.update(cx, |s, cx| {
+            s.focus(window, cx);
+        });
+        window.dispatch_action(Box::new(EditorGoToDefinition), cx);
+    }
+
+    fn on_show_hover_action(&mut self, _: &ShowHover, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        editor_state.update(cx, |s, cx| {
+            s.show_hover(window, cx);
+        });
+    }
+
+    fn on_navigate_back_action(
+        &mut self,
+        _: &NavigateBack,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_focused_editor(window, cx).is_none() && !self.focus_handle.is_focused(window)
+        {
+            cx.propagate();
+            return;
+        }
+        let Some(target) = self.nav_back.pop_back() else {
+            return;
+        };
+        if let Some(current) = self.current_nav_location(cx) {
+            self.push_nav_forward(current);
+        }
+        self.jump_to_internal(&target.path, target.line, target.col, window, cx);
+    }
+
+    fn on_navigate_forward_action(
+        &mut self,
+        _: &NavigateForward,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_focused_editor(window, cx).is_none() && !self.focus_handle.is_focused(window)
+        {
+            cx.propagate();
+            return;
+        }
+        let Some(target) = self.nav_forward.pop() else {
+            return;
+        };
+        if let Some(current) = self.current_nav_location(cx) {
+            self.push_nav_back(current);
+        }
+        self.jump_to_internal(&target.path, target.line, target.col, window, cx);
+    }
+
+    fn on_rename_symbol_action(
+        &mut self,
+        _: &RenameSymbol,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((editor_state, truncated)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        if truncated {
+            self.save_error = Some("Cannot rename symbol in a truncated file".to_string());
+            cx.notify();
+            return;
+        }
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let rel_path = tab.path.clone();
+        let Some(srv) = server_language(&tab.effective_language()) else {
+            self.save_error = Some("Rename symbol is not supported for this file".to_string());
+            cx.notify();
+            return;
+        };
+        let Some((rename_ok, prepare_ok)) = self.lsp.rename_support(srv) else {
+            self.save_error = Some("Language server is not ready".to_string());
+            cx.notify();
+            return;
+        };
+        if !rename_ok {
+            self.save_error = Some("Language server does not support Rename Symbol".to_string());
+            cx.notify();
+            return;
+        }
+
+        let current_text = editor_state.read(cx).value().to_string();
+        let cursor = editor_state.read(cx).cursor();
+        let position = workspace_edit::byte_offset_to_utf16_position(&current_text, cursor);
+        let fallback_ident =
+            word_range_at(&current_text, cursor).map(|r| current_text[r].to_string());
+
+        if prepare_ok
+            && let Some(task) = self
+                .lsp
+                .prepare_rename(srv, &rel_path, &current_text, position, cx)
+        {
+            cx.spawn_in(window, async move |this, cx| {
+                let res = task.await;
+                let _updated = this.update_in(cx, |this, window, cx| match res {
+                    Ok(Some(lsp_types::PrepareRenameResponse::RangeWithPlaceholder {
+                        placeholder,
+                        ..
+                    })) => {
+                        this.open_rename_prompt(rel_path, position, placeholder, window, cx);
+                    }
+                    Ok(Some(lsp_types::PrepareRenameResponse::Range(range))) => {
+                        let start = workspace_edit::utf16_position_to_byte_offset(
+                            &current_text,
+                            range.start,
+                        );
+                        let end =
+                            workspace_edit::utf16_position_to_byte_offset(&current_text, range.end);
+                        let name = current_text
+                            .get(start.min(end)..start.max(end))
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .or(fallback_ident)
+                            .unwrap_or_default();
+                        this.open_rename_prompt(rel_path, position, name, window, cx);
+                    }
+                    Ok(Some(lsp_types::PrepareRenameResponse::DefaultBehavior {
+                        default_behavior: true,
+                    })) => {
+                        this.open_rename_prompt(
+                            rel_path,
+                            position,
+                            fallback_ident.unwrap_or_default(),
+                            window,
+                            cx,
+                        );
+                    }
+                    Ok(Some(lsp_types::PrepareRenameResponse::DefaultBehavior {
+                        default_behavior: false,
+                    }))
+                    | Ok(None) => {
+                        this.save_error = Some("Cannot rename symbol at cursor".to_string());
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.save_error = Some(err);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let Some(initial) = fallback_ident else {
+            self.save_error = Some("No symbol at cursor to rename".to_string());
+            cx.notify();
+            return;
+        };
+        self.open_rename_prompt(rel_path, position, initial, window, cx);
+    }
+
+    fn open_rename_prompt(
+        &mut self,
+        rel_path: String,
+        position: lsp_types::Position,
+        initial_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_error = None;
+        let len = initial_name.len();
+        let input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("New symbol name");
+            s.set_value(initial_name, window, cx);
+            s.set_selected_range(0..len, cx);
+            s
+        });
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.commit_rename_prompt(window, cx);
+            }
+        });
+        input.update(cx, |s, cx| s.focus(window, cx));
+        self.rename_prompt = Some(RenamePrompt {
+            rel_path,
+            position,
+            input,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    fn commit_rename_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.rename_prompt.take() else {
+            return;
+        };
+        let new_name = prompt.input.read(cx).value().trim().to_string();
+        if let Some(tab) = self.tabs.iter().find(|t| t.path == prompt.rel_path) {
+            tab.editor_state.update(cx, |s, cx| s.focus(window, cx));
+        }
+        if new_name.is_empty() {
+            cx.notify();
+            return;
+        }
+        let Some(tab) = self.tabs.iter().find(|t| t.path == prompt.rel_path) else {
+            cx.notify();
+            return;
+        };
+        let Some(srv) = server_language(&tab.effective_language()) else {
+            self.save_error = Some("Rename symbol is not supported for this file".to_string());
+            cx.notify();
+            return;
+        };
+        let current_text = tab.editor_state.read(cx).value().to_string();
+        let Some(task) = self.lsp.rename(
+            srv,
+            &prompt.rel_path,
+            &current_text,
+            prompt.position,
+            &new_name,
+            cx,
+        ) else {
+            self.save_error = Some("Language server does not support Rename Symbol".to_string());
+            cx.notify();
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _updated = this.update_in(cx, |this, window, cx| match res {
+                Ok(Some(edit)) => {
+                    this.apply_workspace_edit(&edit, window, cx).detach();
+                }
+                Ok(None) => {
+                    this.save_error = Some("Language server returned no rename edits".to_string());
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.save_error = Some(err);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn cancel_rename_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(prompt) = self.rename_prompt.take() else {
+            return false;
+        };
+        if let Some(tab) = self.tabs.iter().find(|t| t.path == prompt.rel_path) {
+            tab.editor_state.update(cx, |s, cx| s.focus(window, cx));
+        }
+        cx.notify();
+        true
+    }
+
+    fn on_format_document_action(
+        &mut self,
+        _: &FormatDocument,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((editor_state, truncated)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        if truncated {
+            return;
+        }
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let rel_path = tab.path.clone();
+        let Some(srv) = server_language(&tab.effective_language()) else {
+            return;
+        };
+        let current_text = editor_state.read(cx).value().to_string();
+        let Some(task) = self.lsp.format_document(
+            srv,
+            &rel_path,
+            &current_text,
+            FormatOptions {
+                tab_size: u32::from(self.settings.tab_size),
+                insert_spaces: self.settings.insert_spaces,
+            },
+            Duration::from_secs(5),
+            cx,
+        ) else {
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            let _updated = this.update_in(cx, |this, window, cx| match res {
+                Ok(edits) if !edits.is_empty() => {
+                    if editor_state.read(cx).value() != current_text {
+                        return;
+                    }
+                    match workspace_edit::coalesce_edits_for_editor(&current_text, &edits) {
+                        Ok(Some(single_edit)) => {
+                            editor_state.update(cx, |s, cx| {
+                                s.apply_lsp_edits(&vec![single_edit], window, cx);
+                            });
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            this.save_error = Some(err);
+                            cx.notify();
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    this.save_error = Some(err);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn on_trigger_signature_help_action(
+        &mut self,
+        _: &TriggerSignatureHelp,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.active_path.clone() else {
+            return;
+        };
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        if tab.loading || tab.binary || tab.truncated {
+            return;
+        }
+        let is_retrigger = self.signature_help.is_some();
+        self.request_signature_help(
+            &path,
+            SignatureHelpTriggerKind::INVOKED,
+            None,
+            is_retrigger,
+            cx,
+        );
+    }
+
+    fn on_editor_edits(
+        &mut self,
+        rel_path: &str,
+        state: &Entity<EditorState>,
+        ev: &InputEditsEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_path.as_deref() != Some(rel_path) {
+            return;
+        }
+        let Some(tab) = self.tabs.iter().find(|t| t.path == rel_path) else {
+            return;
+        };
+        if tab.loading || tab.binary || tab.truncated {
+            return;
+        }
+        let srv = server_language(&tab.effective_language());
+        let Some(provider) = srv.and_then(|s| self.lsp.provider_for(s, rel_path, None)) else {
+            return;
+        };
+        let caps = provider.capabilities();
+        let (cursor, inside_call, char_before) = {
+            let s = state.read(cx);
+            let cursor = s.cursor();
+            let text = s.text();
+            let inside = is_inside_call(text, cursor);
+            let ch = if cursor > 0 {
+                text.slice(0..cursor)
+                    .chars()
+                    .last()
+                    .map(|c| c.to_string())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            (cursor, inside, ch)
+        };
+
+        let typed_closer = ev.edits().iter().any(|(edit, after)| {
+            let inserted = after.slice(edit.start_byte..edit.new_end_byte).to_string();
+            inserted == ")"
+        });
+        if (typed_closer || self.signature_help.is_some()) && !inside_call {
+            if self.signature_help.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+
+        if should_trigger_signature_help(&char_before, caps) {
+            let is_retrigger = self.signature_help.is_some();
+            self.request_signature_help(
+                rel_path,
+                SignatureHelpTriggerKind::TRIGGER_CHARACTER,
+                Some(&char_before),
+                is_retrigger,
+                cx,
+            );
+        } else if let Some(sig) = &mut self.signature_help
+            && sig.path == rel_path
+        {
+            sig.cursor_offset = cursor;
+        }
+    }
+
+    fn request_signature_help(
+        &mut self,
+        rel_path: &str,
+        trigger_kind: SignatureHelpTriggerKind,
+        trigger_character: Option<&str>,
+        is_retrigger: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.iter().find(|t| t.path == rel_path) else {
+            return;
+        };
+        let Some(srv) = server_language(&tab.effective_language()) else {
+            return;
+        };
+        let Some(provider) = self.lsp.provider_for(srv, rel_path, None) else {
+            return;
+        };
+        if !provider.capabilities().signature_help_provider {
+            return;
+        }
+        let (text, cursor) = {
+            let s = tab.editor_state.read(cx);
+            (s.text().clone(), s.cursor())
+        };
+        let active_help = self.signature_help.as_ref().map(|s| &s.help);
+        let task = provider.signature_help(
+            &text,
+            cursor,
+            &SignatureHelpRequest {
+                trigger_kind,
+                trigger_character,
+                is_retrigger,
+                active_signature_help: active_help,
+            },
+            cx,
+        );
+        self.signature_help_seq = self.signature_help_seq.wrapping_add(1);
+        let seq = self.signature_help_seq;
+        let path = rel_path.to_string();
+        self._signature_help_task = cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _updated = this.update(cx, |view, cx| {
+                if view.signature_help_seq != seq || view.active_path.as_deref() != Some(&path) {
+                    return;
+                }
+                match result {
+                    Ok(Some(help)) if !help.signatures.is_empty() => {
+                        let active_sig = help
+                            .active_signature
+                            .unwrap_or(0)
+                            .min((help.signatures.len() - 1) as u32)
+                            as usize;
+                        view.signature_help = Some(SignatureHelpState {
+                            path,
+                            cursor_offset: cursor,
+                            help,
+                            active_signature: active_sig,
+                        });
+                        cx.notify();
+                    }
+                    _ => {
+                        if view.signature_help.take().is_some() {
+                            cx.notify();
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    fn cycle_signature_overload(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if let Some(sig) = &mut self.signature_help
+            && !sig.help.signatures.is_empty()
+        {
+            let len = sig.help.signatures.len() as isize;
+            sig.active_signature =
+                ((sig.active_signature as isize + delta).rem_euclid(len)) as usize;
+            cx.notify();
+        }
+    }
+    fn try_confirm_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(tab) = self.active_tab()
+            && tab.editor_state.read(cx).completion_menu_state().open
+        {
+            return tab.editor_state.update(cx, |s, cx| {
+                s.route_overlay_action(
+                    Box::new(Enter {
+                        secondary: false,
+                        shift: false,
+                    }),
+                    window,
+                    cx,
+                )
+            });
+        }
+        false
+    }
+
+    fn on_capture_enter(&mut self, action: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        if !Enter::is_primary(action) {
+            return;
+        }
+        if self.try_confirm_completion(window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn try_advance_snippet(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some((editor_state, truncated)) = self.active_focused_editor(window, cx) else {
+            return false;
+        };
+        if truncated {
+            return false;
+        }
+        let sel = editor_state.read(cx).selected_range();
+        let active_path = self.active_path.as_deref();
+        let Some(tab) = active_path.and_then(|p| self.tabs.iter_mut().find(|t| t.path == p)) else {
+            return false;
+        };
+        let Some(mut session) = tab.snippet_session.take() else {
+            return false;
+        };
+        if !session.contains_selection(&sel) {
+            return false;
+        }
+        let (next_sel, keep) = session.advance();
+        if keep {
+            tab.snippet_session = Some(session);
+        }
+        editor_state.update(cx, |s, cx| s.set_selected_range(next_sel, cx));
+        true
+    }
+
+    fn try_retreat_snippet(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some((editor_state, truncated)) = self.active_focused_editor(window, cx) else {
+            return false;
+        };
+        if truncated {
+            return false;
+        }
+        let sel = editor_state.read(cx).selected_range();
+        let active_path = self.active_path.as_deref();
+        let Some(tab) = active_path.and_then(|p| self.tabs.iter_mut().find(|t| t.path == p)) else {
+            return false;
+        };
+        let Some(session) = tab.snippet_session.as_mut() else {
+            return false;
+        };
+        if !session.contains_selection(&sel) {
+            tab.snippet_session = None;
+            return false;
+        }
+        let prev_sel = session.retreat();
+        editor_state.update(cx, |s, cx| s.set_selected_range(prev_sel, cx));
+        true
+    }
+
+    fn try_cancel_snippet(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            return false;
+        };
+        if editor_state.read(cx).completion_menu_state().open {
+            return false;
+        }
+        let active_path = self.active_path.as_deref();
+        let Some(tab) = active_path.and_then(|p| self.tabs.iter_mut().find(|t| t.path == p)) else {
+            return false;
+        };
+        if tab.snippet_session.take().is_some() {
+            let cursor = editor_state.read(cx).cursor();
+            editor_state.update(cx, |s, cx| s.set_selected_range(cursor..cursor, cx));
+            return true;
+        }
+        false
+    }
+
+    fn on_capture_indent_inline(
+        &mut self,
+        _: &IndentInline,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.try_confirm_completion(window, cx) || self.try_advance_snippet(window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_capture_outdent_inline(
+        &mut self,
+        _: &OutdentInline,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.try_retreat_snippet(window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_capture_escape(&mut self, _: &InputEscape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cancel_rename_prompt(window, cx) || self.try_cancel_snippet(window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Returns the active tab's `EditorState` and `truncated` flag iff that editor
+    /// currently holds window focus (never matching Quick Open or search inputs).
+    fn active_focused_editor(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<(Entity<EditorState>, bool)> {
+        let tab = self.active_tab()?;
+        if !tab
+            .editor_state
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            return None;
+        }
+        Some((tab.editor_state.clone(), tab.truncated))
+    }
+
+    /// Runs `f` on the active focused editor when it is editable and not in IME
+    /// composition. If any guard fails or `f` returns `false`, propagates the action
+    /// so GPUI falls through to `gpui-kit`'s standard `Input` bindings.
+    fn with_intercepted_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(
+            &mut EditorState,
+            &CodeEditorSettings,
+            &mut Window,
+            &mut Context<EditorState>,
+        ) -> bool,
+    ) {
+        let Some((editor_state, truncated)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        if truncated {
+            cx.propagate();
+            return;
+        }
+        let settings = self.settings.clone();
+        let handled = editor_state.update(cx, |state, cx| {
+            if state.marked_text_range(window, cx).is_some() {
+                return false;
+            }
+            f(state, &settings, window, cx)
+        });
+        if !handled {
+            cx.propagate();
+        }
+    }
+
+    fn on_editor_capture_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mods = &ev.keystroke.modifiers;
+        if mods.control || mods.platform || mods.alt || mods.function {
+            return;
+        }
+        let Some(key_char) = ev.keystroke.key_char.as_deref() else {
+            return;
+        };
+        if key_char.is_empty() {
+            return;
+        }
+        let Some(lang) = self.active_tab().map(EditorTab::effective_language) else {
+            return;
+        };
+        let Some((editor_state, truncated)) = self.active_focused_editor(window, cx) else {
+            return;
+        };
+        if truncated {
+            return;
+        }
+        let settings = self.settings.clone();
+        let auto_close = settings.auto_closing_brackets || settings.auto_closing_quotes;
+        let smart_indent = matches!(
+            settings.auto_indent,
+            AutoIndentOption::Brackets | AutoIndentOption::Advanced | AutoIndentOption::Full
+        );
+
+        let handled = editor_state.update(cx, |state, cx| {
+            if state.marked_text_range(window, cx).is_some() {
+                return false;
+            }
+            let orig_sel = state.selected_range();
+
+            // 1. Surround selection with matching bracket/quote pair.
+            if !orig_sel.is_empty()
+                && let Some((open, close)) = surround_pair_for(key_char)
+            {
+                let enabled = if matches!(key_char, "(" | "[" | "{") {
+                    settings.auto_closing_brackets
+                } else {
+                    settings.auto_closing_quotes
+                };
+                if !enabled {
+                    return false;
+                }
+                let text = state.value().to_string();
+                let was_reversed = state.is_selection_reversed();
+                let Some(edit) = compute_surround_edit(&text, orig_sel.clone(), open, close) else {
+                    return false;
+                };
+                state.set_selected_range_with_direction(orig_sel, was_reversed, cx);
+                let utf16 = byte_range_to_utf16(&text, edit.byte_range);
+                state.replace_text_in_range(Some(utf16), &edit.replacement, window, cx);
+                state.set_selected_range_with_direction(edit.new_selection, was_reversed, cx);
+                return true;
+            }
+
+            if !orig_sel.is_empty() {
+                return false;
+            }
+
+            // 2. When one auto-closing category is disabled while the other is enabled,
+            //    insert the disabled category verbatim without gpui-kit pairing.
+            let is_disabled_bracket =
+                !settings.auto_closing_brackets && matches!(key_char, "(" | "[" | "{");
+            let is_disabled_quote =
+                !settings.auto_closing_quotes && matches!(key_char, "\"" | "'" | "`");
+            if auto_close && (is_disabled_bracket || is_disabled_quote) {
+                state.set_auto_close(false, window, cx);
+                state.replace_text_in_range(None, key_char, window, cx);
+                state.set_auto_close(true, window, cx);
+                return true;
+            }
+
+            // 3. Rust lifetime single-quote guard (`&'a`, `<'static>`, `T: 'a`, etc.).
+            if lang == "rust" && key_char == "'" && settings.auto_closing_quotes {
+                let text = state.value().to_string();
+                let cursor = state.cursor();
+                if is_rust_lifetime_context(&text, cursor) && !text[cursor..].starts_with('\'') {
+                    state.set_auto_close(false, window, cx);
+                    state.replace_text_in_range(None, "'", window, cx);
+                    state.set_auto_close(auto_close, window, cx);
+                    return true;
+                }
+            }
+
+            // 4. Electric closing-delimiter outdent (`}`, `]`, `)`).
+            if smart_indent
+                && key_char.len() == 1
+                && let Some(closer) = key_char
+                    .chars()
+                    .next()
+                    .filter(|c| matches!(c, '}' | ']' | ')'))
+            {
+                let text = state.value().to_string();
+                let cursor = state.cursor();
+                if text[cursor..].starts_with(closer) {
+                    return false;
+                }
+                if let Some(edit) =
+                    compute_electric_outdent(&text, cursor, closer, usize::from(settings.tab_size))
+                {
+                    state.set_selected_range(cursor..cursor, cx);
+                    let utf16 = byte_range_to_utf16(&text, edit.byte_range);
+                    state.replace_text_in_range(Some(utf16), &edit.replacement, window, cx);
+                    state.set_selected_range(edit.new_selection, cx);
+                    return true;
+                }
+            }
+
+            false
+        });
+
+        if handled {
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+    }
+
+    fn on_code_backspace_action(
+        &mut self,
+        _: &CodeBackspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_intercepted_editor(window, cx, |state, settings, window, cx| {
+            if !settings.insert_spaces || !state.selected_range().is_empty() {
+                return false;
+            }
+            let text = state.value().to_string();
+            let cursor = state.cursor();
+            let Some(range) =
+                soft_tab_backspace_range(&text, cursor, usize::from(settings.tab_size))
+            else {
+                return false;
+            };
+            // Break undo coalescing at the current cursor before deleting so this
+            // soft-tab Backspace is a single atomic undo step.
+            state.set_selected_range(cursor..cursor, cx);
+            let utf16 = byte_range_to_utf16(&text, range);
+            state.replace_text_in_range(Some(utf16), "", window, cx);
+            true
+        });
+    }
+
+    fn on_code_indent_action(
+        &mut self,
+        _: &CodeIndent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.try_confirm_completion(window, cx) || self.try_advance_snippet(window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        self.with_intercepted_editor(window, cx, |state, settings, window, cx| {
+            if !settings.insert_spaces || !state.selected_range().is_empty() {
+                return false;
+            }
+            let text = state.value().to_string();
+            let cursor = state.cursor();
+            let Some(spaces) = aligned_tab_spaces(&text, cursor, usize::from(settings.tab_size))
+            else {
+                return false;
+            };
+            state.set_selected_range(cursor..cursor, cx);
+            let utf16 = byte_range_to_utf16(&text, cursor..cursor);
+            let indent = " ".repeat(spaces);
+            state.replace_text_in_range(Some(utf16), &indent, window, cx);
+            true
+        });
+    }
+
+    fn on_code_outdent_action(
+        &mut self,
+        _: &CodeOutdent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.try_retreat_snippet(window, cx) {
+            cx.stop_propagation();
+            return;
+        }
+        self.with_intercepted_editor(window, cx, |state, settings, window, cx| {
+            let text = state.value().to_string();
+            let orig_sel = state.selected_range();
+            let was_reversed = state.is_selection_reversed();
+            let Some(edit) = compute_outdent(
+                &text,
+                orig_sel.clone(),
+                usize::from(settings.tab_size),
+                settings.insert_spaces,
+            ) else {
+                // Return true so we don't redundantly fall through to OutdentInline (also a no-op).
+                return true;
+            };
+            state.set_selected_range_with_direction(orig_sel, was_reversed, cx);
+            let utf16 = byte_range_to_utf16(&text, edit.byte_range);
+            state.replace_text_in_range(Some(utf16), &edit.replacement, window, cx);
+            state.set_selected_range_with_direction(edit.new_selection, was_reversed, cx);
+            true
+        });
+    }
+
+    fn apply_atomic_text_edit(
+        state: &mut EditorState,
+        text: &str,
+        edit: TextEdit,
+        was_reversed: bool,
+        window: &mut Window,
+        cx: &mut Context<EditorState>,
+    ) {
+        let orig_sel = state.selected_range();
+        state.set_selected_range_with_direction(orig_sel, was_reversed, cx);
+        let utf16 = byte_range_to_utf16(text, edit.byte_range);
+        state.replace_text_in_range(Some(utf16), &edit.replacement, window, cx);
+        state.set_selected_range_with_direction(edit.new_selection, was_reversed, cx);
+    }
+
+    fn with_focused_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut EditorState, &mut Window, &mut Context<EditorState>),
+    ) {
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        editor_state.update(cx, |state, cx| {
+            f(state, window, cx);
+        });
+    }
+
+    fn on_toggle_line_comment_action(
+        &mut self,
+        _: &ToggleLineComment,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lang) = self.active_tab().map(EditorTab::effective_language) else {
+            cx.propagate();
+            return;
+        };
+        self.with_intercepted_editor(window, cx, |state, _, window, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            let was_reversed = state.is_selection_reversed();
+            let Some(edit) = compute_toggle_line_comment(&text, sel, &lang) else {
+                return true;
+            };
+            Self::apply_atomic_text_edit(state, &text, edit, was_reversed, window, cx);
+            true
+        });
+    }
+
+    fn on_toggle_block_comment_action(
+        &mut self,
+        _: &ToggleBlockComment,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lang) = self.active_tab().map(EditorTab::effective_language) else {
+            cx.propagate();
+            return;
+        };
+        self.with_intercepted_editor(window, cx, |state, _, window, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            let was_reversed = state.is_selection_reversed();
+            let Some(edit) = compute_toggle_block_comment(&text, sel, &lang) else {
+                return true;
+            };
+            Self::apply_atomic_text_edit(state, &text, edit, was_reversed, window, cx);
+            true
+        });
+    }
+
+    fn on_move_line_up_action(
+        &mut self,
+        _: &MoveLineUp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_intercepted_editor(window, cx, |state, _, window, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            let was_reversed = state.is_selection_reversed();
+            if let Some(edit) = compute_move_lines_up(&text, sel) {
+                Self::apply_atomic_text_edit(state, &text, edit, was_reversed, window, cx);
+            }
+            true
+        });
+    }
+
+    fn on_move_line_down_action(
+        &mut self,
+        _: &MoveLineDown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_intercepted_editor(window, cx, |state, _, window, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            let was_reversed = state.is_selection_reversed();
+            if let Some(edit) = compute_move_lines_down(&text, sel) {
+                Self::apply_atomic_text_edit(state, &text, edit, was_reversed, window, cx);
+            }
+            true
+        });
+    }
+
+    fn on_duplicate_line_up_action(
+        &mut self,
+        _: &DuplicateLineUp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_intercepted_editor(window, cx, |state, _, window, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            let was_reversed = state.is_selection_reversed();
+            if let Some(edit) = compute_duplicate_lines(&text, sel, false) {
+                Self::apply_atomic_text_edit(state, &text, edit, was_reversed, window, cx);
+            }
+            true
+        });
+    }
+
+    fn on_duplicate_line_down_action(
+        &mut self,
+        _: &DuplicateLineDown,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_intercepted_editor(window, cx, |state, _, window, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            let was_reversed = state.is_selection_reversed();
+            if let Some(edit) = compute_duplicate_lines(&text, sel, true) {
+                Self::apply_atomic_text_edit(state, &text, edit, was_reversed, window, cx);
+            }
+            true
+        });
+    }
+
+    fn on_delete_line_action(
+        &mut self,
+        _: &DeleteLine,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_intercepted_editor(window, cx, |state, _, window, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            if let Some(edit) = compute_delete_lines(&text, sel) {
+                Self::apply_atomic_text_edit(state, &text, edit, false, window, cx);
+            }
+            true
+        });
+    }
+
+    fn on_insert_line_below_action(
+        &mut self,
+        _: &InsertLineBelow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lang) = self.active_tab().map(EditorTab::effective_language) else {
+            cx.propagate();
+            return;
+        };
+        self.with_intercepted_editor(window, cx, |state, settings, window, cx| {
+            let text = state.value().to_string();
+            let cursor = state.cursor();
+            let auto_indent = settings.auto_indent != AutoIndentOption::None;
+            let edit = compute_insert_line_below(
+                &text,
+                cursor,
+                &lang,
+                usize::from(settings.tab_size),
+                settings.insert_spaces,
+                auto_indent,
+            );
+            Self::apply_atomic_text_edit(state, &text, edit, false, window, cx);
+            true
+        });
+    }
+
+    fn on_select_next_occurrence_action(
+        &mut self,
+        _: &SelectNextOccurrence,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_focused_editor(window, cx, |state, _, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            if sel.is_empty() {
+                if let Some(range) = word_range_at(&text, state.cursor()) {
+                    state.set_selected_range(range, cx);
+                }
+            } else {
+                let needle = &text[sel.clone()];
+                if let Some(next) = next_occurrence(&text, needle, sel.end, sel) {
+                    state.add_selection(next, cx);
+                }
+            }
+        });
+    }
+
+    fn on_select_all_occurrences_action(
+        &mut self,
+        _: &SelectAllOccurrences,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_focused_editor(window, cx, |state, _, cx| {
+            let text = state.value().to_string();
+            let sel = state.selected_range();
+            let target = if sel.is_empty() {
+                word_range_at(&text, state.cursor())
+            } else {
+                Some(sel)
+            };
+            let Some(range) = target else {
+                return;
+            };
+            let matches = all_occurrences(&text, &text[range]);
+            if let Some((first, rest)) = matches.split_first() {
+                state.set_selected_range(first.clone(), cx);
+                for m in rest {
+                    state.add_selection(m.clone(), cx);
+                }
+            }
+        });
+    }
+
+    fn on_fold_action(&mut self, _: &Fold, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_focused_editor(window, cx, |state, _, cx| {
+            let line = state.cursor_position().line as usize;
+            let candidate = state
+                .fold_candidates()
+                .iter()
+                .filter(|c| c.start_line <= line && line <= c.end_line)
+                .min_by_key(|c| c.end_line.saturating_sub(c.start_line))
+                .map(|c| c.start_line);
+            if let Some(start_line) = candidate {
+                state.set_folded(start_line, true, cx);
+            }
+        });
+    }
+
+    fn on_unfold_action(&mut self, _: &Unfold, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_focused_editor(window, cx, |state, _, cx| {
+            let line = state.cursor_position().line as usize;
+            state.unfold_at(EditorPosition::new(line as u32, 0), cx);
+            let boundary_starts: Vec<usize> = state
+                .fold_candidates()
+                .iter()
+                .filter(|c| c.start_line == line || c.end_line == line)
+                .map(|c| c.start_line)
+                .collect();
+            for start_line in boundary_starts {
+                state.set_folded(start_line, false, cx);
+            }
+        });
+    }
+
+    fn on_fold_all_action(&mut self, _: &FoldAll, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_focused_editor(window, cx, |state, _, cx| {
+            state.fold_all(cx);
+        });
+    }
+
+    fn on_unfold_all_action(&mut self, _: &UnfoldAll, window: &mut Window, cx: &mut Context<Self>) {
+        self.with_focused_editor(window, cx, |state, _, cx| {
+            state.unfold_all(cx);
+        });
     }
 
     fn install_language_support(&mut self, server_lang: String, cx: &mut Context<Self>) {
@@ -1027,12 +3913,12 @@ impl Render for CodeWorkbenchView {
         let theme = cx.theme();
         let palette = OxideTheme::read(cx).palette;
         let active_tab = self.active_tab();
+        let active_line_ending = active_tab.map(|t| t.line_ending);
         let active_lang = active_tab.map(EditorTab::effective_language);
         let active_server_lang = active_lang.as_deref().and_then(server_language);
         let server_state = active_server_lang.map(|s| self.lsp.state_for(s));
         let cursor_pos = active_tab.map(|t| t.editor_state.read(cx).cursor_position());
-        let all_diags = self.lsp.all_diagnostics();
-        let diag_count = all_diags.len();
+        let all_diags = self.all_problems_diagnostics();
         let error_count = all_diags
             .iter()
             .filter(|d| d.diagnostic.severity == Some(LspSeverity::ERROR))
@@ -1041,6 +3927,13 @@ impl Render for CodeWorkbenchView {
             .iter()
             .filter(|d| d.diagnostic.severity == Some(LspSeverity::WARNING))
             .count();
+        let filtered_diags = filter_file_diagnostics(
+            &all_diags,
+            self.problems_severity_filter,
+            self.problems_scope_filter,
+            self.active_path.as_deref(),
+        );
+        let diag_count = filtered_diags.len();
 
         let show_install_notice = self.trust_state == ProjectTrustState::Trusted
             && active_server_lang.is_some_and(|srv| {
@@ -1062,10 +3955,52 @@ impl Render for CodeWorkbenchView {
             .test_support()
             .key_context(CODE_CONTEXT)
             .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(Self::on_editor_capture_key_down))
             .on_action(cx.listener(Self::on_save_file_action))
             .on_action(cx.listener(Self::on_save_all_action))
             .on_action(cx.listener(Self::on_quick_open_action))
             .on_action(cx.listener(Self::on_find_in_file_action))
+            .on_action(cx.listener(Self::on_find_and_replace_action))
+            .on_action(cx.listener(Self::on_toggle_line_comment_action))
+            .on_action(cx.listener(Self::on_toggle_block_comment_action))
+            .on_action(cx.listener(Self::on_move_line_up_action))
+            .on_action(cx.listener(Self::on_move_line_down_action))
+            .on_action(cx.listener(Self::on_duplicate_line_up_action))
+            .on_action(cx.listener(Self::on_duplicate_line_down_action))
+            .on_action(cx.listener(Self::on_delete_line_action))
+            .on_action(cx.listener(Self::on_insert_line_below_action))
+            .on_action(cx.listener(Self::on_select_next_occurrence_action))
+            .on_action(cx.listener(Self::on_select_all_occurrences_action))
+            .on_action(cx.listener(Self::on_fold_action))
+            .on_action(cx.listener(Self::on_unfold_action))
+            .on_action(cx.listener(Self::on_fold_all_action))
+            .on_action(cx.listener(Self::on_unfold_all_action))
+            .on_action(cx.listener(Self::on_trigger_completions_action))
+            .on_action(cx.listener(Self::on_next_problem_action))
+            .on_action(cx.listener(Self::on_previous_problem_action))
+            .on_action(cx.listener(Self::on_quick_fix_action))
+            .on_action(cx.listener(Self::on_jump_to_matching_bracket_action))
+            .on_action(cx.listener(Self::on_go_to_definition_action))
+            .on_action(cx.listener(Self::on_show_hover_action))
+            .on_action(cx.listener(Self::on_navigate_back_action))
+            .on_action(cx.listener(Self::on_navigate_forward_action))
+            .on_action(cx.listener(Self::on_go_to_line_action))
+            .on_action(cx.listener(Self::on_go_to_symbol_action))
+            .on_action(cx.listener(Self::on_rename_symbol_action))
+            .on_action(cx.listener(Self::on_format_document_action))
+            .on_action(cx.listener(Self::on_trigger_signature_help_action))
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" && this.signature_help.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .capture_action(cx.listener(Self::on_capture_enter))
+            .capture_action(cx.listener(Self::on_capture_indent_inline))
+            .capture_action(cx.listener(Self::on_capture_outdent_inline))
+            .capture_action(cx.listener(Self::on_capture_escape))
+            .on_action(cx.listener(Self::on_code_backspace_action))
+            .on_action(cx.listener(Self::on_code_indent_action))
+            .on_action(cx.listener(Self::on_code_outdent_action))
             .size_full()
             .min_w_0()
             .min_h_0()
@@ -1237,8 +4172,8 @@ impl Render for CodeWorkbenchView {
                                             .primary()
                                             .xsmall()
                                             .label("Save")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.save_active(cx);
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.save_active(window, cx);
                                             })),
                                     ),
                                 )
@@ -1276,6 +4211,69 @@ impl Render for CodeWorkbenchView {
                             ),
                     ),
             )
+            // Breadcrumb bar
+            .when_some(self.active_breadcrumb_parts(cx), |this, (segments, symbol_chain)| {
+                let seg_count = segments.len();
+
+                this.child(
+                    h_flex()
+                        .id("code-breadcrumb-bar")
+                        .test_support()
+                        .w_full()
+                        .h(px(24.0))
+                        .px_3()
+                        .gap_1()
+                        .items_center()
+                        .overflow_hidden()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.background)
+                        .children(segments.into_iter().enumerate().flat_map(|(idx, seg)| {
+                            let is_last = idx + 1 == seg_count;
+                            let mut items = Vec::new();
+                            if idx > 0 {
+                                items.push(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("›")
+                                        .into_any_element(),
+                                );
+                            }
+                            items.push(
+                                div()
+                                    .text_xs()
+                                    .text_color(if is_last && symbol_chain.is_empty() {
+                                        theme.foreground
+                                    } else {
+                                        theme.muted_foreground
+                                    })
+                                    .child(seg)
+                                    .into_any_element(),
+                            );
+                            items
+                        }))
+                        .children(symbol_chain.into_iter().flat_map(|(name, kind)| {
+                            vec![
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("›")
+                                    .into_any_element(),
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_accent)
+                                    .child(kind)
+                                    .into_any_element(),
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.foreground)
+                                    .child(name)
+                                    .into_any_element(),
+                            ]
+                        })),
+                )
+            })
             // Language support install notice
             .when(show_install_notice, |this| {
                 let srv = active_server_lang.unwrap_or_default().to_string();
@@ -1360,9 +4358,47 @@ impl Render for CodeWorkbenchView {
             // Editor body
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .when_some(self.rename_prompt.as_ref(), |this, prompt| {
+                        this.child(
+                            v_flex()
+                                .id("code-rename-prompt")
+                                .test_support()
+                                .absolute()
+                                .top_2()
+                                .right_4()
+                                .w(px(280.0))
+                                .p_2()
+                                .gap_1p5()
+                                .bg(theme.popover)
+                                .border_1()
+                                .border_color(theme.border)
+                                .rounded(theme.radius)
+                                .shadow_md()
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme.foreground)
+                                                .child("Rename Symbol"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("Enter to rename · Esc to cancel"),
+                                        ),
+                                )
+                                .child(Input::new(&prompt.input).small()),
+                        )
+                    })
                     .child(if let Some(tab) = self.active_tab() {
                         if tab.binary {
                             v_flex()
@@ -1405,14 +4441,52 @@ impl Render for CodeWorkbenchView {
                                     )
                                 })
                                 .child(
-                                    div().flex_1().min_h_0().w_full().child(
+                                    div().flex_1().min_h_0().w_full().child({
+                                        let paste_state = tab.editor_state.clone();
+                                        let format_on_paste = self.settings.format_on_paste;
+                                        let tab_truncated = tab.truncated;
+                                        let line_height = self.settings.line_height;
                                         Editor::new(&tab.editor_state)
                                             .bordered(false)
                                             .appearance(false)
                                             .readonly(tab.truncated)
+                                            .when(line_height > 0.0, |this| {
+                                                this.line_height(relative(line_height))
+                                            })
+                                            .on_paste(move |clipboard, window, cx| {
+                                                if !format_on_paste || tab_truncated {
+                                                    return false;
+                                                }
+                                                let Some(pasted) = clipboard.text() else {
+                                                    return false;
+                                                };
+                                                if !pasted.contains('\n') {
+                                                    return false;
+                                                }
+                                                paste_state.update(cx, |state, cx| {
+                                                    let text = state.value().to_string();
+                                                    let sel = state.selected_range();
+                                                    let Some(formatted) = reindent_pasted_text(
+                                                        &text,
+                                                        sel.clone(),
+                                                        &pasted,
+                                                    ) else {
+                                                        return false;
+                                                    };
+                                                    state.set_selected_range(sel.clone(), cx);
+                                                    let utf16 = byte_range_to_utf16(&text, sel);
+                                                    state.replace_text_in_range(
+                                                        Some(utf16),
+                                                        &formatted,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    true
+                                                })
+                                            })
                                             .h_full()
-                                            .w_full(),
-                                    ),
+                                            .w_full()
+                                    }),
                                 )
                                 .into_any_element()
                         }
@@ -1458,11 +4532,152 @@ impl Render for CodeWorkbenchView {
                                 .border_b_1()
                                 .border_color(theme.border)
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(theme.foreground)
-                                        .child(format!("Problems ({diag_count})")),
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme.foreground)
+                                                .child(format!("Problems ({diag_count})")),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .child(
+                                                    div().id("problems-filter-all").test_support().child(
+                                                        Button::new("problems-filter-all-btn")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .selected(
+                                                                self.problems_severity_filter
+                                                                    == ProblemsSeverityFilter::All,
+                                                            )
+                                                            .label("All")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.problems_severity_filter =
+                                                                    ProblemsSeverityFilter::All;
+                                                                cx.notify();
+                                                            })),
+                                                    ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("problems-filter-errors")
+                                                        .test_support()
+                                                        .child(
+                                                            Button::new("problems-filter-errors-btn")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .selected(
+                                                                    self.problems_severity_filter
+                                                                        == ProblemsSeverityFilter::Errors,
+                                                                )
+                                                                .label("Errors")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.problems_severity_filter =
+                                                                            ProblemsSeverityFilter::Errors;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("problems-filter-warnings")
+                                                        .test_support()
+                                                        .child(
+                                                            Button::new(
+                                                                "problems-filter-warnings-btn",
+                                                            )
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .selected(
+                                                                self.problems_severity_filter
+                                                                    == ProblemsSeverityFilter::Warnings,
+                                                            )
+                                                            .label("Warnings")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.problems_severity_filter =
+                                                                        ProblemsSeverityFilter::Warnings;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("problems-filter-info")
+                                                        .test_support()
+                                                        .child(
+                                                            Button::new("problems-filter-info-btn")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .selected(
+                                                                    self.problems_severity_filter
+                                                                        == ProblemsSeverityFilter::Info,
+                                                                )
+                                                                .label("Info")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.problems_severity_filter =
+                                                                            ProblemsSeverityFilter::Info;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .child(
+                                                    div().id("problems-scope-all").test_support().child(
+                                                        Button::new("problems-scope-all-btn")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .selected(
+                                                                self.problems_scope_filter
+                                                                    == ProblemsScopeFilter::AllFiles,
+                                                            )
+                                                            .label("All files")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.problems_scope_filter =
+                                                                    ProblemsScopeFilter::AllFiles;
+                                                                cx.notify();
+                                                            })),
+                                                    ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("problems-scope-current")
+                                                        .test_support()
+                                                        .child(
+                                                            Button::new(
+                                                                "problems-scope-current-btn",
+                                                            )
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .selected(
+                                                                self.problems_scope_filter
+                                                                    == ProblemsScopeFilter::CurrentFile,
+                                                            )
+                                                            .label("Current file")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.problems_scope_filter =
+                                                                        ProblemsScopeFilter::CurrentFile;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        ),
+                                                ),
+                                        ),
                                 )
                                 .child(
                                     Button::new("problems-close")
@@ -1483,7 +4698,7 @@ impl Render for CodeWorkbenchView {
                                 .overflow_y_scrollbar()
                                 .p_1p5()
                                 .gap_0p5()
-                                .children(all_diags.into_iter().enumerate().map(|(idx, item)| {
+                                .children(filtered_diags.into_iter().enumerate().map(|(idx, item)| {
                                     let (sev_icon, sev_color) = match item.diagnostic.severity {
                                         Some(LspSeverity::ERROR) => {
                                             (IconName::CircleX, theme.danger)
@@ -1496,8 +4711,10 @@ impl Render for CodeWorkbenchView {
                                     let line = item.diagnostic.range.start.line;
                                     let col = item.diagnostic.range.start.character;
                                     let p = item.path.clone();
+                                    let meta = format_diagnostic_metadata(&item.diagnostic);
                                     h_flex()
                                         .id(("problem-row", idx))
+                                        .test_support()
                                         .px_2()
                                         .py_1()
                                         .gap_2()
@@ -1519,6 +4736,15 @@ impl Render for CodeWorkbenchView {
                                                 .text_color(theme.foreground)
                                                 .child(item.diagnostic.message),
                                         )
+                                        .when_some(meta, |el, meta| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_family(theme.mono_font_family.clone())
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(meta),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .text_xs()
@@ -1560,7 +4786,15 @@ impl Render for CodeWorkbenchView {
                         .then_some(srv_opt.as_ref())
                         .flatten()
                         .map(|s| (s.clone(), self.lsp.state_for(s)));
-                let view_for_lang = entity;
+                let view_for_lang = entity.clone();
+                let view_for_indent = entity;
+                let indent_label = if self.settings.insert_spaces {
+                    format!("Spaces: {}", self.settings.tab_size)
+                } else {
+                    format!("Tabs: {}", self.settings.tab_size)
+                };
+                let insert_spaces = self.settings.insert_spaces;
+                let current_tab_size = self.settings.tab_size;
 
                 StatusBar::new()
                     .left(
@@ -1623,6 +4857,124 @@ impl Render for CodeWorkbenchView {
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
                                         .child(format!("Ln {}, Col {}", pos.line + 1, pos.character + 1)),
+                                )
+                            })
+                            .child({
+                                Popover::new("code-indentation-popover")
+                                    .open(self.indentation_popover_open)
+                                    .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                                        this.indentation_popover_open = *open;
+                                        cx.notify();
+                                    }))
+                                    .trigger(
+                                        Button::new("code-indentation-btn")
+                                            .ghost()
+                                            .xsmall()
+                                            .label(indent_label),
+                                    )
+                                    .content(move |_, _, cx| {
+                                        let v_spaces = view_for_indent.clone();
+                                        let v_tabs = view_for_indent.clone();
+                                        v_flex()
+                                            .w(px(210.))
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .child("Indentation"),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .child(
+                                                        Button::new("indent-mode-spaces")
+                                                            .outline()
+                                                            .xsmall()
+                                                            .flex_1()
+                                                            .selected(insert_spaces)
+                                                            .label("Spaces")
+                                                            .on_click(move |_, _, cx| {
+                                                                v_spaces.update(cx, |this, cx| {
+                                                                    this.apply_indentation_settings(
+                                                                        true,
+                                                                        current_tab_size,
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new("indent-mode-tabs")
+                                                            .outline()
+                                                            .xsmall()
+                                                            .flex_1()
+                                                            .selected(!insert_spaces)
+                                                            .label("Tabs")
+                                                            .on_click(move |_, _, cx| {
+                                                                v_tabs.update(cx, |this, cx| {
+                                                                    this.apply_indentation_settings(
+                                                                        false,
+                                                                        current_tab_size,
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("Tab size"),
+                                            )
+                                            .child(
+                                                h_flex().gap_1().children(
+                                                    TAB_SIZE_OPTIONS.iter().copied().map(|size| {
+                                                        let v_size = view_for_indent.clone();
+                                                        let id = match size {
+                                                            2 => "indent-size-2",
+                                                            4 => "indent-size-4",
+                                                            _ => "indent-size-8",
+                                                        };
+                                                        Button::new(id)
+                                                            .outline()
+                                                            .xsmall()
+                                                            .flex_1()
+                                                            .selected(current_tab_size == size)
+                                                            .label(size.to_string())
+                                                            .on_click(move |_, _, cx| {
+                                                                v_size.update(cx, |this, cx| {
+                                                                    this.indentation_popover_open =
+                                                                        false;
+                                                                    this.apply_indentation_settings(
+                                                                        insert_spaces,
+                                                                        size,
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            })
+                                                    }),
+                                                ),
+                                            )
+                                    })
+                            })
+                            .when_some(active_line_ending, |el, ending| {
+                                el.child(
+                                    div()
+                                        .id("code-encoding-label")
+                                        .test_support()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("UTF-8"),
+                                )
+                                .child(
+                                    div()
+                                        .id("code-line-ending-label")
+                                        .test_support()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(ending.label()),
                                 )
                             })
                             .child({
@@ -1840,6 +5192,12 @@ impl Render for CodeWorkbenchView {
                                                                                     content,
                                                                                 ));
                                                                             }
+                                                                            this.sync_tab_visuals(
+                                                                                &active,
+                                                                                true,
+                                                                                false,
+                                                                                cx,
+                                                                            );
                                                                         }
                                                                         this.language_popover_open =
                                                                             false;
@@ -1863,6 +5221,9 @@ impl Render for CodeWorkbenchView {
                                                                             }
                                                                         }
                                                                         this.sync_lsp_to_tabs(cx);
+                                                                        if let Some(active) = this.active_path.clone() {
+                                                                            this.schedule_syntax_diagnostics(&active, cx);
+                                                                        }
                                                                         cx.notify();
                                                                     });
                                                                 })
@@ -1874,6 +5235,145 @@ impl Render for CodeWorkbenchView {
                             }),
                     )
             })
+            .when_some(
+                self.signature_help
+                    .as_ref()
+                    .filter(|sig| self.active_path.as_deref() == Some(sig.path.as_str()))
+                    .and_then(|sig| {
+                        let tab = self.active_tab()?;
+                        let state = tab.editor_state.read(cx);
+                        let cursor = state.cursor();
+                        let bounds = state
+                            .range_to_bounds(&(cursor..cursor))
+                            .or_else(|| state.cursor_layout().map(|(b, _)| b))
+                            .unwrap_or_else(|| state.input_bounds());
+                        let active_sig = sig.help.signatures.get(sig.active_signature)?;
+                        Some((sig.clone(), active_sig.clone(), bounds))
+                    }),
+                |this, (sig_state, active_sig, caret_bounds)| {
+                    let total = sig_state.help.signatures.len();
+                    let active_idx = sig_state.active_signature + 1;
+                    let active_param = active_sig
+                        .active_parameter
+                        .or(sig_state.help.active_parameter);
+                    let active_range = active_parameter_byte_range(&active_sig, active_param);
+                    let doc_text = active_param
+                        .and_then(|idx| active_sig.parameters.as_ref()?.get(idx as usize))
+                        .and_then(|p| p.documentation.as_ref())
+                        .or(active_sig.documentation.as_ref())
+                        .map(|d| documentation_text(d).to_string());
+
+                    let pos_x = caret_bounds.left().max(px(8.0));
+                    let pos_y = if caret_bounds.top() > px(80.0) {
+                        caret_bounds.top() - px(44.0)
+                    } else {
+                        caret_bounds.bottom() + px(4.0)
+                    };
+
+                    this.child(
+                        deferred(
+                            v_flex()
+                                .id("signature-help-popover")
+                                .test_support()
+                                .occlude()
+                                .absolute()
+                                .left(pos_x)
+                                .top(pos_y)
+                                .max_w(px(520.0))
+                                .bg(theme.popover)
+                                .border_1()
+                                .border_color(theme.border)
+                                .rounded(theme.radius)
+                                .shadow_md()
+                                .px_2p5()
+                                .py_1p5()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .when(total > 1, |row| {
+                                            row.child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_0p5()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(
+                                                        div()
+                                                            .id("signature-help-prev")
+                                                            .cursor_pointer()
+                                                            .px_1()
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.cycle_signature_overload(-1, cx);
+                                                            }))
+                                                            .child("‹"),
+                                                    )
+                                                    .child(format!("{active_idx}/{total}"))
+                                                    .child(
+                                                        div()
+                                                            .id("signature-help-next")
+                                                            .cursor_pointer()
+                                                            .px_1()
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.cycle_signature_overload(1, cx);
+                                                            }))
+                                                            .child("›"),
+                                                    ),
+                                            )
+                                        })
+                                        .child({
+                                            let label = &active_sig.label;
+                                            let mono = theme.mono_font_family.clone();
+                                            if let Some(range) = active_range {
+                                                let before = label[..range.start].to_string();
+                                                let active_part = label[range.clone()].to_string();
+                                                let after = label[range.end..].to_string();
+                                                h_flex()
+                                                    .font_family(mono)
+                                                    .text_xs()
+                                                    .child(
+                                                        div()
+                                                            .text_color(theme.foreground)
+                                                            .child(before),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("signature-help-active-param")
+                                                            .test_support()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(theme.accent)
+                                                            .child(active_part),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_color(theme.foreground)
+                                                            .child(after),
+                                                    )
+                                                    .into_any_element()
+                                            } else {
+                                                div()
+                                                    .font_family(mono)
+                                                    .text_xs()
+                                                    .text_color(theme.foreground)
+                                                    .child(label.clone())
+                                                    .into_any_element()
+                                            }
+                                        }),
+                                )
+                                .when_some(doc_text.filter(|d| !d.is_empty()), |col, doc| {
+                                    col.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(doc),
+                                    )
+                                }),
+                        )
+                        .with_priority(2),
+                    )
+                },
+            )
     }
 }
 
@@ -1930,7 +5430,7 @@ mod tests {
         });
 
         let (modal, window) = cx.add_window_view(|window, cx| {
-            QuickOpenModal::new(project.id, Rc::new(|_, _, _| {}), window, cx)
+            QuickOpenModal::new(project.id, None, Rc::new(|_, _, _| {}), None, window, cx)
         });
         window.run_until_parked();
 

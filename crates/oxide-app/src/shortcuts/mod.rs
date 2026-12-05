@@ -29,6 +29,38 @@ actions!(
         SaveAllFiles,
         QuickOpen,
         FindInFile,
+        FindAndReplace,
+        ToggleLineComment,
+        ToggleBlockComment,
+        MoveLineUp,
+        MoveLineDown,
+        DuplicateLineUp,
+        DuplicateLineDown,
+        DeleteLine,
+        InsertLineBelow,
+        SelectNextOccurrence,
+        SelectAllOccurrences,
+        Fold,
+        Unfold,
+        FoldAll,
+        UnfoldAll,
+        TriggerCompletions,
+        NextProblem,
+        PreviousProblem,
+        QuickFix,
+        JumpToMatchingBracket,
+        GoToDefinition,
+        ShowHover,
+        NavigateBack,
+        NavigateForward,
+        GoToLine,
+        GoToSymbol,
+        RenameSymbol,
+        FormatDocument,
+        TriggerSignatureHelp,
+        CodeBackspace,
+        CodeIndent,
+        CodeOutdent,
         Undo,
         Redo,
         Cut,
@@ -65,6 +97,36 @@ pub enum ShortcutActionId {
     ToggleMaximizeHalf,
     SaveFile,
     SaveAllFiles,
+    FindInFile,
+    FindAndReplace,
+    ToggleLineComment,
+    ToggleBlockComment,
+    MoveLineUp,
+    MoveLineDown,
+    DuplicateLineUp,
+    DuplicateLineDown,
+    DeleteLine,
+    InsertLineBelow,
+    SelectNextOccurrence,
+    SelectAllOccurrences,
+    Fold,
+    Unfold,
+    FoldAll,
+    UnfoldAll,
+    TriggerCompletions,
+    NextProblem,
+    PreviousProblem,
+    QuickFix,
+    JumpToMatchingBracket,
+    GoToDefinition,
+    ShowHover,
+    NavigateBack,
+    NavigateForward,
+    GoToLine,
+    GoToSymbol,
+    RenameSymbol,
+    FormatDocument,
+    TriggerSignatureHelp,
     TerminalZoomIn,
     TerminalZoomOut,
     TerminalZoomReset,
@@ -230,6 +292,236 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         category: ShortcutCategory::Code,
         label: "Save all files",
         default_binding: "Mod+Shift+S",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FindInFile,
+        category: ShortcutCategory::Code,
+        label: "Find in file",
+        default_binding: "Mod+F",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FindAndReplace,
+        category: ShortcutCategory::Code,
+        label: "Find and replace",
+        default_binding: if cfg!(target_os = "macos") {
+            "Mod+Alt+F"
+        } else {
+            "Ctrl+H"
+        },
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::ToggleLineComment,
+        category: ShortcutCategory::Code,
+        label: "Toggle line comment",
+        default_binding: "Mod+/",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::ToggleBlockComment,
+        category: ShortcutCategory::Code,
+        label: "Toggle block comment",
+        default_binding: "Shift+Alt+A",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::MoveLineUp,
+        category: ShortcutCategory::Code,
+        label: "Move line up",
+        default_binding: "Alt+Up",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::MoveLineDown,
+        category: ShortcutCategory::Code,
+        label: "Move line down",
+        default_binding: "Alt+Down",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::DuplicateLineUp,
+        category: ShortcutCategory::Code,
+        label: "Duplicate line up",
+        default_binding: "Shift+Alt+Up",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::DuplicateLineDown,
+        category: ShortcutCategory::Code,
+        label: "Duplicate line down",
+        default_binding: "Shift+Alt+Down",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::DeleteLine,
+        category: ShortcutCategory::Code,
+        label: "Delete line",
+        default_binding: "Mod+Shift+K",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::InsertLineBelow,
+        category: ShortcutCategory::Code,
+        label: "Insert line below",
+        default_binding: "Mod+Enter",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectNextOccurrence,
+        category: ShortcutCategory::Code,
+        label: "Select next occurrence",
+        default_binding: "Mod+D",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectAllOccurrences,
+        category: ShortcutCategory::Code,
+        label: "Select all occurrences",
+        default_binding: "Mod+Shift+L",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::Fold,
+        category: ShortcutCategory::Code,
+        label: "Fold",
+        default_binding: if cfg!(target_os = "macos") {
+            "Mod+Alt+["
+        } else {
+            "Ctrl+Shift+["
+        },
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::Unfold,
+        category: ShortcutCategory::Code,
+        label: "Unfold",
+        default_binding: if cfg!(target_os = "macos") {
+            "Mod+Alt+]"
+        } else {
+            "Ctrl+Shift+]"
+        },
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FoldAll,
+        category: ShortcutCategory::Code,
+        label: "Fold all",
+        default_binding: "Mod+Shift+Alt+[",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::UnfoldAll,
+        category: ShortcutCategory::Code,
+        label: "Unfold all",
+        default_binding: "Mod+Shift+Alt+]",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::TriggerCompletions,
+        category: ShortcutCategory::Code,
+        label: "Trigger completions",
+        default_binding: "Ctrl+Space",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::NextProblem,
+        category: ShortcutCategory::Code,
+        label: "Next problem",
+        default_binding: "F8",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::PreviousProblem,
+        category: ShortcutCategory::Code,
+        label: "Previous problem",
+        default_binding: "Shift+F8",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::QuickFix,
+        category: ShortcutCategory::Code,
+        label: "Quick Fix",
+        default_binding: "Mod+.",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::JumpToMatchingBracket,
+        category: ShortcutCategory::Code,
+        label: "Jump to matching bracket",
+        default_binding: "Mod+Shift+\\",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::GoToDefinition,
+        category: ShortcutCategory::Code,
+        label: "Go to definition",
+        default_binding: "F12",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::ShowHover,
+        category: ShortcutCategory::Code,
+        label: "Show hover",
+        default_binding: "Mod+Alt+I",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::NavigateBack,
+        category: ShortcutCategory::Code,
+        label: "Go back",
+        default_binding: if cfg!(target_os = "macos") {
+            "Ctrl+-"
+        } else {
+            "Alt+Left"
+        },
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::NavigateForward,
+        category: ShortcutCategory::Code,
+        label: "Go forward",
+        default_binding: if cfg!(target_os = "macos") {
+            "Ctrl+Shift+-"
+        } else {
+            "Alt+Right"
+        },
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::GoToLine,
+        category: ShortcutCategory::Code,
+        label: "Go to line",
+        default_binding: "Ctrl+G",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::GoToSymbol,
+        category: ShortcutCategory::Code,
+        label: "Go to symbol in file",
+        default_binding: "Mod+Shift+O",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::RenameSymbol,
+        category: ShortcutCategory::Code,
+        label: "Rename symbol",
+        default_binding: "F2",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FormatDocument,
+        category: ShortcutCategory::Code,
+        label: "Format document",
+        default_binding: "Shift+Alt+F",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::TriggerSignatureHelp,
+        category: ShortcutCategory::Code,
+        label: "Trigger parameter hints",
+        default_binding: "Mod+Shift+Space",
         scope: ShortcutScope::Code,
     },
 ];
@@ -548,6 +840,58 @@ impl ShortcutsGlobal {
     }
 }
 
+fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
+    match id {
+        ShortcutActionId::OpenSettings => Box::new(OpenSettings),
+        ShortcutActionId::ToggleSidebar => Box::new(ToggleSidebar),
+        ShortcutActionId::ToggleTools => Box::new(ToggleTools),
+        ShortcutActionId::NewTerminalPicker => Box::new(NewTerminalPicker),
+        ShortcutActionId::NewTerminal => Box::new(NewTerminal),
+        ShortcutActionId::CloseTerminal => Box::new(CloseTerminal),
+        ShortcutActionId::PreviousTerminal => Box::new(PreviousTerminal),
+        ShortcutActionId::NextTerminal => Box::new(NextTerminal),
+        ShortcutActionId::OpenFiles => Box::new(OpenFiles),
+        ShortcutActionId::OpenIssues => Box::new(OpenIssues),
+        ShortcutActionId::OpenPullRequests => Box::new(OpenPullRequests),
+        ShortcutActionId::ToggleMaximizeHalf => Box::new(ToggleMaximizeHalf),
+        ShortcutActionId::SaveFile => Box::new(SaveFile),
+        ShortcutActionId::SaveAllFiles => Box::new(SaveAllFiles),
+        ShortcutActionId::FindInFile => Box::new(FindInFile),
+        ShortcutActionId::FindAndReplace => Box::new(FindAndReplace),
+        ShortcutActionId::ToggleLineComment => Box::new(ToggleLineComment),
+        ShortcutActionId::ToggleBlockComment => Box::new(ToggleBlockComment),
+        ShortcutActionId::MoveLineUp => Box::new(MoveLineUp),
+        ShortcutActionId::MoveLineDown => Box::new(MoveLineDown),
+        ShortcutActionId::DuplicateLineUp => Box::new(DuplicateLineUp),
+        ShortcutActionId::DuplicateLineDown => Box::new(DuplicateLineDown),
+        ShortcutActionId::DeleteLine => Box::new(DeleteLine),
+        ShortcutActionId::InsertLineBelow => Box::new(InsertLineBelow),
+        ShortcutActionId::SelectNextOccurrence => Box::new(SelectNextOccurrence),
+        ShortcutActionId::SelectAllOccurrences => Box::new(SelectAllOccurrences),
+        ShortcutActionId::Fold => Box::new(Fold),
+        ShortcutActionId::Unfold => Box::new(Unfold),
+        ShortcutActionId::FoldAll => Box::new(FoldAll),
+        ShortcutActionId::UnfoldAll => Box::new(UnfoldAll),
+        ShortcutActionId::TriggerCompletions => Box::new(TriggerCompletions),
+        ShortcutActionId::NextProblem => Box::new(NextProblem),
+        ShortcutActionId::PreviousProblem => Box::new(PreviousProblem),
+        ShortcutActionId::QuickFix => Box::new(QuickFix),
+        ShortcutActionId::JumpToMatchingBracket => Box::new(JumpToMatchingBracket),
+        ShortcutActionId::GoToDefinition => Box::new(GoToDefinition),
+        ShortcutActionId::ShowHover => Box::new(ShowHover),
+        ShortcutActionId::NavigateBack => Box::new(NavigateBack),
+        ShortcutActionId::NavigateForward => Box::new(NavigateForward),
+        ShortcutActionId::GoToLine => Box::new(GoToLine),
+        ShortcutActionId::GoToSymbol => Box::new(GoToSymbol),
+        ShortcutActionId::RenameSymbol => Box::new(RenameSymbol),
+        ShortcutActionId::FormatDocument => Box::new(FormatDocument),
+        ShortcutActionId::TriggerSignatureHelp => Box::new(TriggerSignatureHelp),
+        ShortcutActionId::TerminalZoomIn => Box::new(TerminalZoomIn),
+        ShortcutActionId::TerminalZoomOut => Box::new(TerminalZoomOut),
+        ShortcutActionId::TerminalZoomReset => Box::new(TerminalZoomReset),
+    }
+}
+
 /// Binds all active shortcuts and builds the native application menu bar.
 ///
 /// Keybindings MUST be registered before `cx.set_menus` so GPUI bakes shortcuts into menu items.
@@ -598,29 +942,29 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         let predicate = KeyBindingContextPredicate::parse(&context_expr)
             .ok()
             .map(Rc::new);
-        let action: Box<dyn Action> = match spec.id {
-            ShortcutActionId::OpenSettings => Box::new(OpenSettings),
-            ShortcutActionId::ToggleSidebar => Box::new(ToggleSidebar),
-            ShortcutActionId::ToggleTools => Box::new(ToggleTools),
-            ShortcutActionId::NewTerminalPicker => Box::new(NewTerminalPicker),
-            ShortcutActionId::NewTerminal => Box::new(NewTerminal),
-            ShortcutActionId::CloseTerminal => Box::new(CloseTerminal),
-            ShortcutActionId::PreviousTerminal => Box::new(PreviousTerminal),
-            ShortcutActionId::NextTerminal => Box::new(NextTerminal),
-            ShortcutActionId::OpenFiles => Box::new(OpenFiles),
-            ShortcutActionId::OpenIssues => Box::new(OpenIssues),
-            ShortcutActionId::OpenPullRequests => Box::new(OpenPullRequests),
-            ShortcutActionId::ToggleMaximizeHalf => Box::new(ToggleMaximizeHalf),
-            ShortcutActionId::SaveFile => Box::new(SaveFile),
-            ShortcutActionId::SaveAllFiles => Box::new(SaveAllFiles),
-            ShortcutActionId::TerminalZoomIn => Box::new(TerminalZoomIn),
-            ShortcutActionId::TerminalZoomOut => Box::new(TerminalZoomOut),
-            ShortcutActionId::TerminalZoomReset => Box::new(TerminalZoomReset),
-        };
+        let action_box = action_for_shortcut(spec.id);
         if let Ok(binding) =
-            KeyBinding::load(&keystroke, action, predicate.clone(), false, None, cx)
+            KeyBinding::load(&keystroke, action_box, predicate.clone(), false, None, cx)
         {
             bindings.push(binding);
+        }
+        // Code-scoped shortcuts also bind on `Input` after preserved `gpui-kit`
+        // bindings so they take precedence over `gpui-kit`'s default `Input`
+        // bindings (such as `shift-alt-up` / `ctrl-h` / `cmd-f`) when the Code
+        // editor has focus. `CodeWorkbenchView` propagates when its active
+        // `EditorState` is not focused, and `OxideTerminal` does not have `Input`.
+        if spec.scope == ShortcutScope::Code {
+            let input_predicate = KeyBindingContextPredicate::parse("Input").ok().map(Rc::new);
+            if let Ok(binding) = KeyBinding::load(
+                &keystroke,
+                action_for_shortcut(spec.id),
+                input_predicate,
+                false,
+                None,
+                cx,
+            ) {
+                bindings.push(binding);
+            }
         }
         // US keyboards send `=` (unshifted) or `+`/`=` (with Shift) for Cmd/Ctrl-+;
         // European keyboards send `+` (unshifted). Bind the `=` and shifted variants too.
@@ -649,22 +993,30 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
     if let Ok(binding) = KeyBinding::load(
         "secondary-p",
         Box::new(QuickOpen),
-        code_predicate.clone(),
-        false,
-        None,
-        cx,
-    ) {
-        bindings.push(binding);
-    }
-    if let Ok(binding) = KeyBinding::load(
-        "secondary-f",
-        Box::new(FindInFile),
         code_predicate,
         false,
         None,
         cx,
     ) {
         bindings.push(binding);
+    }
+
+    // Code-context editing interceptions: bind on `Input` (after preserved `gpui-kit`
+    // bindings so these are evaluated first at `Input` depth). `CodeWorkbenchView` handles
+    // them only when its active Code `EditorState` is focused and not in IME composition,
+    // propagating otherwise so `gpui-kit`'s standard `Input` bindings run untouched and
+    // Terminal priority is preserved (`OxideTerminal` does not have `Input`).
+    let input_predicate = KeyBindingContextPredicate::parse("Input").ok().map(Rc::new);
+    for (keystroke, action) in [
+        ("backspace", Box::new(CodeBackspace) as Box<dyn Action>),
+        ("tab", Box::new(CodeIndent)),
+        ("shift-tab", Box::new(CodeOutdent)),
+    ] {
+        if let Ok(binding) =
+            KeyBinding::load(keystroke, action, input_predicate.clone(), false, None, cx)
+        {
+            bindings.push(binding);
+        }
     }
 
     if let Ok(binding) = KeyBinding::load("secondary-q", Box::new(Quit), None, false, None, cx) {
@@ -779,5 +1131,161 @@ mod tests {
         assert_eq!(zoom_reset.to_gpui_keystroke(), "secondary-0");
         assert_eq!(format_shortcut("Mod+0", true), "⌘0");
         assert_eq!(format_shortcut("Mod+0", false), "Ctrl+0");
+    }
+
+    #[test]
+    fn trigger_completions_shortcut_is_ctrl_space_scoped_to_code() {
+        let spec = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == ShortcutActionId::TriggerCompletions)
+            .expect("TriggerCompletions spec");
+        assert_eq!(spec.category, ShortcutCategory::Code);
+        assert_eq!(spec.scope, ShortcutScope::Code);
+        assert_eq!(spec.default_binding, "Ctrl+Space");
+        let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid Ctrl+Space");
+        assert_eq!(parsed.to_gpui_keystroke(), "ctrl-space");
+    }
+
+    #[test]
+    fn problem_navigation_shortcuts_are_f8_and_shift_f8_scoped_to_code() {
+        let next = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == ShortcutActionId::NextProblem)
+            .expect("NextProblem spec");
+        assert_eq!(next.category, ShortcutCategory::Code);
+        assert_eq!(next.scope, ShortcutScope::Code);
+        assert_eq!(next.default_binding, "F8");
+        let parsed_next = ParsedShortcut::parse(next.default_binding).expect("valid F8");
+        assert_eq!(parsed_next.to_gpui_keystroke(), "f8");
+
+        let prev = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == ShortcutActionId::PreviousProblem)
+            .expect("PreviousProblem spec");
+        assert_eq!(prev.category, ShortcutCategory::Code);
+        assert_eq!(prev.scope, ShortcutScope::Code);
+        assert_eq!(prev.default_binding, "Shift+F8");
+        let parsed_prev = ParsedShortcut::parse(prev.default_binding).expect("valid Shift+F8");
+        assert_eq!(parsed_prev.to_gpui_keystroke(), "shift-f8");
+    }
+
+    #[test]
+    fn quick_fix_shortcut_is_mod_dot_scoped_to_code() {
+        let spec = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == ShortcutActionId::QuickFix)
+            .expect("QuickFix spec");
+        assert_eq!(spec.category, ShortcutCategory::Code);
+        assert_eq!(spec.scope, ShortcutScope::Code);
+        assert_eq!(spec.default_binding, "Mod+.");
+        let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid Mod+.");
+        assert_eq!(parsed.to_gpui_keystroke(), "secondary-.");
+    }
+
+    #[test]
+    fn goto_def_hover_and_nav_history_shortcuts_are_scoped_to_code() {
+        let expected = [
+            (ShortcutActionId::GoToDefinition, "F12", "f12"),
+            (ShortcutActionId::ShowHover, "Mod+Alt+I", "alt-secondary-i"),
+            (
+                ShortcutActionId::NavigateBack,
+                if cfg!(target_os = "macos") {
+                    "Ctrl+-"
+                } else {
+                    "Alt+Left"
+                },
+                if cfg!(target_os = "macos") {
+                    "ctrl--"
+                } else {
+                    "alt-left"
+                },
+            ),
+            (
+                ShortcutActionId::NavigateForward,
+                if cfg!(target_os = "macos") {
+                    "Ctrl+Shift+-"
+                } else {
+                    "Alt+Right"
+                },
+                if cfg!(target_os = "macos") {
+                    "ctrl-shift--"
+                } else {
+                    "alt-right"
+                },
+            ),
+        ];
+
+        for (id, binding, gpui_key) in expected {
+            let spec = SHORTCUT_SPECS
+                .iter()
+                .find(|s| s.id == id)
+                .expect("shortcut spec registered");
+            assert_eq!(spec.category, ShortcutCategory::Code);
+            assert_eq!(spec.scope, ShortcutScope::Code);
+            assert_eq!(spec.default_binding, binding);
+            let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid shortcut");
+            assert_eq!(parsed.to_gpui_keystroke(), gpui_key);
+        }
+    }
+
+    #[test]
+    fn goto_line_and_symbol_shortcuts_are_scoped_to_code() {
+        let expected = [
+            (ShortcutActionId::GoToLine, "Ctrl+G", "ctrl-g"),
+            (
+                ShortcutActionId::GoToSymbol,
+                "Mod+Shift+O",
+                "shift-secondary-o",
+            ),
+        ];
+
+        for (id, binding, gpui_key) in expected {
+            let spec = SHORTCUT_SPECS
+                .iter()
+                .find(|s| s.id == id)
+                .expect("shortcut spec registered");
+            assert_eq!(spec.category, ShortcutCategory::Code);
+            assert_eq!(spec.scope, ShortcutScope::Code);
+            assert_eq!(spec.default_binding, binding);
+            let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid shortcut");
+            assert_eq!(parsed.to_gpui_keystroke(), gpui_key);
+        }
+    }
+
+    #[test]
+    fn rename_and_format_shortcuts_are_scoped_to_code() {
+        let expected = [
+            (ShortcutActionId::RenameSymbol, "F2", "f2"),
+            (
+                ShortcutActionId::FormatDocument,
+                "Shift+Alt+F",
+                "alt-shift-f",
+            ),
+        ];
+
+        for (id, binding, gpui_key) in expected {
+            let spec = SHORTCUT_SPECS
+                .iter()
+                .find(|s| s.id == id)
+                .expect("shortcut spec registered");
+            assert_eq!(spec.category, ShortcutCategory::Code);
+            assert_eq!(spec.scope, ShortcutScope::Code);
+            assert_eq!(spec.default_binding, binding);
+            let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid shortcut");
+            assert_eq!(parsed.to_gpui_keystroke(), gpui_key);
+        }
+    }
+
+    #[test]
+    fn trigger_signature_help_shortcut_is_mod_shift_space_scoped_to_code() {
+        let spec = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == ShortcutActionId::TriggerSignatureHelp)
+            .expect("TriggerSignatureHelp spec");
+        assert_eq!(spec.category, ShortcutCategory::Code);
+        assert_eq!(spec.scope, ShortcutScope::Code);
+        assert_eq!(spec.default_binding, "Mod+Shift+Space");
+        let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid Mod+Shift+Space");
+        assert_eq!(parsed.to_gpui_keystroke(), "shift-secondary-space");
     }
 }
