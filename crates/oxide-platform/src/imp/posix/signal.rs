@@ -39,6 +39,15 @@ pub(crate) fn signal_process(pid: i32, signal: i32) -> std::io::Result<()> {
     }
 }
 
+/// Treats `ESRCH` as success when signaling a process or group that is meant to end: by the
+/// time the signal arrives, it may already be gone.
+pub(crate) fn ignore_gone(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        other => other,
+    }
+}
+
 /// The session id of `pid`, or `None` when it is gone or not a real process id.
 pub(crate) fn session_of(pid: i32) -> Option<i32> {
     if pid < 2 {
@@ -73,5 +82,14 @@ mod tests {
             let error = signal_process(pid, 0).expect_err("must refuse");
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "pid {pid}");
         }
+    }
+
+    #[test]
+    fn ignore_gone_treats_esrch_as_ok_and_preserves_other_errors() {
+        assert!(ignore_gone(Ok(())).is_ok());
+        assert!(ignore_gone(Err(std::io::Error::from_raw_os_error(libc::ESRCH))).is_ok());
+        let perm = ignore_gone(Err(std::io::Error::from_raw_os_error(libc::EPERM)))
+            .expect_err("non-ESRCH error must be preserved");
+        assert_eq!(perm.raw_os_error(), Some(libc::EPERM));
     }
 }

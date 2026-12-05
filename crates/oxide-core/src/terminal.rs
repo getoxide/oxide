@@ -13,7 +13,7 @@ use serde::Serialize;
 use std::collections::VecDeque;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,9 @@ pub struct TerminalSession {
     /// The branch of the repository it is in, worked out again at each prompt and whenever the
     /// repository's Git folder changes.
     pub branch: Arc<BranchTracker>,
+    /// Set once [`Self::close`] has finished so [`Drop`] does not send a second `Close` while the
+    /// actor thread is unwinding.
+    closed: AtomicBool,
 }
 
 enum SessionCommand {
@@ -306,6 +309,7 @@ impl TerminalSession {
             block_token,
             place,
             branch,
+            closed: AtomicBool::new(false),
         })
     }
 
@@ -377,10 +381,17 @@ impl TerminalSession {
     }
 
     pub fn close(&self) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
         let (reply, result) = bounded(1);
         if self.commands.send(SessionCommand::Close(reply)).is_ok() {
-            diag::best_effort("recv", result.recv());
+            // Disconnected only means the actor already exited from a concurrent close.
+            match result.recv() {
+                Ok(()) | Err(_) => {}
+            }
         }
+        self.closed.store(true, Ordering::Release);
     }
 }
 
