@@ -42,7 +42,7 @@ jobs:
     name: build (${{ inputs.platform }})
     # Linux builds on the oldest supported runner: an AppImage or .deb links the glibc it
     # was built against, so building on 22.04 keeps it running on older distributions.
-    runs-on: ${{ fromJSON('{"macos-aarch64":"macos-26","windows-x64":"windows-2025","windows-aarch64":"windows-11-arm","linux-x64":"ubuntu-22.04","linux-aarch64":"ubuntu-22.04-arm"}')[inputs.platform] }}
+    runs-on: ${{ fromJSON('{"macos-aarch64":"macos-27","windows-x64":"windows-2025","windows-aarch64":"windows-11-arm","linux-x64":"ubuntu-22.04","linux-aarch64":"ubuntu-22.04-arm"}')[inputs.platform] }}
     timeout-minutes: 75
     environment: ${{ inputs.release && 'release' || '' }}
     outputs:

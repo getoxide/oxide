@@ -66,7 +66,7 @@ Every decision the pipeline makes (which lanes a change needs, whether the gate 
 
 ## CI jobs
 
-The workflow is [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). Triggers: `pull_request`, `push` to `main` and `release/**`, and manual dispatch. The token is read-only by default and each job asks for more only if it needs it. Concurrency is per ref: a new push cancels the superseded PR run, but a `main` run always finishes. Every job has a timeout sized to its normal duration, and every network-dependent step (GitHub API, tool downloads, package indexes, dependency review) has an explicit step timeout of at most 2 minutes and names the failing service on error. Runners are pinned to `ubuntu-24.04`, `macos-26` (Apple Silicon) and `windows-2025`; the shared build also uses `windows-11-arm`, `ubuntu-22.04` and `ubuntu-22.04-arm` (the native Arm runners are free for public repositories).
+The workflow is [`.github/workflows/ci.yml`](../.github/workflows/ci.yml). Triggers: `pull_request`, `push` to `main` and `release/**`, and manual dispatch. The token is read-only by default and each job asks for more only if it needs it. Concurrency is per ref: a new push cancels the superseded PR run, but a `main` run always finishes. Every job has a timeout sized to its normal duration, and every network-dependent step (GitHub API, tool downloads, package indexes, dependency review) has an explicit step timeout of at most 2 minutes and names the failing service on error. Runners are pinned to `ubuntu-24.04`, `macos-27` (Apple Silicon) and `windows-2025`; the shared build also uses `windows-11-arm`, `ubuntu-22.04` and `ubuntu-22.04-arm` (the native Arm runners are free for public repositories).
 
 In the tables, **Blocking** means a red job turns `gate` red. Every job below blocks.
 
@@ -351,7 +351,7 @@ Only a Release Manager does this. Hotfixes on `release/x.y` branches follow the 
 | dmgbuild (version and SHA-256) | `tools/packaging/macos-requirements.txt` | by hand |
 | nsis `3.11` (SHA-256 `c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1`), nsis_tauri_utils `0.6.1` (SHA-256 `83aede92017ac290a7f2bd606b01950cab2c0e88093d5f2dc9d2ae83bd94db96`) | `tools/ci/package-windows.mjs` | by hand |
 | nfpm, appimagetool, type2-runtime (version and SHA-256) | `tools/ci/linux-packaging.mjs` | by hand |
-| Runner images (`ubuntu-24.04`, `ubuntu-22.04`, `ubuntu-22.04-arm`, `macos-26`, `windows-2025`, `windows-11-arm`) | workflow `runs-on` | by hand, when GitHub announces a deprecation |
+| Runner images (`ubuntu-24.04`, `ubuntu-22.04`, `ubuntu-22.04-arm`, `macos-27`, `windows-2025`, `windows-11-arm`) | workflow `runs-on` | by hand, when GitHub announces a deprecation |
 
 When bumping a tool by hand, change it everywhere it appears (`grep` for the version) and keep the local install instructions in CONTRIBUTING in step.
 
