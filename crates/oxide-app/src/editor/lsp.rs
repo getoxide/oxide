@@ -7,16 +7,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui_kit::component::input::{
-    CodeActionProvider, CompletionProvider, DefinitionProvider, EditorState, HoverProvider, Rope,
-    RopeExt as _,
+    CodeActionProvider, CompletionProvider, DefinitionProvider, DocumentColorProvider,
+    DocumentRangeSemanticTokensProvider, EditorState, HoverProvider, Rope, RopeExt as _,
 };
 use gpui_kit::{App, AsyncApp, Context, Entity, SharedString, Task, Window};
 use lsp_types::{
-    CodeAction, CodeActionOrCommand, CodeActionProviderCapability, ColorProviderCapability,
-    CompletionContext, CompletionItem, CompletionResponse, Diagnostic, Hover,
-    InlineCompletionContext, InlineCompletionResponse, Location, LocationLink, OneOf, Position,
-    Range as LspRange, SemanticTokensFullOptions, SemanticTokensLegend,
-    SemanticTokensServerCapabilities, ServerCapabilities, WorkspaceEdit,
+    CodeAction, CodeActionOrCommand, CodeActionProviderCapability, ColorInformation,
+    ColorProviderCapability, CompletionContext, CompletionItem, CompletionResponse, Diagnostic,
+    Hover, InlineCompletionContext, InlineCompletionResponse, Location, LocationLink, OneOf,
+    ParameterLabel, Position, Range as LspRange, SemanticToken, SemanticTokens,
+    SemanticTokensFullOptions, SemanticTokensLegend, SemanticTokensServerCapabilities,
+    ServerCapabilities, SignatureHelp, SignatureHelpTriggerKind, SignatureInformation,
+    WorkspaceEdit,
 };
 use oxide_core::{Core, LockExt as _};
 use serde_json::{Value, json};
@@ -60,6 +62,7 @@ pub struct ServerCapabilitiesInfo {
     pub raw: ServerCapabilities,
     pub completion_trigger_characters: Vec<String>,
     pub completion_resolve_provider: bool,
+    pub signature_help_provider: bool,
     pub signature_help_trigger_characters: Vec<String>,
     pub signature_help_retrigger_characters: Vec<String>,
     pub semantic_tokens_legend: Option<SemanticTokensLegend>,
@@ -93,6 +96,7 @@ impl ServerCapabilitiesInfo {
             .and_then(|c| c.resolve_provider)
             .unwrap_or(false);
 
+        let signature_help_provider = raw.signature_help_provider.is_some();
         let signature_help_trigger_characters = raw
             .signature_help_provider
             .as_ref()
@@ -174,6 +178,7 @@ impl ServerCapabilitiesInfo {
             raw,
             completion_trigger_characters,
             completion_resolve_provider,
+            signature_help_provider,
             signature_help_trigger_characters,
             signature_help_retrigger_characters,
             semantic_tokens_legend,
@@ -205,6 +210,109 @@ pub fn should_trigger_completion(new_text: &str, caps: &ServerCapabilitiesInfo) 
     !new_text.contains('\n')
         && !new_text.contains('\r')
         && new_text.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+pub fn should_trigger_signature_help(inserted: &str, caps: &ServerCapabilitiesInfo) -> bool {
+    if !caps.signature_help_provider || inserted.is_empty() {
+        return false;
+    }
+    if caps.signature_help_trigger_characters.is_empty()
+        && caps.signature_help_retrigger_characters.is_empty()
+    {
+        return matches!(inserted, "(" | ",");
+    }
+    caps.signature_help_trigger_characters
+        .iter()
+        .chain(caps.signature_help_retrigger_characters.iter())
+        .any(|ch| ch == inserted)
+}
+
+fn utf16_offset_to_byte_offset(s: &str, target: u32) -> Option<usize> {
+    if target == 0 {
+        return Some(0);
+    }
+    let mut utf16 = 0u32;
+    for (byte_idx, ch) in s.char_indices() {
+        if utf16 == target {
+            return Some(byte_idx);
+        }
+        utf16 += ch.len_utf16() as u32;
+        if utf16 == target {
+            return Some(byte_idx + ch.len_utf8());
+        }
+        if utf16 > target {
+            return None;
+        }
+    }
+    None
+}
+
+pub fn active_parameter_byte_range(
+    sig: &SignatureInformation,
+    active_param: Option<u32>,
+) -> Option<std::ops::Range<usize>> {
+    let idx = active_param? as usize;
+    let param = sig.parameters.as_ref()?.get(idx)?;
+    match &param.label {
+        ParameterLabel::LabelOffsets([start, end]) => {
+            let s = utf16_offset_to_byte_offset(&sig.label, *start)?;
+            let e = utf16_offset_to_byte_offset(&sig.label, *end)?;
+            (s < e && e <= sig.label.len()).then_some(s..e)
+        }
+        ParameterLabel::Simple(name) if !name.is_empty() => {
+            let start = sig.label.find(name.as_str())?;
+            Some(start..start + name.len())
+        }
+        ParameterLabel::Simple(_) => None,
+    }
+}
+
+pub fn filter_semantic_tokens_to_range(
+    tokens: SemanticTokens,
+    text: &Rope,
+    range: &std::ops::Range<usize>,
+) -> SemanticTokens {
+    let start_pos = text.offset_to_position(range.start.min(text.len()));
+    let end_pos = text.offset_to_position(range.end.min(text.len()));
+    let mut line = 0u32;
+    let mut start = 0u32;
+    let mut prev_kept_line = 0u32;
+    let mut prev_kept_start = 0u32;
+    let mut out = Vec::new();
+
+    for tok in tokens.data {
+        line += tok.delta_line;
+        start = if tok.delta_line == 0 {
+            start + tok.delta_start
+        } else {
+            tok.delta_start
+        };
+        let after_start = line > start_pos.line
+            || (line == start_pos.line && start.saturating_add(tok.length) > start_pos.character);
+        let before_end = line < end_pos.line || (line == end_pos.line && start < end_pos.character);
+        if after_start && before_end {
+            let delta_line = line - prev_kept_line;
+            let delta_start = if delta_line == 0 {
+                start - prev_kept_start
+            } else {
+                start
+            };
+            out.push(SemanticToken {
+                delta_line,
+                delta_start,
+                length: tok.length,
+                token_type: tok.token_type,
+                token_modifiers_bitset: tok.token_modifiers_bitset,
+            });
+            prev_kept_line = line;
+            prev_kept_start = start;
+        }
+    }
+
+    SemanticTokens {
+        result_id: tokens.result_id,
+        data: out,
+    }
 }
 
 pub fn client_capabilities() -> Value {
@@ -1060,6 +1168,53 @@ pub struct OxideLspProvider {
 }
 
 impl OxideLspProvider {
+    pub fn capabilities(&self) -> &ServerCapabilitiesInfo {
+        &self.capabilities
+    }
+
+    pub fn signature_help(
+        &self,
+        text: &Rope,
+        offset: usize,
+        trigger_kind: SignatureHelpTriggerKind,
+        trigger_character: Option<String>,
+        is_retrigger: bool,
+        active_signature_help: Option<SignatureHelp>,
+        cx: &App,
+    ) -> Task<gpui_kit::Result<Option<SignatureHelp>>> {
+        if !self.capabilities.signature_help_provider {
+            return Task::ready(Ok(None));
+        }
+        let pos = offset_to_lsp_position(text, offset);
+        let core = Arc::clone(&CoreGlobal::read(cx).core);
+        let context = json!({
+            "triggerKind": trigger_kind,
+            "triggerCharacter": trigger_character,
+            "isRetrigger": is_retrigger,
+            "activeSignatureHelp": active_signature_help,
+        });
+        let slot = self.flush_and_request(
+            &core,
+            text,
+            "textDocument/signatureHelp",
+            &json!({
+                "textDocument": { "uri": self.uri },
+                "position": pos,
+                "context": context,
+            }),
+        );
+        let executor = cx.background_executor().clone();
+        cx.background_executor().spawn(async move {
+            let val = await_response(slot, Duration::from_secs(5), executor)
+                .await
+                .map_err(std::io::Error::other)?;
+            if val.is_null() {
+                return Ok(None);
+            }
+            Ok(serde_json::from_value(val).ok())
+        })
+    }
+
     fn flush_and_request(
         &self,
         core: &Core,
@@ -1376,6 +1531,110 @@ impl CodeActionProvider for OxideLspProvider {
     }
 }
 
+impl DocumentRangeSemanticTokensProvider for OxideLspProvider {
+    fn legend(&self) -> SemanticTokensLegend {
+        self.capabilities
+            .semantic_tokens_legend
+            .clone()
+            .unwrap_or_default()
+    }
+
+    fn semantic_tokens(
+        &self,
+        text: &Rope,
+        range: std::ops::Range<usize>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<gpui_kit::Result<SemanticTokens>> {
+        if self.capabilities.semantic_tokens_legend.is_none()
+            || (!self.capabilities.semantic_tokens_range && !self.capabilities.semantic_tokens_full)
+        {
+            return Task::ready(Ok(SemanticTokens::default()));
+        }
+        let core = Arc::clone(&CoreGlobal::read(cx).core);
+        let use_range = self.capabilities.semantic_tokens_range;
+        let use_full = self.capabilities.semantic_tokens_full;
+        let start = offset_to_lsp_position(text, range.start);
+        let end = offset_to_lsp_position(text, range.end);
+        let text_for_filter = text.clone();
+        let current = text.to_string();
+        flush_doc_sync(&self.doc_sync, &self.uri, &self.conn, &core, Some(&current));
+
+        let conn = Arc::clone(&self.conn);
+        let uri = self.uri.clone();
+        let executor = cx.background_executor().clone();
+        cx.background_executor().spawn(async move {
+            if use_range {
+                let slot = conn.request_async(
+                    &core,
+                    "textDocument/semanticTokens/range",
+                    &json!({
+                        "textDocument": { "uri": uri },
+                        "range": { "start": start, "end": end },
+                    }),
+                );
+                if let Ok(val) =
+                    await_response(slot, Duration::from_secs(5), executor.clone()).await
+                    && !val.is_null()
+                    && let Ok(tokens) = serde_json::from_value::<SemanticTokens>(val)
+                {
+                    return Ok(tokens);
+                }
+            }
+            if use_full {
+                let slot = conn.request_async(
+                    &core,
+                    "textDocument/semanticTokens/full",
+                    &json!({
+                        "textDocument": { "uri": uri },
+                    }),
+                );
+                if let Ok(val) = await_response(slot, Duration::from_secs(5), executor).await
+                    && !val.is_null()
+                    && let Ok(tokens) = serde_json::from_value::<SemanticTokens>(val)
+                {
+                    return Ok(filter_semantic_tokens_to_range(
+                        tokens,
+                        &text_for_filter,
+                        &range,
+                    ));
+                }
+            }
+            Ok(SemanticTokens::default())
+        })
+    }
+}
+
+impl DocumentColorProvider for OxideLspProvider {
+    fn document_colors(
+        &self,
+        text: &Rope,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<gpui_kit::Result<Vec<ColorInformation>>> {
+        if !self.capabilities.document_color_provider {
+            return Task::ready(Ok(vec![]));
+        }
+        let core = Arc::clone(&CoreGlobal::read(cx).core);
+        let slot = self.flush_and_request(
+            &core,
+            text,
+            "textDocument/documentColor",
+            &json!({ "textDocument": { "uri": self.uri } }),
+        );
+        let executor = cx.background_executor().clone();
+        cx.background_executor().spawn(async move {
+            let val = await_response(slot, Duration::from_secs(5), executor)
+                .await
+                .map_err(std::io::Error::other)?;
+            if val.is_null() {
+                return Ok(vec![]);
+            }
+            Ok(serde_json::from_value(val).unwrap_or_default())
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1443,5 +1702,112 @@ mod tests {
         assert!(!should_trigger_completion("\t", &caps));
         assert!(!should_trigger_completion("", &caps));
         assert!(!should_trigger_completion(";", &caps));
+    }
+
+    #[test]
+    fn signature_help_trigger_respects_capability_and_defaults() {
+        let disabled = ServerCapabilitiesInfo::default();
+        assert!(!disabled.signature_help_provider);
+        assert!(!should_trigger_signature_help("(", &disabled));
+        assert!(!should_trigger_signature_help(",", &disabled));
+
+        let default_enabled = ServerCapabilitiesInfo::from_initialize_result(&json!({
+            "capabilities": { "signatureHelpProvider": {} }
+        }));
+        assert!(default_enabled.signature_help_provider);
+        assert!(should_trigger_signature_help("(", &default_enabled));
+        assert!(should_trigger_signature_help(",", &default_enabled));
+        assert!(!should_trigger_signature_help("a", &default_enabled));
+
+        let custom = ServerCapabilitiesInfo::from_initialize_result(&json!({
+            "capabilities": {
+                "signatureHelpProvider": {
+                    "triggerCharacters": ["<"],
+                    "retriggerCharacters": [";"]
+                }
+            }
+        }));
+        assert!(should_trigger_signature_help("<", &custom));
+        assert!(should_trigger_signature_help(";", &custom));
+        assert!(!should_trigger_signature_help("(", &custom));
+    }
+
+    #[test]
+    fn active_parameter_byte_range_handles_offsets_and_simple_labels() {
+        let sig_offsets = SignatureInformation {
+            label: "fn greet(name: &str, count: usize)".to_string(),
+            documentation: None,
+            parameters: Some(vec![
+                lsp_types::ParameterInformation {
+                    label: ParameterLabel::LabelOffsets([9, 19]),
+                    documentation: None,
+                },
+                lsp_types::ParameterInformation {
+                    label: ParameterLabel::LabelOffsets([21, 33]),
+                    documentation: None,
+                },
+            ]),
+            active_parameter: None,
+        };
+        let r0 = active_parameter_byte_range(&sig_offsets, Some(0)).unwrap();
+        assert_eq!(&sig_offsets.label[r0], "name: &str");
+        let r1 = active_parameter_byte_range(&sig_offsets, Some(1)).unwrap();
+        assert_eq!(&sig_offsets.label[r1], "count: usize");
+        assert!(active_parameter_byte_range(&sig_offsets, Some(2)).is_none());
+
+        let sig_simple = SignatureInformation {
+            label: "add(a, b)".to_string(),
+            documentation: None,
+            parameters: Some(vec![
+                lsp_types::ParameterInformation {
+                    label: ParameterLabel::Simple("a".to_string()),
+                    documentation: None,
+                },
+                lsp_types::ParameterInformation {
+                    label: ParameterLabel::Simple("b".to_string()),
+                    documentation: None,
+                },
+            ]),
+            active_parameter: None,
+        };
+        let r_b = active_parameter_byte_range(&sig_simple, Some(1)).unwrap();
+        assert_eq!(&sig_simple.label[r_b], "b");
+    }
+
+    #[test]
+    fn filter_semantic_tokens_to_range_preserves_delta_encoding() {
+        let rope = Rope::from("fn a() {}\nfn b() {}\nfn c() {}\n");
+        let tokens = SemanticTokens {
+            result_id: None,
+            data: vec![
+                SemanticToken {
+                    delta_line: 0,
+                    delta_start: 3,
+                    length: 1,
+                    token_type: 0,
+                    token_modifiers_bitset: 0,
+                },
+                SemanticToken {
+                    delta_line: 1,
+                    delta_start: 3,
+                    length: 1,
+                    token_type: 0,
+                    token_modifiers_bitset: 0,
+                },
+                SemanticToken {
+                    delta_line: 1,
+                    delta_start: 3,
+                    length: 1,
+                    token_type: 0,
+                    token_modifiers_bitset: 0,
+                },
+            ],
+        };
+        // Keep only line 1 ("fn b() {}\n", bytes 10..20)
+        let filtered = filter_semantic_tokens_to_range(tokens, &rope, &(10..20));
+        assert_eq!(filtered.data.len(), 1);
+        assert_eq!(filtered.data[0].delta_line, 1);
+        assert_eq!(filtered.data[0].delta_start, 3);
+        assert_eq!(filtered.data[0].length, 1);
     }
 }

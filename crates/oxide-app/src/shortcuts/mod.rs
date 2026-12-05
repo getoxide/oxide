@@ -51,6 +51,7 @@ actions!(
         ShowHover,
         NavigateBack,
         NavigateForward,
+        TriggerSignatureHelp,
         CodeBackspace,
         CodeIndent,
         CodeOutdent,
@@ -113,6 +114,7 @@ pub enum ShortcutActionId {
     ShowHover,
     NavigateBack,
     NavigateForward,
+    TriggerSignatureHelp,
     TerminalZoomIn,
     TerminalZoomOut,
     TerminalZoomReset,
@@ -459,6 +461,13 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         } else {
             "Alt+Right"
         },
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::TriggerSignatureHelp,
+        category: ShortcutCategory::Code,
+        label: "Trigger parameter hints",
+        default_binding: "Mod+Shift+Space",
         scope: ShortcutScope::Code,
     },
 ];
@@ -816,6 +825,7 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
         ShortcutActionId::ShowHover => Box::new(ShowHover),
         ShortcutActionId::NavigateBack => Box::new(NavigateBack),
         ShortcutActionId::NavigateForward => Box::new(NavigateForward),
+        ShortcutActionId::TriggerSignatureHelp => Box::new(TriggerSignatureHelp),
         ShortcutActionId::TerminalZoomIn => Box::new(TerminalZoomIn),
         ShortcutActionId::TerminalZoomOut => Box::new(TerminalZoomOut),
         ShortcutActionId::TerminalZoomReset => Box::new(TerminalZoomReset),
@@ -1133,5 +1143,18 @@ mod tests {
             let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid shortcut");
             assert_eq!(parsed.to_gpui_keystroke(), gpui_key);
         }
+    }
+
+    #[test]
+    fn trigger_signature_help_shortcut_is_mod_shift_space_scoped_to_code() {
+        let spec = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == ShortcutActionId::TriggerSignatureHelp)
+            .expect("TriggerSignatureHelp spec");
+        assert_eq!(spec.category, ShortcutCategory::Code);
+        assert_eq!(spec.scope, ShortcutScope::Code);
+        assert_eq!(spec.default_binding, "Mod+Shift+Space");
+        let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid Mod+Shift+Space");
+        assert_eq!(parsed.to_gpui_keystroke(), "shift-secondary-space");
     }
 }

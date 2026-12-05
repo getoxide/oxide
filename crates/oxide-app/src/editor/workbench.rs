@@ -8,10 +8,11 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
-    Editor, EditorState, Enter, Escape as InputEscape, GoToDefinition as EditorGoToDefinition,
-    IndentInline, Input, InputEvent, InputState, OutdentInline, Position as EditorPosition,
-    RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, TabSize, TextDecoration,
-    TextDecorationCollection, ToggleCodeActions, highlight_characters,
+    DocumentColorProvider, DocumentRangeSemanticTokensProvider, Editor, EditorState, Enter,
+    Escape as InputEscape, GoToDefinition as EditorGoToDefinition, IndentInline, Input,
+    InputEditsEvent, InputEvent, InputState, OutdentInline, Position as EditorPosition,
+    RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, Rope, TabSize,
+    TextDecoration, TextDecorationCollection, ToggleCodeActions, highlight_characters,
 };
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
@@ -23,11 +24,13 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, EntityInputHandler as _, FocusHandle,
-    Focusable as _, HighlightStyle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, TestSupportExt as _, Window, div, px, relative,
+    Focusable as _, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, TestSupportExt as _, Window, deferred, div, px, relative,
 };
-use lsp_types::DiagnosticSeverity as LspSeverity;
+use lsp_types::{
+    DiagnosticSeverity as LspSeverity, Documentation, SignatureHelp, SignatureHelpTriggerKind,
+};
 use oxide_core::{ProjectTrustState, diag};
 
 use super::completions::{OxideCompositeCompletionProvider, SnippetRegistry};
@@ -44,7 +47,10 @@ use super::indentation::{
 use super::languages::{
     ALL_EDITOR_LANGUAGES, editor_language, language_display_label, server_language,
 };
-use super::lsp::{LanguageServerStatus, LspManager, WorkspaceEditApplier};
+use super::lsp::{
+    LanguageServerStatus, LspManager, WorkspaceEditApplier, active_parameter_byte_range,
+    should_trigger_signature_help,
+};
 use super::settings::{
     AutoIndentOption, CodeEditorSettings, LineNumbersOption, RenderWhitespaceOption,
     TAB_SIZE_OPTIONS, WordWrapOption,
@@ -62,7 +68,8 @@ use crate::shortcuts::{
     DuplicateLineUp, FindAndReplace, FindInFile, Fold, FoldAll, GoToDefinition, InsertLineBelow,
     JumpToMatchingBracket, MoveLineDown, MoveLineUp, NavigateBack, NavigateForward, QuickFix,
     QuickOpen, SaveAllFiles, SaveFile, SelectAllOccurrences, SelectNextOccurrence, ShowHover,
-    ToggleBlockComment, ToggleLineComment, TriggerCompletions, Unfold, UnfoldAll,
+    ToggleBlockComment, ToggleLineComment, TriggerCompletions, TriggerSignatureHelp, Unfold,
+    UnfoldAll,
 };
 use crate::storage::keys;
 use crate::theme::OxideTheme;
@@ -90,6 +97,42 @@ struct EditorTab {
     last_word_occurrence_ranges: Vec<Range<usize>>,
     _sub: Subscription,
     _observe_sub: Subscription,
+    _edits_sub: Subscription,
+}
+
+#[derive(Clone, Debug)]
+pub struct SignatureHelpState {
+    pub path: String,
+    pub cursor_offset: usize,
+    pub help: SignatureHelp,
+    pub active_signature: usize,
+}
+
+fn is_inside_call(text: &Rope, offset: usize) -> bool {
+    let end = offset.min(text.len());
+    let start = end.saturating_sub(4096);
+    let slice = text.slice(start..end).to_string();
+    let mut depth = 0i32;
+    for ch in slice.chars().rev() {
+        match ch {
+            ')' => depth += 1,
+            '(' => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn documentation_text(doc: &Documentation) -> &str {
+    match doc {
+        Documentation::String(s) => s.as_str(),
+        Documentation::MarkupContent(m) => m.value.as_str(),
+    }
 }
 
 impl EditorTab {
@@ -363,6 +406,9 @@ pub struct CodeWorkbenchView {
     focus_handle: FocusHandle,
     on_toggle_maximize: MaximizeCallback,
     _theme_sub: Subscription,
+    signature_help: Option<SignatureHelpState>,
+    _signature_help_task: Task<()>,
+    signature_help_seq: u64,
 }
 
 impl CodeWorkbenchView {
@@ -424,7 +470,14 @@ impl CodeWorkbenchView {
             focus_handle: cx.focus_handle(),
             on_toggle_maximize,
             _theme_sub: theme_sub,
+            signature_help: None,
+            _signature_help_task: Task::ready(()),
+            signature_help_seq: 0,
         }
+    }
+
+    pub fn signature_help(&self) -> Option<&SignatureHelpState> {
+        self.signature_help.as_ref()
     }
 
     pub fn project_id(&self) -> u32 {
@@ -657,6 +710,14 @@ impl CodeWorkbenchView {
                 this.on_editor_changed(&path_for_sub, &state, cx);
             }
         });
+        let path_for_edits = rel_path.clone();
+        let edits_sub = cx.subscribe(
+            &editor_state,
+            move |this, state, ev: &InputEditsEvent, cx| {
+                this.on_editor_edits(&path_for_edits, &state, ev, cx);
+            },
+        );
+
         let path_for_obs = rel_path.clone();
         let observe_sub = cx.observe(&editor_state, move |this, state, cx| {
             let sel = state.read(cx).selected_range();
@@ -667,6 +728,17 @@ impl CodeWorkbenchView {
                 .is_some_and(|t| !t.loading && t.last_selection != sel);
             if changed {
                 this.sync_tab_visuals(&path_for_obs, false, false, cx);
+            }
+            if let Some(sig) = &this.signature_help
+                && sig.path == path_for_obs
+                && this.active_path.as_deref() == Some(path_for_obs.as_str())
+            {
+                let s = state.read(cx);
+                let cursor = s.cursor();
+                if cursor != sig.cursor_offset && !is_inside_call(s.text(), cursor) {
+                    this.signature_help = None;
+                    cx.notify();
+                }
             }
         });
 
@@ -693,6 +765,7 @@ impl CodeWorkbenchView {
             last_word_occurrence_ranges: Vec::new(),
             _sub: sub,
             _observe_sub: observe_sub,
+            _edits_sub: edits_sub,
         };
 
         if !pin && let Some(preview_idx) = self.tabs.iter().position(|t| t.preview && !t.dirty) {
@@ -1189,7 +1262,7 @@ impl CodeWorkbenchView {
             });
             let provider = lsp_provider.map(Rc::new);
 
-            tab.editor_state.update(cx, |s, _| {
+            tab.editor_state.update(cx, |s, cx| {
                 let rope = s.text().clone();
                 if let Some(diag_set) = s.diagnostics_mut() {
                     diag_set.reset(&rope);
@@ -1198,15 +1271,32 @@ impl CodeWorkbenchView {
                     }
                 }
                 let lsp_cfg = s.lsp_mut();
+                let had_semantic = lsp_cfg.semantic_tokens_provider.is_some();
+                let had_colors = lsp_cfg.document_color_provider.is_some();
+                let mut want_refresh = false;
                 lsp_cfg.completion_provider = completion_provider;
                 if let Some(p) = provider {
+                    let caps = p.capabilities();
+                    let want_semantic = caps.semantic_tokens_legend.is_some()
+                        && (caps.semantic_tokens_range || caps.semantic_tokens_full);
+                    let want_colors = caps.document_color_provider;
+                    want_refresh = (!had_semantic && want_semantic) || (!had_colors && want_colors);
                     lsp_cfg.hover_provider = Some(p.clone());
                     lsp_cfg.definition_provider = Some(p.clone());
-                    lsp_cfg.code_action_providers = vec![p];
+                    lsp_cfg.code_action_providers = vec![p.clone()];
+                    lsp_cfg.semantic_tokens_provider = want_semantic
+                        .then(|| p.clone() as Rc<dyn DocumentRangeSemanticTokensProvider>);
+                    lsp_cfg.document_color_provider =
+                        want_colors.then(|| p as Rc<dyn DocumentColorProvider>);
                 } else {
                     lsp_cfg.hover_provider = None;
                     lsp_cfg.definition_provider = None;
                     lsp_cfg.code_action_providers.clear();
+                    lsp_cfg.semantic_tokens_provider = None;
+                    lsp_cfg.document_color_provider = None;
+                }
+                if want_refresh {
+                    s.refresh(cx);
                 }
             });
         }
@@ -1677,6 +1767,175 @@ impl CodeWorkbenchView {
             self.push_nav_back(current);
         }
         self.jump_to_internal(&target.path, target.line, target.col, window, cx);
+    }
+
+    fn on_trigger_signature_help_action(
+        &mut self,
+        _: &TriggerSignatureHelp,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.active_path.clone() else {
+            return;
+        };
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        if tab.loading || tab.binary || tab.truncated {
+            return;
+        }
+        let is_retrigger = self.signature_help.is_some();
+        self.request_signature_help(
+            &path,
+            SignatureHelpTriggerKind::INVOKED,
+            None,
+            is_retrigger,
+            cx,
+        );
+    }
+
+    fn on_editor_edits(
+        &mut self,
+        rel_path: &str,
+        state: &Entity<EditorState>,
+        ev: &InputEditsEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_path.as_deref() != Some(rel_path) {
+            return;
+        }
+        let Some(tab) = self.tabs.iter().find(|t| t.path == rel_path) else {
+            return;
+        };
+        if tab.loading || tab.binary || tab.truncated {
+            return;
+        }
+        let srv = server_language(&tab.effective_language());
+        let Some(provider) = srv.and_then(|s| self.lsp.provider_for(s, rel_path, None)) else {
+            return;
+        };
+        let caps = provider.capabilities();
+        let (cursor, inside_call, char_before) = {
+            let s = state.read(cx);
+            let cursor = s.cursor();
+            let text = s.text();
+            let inside = is_inside_call(text, cursor);
+            let ch = if cursor > 0 {
+                text.slice(0..cursor)
+                    .chars()
+                    .last()
+                    .map(|c| c.to_string())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            (cursor, inside, ch)
+        };
+
+        let typed_closer = ev.edits().iter().any(|(edit, after)| {
+            let inserted = after.slice(edit.start_byte..edit.new_end_byte).to_string();
+            inserted == ")"
+        });
+        if (typed_closer || self.signature_help.is_some()) && !inside_call {
+            if self.signature_help.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+
+        if should_trigger_signature_help(&char_before, caps) {
+            let is_retrigger = self.signature_help.is_some();
+            self.request_signature_help(
+                rel_path,
+                SignatureHelpTriggerKind::TRIGGER_CHARACTER,
+                Some(char_before),
+                is_retrigger,
+                cx,
+            );
+        } else if let Some(sig) = &mut self.signature_help
+            && sig.path == rel_path
+        {
+            sig.cursor_offset = cursor;
+        }
+    }
+
+    fn request_signature_help(
+        &mut self,
+        rel_path: &str,
+        trigger_kind: SignatureHelpTriggerKind,
+        trigger_character: Option<String>,
+        is_retrigger: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.iter().find(|t| t.path == rel_path) else {
+            return;
+        };
+        let Some(srv) = server_language(&tab.effective_language()) else {
+            return;
+        };
+        let Some(provider) = self.lsp.provider_for(srv, rel_path, None) else {
+            return;
+        };
+        if !provider.capabilities().signature_help_provider {
+            return;
+        }
+        let (text, cursor) = {
+            let s = tab.editor_state.read(cx);
+            (s.text().clone(), s.cursor())
+        };
+        let active_help = self.signature_help.as_ref().map(|s| s.help.clone());
+        let task = provider.signature_help(
+            &text,
+            cursor,
+            trigger_kind,
+            trigger_character,
+            is_retrigger,
+            active_help,
+            cx,
+        );
+        self.signature_help_seq = self.signature_help_seq.wrapping_add(1);
+        let seq = self.signature_help_seq;
+        let path = rel_path.to_string();
+        self._signature_help_task = cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _updated = this.update(cx, |view, cx| {
+                if view.signature_help_seq != seq || view.active_path.as_deref() != Some(&path) {
+                    return;
+                }
+                match result {
+                    Ok(Some(help)) if !help.signatures.is_empty() => {
+                        let active_sig = help
+                            .active_signature
+                            .unwrap_or(0)
+                            .min((help.signatures.len() - 1) as u32)
+                            as usize;
+                        view.signature_help = Some(SignatureHelpState {
+                            path,
+                            cursor_offset: cursor,
+                            help,
+                            active_signature: active_sig,
+                        });
+                        cx.notify();
+                    }
+                    _ => {
+                        if view.signature_help.take().is_some() {
+                            cx.notify();
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    fn cycle_signature_overload(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if let Some(sig) = &mut self.signature_help
+            && !sig.help.signatures.is_empty()
+        {
+            let len = sig.help.signatures.len() as isize;
+            sig.active_signature =
+                ((sig.active_signature as isize + delta).rem_euclid(len)) as usize;
+            cx.notify();
+        }
     }
     fn try_confirm_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if let Some(tab) = self.active_tab()
@@ -2445,6 +2704,12 @@ impl Render for CodeWorkbenchView {
             .on_action(cx.listener(Self::on_show_hover_action))
             .on_action(cx.listener(Self::on_navigate_back_action))
             .on_action(cx.listener(Self::on_navigate_forward_action))
+            .on_action(cx.listener(Self::on_trigger_signature_help_action))
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" && this.signature_help.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .capture_action(cx.listener(Self::on_capture_enter))
             .capture_action(cx.listener(Self::on_capture_indent_inline))
             .capture_action(cx.listener(Self::on_capture_outdent_inline))
@@ -3430,6 +3695,145 @@ impl Render for CodeWorkbenchView {
                             }),
                     )
             })
+            .when_some(
+                self.signature_help
+                    .as_ref()
+                    .filter(|sig| self.active_path.as_deref() == Some(sig.path.as_str()))
+                    .and_then(|sig| {
+                        let tab = self.active_tab()?;
+                        let state = tab.editor_state.read(cx);
+                        let cursor = state.cursor();
+                        let bounds = state
+                            .range_to_bounds(&(cursor..cursor))
+                            .or_else(|| state.cursor_layout().map(|(b, _)| b))
+                            .unwrap_or_else(|| state.input_bounds());
+                        let active_sig = sig.help.signatures.get(sig.active_signature)?;
+                        Some((sig.clone(), active_sig.clone(), bounds))
+                    }),
+                |this, (sig_state, active_sig, caret_bounds)| {
+                    let total = sig_state.help.signatures.len();
+                    let active_idx = sig_state.active_signature + 1;
+                    let active_param = active_sig
+                        .active_parameter
+                        .or(sig_state.help.active_parameter);
+                    let active_range = active_parameter_byte_range(&active_sig, active_param);
+                    let doc_text = active_param
+                        .and_then(|idx| active_sig.parameters.as_ref()?.get(idx as usize))
+                        .and_then(|p| p.documentation.as_ref())
+                        .or(active_sig.documentation.as_ref())
+                        .map(|d| documentation_text(d).to_string());
+
+                    let pos_x = caret_bounds.left().max(px(8.0));
+                    let pos_y = if caret_bounds.top() > px(80.0) {
+                        caret_bounds.top() - px(44.0)
+                    } else {
+                        caret_bounds.bottom() + px(4.0)
+                    };
+
+                    this.child(
+                        deferred(
+                            v_flex()
+                                .id("signature-help-popover")
+                                .test_support()
+                                .occlude()
+                                .absolute()
+                                .left(pos_x)
+                                .top(pos_y)
+                                .max_w(px(520.0))
+                                .bg(theme.popover)
+                                .border_1()
+                                .border_color(theme.border)
+                                .rounded(theme.radius)
+                                .shadow_md()
+                                .px_2p5()
+                                .py_1p5()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .when(total > 1, |row| {
+                                            row.child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_0p5()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(
+                                                        div()
+                                                            .id("signature-help-prev")
+                                                            .cursor_pointer()
+                                                            .px_1()
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.cycle_signature_overload(-1, cx);
+                                                            }))
+                                                            .child("‹"),
+                                                    )
+                                                    .child(format!("{active_idx}/{total}"))
+                                                    .child(
+                                                        div()
+                                                            .id("signature-help-next")
+                                                            .cursor_pointer()
+                                                            .px_1()
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.cycle_signature_overload(1, cx);
+                                                            }))
+                                                            .child("›"),
+                                                    ),
+                                            )
+                                        })
+                                        .child({
+                                            let label = active_sig.label.clone();
+                                            let mono = theme.mono_font_family.clone();
+                                            if let Some(range) = active_range {
+                                                let before = label[..range.start].to_string();
+                                                let active_part = label[range.clone()].to_string();
+                                                let after = label[range.end..].to_string();
+                                                h_flex()
+                                                    .font_family(mono)
+                                                    .text_xs()
+                                                    .child(
+                                                        div()
+                                                            .text_color(theme.foreground)
+                                                            .child(before),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("signature-help-active-param")
+                                                            .test_support()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(theme.accent)
+                                                            .child(active_part),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_color(theme.foreground)
+                                                            .child(after),
+                                                    )
+                                                    .into_any_element()
+                                            } else {
+                                                div()
+                                                    .font_family(mono)
+                                                    .text_xs()
+                                                    .text_color(theme.foreground)
+                                                    .child(label)
+                                                    .into_any_element()
+                                            }
+                                        }),
+                                )
+                                .when_some(doc_text.filter(|d| !d.is_empty()), |col, doc| {
+                                    col.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(doc),
+                                    )
+                                }),
+                        )
+                        .with_priority(2),
+                    )
+                },
+            )
     }
 }
 
