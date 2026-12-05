@@ -1470,9 +1470,10 @@ fn terminal_priority_unaffected_by_code_indentation_bindings(cx: &mut TestAppCon
         .add_project(repo_dir.to_str().expect("utf8 path"))
         .expect("add project");
 
+    let storage = UiStorage::in_memory();
     let mut shell_slot: Option<Entity<WorkspaceShell>> = None;
     let (handle, _) = cx.update(|cx| {
-        init_app(&core, UiStorage::in_memory(), cx);
+        init_app(&core, storage.clone(), cx);
         gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
@@ -1533,5 +1534,490 @@ fn terminal_priority_unaffected_by_code_indentation_bindings(cx: &mut TestAppCon
     });
     window.read_entity(&editor_state, |s, _| {
         assert_eq!(s.value(), "    fn main() {}\n");
+    });
+}
+
+#[gpui_kit::test]
+fn code_workbench_comments_and_line_manipulation_undo_atomicity(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(
+        repo_dir.join("edit.rs"),
+        "fn main() {\n    let a = 1;\n    let b = 2;\n}\n",
+    )
+    .expect("write file");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench created");
+    let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let window = &mut window;
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("edit.rs".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+
+    let editor_state = window.read_entity(&wb, |view, _| {
+        view.active_editor_state().expect("active editor").clone()
+    });
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        editor_state.update(cx, |s, cx| {
+            s.focus(win, cx);
+            // Select across lines 1 and 2 ("    let a = 1;\n    let b = 2;").
+            s.set_selected_range(16..35, cx);
+        });
+    });
+    window.run_until_parked();
+
+    // 1. Mod+/ toggles line comment on multi-line selection, single Mod+Z undoes.
+    window.simulate_keystrokes(&format!("{mod_key}-/"));
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(
+            s.value(),
+            "fn main() {\n    // let a = 1;\n    // let b = 2;\n}\n"
+        );
+    });
+    window.simulate_keystrokes(&format!("{mod_key}-z"));
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(
+            s.value(),
+            "fn main() {\n    let a = 1;\n    let b = 2;\n}\n"
+        );
+    });
+
+    // 2. Shift+Alt+A toggles block comment around selection, single Mod+Z undoes.
+    window.update(|_, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.set_selected_range(16..25, cx); // "let a = 1"
+        });
+    });
+    window.simulate_keystrokes("shift-alt-a");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(
+            s.value(),
+            "fn main() {\n    /*let a = 1*/;\n    let b = 2;\n}\n"
+        );
+    });
+    window.simulate_keystrokes(&format!("{mod_key}-z"));
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(
+            s.value(),
+            "fn main() {\n    let a = 1;\n    let b = 2;\n}\n"
+        );
+    });
+
+    // 3. Alt+Down / Alt+Up move lines; Shift+Alt+Down duplicates; Mod+Shift+K deletes; Mod+Enter inserts below.
+    window.update(|_, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.set_selected_range(20..20, cx); // inside "    let a = 1;"
+        });
+    });
+    window.simulate_keystrokes("alt-down");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(
+            s.value(),
+            "fn main() {\n    let b = 2;\n    let a = 1;\n}\n"
+        );
+    });
+    window.simulate_keystrokes("alt-up");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(
+            s.value(),
+            "fn main() {\n    let a = 1;\n    let b = 2;\n}\n"
+        );
+    });
+
+    window.simulate_keystrokes("shift-alt-down");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(
+            s.value(),
+            "fn main() {\n    let a = 1;\n    let a = 1;\n    let b = 2;\n}\n"
+        );
+    });
+    window.simulate_keystrokes(&format!("{mod_key}-shift-k"));
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(
+            s.value(),
+            "fn main() {\n    let a = 1;\n    let b = 2;\n}\n"
+        );
+    });
+
+    // Mod+Enter from middle of line 0 ("fn main() {") inserts indented line below.
+    window.update(|_, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.set_selected_range(3..3, cx);
+        });
+    });
+    window.simulate_keystrokes(&format!("{mod_key}-enter"));
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(
+            s.value(),
+            "fn main() {\n    \n    let a = 1;\n    let b = 2;\n}\n"
+        );
+        assert_eq!(s.cursor(), 16);
+    });
+    window.simulate_keystrokes(&format!("{mod_key}-z"));
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(
+            s.value(),
+            "fn main() {\n    let a = 1;\n    let b = 2;\n}\n"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn code_workbench_multicursor_find_replace_and_folding(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(
+        repo_dir.join("multi.rs"),
+        "fn demo() {\n    let foo = 1;\n    let x = foo + foo;\n}\n",
+    )
+    .expect("write file");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench created");
+    let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let window = &mut window;
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("multi.rs".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+
+    let editor_state = window.read_entity(&wb, |view, _| {
+        view.active_editor_state().expect("active editor").clone()
+    });
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        editor_state.update(cx, |s, cx| {
+            s.focus(win, cx);
+            // Place cursor inside the first "foo".
+            s.set_selected_range(21..21, cx);
+        });
+    });
+    window.run_until_parked();
+
+    // 1. Mod+D selects "foo", second Mod+D adds next "foo", typing replaces both!
+    window.simulate_keystrokes(&format!("{mod_key}-d"));
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.selected_text().to_string(), "foo");
+    });
+    window.simulate_keystrokes(&format!("{mod_key}-d"));
+    window.run_until_parked();
+    window.simulate_keystrokes("bar");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(
+            s.value(),
+            "fn demo() {\n    let bar = 1;\n    let x = bar + foo;\n}\n"
+        );
+    });
+
+    // 2. Mod+Shift+L selects all occurrences of "bar" and replaces them.
+    window.update(|_, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.set_selected_range(21..21, cx);
+        });
+    });
+    window.simulate_keystrokes(&format!("{mod_key}-shift-l"));
+    window.run_until_parked();
+    window.simulate_keystrokes("baz");
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(
+            s.value(),
+            "fn demo() {\n    let baz = 1;\n    let x = baz + foo;\n}\n"
+        );
+    });
+
+    // 3. Mod+F opens Find pre-populated with active selection; Mod+Alt+F / Ctrl+H opens Find & Replace.
+    window.update(|_, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.set_selected_range(20..23, cx); // "baz"
+        });
+    });
+    window.simulate_keystrokes(&format!("{mod_key}-f"));
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert!(s.search_session().open);
+        assert!(!s.search_session().replace_mode);
+        assert_eq!(s.search_session().query, "baz");
+    });
+    let replace_shortcut = if cfg!(target_os = "macos") {
+        "cmd-alt-f"
+    } else {
+        "ctrl-h"
+    };
+    window.simulate_keystrokes(replace_shortcut);
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert!(s.search_session().open);
+        assert!(s.search_session().replace_mode);
+    });
+
+    // 4. Folding: FoldAll collapses the function, jump_to unfolds automatically, Fold/Unfold work.
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        editor_state.update(cx, |s, cx| {
+            s.focus(win, cx);
+            assert!(
+                !s.fold_candidates().is_empty(),
+                "rust fn should have fold candidate"
+            );
+        });
+    });
+    window.simulate_keystrokes(&format!("{mod_key}-shift-alt-["));
+    window.run_until_parked();
+    // Line 1 is inside the folded function; jump_to must unfold it automatically.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.jump_to("multi.rs", 1, 4, win, cx);
+        });
+    });
+    window.run_until_parked();
+    window.update(|_, cx| {
+        editor_state.update(cx, |s, cx| {
+            // Since jump_to already unfolded line 1, calling unfold_at now returns false.
+            assert!(!s.unfold_at(gpui_kit::component::input::Position::new(1, 0), cx));
+        });
+    });
+
+    let fold_key = if cfg!(target_os = "macos") {
+        "cmd-alt-["
+    } else {
+        "ctrl-shift-["
+    };
+    let unfold_key = if cfg!(target_os = "macos") {
+        "cmd-alt-]"
+    } else {
+        "ctrl-shift-]"
+    };
+    window.simulate_keystrokes(fold_key);
+    window.run_until_parked();
+    window.simulate_keystrokes(unfold_key);
+    window.run_until_parked();
+    window.update(|_, cx| {
+        editor_state.update(cx, |s, cx| {
+            assert!(!s.unfold_at(gpui_kit::component::input::Position::new(1, 0), cx));
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn terminal_priority_and_shortcut_rebind_for_code_editing_actions(cx: &mut TestAppContext) {
+    use oxide_app_lib::shortcuts::{SHORTCUT_SPECS, ShortcutCategory, ShortcutScope};
+
+    // 1. All new editing actions are registered in Settings -> Shortcuts -> Code with Code scope.
+    for id in [
+        ShortcutActionId::FindInFile,
+        ShortcutActionId::FindAndReplace,
+        ShortcutActionId::ToggleLineComment,
+        ShortcutActionId::ToggleBlockComment,
+        ShortcutActionId::MoveLineUp,
+        ShortcutActionId::MoveLineDown,
+        ShortcutActionId::DuplicateLineUp,
+        ShortcutActionId::DuplicateLineDown,
+        ShortcutActionId::DeleteLine,
+        ShortcutActionId::InsertLineBelow,
+        ShortcutActionId::SelectNextOccurrence,
+        ShortcutActionId::SelectAllOccurrences,
+        ShortcutActionId::Fold,
+        ShortcutActionId::Unfold,
+        ShortcutActionId::FoldAll,
+        ShortcutActionId::UnfoldAll,
+    ] {
+        let spec = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == id)
+            .expect("shortcut spec present");
+        assert_eq!(spec.category, ShortcutCategory::Code);
+        assert_eq!(spec.scope, ShortcutScope::Code);
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "let foo = 1;\nlet bar = foo;\n").expect("write file");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    let storage = UiStorage::in_memory();
+    let mut shell_slot: Option<Entity<WorkspaceShell>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage.clone(), cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1200.), px(800.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |win, cx| {
+                let shell = cx.new(|cx| WorkspaceShell::new_without_pty(win, cx));
+                shell_slot = Some(shell.clone());
+                shell
+            },
+        )
+        .expect("open shell window")
+    });
+    let shell = shell_slot.expect("shell created");
+    let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let window = &mut window;
+
+    let tab_id = shell.update(window, |s, cx| {
+        s.model().update(cx, |m, cx| {
+            m.open_terminal(Some(project.id), cx);
+            m.selected_tab_id.expect("active terminal tab")
+        })
+    });
+    window.run_until_parked();
+
+    window.update(|win, cx| {
+        shell.update(cx, |s, cx| {
+            s.open_file_in_project(project.id, "main.rs".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+
+    // Focus Terminal and fire Code shortcuts: Code buffer and search state must stay untouched.
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        win.click(("terminal-session", tab_id), cx);
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    window.simulate_keystrokes(&format!("{mod_key}-/"));
+    window.simulate_keystrokes("shift-alt-a");
+    window.simulate_keystrokes("alt-up");
+    window.simulate_keystrokes("shift-alt-down");
+    window.simulate_keystrokes(&format!("{mod_key}-shift-k"));
+    window.simulate_keystrokes(&format!("{mod_key}-enter"));
+    window.simulate_keystrokes(&format!("{mod_key}-d"));
+    window.simulate_keystrokes(&format!("{mod_key}-shift-l"));
+    window.simulate_keystrokes(&format!("{mod_key}-f"));
+    window.run_until_parked();
+
+    let editor_state = window.read_entity(&shell, |s, cx| {
+        s.code_view_for_project(project.id)
+            .expect("code workbench")
+            .read(cx)
+            .active_editor_state()
+            .expect("active editor")
+            .clone()
+    });
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "let foo = 1;\nlet bar = foo;\n");
+        assert!(!s.search_session().open);
+    });
+
+    // Rebinding a Code shortcut (ToggleLineComment -> Mod+Shift+/) works in Code.
+    window.update(|win, cx| {
+        let mut overrides = std::collections::BTreeMap::new();
+        overrides.insert(
+            ShortcutActionId::ToggleLineComment,
+            "Mod+Shift+/".to_string(),
+        );
+        ShortcutsGlobal::save_and_apply(overrides, &storage, cx);
+        editor_state.update(cx, |s, cx| {
+            s.focus(win, cx);
+            s.set_selected_range(0..0, cx);
+        });
+    });
+    window.run_until_parked();
+    window.simulate_keystrokes(&format!("{mod_key}-shift-/"));
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.value(), "// let foo = 1;\nlet bar = foo;\n");
     });
 }
