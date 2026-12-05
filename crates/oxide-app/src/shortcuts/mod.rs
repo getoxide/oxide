@@ -29,6 +29,7 @@ actions!(
         SaveAllFiles,
         QuickOpen,
         FindInFile,
+        TriggerCompletions,
         Undo,
         Redo,
         Cut,
@@ -65,6 +66,7 @@ pub enum ShortcutActionId {
     ToggleMaximizeHalf,
     SaveFile,
     SaveAllFiles,
+    TriggerCompletions,
     TerminalZoomIn,
     TerminalZoomOut,
     TerminalZoomReset,
@@ -230,6 +232,13 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         category: ShortcutCategory::Code,
         label: "Save all files",
         default_binding: "Mod+Shift+S",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::TriggerCompletions,
+        category: ShortcutCategory::Code,
+        label: "Trigger completions",
+        default_binding: "Ctrl+Space",
         scope: ShortcutScope::Code,
     },
 ];
@@ -613,6 +622,7 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
             ShortcutActionId::ToggleMaximizeHalf => Box::new(ToggleMaximizeHalf),
             ShortcutActionId::SaveFile => Box::new(SaveFile),
             ShortcutActionId::SaveAllFiles => Box::new(SaveAllFiles),
+            ShortcutActionId::TriggerCompletions => Box::new(TriggerCompletions),
             ShortcutActionId::TerminalZoomIn => Box::new(TerminalZoomIn),
             ShortcutActionId::TerminalZoomOut => Box::new(TerminalZoomOut),
             ShortcutActionId::TerminalZoomReset => Box::new(TerminalZoomReset),
@@ -779,5 +789,18 @@ mod tests {
         assert_eq!(zoom_reset.to_gpui_keystroke(), "secondary-0");
         assert_eq!(format_shortcut("Mod+0", true), "⌘0");
         assert_eq!(format_shortcut("Mod+0", false), "Ctrl+0");
+    }
+
+    #[test]
+    fn trigger_completions_shortcut_is_ctrl_space_scoped_to_code() {
+        let spec = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == ShortcutActionId::TriggerCompletions)
+            .expect("TriggerCompletions spec");
+        assert_eq!(spec.category, ShortcutCategory::Code);
+        assert_eq!(spec.scope, ShortcutScope::Code);
+        assert_eq!(spec.default_binding, "Ctrl+Space");
+        let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid Ctrl+Space");
+        assert_eq!(parsed.to_gpui_keystroke(), "ctrl-space");
     }
 }

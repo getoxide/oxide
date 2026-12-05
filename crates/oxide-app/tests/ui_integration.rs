@@ -1066,3 +1066,525 @@ fn closing_the_window_quits_instead_of_leaving_oxide_windowless(cx: &mut TestApp
         "closing the window must quit Oxide, not just close the window"
     );
 }
+
+fn find_python_executable() -> std::path::PathBuf {
+    let names: &[&str] = if cfg!(windows) {
+        &["python3.exe", "python.exe"]
+    } else {
+        &["python3", "python"]
+    };
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    panic!("python3 or python must be on PATH for LSP integration tests");
+}
+
+fn write_sync_fixture_lsp(home_dir: &std::path::Path, marker_path: Option<&std::path::Path>) {
+    let script_path = home_dir.join("fixture_lsp.py");
+    let marker_line = match marker_path {
+        Some(p) => format!(
+            "open({:?}, 'w').write('spawned')\n",
+            p.to_string_lossy().to_string()
+        ),
+        None => String::new(),
+    };
+    let script = format!(
+        r#"import json
+import sys
+
+{marker_line}
+docs = {{}}
+
+def send(value):
+    payload = json.dumps(value, ensure_ascii=False).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {{len(payload)}}\r\n\r\n".encode() + payload)
+    sys.stdout.buffer.flush()
+
+while True:
+    length = None
+    while True:
+        header = sys.stdin.buffer.readline()
+        if not header:
+            sys.exit(0)
+        if header in (b"\r\n", b"\n"):
+            break
+        if header.lower().startswith(b"content-length:"):
+            length = int(header.split(b":", 1)[1])
+    request = json.loads(sys.stdin.buffer.read(length))
+    method = request.get("method")
+    if method == "initialize":
+        send({{
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": {{
+                "capabilities": {{
+                    "textDocumentSync": 1,
+                    "completionProvider": {{
+                        "triggerCharacters": ["."],
+                        "resolveProvider": True
+                    }},
+                    "signatureHelpProvider": {{
+                        "triggerCharacters": ["(", ","]
+                    }},
+                    "hoverProvider": True,
+                    "definitionProvider": True,
+                    "codeActionProvider": True,
+                    "documentSymbolProvider": True,
+                    "renameProvider": {{"prepareProvider": True}},
+                    "documentFormattingProvider": True
+                }}
+            }}
+        }})
+    elif method == "textDocument/didOpen":
+        td = request["params"]["textDocument"]
+        docs[td["uri"]] = td["text"]
+    elif method == "textDocument/didChange":
+        uri = request["params"]["textDocument"]["uri"]
+        docs[uri] = request["params"]["contentChanges"][0]["text"]
+    elif method == "textDocument/completion":
+        uri = request["params"]["textDocument"]["uri"]
+        pos = request["params"]["position"]
+        text = docs.get(uri, "")
+        lines = text.splitlines()
+        line_text = lines[pos["line"]] if pos["line"] < len(lines) else ""
+        prefix = line_text[:pos["character"]]
+        items = []
+        if prefix.endswith("pr"):
+            items = [
+                {{"label": "print_greeting", "kind": 3, "detail": "fn(name)", "data": {{"id": 1}}}},
+                {{"label": "process_data", "kind": 3, "detail": "fn(items)", "data": {{"id": 2}}}}
+            ]
+        elif prefix.endswith("obj."):
+            items = [
+                {{"label": "method_alpha", "kind": 2, "detail": "() -> str", "data": {{"id": 3}}}}
+            ]
+        elif prefix == "" or prefix.endswith(" "):
+            items = [
+                {{"label": "manual_item", "kind": 6, "detail": "manual", "data": {{"id": 4}}}}
+            ]
+        send({{"jsonrpc": "2.0", "id": request["id"], "result": items}})
+    elif method == "completionItem/resolve":
+        item = dict(request["params"])
+        item["documentation"] = {{"kind": "markdown", "value": f"Resolved documentation for {{item['label']}}"}}
+        send({{"jsonrpc": "2.0", "id": request["id"], "result": item}})
+    elif "id" in request:
+        send({{"jsonrpc": "2.0", "id": request["id"], "result": None}})
+"#
+    );
+    std::fs::write(&script_path, script).expect("write fixture_lsp.py");
+    let python = find_python_executable();
+    std::fs::write(
+        home_dir.join("language-servers.json"),
+        serde_json::json!({
+            "python": {
+                "command": python,
+                "args": [script_path],
+                "interpreter": null
+            }
+        })
+        .to_string(),
+    )
+    .expect("write language-servers.json");
+}
+
+fn wait_until(
+    cx: &mut TestAppContext,
+    label: &str,
+    mut pred: impl FnMut(&mut TestAppContext) -> bool,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_millis(15));
+        cx.run_until_parked();
+        if pred(cx) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    panic!("timed out waiting for condition: {label}");
+}
+
+#[gpui_kit::test]
+fn code_workbench_lsp_sync_did_change_before_identifier_and_trigger_completion(
+    cx: &mut TestAppContext,
+) {
+    use oxide_app_lib::editor::lsp::LanguageServerStatus;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    write_sync_fixture_lsp(temp.path(), None);
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("lsp-sync-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.py"), "").expect("write main.py");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    let storage = UiStorage::in_memory();
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench created");
+
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.py".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "python server ready (sync test)", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx).language_server_status("python") == LanguageServerStatus::Ready
+        })
+        .unwrap()
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let editor_state = wb
+            .read(cx)
+            .active_editor_state()
+            .expect("active editor state")
+            .clone();
+        editor_state.update(cx, |state, cx| {
+            assert_eq!(state.lsp().completion_menu.max_width, px(480.));
+            state.focus(window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // Type identifier characters "pr" without punctuation; didChange must flush before completion.
+    cx.simulate_keystrokes(handle, "p r");
+    wait_until(cx, "completion menu open after typing pr", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let editor = wb.read(cx).active_editor_state().unwrap();
+            editor.read(cx).completion_menu_state().open
+        })
+        .unwrap()
+    });
+
+    cx.update_window(handle, |_, _, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        let menu = editor.completion_menu_state();
+        assert!(menu.open);
+        assert_eq!(menu.items[0].label, "print_greeting");
+        assert!(
+            menu.items[0].documentation.is_some(),
+            "completionItem/resolve should populate documentation"
+        );
+    })
+    .unwrap();
+
+    // Dismiss with Escape, then type space: whitespace must NOT auto-trigger completion.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "space");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert!(
+            !editor.completion_menu_state().open,
+            "whitespace must not trigger completion"
+        );
+    })
+    .unwrap();
+
+    // Type "obj." (server-advertised trigger character '.') and verify completion opens.
+    cx.simulate_keystrokes(handle, "o b j .");
+    wait_until(
+        cx,
+        "completion menu contains method_alpha after obj.",
+        |cx| {
+            cx.update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                let editor = wb.read(cx).active_editor_state().unwrap();
+                editor
+                    .read(cx)
+                    .completion_menu_state()
+                    .items
+                    .iter()
+                    .any(|item| item.label == "method_alpha")
+            })
+            .unwrap()
+        },
+    );
+}
+
+#[gpui_kit::test]
+fn code_workbench_completion_confirm_tab_enter_and_escape(cx: &mut TestAppContext) {
+    use oxide_app_lib::editor::lsp::LanguageServerStatus;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    write_sync_fixture_lsp(temp.path(), None);
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("lsp-confirm-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.py"), "").expect("write main.py");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    let storage = UiStorage::in_memory();
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench created");
+
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.py".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+
+    wait_until(cx, "python server ready (confirm test)", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx).language_server_status("python") == LanguageServerStatus::Ready
+        })
+        .unwrap()
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        editor.update(cx, |s, cx| s.focus(window, cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // Confirm with Tab.
+    cx.simulate_keystrokes(handle, "p r");
+    wait_until(cx, "completion menu open for Tab confirm", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx)
+                .active_editor_state()
+                .unwrap()
+                .read(cx)
+                .completion_menu_state()
+                .open
+        })
+        .unwrap()
+    });
+    cx.simulate_keystrokes(handle, "tab");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert!(!editor.completion_menu_state().open);
+        assert_eq!(editor.value().to_string(), "print_greeting");
+    })
+    .unwrap();
+
+    // Dismiss with Escape.
+    cx.simulate_keystrokes(handle, "enter p r");
+    wait_until(cx, "completion menu open for Escape dismiss", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx)
+                .active_editor_state()
+                .unwrap()
+                .read(cx)
+                .completion_menu_state()
+                .open
+        })
+        .unwrap()
+    });
+    cx.simulate_keystrokes(handle, "escape");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert!(!editor.completion_menu_state().open);
+        assert_eq!(editor.value().to_string(), "print_greeting\npr");
+    })
+    .unwrap();
+
+    // Confirm with Enter via Ctrl+Space.
+    cx.simulate_keystrokes(handle, "ctrl-space");
+    wait_until(cx, "completion menu open for Ctrl+Space", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx)
+                .active_editor_state()
+                .unwrap()
+                .read(cx)
+                .completion_menu_state()
+                .open
+        })
+        .unwrap()
+    });
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert!(!editor.completion_menu_state().open);
+        assert_eq!(editor.value().to_string(), "print_greeting\nprint_greeting");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn ctrl_space_respects_terminal_priority_in_workspace_shell(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    write_sync_fixture_lsp(temp.path(), None);
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("term-prio-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.py"), "pr").expect("write main.py");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (shell, window) = cx.add_window_view(WorkspaceShell::new_without_pty);
+    let tab_id = shell.update(window, |s, cx| {
+        s.model().update(cx, |m, cx| {
+            m.open_terminal(Some(project.id), cx);
+            m.selected_tab_id.expect("active terminal tab")
+        })
+    });
+    window.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        window.click(("terminal-session", tab_id), cx);
+        window.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    // Terminal has focus: Ctrl+Space must NOT trigger Code completions.
+    window.simulate_keystrokes("ctrl-space");
+    window.run_until_parked();
+    window.read_entity(&shell, |s, cx| {
+        if let Some(view) = s.code_view_for_project(project.id)
+            && let Some(editor) = view.read(cx).active_editor_state()
+        {
+            assert!(
+                !editor.read(cx).completion_menu_state().open,
+                "Ctrl+Space must not open Code completions when Terminal has focus"
+            );
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn untrusted_project_with_configured_lsp_never_spawns_server(cx: &mut TestAppContext) {
+    use oxide_app_lib::editor::lsp::LanguageServerStatus;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let marker = temp.path().join("lsp_spawned.marker");
+    write_sync_fixture_lsp(temp.path(), Some(&marker));
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("untrusted-lsp-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.py"), "pr").expect("write main.py");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    // Leave project Undecided, then also test Restricted.
+    let storage = UiStorage::in_memory();
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1000.), px(700.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb = cx.new(|cx| {
+                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                });
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open workbench window")
+    });
+    let wb = wb_slot.expect("workbench created");
+
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.py".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            wb.read(cx).language_server_status("python"),
+            LanguageServerStatus::Stopped
+        );
+    })
+    .unwrap();
+    assert!(
+        !marker.exists(),
+        "Undecided project must never spawn language server"
+    );
+}
