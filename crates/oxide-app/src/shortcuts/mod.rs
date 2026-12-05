@@ -45,6 +45,8 @@ actions!(
         FoldAll,
         UnfoldAll,
         TriggerCompletions,
+        NextProblem,
+        PreviousProblem,
         CodeBackspace,
         CodeIndent,
         CodeOutdent,
@@ -101,6 +103,8 @@ pub enum ShortcutActionId {
     FoldAll,
     UnfoldAll,
     TriggerCompletions,
+    NextProblem,
+    PreviousProblem,
     TerminalZoomIn,
     TerminalZoomOut,
     TerminalZoomReset,
@@ -397,6 +401,20 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         category: ShortcutCategory::Code,
         label: "Trigger completions",
         default_binding: "Ctrl+Space",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::NextProblem,
+        category: ShortcutCategory::Code,
+        label: "Next problem",
+        default_binding: "F8",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::PreviousProblem,
+        category: ShortcutCategory::Code,
+        label: "Previous problem",
+        default_binding: "Shift+F8",
         scope: ShortcutScope::Code,
     },
 ];
@@ -748,6 +766,8 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
         ShortcutActionId::FoldAll => Box::new(FoldAll),
         ShortcutActionId::UnfoldAll => Box::new(UnfoldAll),
         ShortcutActionId::TriggerCompletions => Box::new(TriggerCompletions),
+        ShortcutActionId::NextProblem => Box::new(NextProblem),
+        ShortcutActionId::PreviousProblem => Box::new(PreviousProblem),
         ShortcutActionId::TerminalZoomIn => Box::new(TerminalZoomIn),
         ShortcutActionId::TerminalZoomOut => Box::new(TerminalZoomOut),
         ShortcutActionId::TerminalZoomReset => Box::new(TerminalZoomReset),
@@ -1006,5 +1026,28 @@ mod tests {
         assert_eq!(spec.default_binding, "Ctrl+Space");
         let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid Ctrl+Space");
         assert_eq!(parsed.to_gpui_keystroke(), "ctrl-space");
+    }
+
+    #[test]
+    fn problem_navigation_shortcuts_are_f8_and_shift_f8_scoped_to_code() {
+        let next = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == ShortcutActionId::NextProblem)
+            .expect("NextProblem spec");
+        assert_eq!(next.category, ShortcutCategory::Code);
+        assert_eq!(next.scope, ShortcutScope::Code);
+        assert_eq!(next.default_binding, "F8");
+        let parsed_next = ParsedShortcut::parse(next.default_binding).expect("valid F8");
+        assert_eq!(parsed_next.to_gpui_keystroke(), "f8");
+
+        let prev = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == ShortcutActionId::PreviousProblem)
+            .expect("PreviousProblem spec");
+        assert_eq!(prev.category, ShortcutCategory::Code);
+        assert_eq!(prev.scope, ShortcutScope::Code);
+        assert_eq!(prev.default_binding, "Shift+F8");
+        let parsed_prev = ParsedShortcut::parse(prev.default_binding).expect("valid Shift+F8");
+        assert_eq!(parsed_prev.to_gpui_keystroke(), "shift-f8");
     }
 }

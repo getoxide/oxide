@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
-    Editor, EditorState, Enter, IndentInline, Input, InputEvent, InputState,
-    Position as EditorPosition, TabSize, highlight_characters,
+    Editor, EditorState, Enter, GutterDecorationCollection, IndentInline, Input, InputEvent,
+    InputState, OverviewRulerDecorationCollection, Position as EditorPosition, TabSize,
+    highlight_characters,
 };
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
@@ -27,6 +28,11 @@ use gpui_kit::{
 use lsp_types::DiagnosticSeverity as LspSeverity;
 use oxide_core::{ProjectTrustState, diag};
 
+use super::diagnostics::{
+    ProblemsScopeFilter, ProblemsSeverityFilter, build_line_decorations, filter_file_diagnostics,
+    format_diagnostic_metadata, format_hover_diagnostic_message, next_problem_target,
+    sort_file_diagnostics, syntax_diagnostics_for_text,
+};
 use super::editing::{
     TextEdit, all_occurrences, compute_delete_lines, compute_duplicate_lines,
     compute_insert_line_below, compute_move_lines_down, compute_move_lines_up,
@@ -38,7 +44,7 @@ use super::indentation::{
 use super::languages::{
     ALL_EDITOR_LANGUAGES, editor_language, language_display_label, server_language,
 };
-use super::lsp::{LanguageServerStatus, LspManager};
+use super::lsp::{FileDiagnostic, LanguageServerStatus, LspManager};
 use super::settings::{
     AutoIndentOption, CodeEditorSettings, LineNumbersOption, TAB_SIZE_OPTIONS, WordWrapOption,
 };
@@ -48,8 +54,9 @@ use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
     CODE_CONTEXT, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine, DuplicateLineDown,
     DuplicateLineUp, FindAndReplace, FindInFile, Fold, FoldAll, InsertLineBelow, MoveLineDown,
-    MoveLineUp, QuickOpen, SaveAllFiles, SaveFile, SelectAllOccurrences, SelectNextOccurrence,
-    ToggleBlockComment, ToggleLineComment, TriggerCompletions, Unfold, UnfoldAll,
+    MoveLineUp, NextProblem, PreviousProblem, QuickOpen, SaveAllFiles, SaveFile,
+    SelectAllOccurrences, SelectNextOccurrence, ToggleBlockComment, ToggleLineComment,
+    TriggerCompletions, Unfold, UnfoldAll,
 };
 use crate::storage::keys;
 use crate::theme::OxideTheme;
@@ -66,6 +73,10 @@ struct EditorTab {
     line_ending: LineEnding,
     language_override: Option<String>,
     editor_state: Entity<EditorState>,
+    gutter_decorations: GutterDecorationCollection,
+    overview_decorations: OverviewRulerDecorationCollection,
+    syntax_diagnostics: Vec<lsp_types::Diagnostic>,
+    _syntax_diag_task: Option<Task<()>>,
     _sub: Subscription,
 }
 
@@ -82,6 +93,7 @@ type QuickOpenPickCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 const QUICK_OPEN_INDEX_LIMIT: usize = 50_000;
 const QUICK_OPEN_MAX_RESULTS: usize = 40;
 const QUICK_OPEN_DEBOUNCE_MS: u64 = 50;
+const SYNTAX_DIAG_DEBOUNCE_MS: u64 = 400;
 
 fn filter_cached_files(files: &[(String, String)], query: &str, limit: usize) -> Vec<String> {
     let needle = query.to_lowercase();
@@ -311,6 +323,8 @@ pub struct CodeWorkbenchView {
     tabs: Vec<EditorTab>,
     active_path: Option<String>,
     problems_open: bool,
+    problems_severity_filter: ProblemsSeverityFilter,
+    problems_scope_filter: ProblemsScopeFilter,
     language_popover_open: bool,
     indentation_popover_open: bool,
     dismissed_notices: BTreeSet<String>,
@@ -363,6 +377,8 @@ impl CodeWorkbenchView {
             tabs: Vec::new(),
             active_path: None,
             problems_open: false,
+            problems_severity_filter: ProblemsSeverityFilter::default(),
+            problems_scope_filter: ProblemsScopeFilter::default(),
             language_popover_open: false,
             indentation_popover_open: false,
             dismissed_notices: BTreeSet::new(),
@@ -390,6 +406,66 @@ impl CodeWorkbenchView {
 
     pub fn active_editor_state(&self) -> Option<&Entity<EditorState>> {
         self.active_tab().map(|t| &t.editor_state)
+    }
+
+    /// Returns the gutter decoration byte ranges for the active tab.
+    pub fn active_gutter_ranges(&self, cx: &App) -> Vec<std::ops::Range<usize>> {
+        self.active_tab()
+            .map(|t| t.gutter_decorations.get_ranges(cx))
+            .unwrap_or_default()
+    }
+
+    /// Returns the overview-ruler decoration byte ranges for the active tab.
+    pub fn active_overview_ruler_ranges(&self, cx: &App) -> Vec<std::ops::Range<usize>> {
+        self.active_tab()
+            .map(|t| t.overview_decorations.get_ranges(cx))
+            .unwrap_or_default()
+    }
+
+    /// Returns the effective diagnostics (LSP or local tree-sitter fallback) for the active tab.
+    pub fn active_diagnostics(&self) -> Vec<lsp_types::Diagnostic> {
+        self.active_tab()
+            .map(|t| self.effective_diagnostics_for_tab(t))
+            .unwrap_or_default()
+    }
+
+    /// Returns all sorted diagnostics across the workspace (LSP + active fallback syntax
+    /// diagnostics).
+    pub fn all_problems_diagnostics(&self) -> Vec<FileDiagnostic> {
+        let mut out = self.lsp.all_diagnostics();
+        for tab in &self.tabs {
+            if self.should_suppress_syntax_fallback(tab) {
+                continue;
+            }
+            let uri = self.lsp.file_uri(&tab.path);
+            if !self.lsp.diagnostics_for_uri(&uri).is_empty() {
+                continue;
+            }
+            for diag in &tab.syntax_diagnostics {
+                out.push(FileDiagnostic {
+                    path: tab.path.clone(),
+                    diagnostic: diag.clone(),
+                });
+            }
+        }
+        sort_file_diagnostics(&mut out);
+        out
+    }
+
+    /// Returns diagnostics filtered by the current Problems drawer severity and scope filters.
+    pub fn filtered_problems_diagnostics(&self) -> Vec<FileDiagnostic> {
+        let all = self.all_problems_diagnostics();
+        filter_file_diagnostics(
+            &all,
+            self.problems_severity_filter,
+            self.problems_scope_filter,
+            self.active_path.as_deref(),
+        )
+    }
+
+    pub fn set_problems_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.problems_open = open;
+        cx.notify();
     }
 
     pub fn language_server_status(&self, language: &str) -> LanguageServerStatus {
@@ -522,6 +598,12 @@ impl CodeWorkbenchView {
 
         let lang = editor_language(&rel_path).to_string();
         let editor_state = self.create_editor_state(&lang, window, cx);
+        let (gutter_decorations, overview_decorations) = editor_state.update(cx, |s, cx| {
+            (
+                s.create_gutter_decorations_collection(Vec::new(), cx),
+                s.create_overview_ruler_decorations_collection(Vec::new(), cx),
+            )
+        });
         let path_for_sub = rel_path.clone();
         let sub = cx.subscribe(&editor_state, move |this, state, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -541,6 +623,10 @@ impl CodeWorkbenchView {
             line_ending: LineEnding::Lf,
             language_override: None,
             editor_state,
+            gutter_decorations,
+            overview_decorations,
+            syntax_diagnostics: Vec::new(),
+            _syntax_diag_task: None,
             _sub: sub,
         };
 
@@ -614,6 +700,7 @@ impl CodeWorkbenchView {
                                     ProjectTrustState::Restricted => {}
                                 }
                             }
+                            this.schedule_syntax_diagnostics(&rel_path, cx);
                         }
                     }
                     Err(err) => {
@@ -677,6 +764,7 @@ impl CodeWorkbenchView {
             Ok(state) => {
                 self.trust_state = state;
                 self.trust_prompt_open = false;
+                self.schedule_syntax_diagnostics_for_open_tabs(cx);
                 cx.notify();
             }
             Err(err) => {
@@ -695,6 +783,7 @@ impl CodeWorkbenchView {
                 self.trust_prompt_open = false;
                 self.lsp.stop_all(cx);
                 self.sync_lsp_to_tabs(cx);
+                self.schedule_syntax_diagnostics_for_open_tabs(cx);
                 cx.notify();
             }
             Err(err) => {
@@ -790,29 +879,150 @@ impl CodeWorkbenchView {
         }
         self.lsp
             .did_change(rel_path, srv, current, cx, |v| &mut v.lsp);
+        self.schedule_syntax_diagnostics(rel_path, cx);
         if dirty_changed || (dirty && was_preview) {
             cx.notify();
         }
     }
 
-    fn sync_lsp_to_tabs(&mut self, cx: &mut Context<Self>) {
-        for tab in &self.tabs {
-            let effective_lang = tab.effective_language();
-            let srv = server_language(&effective_lang);
+    fn should_suppress_syntax_fallback(&self, tab: &EditorTab) -> bool {
+        if tab.binary || tab.truncated || tab.loading {
+            return true;
+        }
+        if self.trust_state != ProjectTrustState::Trusted {
+            return false;
+        }
+        if let Some(srv) = server_language(&tab.effective_language()) {
+            if self.lsp.state_for(srv).status == LanguageServerStatus::Ready {
+                return true;
+            }
             let uri = self.lsp.file_uri(&tab.path);
-            let diags = self.lsp.diagnostics_for_uri(&uri).to_vec();
+            if !self.lsp.diagnostics_for_uri(&uri).is_empty() {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn effective_diagnostics_for_tab(&self, tab: &EditorTab) -> Vec<lsp_types::Diagnostic> {
+        let uri = self.lsp.file_uri(&tab.path);
+        let lsp_diags = self.lsp.diagnostics_for_uri(&uri);
+        if !lsp_diags.is_empty() || self.should_suppress_syntax_fallback(tab) {
+            lsp_diags.to_vec()
+        } else {
+            tab.syntax_diagnostics.clone()
+        }
+    }
+
+    fn sync_tab_diagnostics(tab: &EditorTab, diags: &[lsp_types::Diagnostic], cx: &mut App) {
+        let danger = cx.theme().danger;
+        let warning = cx.theme().warning;
+        let info = cx.theme().info;
+
+        let rope = tab.editor_state.update(cx, |s, _| {
+            let rope = s.text().clone();
+            if let Some(diag_set) = s.diagnostics_mut() {
+                diag_set.reset(&rope);
+                for diag in diags {
+                    let mut gpui_diag: gpui_kit::component::highlighter::Diagnostic =
+                        diag.clone().into();
+                    gpui_diag.message = format_hover_diagnostic_message(diag).into();
+                    diag_set.push(gpui_diag);
+                }
+            }
+            rope
+        });
+
+        let (gutter, overview) = build_line_decorations(diags, &rope, |sev| match sev {
+            LspSeverity::ERROR => danger,
+            LspSeverity::WARNING => warning,
+            _ => info,
+        });
+        tab.gutter_decorations.set(gutter, cx);
+        tab.overview_decorations.set(overview, cx);
+    }
+
+    fn schedule_syntax_diagnostics_for_open_tabs(&mut self, cx: &mut Context<Self>) {
+        let paths: Vec<String> = self.tabs.iter().map(|t| t.path.clone()).collect();
+        for path in paths {
+            self.schedule_syntax_diagnostics(&path, cx);
+        }
+    }
+
+    fn schedule_syntax_diagnostics(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        let Some(idx) = self.tabs.iter().position(|t| t.path == rel_path) else {
+            return;
+        };
+        if self.should_suppress_syntax_fallback(&self.tabs[idx]) {
+            let had_syntax = !self.tabs[idx].syntax_diagnostics.is_empty();
+            self.tabs[idx].syntax_diagnostics.clear();
+            self.tabs[idx]._syntax_diag_task = None;
+            if had_syntax {
+                let diags = self.effective_diagnostics_for_tab(&self.tabs[idx]);
+                Self::sync_tab_diagnostics(&self.tabs[idx], &diags, cx);
+                cx.notify();
+            }
+            return;
+        }
+
+        let lang = self.tabs[idx].effective_language();
+        let text = self.tabs[idx].editor_state.read(cx).value().to_string();
+        let path_owned = rel_path.to_string();
+
+        let task = cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(SYNTAX_DIAG_DEBOUNCE_MS))
+                .await;
+
+            let lang_for_parse = lang.clone();
+            let text_for_parse = text.clone();
+            let diags = cx
+                .background_executor()
+                .spawn(async move { syntax_diagnostics_for_text(&lang_for_parse, &text_for_parse) })
+                .await;
+
+            let _updated = view.update(cx, |this, cx| {
+                let Some(idx) = this.tabs.iter().position(|t| t.path == path_owned) else {
+                    return;
+                };
+                if this.should_suppress_syntax_fallback(&this.tabs[idx]) {
+                    this.tabs[idx].syntax_diagnostics.clear();
+                    let effective = this.effective_diagnostics_for_tab(&this.tabs[idx]);
+                    Self::sync_tab_diagnostics(&this.tabs[idx], &effective, cx);
+                    cx.notify();
+                    return;
+                }
+                if this.tabs[idx].effective_language() != lang
+                    || this.tabs[idx].editor_state.read(cx).value() != text
+                {
+                    return;
+                }
+                this.tabs[idx].syntax_diagnostics = diags;
+                let effective = this.effective_diagnostics_for_tab(&this.tabs[idx]);
+                Self::sync_tab_diagnostics(&this.tabs[idx], &effective, cx);
+                cx.notify();
+            });
+        });
+
+        self.tabs[idx]._syntax_diag_task = Some(task);
+    }
+
+    fn sync_lsp_to_tabs(&mut self, cx: &mut Context<Self>) {
+        for idx in 0..self.tabs.len() {
+            let suppress = self.should_suppress_syntax_fallback(&self.tabs[idx]);
+            if suppress {
+                self.tabs[idx].syntax_diagnostics.clear();
+                self.tabs[idx]._syntax_diag_task = None;
+            }
+            let effective_lang = self.tabs[idx].effective_language();
+            let srv = server_language(&effective_lang);
+            let diags = self.effective_diagnostics_for_tab(&self.tabs[idx]);
             let provider = srv
-                .and_then(|s| self.lsp.provider_for(s, &tab.path))
+                .and_then(|s| self.lsp.provider_for(s, &self.tabs[idx].path))
                 .map(Rc::new);
 
-            tab.editor_state.update(cx, |s, _| {
-                let rope = s.text().clone();
-                if let Some(diag_set) = s.diagnostics_mut() {
-                    diag_set.reset(&rope);
-                    for diag in diags {
-                        diag_set.push(diag);
-                    }
-                }
+            Self::sync_tab_diagnostics(&self.tabs[idx], &diags, cx);
+            self.tabs[idx].editor_state.update(cx, |s, _| {
                 let lsp_cfg = s.lsp_mut();
                 if let Some(p) = provider {
                     lsp_cfg.completion_provider = Some(p.clone());
@@ -1066,6 +1276,40 @@ impl CodeWorkbenchView {
             tab.editor_state
                 .update(cx, |s, cx| s.show_completions(window, cx));
         }
+    }
+
+    fn navigate_problem(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let diags = self.effective_diagnostics_for_tab(tab);
+        let cursor = tab.editor_state.read(cx).cursor_position();
+        let Some(target) = next_problem_target(&diags, cursor, forward) else {
+            return;
+        };
+        tab.editor_state.update(cx, |s, cx| {
+            s.unfold_at(target, cx);
+            s.set_cursor_position(target, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn on_next_problem_action(
+        &mut self,
+        _: &NextProblem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_problem(true, window, cx);
+    }
+
+    fn on_previous_problem_action(
+        &mut self,
+        _: &PreviousProblem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate_problem(false, window, cx);
     }
 
     fn try_confirm_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -1563,8 +1807,7 @@ impl Render for CodeWorkbenchView {
         let active_server_lang = active_lang.as_deref().and_then(server_language);
         let server_state = active_server_lang.map(|s| self.lsp.state_for(s));
         let cursor_pos = active_tab.map(|t| t.editor_state.read(cx).cursor_position());
-        let all_diags = self.lsp.all_diagnostics();
-        let diag_count = all_diags.len();
+        let all_diags = self.all_problems_diagnostics();
         let error_count = all_diags
             .iter()
             .filter(|d| d.diagnostic.severity == Some(LspSeverity::ERROR))
@@ -1573,6 +1816,13 @@ impl Render for CodeWorkbenchView {
             .iter()
             .filter(|d| d.diagnostic.severity == Some(LspSeverity::WARNING))
             .count();
+        let filtered_diags = filter_file_diagnostics(
+            &all_diags,
+            self.problems_severity_filter,
+            self.problems_scope_filter,
+            self.active_path.as_deref(),
+        );
+        let diag_count = filtered_diags.len();
 
         let show_install_notice = self.trust_state == ProjectTrustState::Trusted
             && active_server_lang.is_some_and(|srv| {
@@ -1614,6 +1864,8 @@ impl Render for CodeWorkbenchView {
             .on_action(cx.listener(Self::on_fold_all_action))
             .on_action(cx.listener(Self::on_unfold_all_action))
             .on_action(cx.listener(Self::on_trigger_completions_action))
+            .on_action(cx.listener(Self::on_next_problem_action))
+            .on_action(cx.listener(Self::on_previous_problem_action))
             .capture_action(cx.listener(Self::on_capture_enter))
             .capture_action(cx.listener(Self::on_capture_indent_inline))
             .on_action(cx.listener(Self::on_code_backspace_action))
@@ -2011,11 +2263,130 @@ impl Render for CodeWorkbenchView {
                                 .border_b_1()
                                 .border_color(theme.border)
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(theme.foreground)
-                                        .child(format!("Problems ({diag_count})")),
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme.foreground)
+                                                .child(format!("Problems ({diag_count})")),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .child(
+                                                    div().id("problems-filter-all").test_support().child(
+                                                        Button::new("problems-filter-all-btn")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .selected(
+                                                                self.problems_severity_filter
+                                                                    == ProblemsSeverityFilter::All,
+                                                            )
+                                                            .label("All")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.problems_severity_filter =
+                                                                    ProblemsSeverityFilter::All;
+                                                                cx.notify();
+                                                            })),
+                                                    ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("problems-filter-errors")
+                                                        .test_support()
+                                                        .child(
+                                                            Button::new("problems-filter-errors-btn")
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .selected(
+                                                                    self.problems_severity_filter
+                                                                        == ProblemsSeverityFilter::Errors,
+                                                                )
+                                                                .label("Errors")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.problems_severity_filter =
+                                                                            ProblemsSeverityFilter::Errors;
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("problems-filter-warnings")
+                                                        .test_support()
+                                                        .child(
+                                                            Button::new(
+                                                                "problems-filter-warnings-btn",
+                                                            )
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .selected(
+                                                                self.problems_severity_filter
+                                                                    == ProblemsSeverityFilter::Warnings,
+                                                            )
+                                                            .label("Warnings")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.problems_severity_filter =
+                                                                        ProblemsSeverityFilter::Warnings;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .items_center()
+                                                .child(
+                                                    div().id("problems-scope-all").test_support().child(
+                                                        Button::new("problems-scope-all-btn")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .selected(
+                                                                self.problems_scope_filter
+                                                                    == ProblemsScopeFilter::AllFiles,
+                                                            )
+                                                            .label("All files")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.problems_scope_filter =
+                                                                    ProblemsScopeFilter::AllFiles;
+                                                                cx.notify();
+                                                            })),
+                                                    ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("problems-scope-current")
+                                                        .test_support()
+                                                        .child(
+                                                            Button::new(
+                                                                "problems-scope-current-btn",
+                                                            )
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .selected(
+                                                                self.problems_scope_filter
+                                                                    == ProblemsScopeFilter::CurrentFile,
+                                                            )
+                                                            .label("Current file")
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.problems_scope_filter =
+                                                                        ProblemsScopeFilter::CurrentFile;
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                        ),
+                                                ),
+                                        ),
                                 )
                                 .child(
                                     Button::new("problems-close")
@@ -2036,7 +2407,7 @@ impl Render for CodeWorkbenchView {
                                 .overflow_y_scrollbar()
                                 .p_1p5()
                                 .gap_0p5()
-                                .children(all_diags.into_iter().enumerate().map(|(idx, item)| {
+                                .children(filtered_diags.into_iter().enumerate().map(|(idx, item)| {
                                     let (sev_icon, sev_color) = match item.diagnostic.severity {
                                         Some(LspSeverity::ERROR) => {
                                             (IconName::CircleX, theme.danger)
@@ -2049,8 +2420,10 @@ impl Render for CodeWorkbenchView {
                                     let line = item.diagnostic.range.start.line;
                                     let col = item.diagnostic.range.start.character;
                                     let p = item.path.clone();
+                                    let meta = format_diagnostic_metadata(&item.diagnostic);
                                     h_flex()
                                         .id(("problem-row", idx))
+                                        .test_support()
                                         .px_2()
                                         .py_1()
                                         .gap_2()
@@ -2072,6 +2445,15 @@ impl Render for CodeWorkbenchView {
                                                 .text_color(theme.foreground)
                                                 .child(item.diagnostic.message),
                                         )
+                                        .when_some(meta, |el, meta| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_family(theme.mono_font_family.clone())
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(meta),
+                                            )
+                                        })
                                         .child(
                                             div()
                                                 .text_xs()
@@ -2542,6 +2924,9 @@ impl Render for CodeWorkbenchView {
                                                                             }
                                                                         }
                                                                         this.sync_lsp_to_tabs(cx);
+                                                                        if let Some(active) = this.active_path.clone() {
+                                                                            this.schedule_syntax_diagnostics(&active, cx);
+                                                                        }
                                                                         cx.notify();
                                                                     });
                                                                 })
