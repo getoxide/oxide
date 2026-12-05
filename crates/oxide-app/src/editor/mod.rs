@@ -8,4 +8,5 @@ pub mod language_rules;
 pub mod languages;
 pub mod lsp;
 pub mod settings;
+pub mod visuals;
 pub mod workbench;

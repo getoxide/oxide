@@ -3069,3 +3069,249 @@ fn code_workbench_auto_closing_and_indent_settings_live_update_in_restricted_mod
         assert_eq!(s.value(), "fn main() {\n");
     });
 }
+
+#[gpui_kit::test]
+fn code_workbench_bracket_matching_jump_rainbow_colorization_and_word_occurrences(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let code =
+        "fn demo(val: i32) {\n    let s = \"(\";\n    let x = val;\n    let val_copy = x;\n}\n";
+    std::fs::write(repo_dir.join("visuals.rs"), code).expect("write file");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restrict project");
+
+    let storage = UiStorage::in_memory();
+    cx.update(|cx| init_app(&core, storage.clone(), cx));
+
+    let (wb, window) = cx.add_window_view(|_, cx| {
+        CodeWorkbenchView::new(
+            project.id,
+            repo_dir.to_string_lossy().to_string(),
+            Rc::new(|_, _| {}),
+            cx,
+        )
+    });
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("visuals.rs".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+
+    let editor_state = window.read_entity(&wb, |view, _| {
+        view.active_editor_state().expect("editor state").clone()
+    });
+
+    // 1. Bracket pair colorization is active by default.
+    let color_ranges = window.read_entity(&wb, |view, cx| view.active_bracket_color_ranges(cx));
+    assert_eq!(
+        color_ranges.len(),
+        4,
+        "two balanced pairs = 4 bracket ranges"
+    );
+
+    // 2. Cursor at `(` of `fn demo(val: i32)` highlights both `(` and `)`.
+    let open_paren = code.find('(').unwrap();
+    let close_paren = code.find(')').unwrap();
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.set_selected_range(open_paren..open_paren, cx);
+            s.focus(win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    let match_ranges = window.read_entity(&wb, |view, cx| view.active_bracket_match_ranges(cx));
+    assert_eq!(
+        match_ranges,
+        vec![open_paren..open_paren + 1, close_paren..close_paren + 1]
+    );
+
+    // 3. Mod+Shift+\ jumps to the matching `)` and back to `(`.
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    window.simulate_keystrokes(&format!("{mod_key}-shift-\\"));
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.cursor(), close_paren);
+    });
+
+    window.simulate_keystrokes(&format!("{mod_key}-shift-\\"));
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.cursor(), open_paren);
+    });
+
+    // 4. Cursor on `(` inside string literal does not highlight brackets.
+    let string_paren = code.find("\"(").unwrap() + 1;
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.set_selected_range(string_paren..string_paren, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+    let string_match = window.read_entity(&wb, |view, cx| view.active_bracket_match_ranges(cx));
+    assert!(string_match.is_empty());
+
+    // 5. Cursor on `val` highlights both whole-word `val` occurrences (not `val_copy`).
+    let val_pos = code.find("val: i32").unwrap() + 1;
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.set_selected_range(val_pos..val_pos, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+    let word_ranges = window.read_entity(&wb, |view, cx| view.active_word_occurrence_ranges(cx));
+    assert_eq!(word_ranges.len(), 2);
+    for r in &word_ranges {
+        assert_eq!(&code[r.clone()], "val");
+    }
+
+    // Moving cursor to `=` clears word occurrences.
+    let eq_pos = code.find("= val").unwrap();
+    window.update(|win, cx| {
+        editor_state.update(cx, |s, cx| {
+            s.set_selected_range(eq_pos..eq_pos, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+    let cleared_words = window.read_entity(&wb, |view, cx| view.active_word_occurrence_ranges(cx));
+    assert!(cleared_words.is_empty());
+
+    // 6. Toggling bracket_pair_colorization clears and restores bracket colors, and theme switching works.
+    oxide_app_lib::editor::settings::CodeEditorSettings {
+        bracket_pair_colorization: false,
+        ..Default::default()
+    }
+    .save(&storage);
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| view.reload_settings(win, cx));
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+    assert!(
+        window
+            .read_entity(&wb, |view, cx| view.active_bracket_color_ranges(cx))
+            .is_empty()
+    );
+
+    oxide_app_lib::editor::settings::CodeEditorSettings {
+        bracket_pair_colorization: true,
+        ..Default::default()
+    }
+    .save(&storage);
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| view.reload_settings(win, cx));
+        let mut light = oxide_app_lib::theme::Appearance::default();
+        light.theme_name = THEME_OXIDE_LIGHT.to_string();
+        oxide_app_lib::theme::apply_theme(light, cx);
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+    assert_eq!(
+        window
+            .read_entity(&wb, |view, cx| view.active_bracket_color_ranges(cx))
+            .len(),
+        4
+    );
+}
+
+#[gpui_kit::test]
+fn code_workbench_live_settings_reconciliation_and_backward_compat(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {\n    let a = 1;\n}\n")
+        .expect("write file");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restrict project");
+
+    // Legacy JSON with removed Monaco-only keys loads cleanly.
+    let legacy_json = r#"{
+        "tabSize": 4,
+        "insertSpaces": true,
+        "wordWrap": "off",
+        "lineNumbers": "on",
+        "minimap": true,
+        "stickyScroll": true,
+        "renderWhitespace": "selection",
+        "bracketPairColorization": true,
+        "fontLigatures": true,
+        "autoIndent": "full",
+        "formatOnPaste": true,
+        "smoothScrolling": true,
+        "scrollBeyondLastLine": false,
+        "cursorStyle": "block",
+        "cursorBlinking": "solid",
+        "lineHeight": 0.0
+    }"#;
+    let parsed: oxide_app_lib::editor::settings::CodeEditorSettings =
+        serde_json::from_str(legacy_json).expect("legacy settings JSON must deserialize");
+    assert!(parsed.indent_guides);
+
+    let storage = UiStorage::in_memory();
+    parsed.save(&storage);
+    cx.update(|cx| init_app(&core, storage.clone(), cx));
+
+    let (wb, window) = cx.add_window_view(|_, cx| {
+        CodeWorkbenchView::new(
+            project.id,
+            repo_dir.to_string_lossy().to_string(),
+            Rc::new(|_, _| {}),
+            cx,
+        )
+    });
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+
+    // Update render_whitespace, indent_guides, scroll_beyond_last_line, line_height and reload live.
+    oxide_app_lib::editor::settings::CodeEditorSettings {
+        render_whitespace: oxide_app_lib::editor::settings::RenderWhitespaceOption::All,
+        indent_guides: false,
+        scroll_beyond_last_line: true,
+        line_height: 1.6,
+        ..Default::default()
+    }
+    .save(&storage);
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| view.reload_settings(win, cx));
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    window.read_entity(&wb, |view, _| {
+        let s = view.settings();
+        assert_eq!(
+            s.render_whitespace,
+            oxide_app_lib::editor::settings::RenderWhitespaceOption::All
+        );
+        assert!(!s.indent_guides);
+        assert!(s.scroll_beyond_last_line);
+        assert_eq!(s.line_height, 1.6);
+    });
+}

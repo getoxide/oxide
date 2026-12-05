@@ -2,13 +2,15 @@
 //! Problems drawer, Language popover, and native LSP integration.
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Editor, EditorState, Enter, IndentInline, Input, InputEvent, InputState,
-    Position as EditorPosition, TabSize, highlight_characters,
+    Position as EditorPosition, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
+    TabSize, TextDecoration, TextDecorationCollection, highlight_characters,
 };
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
@@ -20,9 +22,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, EntityInputHandler as _, FocusHandle,
-    Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    TestSupportExt as _, Window, div, px,
+    Focusable as _, HighlightStyle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, TestSupportExt as _, Window, div, px, relative,
 };
 use lsp_types::DiagnosticSeverity as LspSeverity;
 use oxide_core::{ProjectTrustState, diag};
@@ -42,16 +44,21 @@ use super::languages::{
 };
 use super::lsp::{LanguageServerStatus, LspManager};
 use super::settings::{
-    AutoIndentOption, CodeEditorSettings, LineNumbersOption, TAB_SIZE_OPTIONS, WordWrapOption,
+    AutoIndentOption, CodeEditorSettings, LineNumbersOption, RenderWhitespaceOption,
+    TAB_SIZE_OPTIONS, WordWrapOption,
+};
+use super::visuals::{
+    bracket_pair_colors, find_matching_bracket, find_word_occurrences, scan_brackets,
 };
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core};
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
     CODE_CONTEXT, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine, DuplicateLineDown,
-    DuplicateLineUp, FindAndReplace, FindInFile, Fold, FoldAll, InsertLineBelow, MoveLineDown,
-    MoveLineUp, QuickOpen, SaveAllFiles, SaveFile, SelectAllOccurrences, SelectNextOccurrence,
-    ToggleBlockComment, ToggleLineComment, TriggerCompletions, Unfold, UnfoldAll,
+    DuplicateLineUp, FindAndReplace, FindInFile, Fold, FoldAll, InsertLineBelow,
+    JumpToMatchingBracket, MoveLineDown, MoveLineUp, QuickOpen, SaveAllFiles, SaveFile,
+    SelectAllOccurrences, SelectNextOccurrence, ToggleBlockComment, ToggleLineComment,
+    TriggerCompletions, Unfold, UnfoldAll,
 };
 use crate::storage::keys;
 use crate::theme::OxideTheme;
@@ -68,7 +75,14 @@ struct EditorTab {
     line_ending: LineEnding,
     language_override: Option<String>,
     editor_state: Entity<EditorState>,
+    bracket_match_decorations: RangeDecorationCollection,
+    bracket_color_decorations: TextDecorationCollection,
+    word_occurrence_decorations: RangeDecorationCollection,
+    last_selection: Range<usize>,
+    last_bracket_match_ranges: Vec<Range<usize>>,
+    last_word_occurrence_ranges: Vec<Range<usize>>,
     _sub: Subscription,
+    _observe_sub: Subscription,
 }
 
 impl EditorTab {
@@ -323,6 +337,7 @@ pub struct CodeWorkbenchView {
     maximized_code: bool,
     focus_handle: FocusHandle,
     on_toggle_maximize: MaximizeCallback,
+    _theme_sub: Subscription,
 }
 
 impl CodeWorkbenchView {
@@ -356,6 +371,11 @@ impl CodeWorkbenchView {
             }),
         );
 
+        let theme_sub = cx.observe_global::<OxideTheme>(|this, cx| {
+            this.sync_all_tabs_visuals(true, cx);
+            cx.notify();
+        });
+
         Self {
             project_id,
             root_path,
@@ -375,6 +395,7 @@ impl CodeWorkbenchView {
             maximized_code: false,
             focus_handle: cx.focus_handle(),
             on_toggle_maximize,
+            _theme_sub: theme_sub,
         }
     }
 
@@ -392,6 +413,24 @@ impl CodeWorkbenchView {
 
     pub fn active_editor_state(&self) -> Option<&Entity<EditorState>> {
         self.active_tab().map(|t| &t.editor_state)
+    }
+
+    pub fn active_bracket_match_ranges(&self, cx: &App) -> Vec<Range<usize>> {
+        self.active_tab()
+            .map(|t| t.bracket_match_decorations.get_ranges(cx))
+            .unwrap_or_default()
+    }
+
+    pub fn active_bracket_color_ranges(&self, cx: &App) -> Vec<Range<usize>> {
+        self.active_tab()
+            .map(|t| t.bracket_color_decorations.get_ranges(cx))
+            .unwrap_or_default()
+    }
+
+    pub fn active_word_occurrence_ranges(&self, cx: &App) -> Vec<Range<usize>> {
+        self.active_tab()
+            .map(|t| t.word_occurrence_decorations.get_ranges(cx))
+            .unwrap_or_default()
     }
 
     pub fn language_server_status(&self, language: &str) -> LanguageServerStatus {
@@ -457,6 +496,13 @@ impl CodeWorkbenchView {
             self.settings.auto_indent,
             AutoIndentOption::Brackets | AutoIndentOption::Advanced | AutoIndentOption::Full
         );
+        let show_whitespaces = self.settings.render_whitespace != RenderWhitespaceOption::None;
+        let indent_guides = self.settings.indent_guides;
+        let scroll_beyond = if self.settings.scroll_beyond_last_line {
+            None
+        } else {
+            Some(0)
+        };
         for tab in &self.tabs {
             tab.editor_state.update(cx, |s, cx| {
                 s.set_soft_wrap(soft_wrap, window, cx);
@@ -464,8 +510,12 @@ impl CodeWorkbenchView {
                 s.set_tab_size(tab_size, cx);
                 s.set_auto_close(auto_close, window, cx);
                 s.set_smart_indent(smart_indent, window, cx);
+                s.set_indent_guides(indent_guides, window, cx);
+                s.set_show_whitespaces(show_whitespaces, window, cx);
+                s.set_scroll_beyond_last_line(scroll_beyond, window, cx);
             });
         }
+        self.sync_all_tabs_visuals(true, cx);
         cx.notify();
     }
 
@@ -495,6 +545,13 @@ impl CodeWorkbenchView {
             self.settings.auto_indent,
             AutoIndentOption::Brackets | AutoIndentOption::Advanced | AutoIndentOption::Full
         );
+        let show_whitespaces = self.settings.render_whitespace != RenderWhitespaceOption::None;
+        let indent_guides = self.settings.indent_guides;
+        let scroll_beyond = if self.settings.scroll_beyond_last_line {
+            None
+        } else {
+            Some(0)
+        };
         cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language(lang.to_string())
@@ -503,6 +560,9 @@ impl CodeWorkbenchView {
                 .tab_size(tab_size)
                 .auto_close(auto_close)
                 .smart_indent(smart_indent)
+                .indent_guides(indent_guides)
+                .show_whitespaces(show_whitespaces)
+                .scroll_beyond_last_line(scroll_beyond)
                 .folding(true);
             state.lsp_mut().completion_menu.max_width = px(480.);
             state
@@ -538,10 +598,30 @@ impl CodeWorkbenchView {
 
         let lang = editor_language(&rel_path).to_string();
         let editor_state = self.create_editor_state(&lang, window, cx);
+        let (bracket_match_decorations, bracket_color_decorations, word_occurrence_decorations) =
+            editor_state.update(cx, |s, cx| {
+                (
+                    s.create_range_decorations_collection(Vec::new(), cx),
+                    s.create_decorations_collection(Vec::new(), cx),
+                    s.create_range_decorations_collection(Vec::new(), cx),
+                )
+            });
         let path_for_sub = rel_path.clone();
         let sub = cx.subscribe(&editor_state, move |this, state, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.on_editor_changed(&path_for_sub, &state, cx);
+            }
+        });
+        let path_for_obs = rel_path.clone();
+        let observe_sub = cx.observe(&editor_state, move |this, state, cx| {
+            let sel = state.read(cx).selected_range();
+            let changed = this
+                .tabs
+                .iter()
+                .find(|t| t.path == path_for_obs)
+                .is_some_and(|t| !t.loading && t.last_selection != sel);
+            if changed {
+                this.sync_tab_visuals(&path_for_obs, false, false, cx);
             }
         });
 
@@ -557,7 +637,14 @@ impl CodeWorkbenchView {
             line_ending: LineEnding::Lf,
             language_override: None,
             editor_state,
+            bracket_match_decorations,
+            bracket_color_decorations,
+            word_occurrence_decorations,
+            last_selection: 0..0,
+            last_bracket_match_ranges: Vec::new(),
+            last_word_occurrence_ranges: Vec::new(),
             _sub: sub,
+            _observe_sub: observe_sub,
         };
 
         if !pin && let Some(preview_idx) = self.tabs.iter().position(|t| t.preview && !t.dirty) {
@@ -602,6 +689,7 @@ impl CodeWorkbenchView {
                                 s.set_value(content_for_editor, window, cx);
                             });
                         });
+                        this.sync_tab_visuals(&rel_path, true, true, cx);
                         if !fc.binary {
                             this.trust_state = CoreGlobal::read(cx)
                                 .core
@@ -806,9 +894,117 @@ impl CodeWorkbenchView {
         }
         self.lsp
             .did_change(rel_path, srv, current, cx, |v| &mut v.lsp);
+        self.sync_tab_visuals(rel_path, true, false, cx);
         if dirty_changed || (dirty && was_preview) {
             cx.notify();
         }
+    }
+
+    fn sync_all_tabs_visuals(&mut self, force_colors: bool, cx: &mut Context<Self>) {
+        let paths: Vec<String> = self.tabs.iter().map(|t| t.path.clone()).collect();
+        for path in paths {
+            self.sync_tab_visuals(&path, true, force_colors, cx);
+        }
+    }
+
+    fn sync_tab_visuals(
+        &mut self,
+        rel_path: &str,
+        full_rescan: bool,
+        force_colors: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let palette = OxideTheme::read(cx).palette;
+        let colorize = self.settings.bracket_pair_colorization;
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.path == rel_path) else {
+            return;
+        };
+        if self.tabs[tab_idx].loading || self.tabs[tab_idx].binary {
+            return;
+        }
+        let lang = self.tabs[tab_idx].effective_language();
+        let (text, sel) = {
+            let state = self.tabs[tab_idx].editor_state.read(cx);
+            (state.value().to_string(), state.selected_range())
+        };
+
+        let pairs = if full_rescan || sel.is_empty() {
+            Some(scan_brackets(&text, &lang))
+        } else {
+            None
+        };
+
+        if full_rescan {
+            let color_coll = self.tabs[tab_idx].bracket_color_decorations.clone();
+            if colorize {
+                let colors = bracket_pair_colors(&palette);
+                let mut decs = Vec::new();
+                if let Some(pairs) = &pairs {
+                    decs.reserve(pairs.len() * 2);
+                    for pair in pairs {
+                        let color = colors[pair.depth % colors.len()];
+                        let style = HighlightStyle {
+                            color: Some(color),
+                            ..Default::default()
+                        };
+                        decs.push(TextDecoration::new(pair.open.clone(), style));
+                        decs.push(TextDecoration::new(pair.close.clone(), style));
+                    }
+                }
+                color_coll.set(decs, cx);
+            } else {
+                color_coll.clear(cx);
+            }
+        }
+
+        let match_ranges = if sel.is_empty() {
+            pairs
+                .as_deref()
+                .and_then(|p| {
+                    super::visuals::find_matching_bracket_in_pairs(p, sel.start)
+                        .map(|m| vec![m.bracket, m.matching])
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        if force_colors || match_ranges != self.tabs[tab_idx].last_bracket_match_ranges {
+            let match_coll = self.tabs[tab_idx].bracket_match_decorations.clone();
+            let decs = match_ranges
+                .iter()
+                .cloned()
+                .map(|r| {
+                    RangeDecoration::new(r)
+                        .with_style(RangeDecorationStyle::Frame)
+                        .with_color(palette.text_accent)
+                })
+                .collect();
+            match_coll.set(decs, cx);
+            self.tabs[tab_idx].last_bracket_match_ranges = match_ranges;
+        }
+
+        let word_ranges = find_word_occurrences(&text, sel.clone());
+        if force_colors || word_ranges != self.tabs[tab_idx].last_word_occurrence_ranges {
+            let word_coll = self.tabs[tab_idx].word_occurrence_decorations.clone();
+            let fill = Hsla {
+                a: 0.16,
+                ..palette.text_accent
+            };
+            let decs = word_ranges
+                .iter()
+                .cloned()
+                .map(|r| {
+                    RangeDecoration::new(r)
+                        .with_style(RangeDecorationStyle::Fill)
+                        .with_color(fill)
+                })
+                .collect();
+            word_coll.set(decs, cx);
+            self.tabs[tab_idx].last_word_occurrence_ranges = word_ranges;
+        }
+
+        self.tabs[tab_idx].last_selection = sel;
     }
 
     fn sync_lsp_to_tabs(&mut self, cx: &mut Context<Self>) {
@@ -1082,6 +1278,25 @@ impl CodeWorkbenchView {
             tab.editor_state
                 .update(cx, |s, cx| s.show_completions(window, cx));
         }
+    }
+
+    fn on_jump_to_matching_bracket_action(
+        &mut self,
+        _: &JumpToMatchingBracket,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lang) = self.active_tab().map(EditorTab::effective_language) else {
+            cx.propagate();
+            return;
+        };
+        self.with_focused_editor(window, cx, |state, _window, cx| {
+            let text = state.value().to_string();
+            let cursor = state.cursor();
+            if let Some(m) = find_matching_bracket(&text, cursor, &lang) {
+                state.set_selected_range(m.jump_target..m.jump_target, cx);
+            }
+        });
     }
 
     fn try_confirm_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -1755,6 +1970,7 @@ impl Render for CodeWorkbenchView {
             .on_action(cx.listener(Self::on_fold_all_action))
             .on_action(cx.listener(Self::on_unfold_all_action))
             .on_action(cx.listener(Self::on_trigger_completions_action))
+            .on_action(cx.listener(Self::on_jump_to_matching_bracket_action))
             .capture_action(cx.listener(Self::on_capture_enter))
             .capture_action(cx.listener(Self::on_capture_indent_inline))
             .on_action(cx.listener(Self::on_code_backspace_action))
@@ -2103,10 +2319,14 @@ impl Render for CodeWorkbenchView {
                                         let paste_state = tab.editor_state.clone();
                                         let format_on_paste = self.settings.format_on_paste;
                                         let tab_truncated = tab.truncated;
+                                        let line_height = self.settings.line_height;
                                         Editor::new(&tab.editor_state)
                                             .bordered(false)
                                             .appearance(false)
                                             .readonly(tab.truncated)
+                                            .when(line_height > 0.0, |this| {
+                                                this.line_height(relative(line_height))
+                                            })
                                             .on_paste(move |clipboard, window, cx| {
                                                 if !format_on_paste || tab_truncated {
                                                     return false;
@@ -2694,6 +2914,12 @@ impl Render for CodeWorkbenchView {
                                                                                     content,
                                                                                 ));
                                                                             }
+                                                                            this.sync_tab_visuals(
+                                                                                &active,
+                                                                                true,
+                                                                                false,
+                                                                                cx,
+                                                                            );
                                                                         }
                                                                         this.language_popover_open =
                                                                             false;
