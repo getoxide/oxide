@@ -4998,83 +4998,152 @@ impl Render for CodeWorkbenchView {
                                         let v_trust = view_for_lang.clone();
                                         let cur_l = current_lang.clone();
                                         v_flex()
-                                            .w(px(280.))
-                                            .gap_2()
+                                            .w(px(260.))
+                                            .gap_2p5()
                                             .child(
                                                 v_flex()
-                                                    .gap_1p5()
-                                                    .pb_2()
-                                                    .border_b_1()
-                                                    .border_color(cx.theme().border)
-                                                    .child(
-                                                        h_flex()
-                                                            .justify_between()
-                                                            .items_center()
-                                                            .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .font_semibold()
-                                                                    .child("Project trust"),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .text_color(if is_trusted {
-                                                                        cx.theme().success
-                                                                    } else {
-                                                                        cx.theme().warning
-                                                                    })
-                                                                    .child(if is_trusted {
-                                                                        "Trusted"
-                                                                    } else {
-                                                                        "Restricted Mode"
-                                                                    }),
-                                                            ),
-                                                    )
+                                                    .gap_1()
                                                     .child(
                                                         div()
+                                                            .px_1()
                                                             .text_xs()
+                                                            .font_semibold()
                                                             .text_color(cx.theme().muted_foreground)
-                                                            .child(if is_trusted {
-                                                                "Language servers may run workspace build scripts and plugins."
-                                                            } else {
-                                                                "Language servers are disabled to avoid running untrusted workspace code."
-                                                            }),
+                                                            .child("Language mode"),
                                                     )
-                                                    .child(if is_trusted {
-                                                        Button::new("lsp-pop-restrict")
-                                                            .outline()
-                                                            .xsmall()
-                                                            .label("Switch to Restricted Mode")
-                                                            .on_click(move |_, _, cx| {
-                                                                v_trust.update(cx, |this, cx| {
-                                                                    this.language_popover_open = false;
-                                                                    this.revoke_project_trust(cx);
-                                                                });
-                                                            })
-                                                    } else {
-                                                        Button::new("lsp-pop-trust")
-                                                            .primary()
-                                                            .xsmall()
-                                                            .label("Trust Project")
-                                                            .on_click(move |_, _, cx| {
-                                                                v_trust.update(cx, |this, cx| {
-                                                                    this.language_popover_open = false;
-                                                                    this.trust_project(cx);
-                                                                });
-                                                            })
-                                                    }),
+                                                    .child(
+                                                        v_flex()
+                                                            .max_h(px(210.))
+                                                            .overflow_y_scrollbar()
+                                                            .gap_0p5()
+                                                            .children(ALL_EDITOR_LANGUAGES.iter().enumerate().map(
+                                                                |(idx, &lang)| {
+                                                                    let is_cur = lang == cur_l;
+                                                                    let v_set = v_lang.clone();
+                                                                    h_flex()
+                                                                        .id(("lang-mode", idx))
+                                                                        .w_full()
+                                                                        .px_2()
+                                                                        .py_1()
+                                                                        .rounded_sm()
+                                                                        .justify_between()
+                                                                        .items_center()
+                                                                        .cursor_pointer()
+                                                                        .text_xs()
+                                                                        .when(is_cur, |el| {
+                                                                            el.bg(cx.theme().accent.opacity(0.14))
+                                                                                .text_color(cx.theme().foreground)
+                                                                                .font_semibold()
+                                                                        })
+                                                                        .when(!is_cur, |el| {
+                                                                            el.text_color(cx.theme().muted_foreground)
+                                                                                .hover(|s| {
+                                                                                    s.bg(cx.theme().secondary)
+                                                                                        .text_color(cx.theme().foreground)
+                                                                                })
+                                                                        })
+                                                                        .child(language_display_label(lang))
+                                                                        .when(is_cur, |el| {
+                                                                            el.child(
+                                                                                Icon::new(IconName::Check)
+                                                                                    .xsmall()
+                                                                                    .text_color(cx.theme().accent),
+                                                                            )
+                                                                        })
+                                                                        .on_click(move |_, window, cx| {
+                                                                            v_set.update(cx, |this, cx| {
+                                                                                let mut opened_for_lsp = None;
+                                                                                if let Some(active) = this.active_path.clone()
+                                                                                    && let Some(tab) = this
+                                                                                        .tabs
+                                                                                        .iter_mut()
+                                                                                        .find(|t| t.path == active)
+                                                                                {
+                                                                                    tab.language_override =
+                                                                                        Some(lang.to_string());
+                                                                                    tab.editor_state.update(
+                                                                                        cx,
+                                                                                        |s, cx| {
+                                                                                            s.set_highlighter(
+                                                                                                lang.to_string(),
+                                                                                                cx,
+                                                                                            );
+                                                                                        },
+                                                                                    );
+                                                                                    if !tab.binary
+                                                                                        && !tab.loading
+                                                                                        && let Some(srv) = server_language(lang)
+                                                                                    {
+                                                                                        let content = tab
+                                                                                            .editor_state
+                                                                                            .read(cx)
+                                                                                            .value()
+                                                                                            .to_string();
+                                                                                        opened_for_lsp = Some((
+                                                                                            tab.path.clone(),
+                                                                                            srv,
+                                                                                            content,
+                                                                                        ));
+                                                                                    }
+                                                                                    this.sync_tab_visuals(
+                                                                                        &active,
+                                                                                        true,
+                                                                                        false,
+                                                                                        cx,
+                                                                                    );
+                                                                                }
+                                                                                this.language_popover_open =
+                                                                                    false;
+                                                                                if let Some((path, srv, content)) = opened_for_lsp {
+                                                                                    match this.trust_state {
+                                                                                        ProjectTrustState::Trusted => {
+                                                                                            this.lsp.did_open(
+                                                                                                &path,
+                                                                                                lang,
+                                                                                                Some(srv),
+                                                                                                content,
+                                                                                                cx,
+                                                                                                |v| &mut v.lsp,
+                                                                                            );
+                                                                                        }
+                                                                                        ProjectTrustState::Undecided => {
+                                                                                            let entity = cx.entity();
+                                                                                            this.prompt_project_trust(entity, window, cx);
+                                                                                        }
+                                                                                        ProjectTrustState::Restricted => {}
+                                                                                    }
+                                                                                }
+                                                                                this.sync_lsp_to_tabs(cx);
+                                                                                if let Some(active) = this.active_path.clone() {
+                                                                                    this.schedule_syntax_diagnostics(&active, cx);
+                                                                                }
+                                                                                cx.notify();
+                                                                            });
+                                                                        })
+                                                                },
+                                                            )),
+                                                    ),
                                             )
                                             .when_some(srv_snap, |el, (srv, st)| {
                                                 let srv_install = srv.clone();
                                                 let srv_restart = srv.clone();
                                                 let v_inst = v_lang.clone();
                                                 let v_rest = v_lang.clone();
+                                                let status_color = match st.status {
+                                                    LanguageServerStatus::Ready => cx.theme().success,
+                                                    LanguageServerStatus::Stopped => cx.theme().danger,
+                                                    LanguageServerStatus::NotInstalled => cx.theme().warning,
+                                                    LanguageServerStatus::Connecting => cx.theme().muted_foreground,
+                                                };
+                                                let err_msg = st
+                                                    .message
+                                                    .clone()
+                                                    .filter(|m| !m.trim().is_empty());
                                                 el.child(
                                                     v_flex()
                                                         .gap_1p5()
-                                                        .pb_2()
-                                                        .border_b_1()
+                                                        .pt_2()
+                                                        .border_t_1()
                                                         .border_color(cx.theme().border)
                                                         .child(
                                                             h_flex()
@@ -5084,24 +5153,51 @@ impl Render for CodeWorkbenchView {
                                                                     div()
                                                                         .text_xs()
                                                                         .font_semibold()
-                                                                        .child(format!("LSP ({srv})")),
+                                                                        .child(format!("LSP · {srv}")),
                                                                 )
                                                                 .child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .text_color(
-                                                                            match st.status {
-                                                                                LanguageServerStatus::Ready => cx.theme().success,
-                                                                                LanguageServerStatus::Stopped => cx.theme().danger,
-                                                                                _ => cx.theme().muted_foreground,
-                                                                            },
+                                                                    h_flex()
+                                                                        .gap_1p5()
+                                                                        .items_center()
+                                                                        .child(
+                                                                            div()
+                                                                                .w(px(6.))
+                                                                                .h(px(6.))
+                                                                                .rounded_full()
+                                                                                .bg(status_color),
                                                                         )
-                                                                        .child(st.status.label()),
+                                                                        .child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .text_color(status_color)
+                                                                                .child(st.status.label()),
+                                                                        ),
                                                                 ),
                                                         )
+                                                        .when_some(err_msg, |el, msg| {
+                                                            el.child(
+                                                                div()
+                                                                    .px_2()
+                                                                    .py_1()
+                                                                    .rounded_sm()
+                                                                    .bg(if st.status == LanguageServerStatus::Stopped {
+                                                                        cx.theme().danger.opacity(0.1)
+                                                                    } else {
+                                                                        cx.theme().secondary
+                                                                    })
+                                                                    .text_xs()
+                                                                    .text_color(if st.status == LanguageServerStatus::Stopped {
+                                                                        cx.theme().danger
+                                                                    } else {
+                                                                        cx.theme().muted_foreground
+                                                                    })
+                                                                    .child(msg),
+                                                            )
+                                                        })
                                                         .child(
                                                             h_flex()
-                                                                .gap_1()
+                                                                .gap_1p5()
+                                                                .justify_end()
                                                                 .when(
                                                                     st.status == LanguageServerStatus::NotInstalled,
                                                                     |b| {
@@ -5127,7 +5223,8 @@ impl Render for CodeWorkbenchView {
                                                                     Button::new("lsp-pop-restart")
                                                                         .outline()
                                                                         .xsmall()
-                                                                        .label("Restart server")
+                                                                        .icon(LucideIcon::RotateCcw)
+                                                                        .label("Restart")
                                                                         .on_click(move |_, _, cx| {
                                                                             v_rest.update(cx, |this, cx| {
                                                                                 this.lsp.restart_server(
@@ -5143,92 +5240,75 @@ impl Render for CodeWorkbenchView {
                                             })
                                             .child(
                                                 v_flex()
-                                                    .max_h(px(220.))
-                                                    .overflow_y_scrollbar()
-                                                    .gap_0p5()
-                                                    .children(ALL_EDITOR_LANGUAGES.iter().enumerate().map(
-                                                        |(idx, &lang)| {
-                                                            let is_cur = lang == cur_l;
-                                                            let v_set = v_lang.clone();
-                                                            Button::new(("lang-mode", idx))
-                                                                .ghost()
-                                                                .xsmall()
-                                                                .w_full()
-                                                                .justify_start()
-                                                                .when(is_cur, |b| b.primary())
-                                                                .label(language_display_label(lang))
-                                                                .on_click(move |_, window, cx| {
-                                                                    v_set.update(cx, |this, cx| {
-                                                                        let mut opened_for_lsp = None;
-                                                                        if let Some(active) = this.active_path.clone()
-                                                                            && let Some(tab) = this
-                                                                                .tabs
-                                                                                .iter_mut()
-                                                                                .find(|t| t.path == active)
-                                                                        {
-                                                                            tab.language_override =
-                                                                                Some(lang.to_string());
-                                                                            tab.editor_state.update(
-                                                                                cx,
-                                                                                |s, cx| {
-                                                                                    s.set_highlighter(
-                                                                                        lang.to_string(),
-                                                                                        cx,
-                                                                                    );
-                                                                                },
-                                                                            );
-                                                                            if !tab.binary
-                                                                                && !tab.loading
-                                                                                && let Some(srv) = server_language(lang)
-                                                                            {
-                                                                                let content = tab
-                                                                                    .editor_state
-                                                                                    .read(cx)
-                                                                                    .value()
-                                                                                    .to_string();
-                                                                                opened_for_lsp = Some((
-                                                                                    tab.path.clone(),
-                                                                                    srv,
-                                                                                    content,
-                                                                                ));
-                                                                            }
-                                                                            this.sync_tab_visuals(
-                                                                                &active,
-                                                                                true,
-                                                                                false,
-                                                                                cx,
-                                                                            );
-                                                                        }
-                                                                        this.language_popover_open =
-                                                                            false;
-                                                                        if let Some((path, srv, content)) = opened_for_lsp {
-                                                                            match this.trust_state {
-                                                                                ProjectTrustState::Trusted => {
-                                                                                    this.lsp.did_open(
-                                                                                        &path,
-                                                                                        lang,
-                                                                                        Some(srv),
-                                                                                        content,
-                                                                                        cx,
-                                                                                        |v| &mut v.lsp,
-                                                                                    );
-                                                                                }
-                                                                                ProjectTrustState::Undecided => {
-                                                                                    let entity = cx.entity();
-                                                                                    this.prompt_project_trust(entity, window, cx);
-                                                                                }
-                                                                                ProjectTrustState::Restricted => {}
-                                                                            }
-                                                                        }
-                                                                        this.sync_lsp_to_tabs(cx);
-                                                                        if let Some(active) = this.active_path.clone() {
-                                                                            this.schedule_syntax_diagnostics(&active, cx);
-                                                                        }
-                                                                        cx.notify();
-                                                                    });
-                                                                })
-                                                        },
-                                                    )),
+                                                    .gap_1p5()
+                                                    .pt_2()
+                                                    .border_t_1()
+                                                    .border_color(cx.theme().border)
+                                                    .child(
+                                                        h_flex()
+                                                            .justify_between()
+                                                            .items_center()
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_semibold()
+                                                                    .child("Project trust"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(if is_trusted {
+                                                                        cx.theme().success
+                                                                    } else {
+                                                                        cx.theme().warning
+                                                                    })
+                                                                    .child(if is_trusted {
+                                                                        "Trusted"
+                                                                    } else {
+                                                                        "Restricted"
+                                                                    }),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .justify_between()
+                                                            .items_center()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .text_xs()
+                                                                    .text_color(cx.theme().muted_foreground)
+                                                                    .child(if is_trusted {
+                                                                        "Build scripts and LSPs enabled."
+                                                                    } else {
+                                                                        "LSPs disabled in restricted mode."
+                                                                    }),
+                                                            )
+                                                            .child(if is_trusted {
+                                                                Button::new("lsp-pop-restrict")
+                                                                    .outline()
+                                                                    .xsmall()
+                                                                    .label("Restrict")
+                                                                    .on_click(move |_, _, cx| {
+                                                                        v_trust.update(cx, |this, cx| {
+                                                                            this.language_popover_open = false;
+                                                                            this.revoke_project_trust(cx);
+                                                                        });
+                                                                    })
+                                                            } else {
+                                                                Button::new("lsp-pop-trust")
+                                                                    .primary()
+                                                                    .xsmall()
+                                                                    .label("Trust")
+                                                                    .on_click(move |_, _, cx| {
+                                                                        v_trust.update(cx, |this, cx| {
+                                                                            this.language_popover_open = false;
+                                                                            this.trust_project(cx);
+                                                                        });
+                                                                    })
+                                                            }),
+                                                    ),
                                             )
                                             .into_any_element()
                                     })
