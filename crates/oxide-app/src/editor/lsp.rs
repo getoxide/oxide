@@ -15,8 +15,8 @@ use lsp_types::{
     CodeAction, CodeActionOrCommand, CodeActionProviderCapability, ColorProviderCapability,
     CompletionContext, CompletionItem, CompletionResponse, Diagnostic, Hover,
     InlineCompletionContext, InlineCompletionResponse, Location, LocationLink, OneOf, Position,
-    Range as LspRange, SemanticTokensFullOptions, SemanticTokensLegend,
-    SemanticTokensServerCapabilities, ServerCapabilities, WorkspaceEdit,
+    PrepareRenameResponse, Range as LspRange, SemanticTokensFullOptions, SemanticTokensLegend,
+    SemanticTokensServerCapabilities, ServerCapabilities, TextEdit, WorkspaceEdit,
 };
 use oxide_core::{Core, LockExt as _};
 use serde_json::{Value, json};
@@ -238,6 +238,12 @@ pub fn client_capabilities() -> Value {
             },
             "documentSymbol": {
                 "hierarchicalDocumentSymbolSupport": true
+            },
+            "rename": {
+                "prepareSupport": true
+            },
+            "formatting": {
+                "dynamicRegistration": false
             },
             "semanticTokens": {
                 "requests": {
@@ -999,6 +1005,153 @@ impl LspManager {
             diagnostics: Arc::clone(&self.shared_diagnostics),
             apply_workspace_edit,
         })
+    }
+
+    pub fn supports_formatting(&self, server_lang: &str) -> bool {
+        self.connections.contains_key(server_lang)
+            && self
+                .capabilities
+                .get(server_lang)
+                .is_some_and(|c| c.document_formatting_provider)
+    }
+
+    pub fn rename_support(&self, server_lang: &str) -> Option<(bool, bool)> {
+        if !self.connections.contains_key(server_lang) {
+            return None;
+        }
+        let caps = self.capabilities.get(server_lang)?;
+        Some((caps.rename_provider, caps.rename_prepare_provider))
+    }
+
+    fn flush_and_request_for_file(
+        &self,
+        server_lang: &str,
+        rel_path: &str,
+        current_text: &str,
+        method: &str,
+        params: &Value,
+        core: &Core,
+    ) -> Option<Arc<ResponseSlot>> {
+        let conn = self.connections.get(server_lang)?;
+        let uri = self.file_uri(rel_path);
+        flush_doc_sync(&self.doc_sync, &uri, conn, core, Some(current_text));
+        Some(conn.request_async(core, method, params))
+    }
+
+    pub fn format_document(
+        &self,
+        server_lang: &str,
+        rel_path: &str,
+        current_text: &str,
+        tab_size: u32,
+        insert_spaces: bool,
+        timeout: Duration,
+        cx: &App,
+    ) -> Option<Task<Result<Vec<TextEdit>, String>>> {
+        if !self.supports_formatting(server_lang) {
+            return None;
+        }
+        let uri = self.file_uri(rel_path);
+        let core = Arc::clone(&CoreGlobal::read(cx).core);
+        let slot = self.flush_and_request_for_file(
+            server_lang,
+            rel_path,
+            current_text,
+            "textDocument/formatting",
+            &json!({
+                "textDocument": { "uri": uri },
+                "options": {
+                    "tabSize": tab_size,
+                    "insertSpaces": insert_spaces,
+                },
+            }),
+            &core,
+        )?;
+        let executor = cx.background_executor().clone();
+        Some(cx.background_executor().spawn(async move {
+            let val = await_response(slot, timeout, executor).await?;
+            if val.is_null() {
+                return Ok(Vec::new());
+            }
+            serde_json::from_value::<Vec<TextEdit>>(val)
+                .map_err(|e| format!("Invalid formatting response: {e}"))
+        }))
+    }
+
+    pub fn prepare_rename(
+        &self,
+        server_lang: &str,
+        rel_path: &str,
+        current_text: &str,
+        position: Position,
+        cx: &App,
+    ) -> Option<Task<Result<Option<PrepareRenameResponse>, String>>> {
+        let (rename_ok, prepare_ok) = self.rename_support(server_lang)?;
+        if !rename_ok || !prepare_ok {
+            return None;
+        }
+        let uri = self.file_uri(rel_path);
+        let core = Arc::clone(&CoreGlobal::read(cx).core);
+        let slot = self.flush_and_request_for_file(
+            server_lang,
+            rel_path,
+            current_text,
+            "textDocument/prepareRename",
+            &json!({
+                "textDocument": { "uri": uri },
+                "position": position,
+            }),
+            &core,
+        )?;
+        let executor = cx.background_executor().clone();
+        Some(cx.background_executor().spawn(async move {
+            let val = await_response(slot, Duration::from_secs(5), executor).await?;
+            if val.is_null() {
+                return Ok(None);
+            }
+            serde_json::from_value::<PrepareRenameResponse>(val)
+                .map(Some)
+                .map_err(|e| format!("Invalid prepareRename response: {e}"))
+        }))
+    }
+
+    pub fn rename(
+        &self,
+        server_lang: &str,
+        rel_path: &str,
+        current_text: &str,
+        position: Position,
+        new_name: &str,
+        cx: &App,
+    ) -> Option<Task<Result<Option<WorkspaceEdit>, String>>> {
+        let (rename_ok, _) = self.rename_support(server_lang)?;
+        if !rename_ok {
+            return None;
+        }
+        let uri = self.file_uri(rel_path);
+        let core = Arc::clone(&CoreGlobal::read(cx).core);
+        let slot = self.flush_and_request_for_file(
+            server_lang,
+            rel_path,
+            current_text,
+            "textDocument/rename",
+            &json!({
+                "textDocument": { "uri": uri },
+                "position": position,
+                "newName": new_name,
+            }),
+            &core,
+        )?;
+        let executor = cx.background_executor().clone();
+        Some(cx.background_executor().spawn(async move {
+            let val = await_response(slot, Duration::from_secs(5), executor).await?;
+            if val.is_null() {
+                return Ok(None);
+            }
+            serde_json::from_value::<WorkspaceEdit>(val)
+                .map(Some)
+                .map_err(|e| format!("Invalid rename response: {e}"))
+        }))
     }
 }
 

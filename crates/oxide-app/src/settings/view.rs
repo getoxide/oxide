@@ -1533,6 +1533,15 @@ impl SettingsView {
                 ),
                 Self::code_toggle(
                     p,
+                    "code-format-on-save",
+                    "Format on save",
+                    None,
+                    s.format_on_save,
+                    |c, v| c.format_on_save = v,
+                    cx,
+                ),
+                Self::code_toggle(
+                    p,
                     "code-scroll-beyond",
                     "Scroll beyond last line",
                     None,
