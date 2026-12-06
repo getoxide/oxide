@@ -14,6 +14,7 @@ actions!(
     oxide,
     [
         OpenSettings,
+        CheckForUpdates,
         ToggleSidebar,
         ToggleTools,
         NewTerminalPicker,
@@ -1027,6 +1028,9 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
     cx.bind_keys(preserved);
     cx.bind_keys(bindings);
     cx.set_menus(build_menus());
+    if let Some(menus) = cx.get_menus() {
+        gpui_kit::base::GlobalState::global_mut(cx).set_app_menus(menus);
+    }
 }
 
 fn build_menus() -> Vec<Menu> {
@@ -1035,6 +1039,7 @@ fn build_menus() -> Vec<Menu> {
             name: "Oxide".into(),
             items: vec![
                 MenuItem::action("Settings…", OpenSettings),
+                MenuItem::action("Check for Updates…", CheckForUpdates),
                 MenuItem::separator(),
                 MenuItem::action("Quit Oxide", Quit),
             ],
@@ -1043,12 +1048,13 @@ fn build_menus() -> Vec<Menu> {
         Menu {
             name: "File".into(),
             items: vec![
+                MenuItem::action("Quick Open…", QuickOpen),
+                MenuItem::action("Save", SaveFile),
+                MenuItem::action("Save All", SaveAllFiles),
+                MenuItem::separator(),
                 MenuItem::action("New Terminal…", NewTerminalPicker),
                 MenuItem::action("New Terminal Here", NewTerminal),
                 MenuItem::action("Close Terminal", CloseTerminal),
-                MenuItem::separator(),
-                MenuItem::action("Save", SaveFile),
-                MenuItem::action("Save All", SaveAllFiles),
             ],
             disabled: false,
         },
@@ -1062,6 +1068,82 @@ fn build_menus() -> Vec<Menu> {
                 MenuItem::os_action("Copy", Copy, OsAction::Copy),
                 MenuItem::os_action("Paste", Paste, OsAction::Paste),
                 MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+                MenuItem::separator(),
+                MenuItem::action("Find", FindInFile),
+                MenuItem::action("Find and Replace", FindAndReplace),
+                MenuItem::separator(),
+                MenuItem::action("Toggle Line Comment", ToggleLineComment),
+                MenuItem::action("Toggle Block Comment", ToggleBlockComment),
+                MenuItem::action("Format Document", FormatDocument),
+                MenuItem::separator(),
+                MenuItem::submenu(Menu {
+                    name: "Lines".into(),
+                    items: vec![
+                        MenuItem::action("Move Line Up", MoveLineUp),
+                        MenuItem::action("Move Line Down", MoveLineDown),
+                        MenuItem::action("Duplicate Line Up", DuplicateLineUp),
+                        MenuItem::action("Duplicate Line Down", DuplicateLineDown),
+                        MenuItem::action("Delete Line", DeleteLine),
+                        MenuItem::action("Insert Line Below", InsertLineBelow),
+                    ],
+                    disabled: false,
+                }),
+                MenuItem::submenu(Menu {
+                    name: "Selection".into(),
+                    items: vec![
+                        MenuItem::action("Select Next Occurrence", SelectNextOccurrence),
+                        MenuItem::action("Select All Occurrences", SelectAllOccurrences),
+                    ],
+                    disabled: false,
+                }),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "Code".into(),
+            items: vec![
+                MenuItem::action("Go to Line…", GoToLine),
+                MenuItem::action("Go to Symbol…", GoToSymbol),
+                MenuItem::action("Go to Definition", GoToDefinition),
+                MenuItem::action("Navigate Back", NavigateBack),
+                MenuItem::action("Navigate Forward", NavigateForward),
+                MenuItem::separator(),
+                MenuItem::action("Jump to Matching Bracket", JumpToMatchingBracket),
+                MenuItem::action("Show Hover", ShowHover),
+                MenuItem::action("Trigger Completions", TriggerCompletions),
+                MenuItem::action("Trigger Signature Help", TriggerSignatureHelp),
+                MenuItem::separator(),
+                MenuItem::action("Rename Symbol", RenameSymbol),
+                MenuItem::action("Quick Fix…", QuickFix),
+                MenuItem::action("Next Problem", NextProblem),
+                MenuItem::action("Previous Problem", PreviousProblem),
+                MenuItem::separator(),
+                MenuItem::submenu(Menu {
+                    name: "Folding".into(),
+                    items: vec![
+                        MenuItem::action("Fold", Fold),
+                        MenuItem::action("Unfold", Unfold),
+                        MenuItem::action("Fold All", FoldAll),
+                        MenuItem::action("Unfold All", UnfoldAll),
+                    ],
+                    disabled: false,
+                }),
+            ],
+            disabled: false,
+        },
+        Menu {
+            name: "Terminal".into(),
+            items: vec![
+                MenuItem::action("New Terminal…", NewTerminalPicker),
+                MenuItem::action("New Terminal Here", NewTerminal),
+                MenuItem::action("Close Terminal", CloseTerminal),
+                MenuItem::separator(),
+                MenuItem::action("Previous Terminal", PreviousTerminal),
+                MenuItem::action("Next Terminal", NextTerminal),
+                MenuItem::separator(),
+                MenuItem::action("Zoom In", TerminalZoomIn),
+                MenuItem::action("Zoom Out", TerminalZoomOut),
+                MenuItem::action("Reset Zoom", TerminalZoomReset),
             ],
             disabled: false,
         },
@@ -1070,13 +1152,10 @@ fn build_menus() -> Vec<Menu> {
             items: vec![
                 MenuItem::action("Toggle Sidebar", ToggleSidebar),
                 MenuItem::action("Toggle Right Dock", ToggleTools),
+                MenuItem::separator(),
                 MenuItem::action("Files", OpenFiles),
                 MenuItem::action("Issues", OpenIssues),
-                MenuItem::action("Pull requests", OpenPullRequests),
-                MenuItem::separator(),
-                MenuItem::action("Zoom In Terminal", TerminalZoomIn),
-                MenuItem::action("Zoom Out Terminal", TerminalZoomOut),
-                MenuItem::action("Reset Terminal Zoom", TerminalZoomReset),
+                MenuItem::action("Pull Requests", OpenPullRequests),
                 MenuItem::separator(),
                 MenuItem::action("Maximize / Restore Half", ToggleMaximizeHalf),
             ],

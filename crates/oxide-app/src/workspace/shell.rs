@@ -34,10 +34,11 @@ use crate::pull_requests::surface::PullRequestsSurface;
 use crate::settings::view::SettingsView;
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
-    CloseTerminal, NewTerminal, NewTerminalPicker as NewTerminalPickerAction, NextTerminal,
-    OpenFiles, OpenIssues, OpenPullRequests, OpenSettings, PreviousTerminal, Quit, SaveAllFiles,
-    SaveFile, ShortcutActionId, ShortcutsGlobal, TerminalZoomIn, TerminalZoomOut,
-    TerminalZoomReset, ToggleMaximizeHalf, ToggleSidebar, ToggleTools, WORKSPACE_CONTEXT,
+    CheckForUpdates, CloseTerminal, NewTerminal, NewTerminalPicker as NewTerminalPickerAction,
+    NextTerminal, OpenFiles, OpenIssues, OpenPullRequests, OpenSettings, PreviousTerminal,
+    QuickOpen, Quit, SaveAllFiles, SaveFile, ShortcutActionId, ShortcutsGlobal, TerminalZoomIn,
+    TerminalZoomOut, TerminalZoomReset, ToggleMaximizeHalf, ToggleSidebar, ToggleTools,
+    WORKSPACE_CONTEXT,
 };
 use crate::terminal::session_view::TerminalSessionView;
 use crate::terminal::sidebar_entries::{
@@ -604,6 +605,24 @@ impl WorkspaceShell {
 
     fn on_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
         self.model.update(cx, |m, cx| m.toggle_settings(cx));
+    }
+
+    fn on_check_for_updates(
+        &mut self,
+        _: &CheckForUpdates,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        updates::check_now(cx);
+    }
+
+    fn on_quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(project) = self.model.read(cx).selected_project() {
+            let pid = project.id;
+            let path = project.path.clone();
+            let cv = self.ensure_code_view(pid, path, cx);
+            cv.update(cx, |view, cx| view.toggle_quick_open(window, cx));
+        }
     }
 
     fn on_new_terminal(&mut self, _: &NewTerminal, _: &mut Window, cx: &mut Context<Self>) {
@@ -1738,6 +1757,8 @@ impl Render for WorkspaceShell {
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_toggle_tools))
             .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_check_for_updates))
+            .on_action(cx.listener(Self::on_quick_open))
             .on_action(cx.listener(Self::on_new_terminal))
             .on_action(cx.listener(Self::on_new_terminal_picker))
             .on_action(cx.listener(Self::on_close_terminal))

@@ -82,11 +82,11 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
             .gap_2()
             .child(
                 h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
                     .items_center()
                     .gap_2()
-                    .when(!cfg!(target_os = "macos"), |row| {
-                        row.when_some(props.menu_bar.clone(), |r, menu| r.child(menu))
-                    })
                     .when(!props.sidebar_visible, |row| {
                         let on_toggle = on_toggle_sidebar.clone();
                         row.child(
@@ -101,6 +101,11 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                                     on_toggle(window, cx);
                                 }),
                         )
+                    })
+                    .when(!cfg!(target_os = "macos"), |row| {
+                        row.when_some(props.menu_bar.clone(), |r, menu| {
+                            r.child(div().flex_1().min_w_0().h_full().child(menu))
+                        })
                     }),
             )
             .child(
