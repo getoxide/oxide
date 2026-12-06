@@ -446,6 +446,244 @@ fn line_end_with_newline_at(text: &str, offset: usize) -> usize {
     }
 }
 
+/// Returns `true` for HTML5 void elements that never have a closing tag.
+pub fn is_html_void_tag(tag: &str) -> bool {
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn supports_html_tag_auto_close(language: &str, path: &str) -> bool {
+    language == "html" || path.ends_with(".jsx") || path.ends_with(".tsx")
+}
+
+fn is_jsx_path(path: &str) -> bool {
+    path.ends_with(".jsx") || path.ends_with(".tsx")
+}
+
+fn find_unclosed_opening_tag(before: &str, jsx: bool) -> Option<(usize, &str)> {
+    let min_start = before.len().saturating_sub(2048);
+    let mut scan_start = min_start;
+    while scan_start < before.len() && !before.is_char_boundary(scan_start) {
+        scan_start += 1;
+    }
+
+    // Reject if inside an unclosed HTML comment `<!-- ...`.
+    if !jsx
+        && let Some(comment_start) = before.rfind("<!--")
+        && before[comment_start + 4..].rfind("-->").is_none()
+    {
+        return None;
+    }
+
+    let bytes = before.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    let mut i = bytes.len();
+    let mut lt_pos = None;
+    while i > scan_start {
+        i -= 1;
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'>' => return None,
+            b'<' => {
+                lt_pos = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    // Inside an unclosed quote, `>` is literal attribute text.
+    if in_quote.is_some() {
+        return None;
+    }
+
+    let lt_idx = lt_pos?;
+    let inside = &before[lt_idx + 1..];
+    if inside.is_empty()
+        || inside.starts_with('/')
+        || inside.starts_with('!')
+        || inside.starts_with('?')
+        || inside.trim_end().ends_with('/')
+    {
+        return None;
+    }
+
+    let tag_end = inside
+        .find(|c: char| c.is_whitespace())
+        .unwrap_or(inside.len());
+    let tag_name = &inside[..tag_end];
+    if tag_name.is_empty() {
+        return None;
+    }
+    let mut tag_chars = tag_name.chars();
+    let first = tag_chars.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    let valid_rest =
+        tag_chars.all(|c| c.is_ascii_alphanumeric() || c == '-' || (jsx && (c == '.' || c == '_')));
+    if !valid_rest {
+        return None;
+    }
+
+    if !jsx && is_html_void_tag(tag_name) {
+        return None;
+    }
+
+    if jsx {
+        // Guard against TypeScript generics (`Vec<T>`, `useState<string>`, `Array<Foo>`):
+        // when `<` is immediately preceded by an identifier char, `)`, or `]`, it is a
+        // generic type argument list or comparison, not a JSX tag.
+        if lt_idx > 0 {
+            let prev = before[..lt_idx].chars().next_back()?;
+            if prev.is_alphanumeric() || matches!(prev, '_' | ')' | ']') {
+                return None;
+            }
+        }
+        // Also reject `<script>` / `<style>` check not needed for JSX; for HTML we check below.
+    } else {
+        // Reject if inside `<script>` or `<style>` body.
+        let lower_prefix = before[..lt_idx].to_ascii_lowercase();
+        for raw_tag in ["script", "style"] {
+            let open_needle = format!("<{raw_tag}");
+            let close_needle = format!("</{raw_tag}");
+            if let Some(open_pos) = lower_prefix.rfind(&open_needle) {
+                let after_open = &lower_prefix[open_pos + open_needle.len()..];
+                if after_open
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_whitespace() || c == '>')
+                    && let Some(gt_rel) = after_open.find('>')
+                {
+                    let content_start = open_pos + open_needle.len() + gt_rel + 1;
+                    lower_prefix[content_start..].rfind(&close_needle)?;
+                }
+            }
+        }
+    }
+
+    Some((lt_idx, tag_name))
+}
+
+/// Computes an atomic edit that inserts `></tag>` when typing `>` at `cursor`
+/// closes an opening HTML or JSX/TSX tag, placing the cursor between `>` and `<`.
+pub fn compute_html_auto_close_tag(
+    text: &str,
+    cursor: usize,
+    language: &str,
+    path: &str,
+) -> Option<OutdentEdit> {
+    if !supports_html_tag_auto_close(language, path)
+        || cursor > text.len()
+        || !text.is_char_boundary(cursor)
+    {
+        return None;
+    }
+    let jsx = is_jsx_path(path);
+    let (_, tag_name) = find_unclosed_opening_tag(&text[..cursor], jsx)?;
+
+    let after = &text[cursor..];
+    if after.starts_with('>') {
+        return None;
+    }
+    let expected_close = format!("</{tag_name}>");
+    if jsx {
+        if after.starts_with(&expected_close) {
+            return None;
+        }
+    } else if after.len() >= expected_close.len()
+        && after[..expected_close.len()].eq_ignore_ascii_case(&expected_close)
+    {
+        return None;
+    }
+
+    let replacement = format!("></{tag_name}>");
+    let new_cursor = cursor + 1;
+    Some(OutdentEdit {
+        byte_range: cursor..cursor,
+        replacement,
+        new_selection: new_cursor..new_cursor,
+    })
+}
+
+/// Computes an atomic edit that splits `<tag>|</tag>` across three lines with an
+/// indented middle line when `Enter` is pressed between matching HTML/JSX tags.
+pub fn compute_html_enter_between_tags(
+    text: &str,
+    cursor: usize,
+    language: &str,
+    path: &str,
+    tab_size: usize,
+    insert_spaces: bool,
+) -> Option<OutdentEdit> {
+    if !supports_html_tag_auto_close(language, path)
+        || cursor == 0
+        || cursor > text.len()
+        || !text.is_char_boundary(cursor)
+    {
+        return None;
+    }
+    let before = &text[..cursor];
+    if !before.ends_with('>') {
+        return None;
+    }
+    let jsx = is_jsx_path(path);
+    let (_, tag_name) = find_unclosed_opening_tag(&before[..before.len() - 1], jsx)?;
+
+    let after = &text[cursor..];
+    let expected_close = format!("</{tag_name}>");
+    let matches_close = if jsx {
+        after.starts_with(&expected_close)
+    } else {
+        after.len() >= expected_close.len()
+            && after[..expected_close.len()].eq_ignore_ascii_case(&expected_close)
+    };
+    if !matches_close {
+        return None;
+    }
+
+    let line_start = line_start_at(text, cursor);
+    let base_indent = leading_whitespace(&text[line_start..cursor]);
+    let extra = if insert_spaces {
+        " ".repeat(tab_size.max(1))
+    } else {
+        "\t".to_string()
+    };
+    let eol = match LineEnding::detect(text) {
+        LineEnding::Crlf => "\r\n",
+        LineEnding::Lf => "\n",
+    };
+    let replacement = format!("{eol}{base_indent}{extra}{eol}{base_indent}");
+    let new_cursor = cursor + eol.len() + base_indent.len() + extra.len();
+    Some(OutdentEdit {
+        byte_range: cursor..cursor,
+        replacement,
+        new_selection: new_cursor..new_cursor,
+    })
+}
+
 fn removable_indent_bytes(line: &str, tab_size: usize, insert_spaces: bool) -> usize {
     let bytes = line.as_bytes();
     if bytes.is_empty() {
@@ -628,5 +866,54 @@ mod tests {
             reindent_pasted_text(buffer, cursor..cursor, "work();"),
             None
         );
+    }
+
+    #[test]
+    fn html_auto_close_tag_inserts_closing_tag_and_skips_void_or_generics() {
+        let edit = compute_html_auto_close_tag("<div class=\"card\"", 17, "html", "index.html")
+            .expect("auto-close div");
+        assert_eq!(edit.replacement, "></div>");
+        assert_eq!(edit.new_selection, 18..18);
+
+        // Void tags and self-closing tags do not auto-close.
+        assert_eq!(
+            compute_html_auto_close_tag("<img src=\"a.png\"", 16, "html", "index.html"),
+            None
+        );
+        assert_eq!(
+            compute_html_auto_close_tag("<br", 3, "html", "index.html"),
+            None
+        );
+        assert_eq!(
+            compute_html_auto_close_tag("<div/", 5, "html", "index.html"),
+            None
+        );
+
+        // Quoted '>' inside attribute does not trigger.
+        assert_eq!(
+            compute_html_auto_close_tag("<div title=\"a", 13, "html", "index.html"),
+            None
+        );
+
+        // JSX/TSX: component tags auto-close, but TypeScript generics do not.
+        let jsx_edit = compute_html_auto_close_tag("return <Button", 14, "typescript", "App.tsx")
+            .expect("auto-close JSX");
+        assert_eq!(jsx_edit.replacement, "></Button>");
+        assert_eq!(
+            compute_html_auto_close_tag("const x: Vec<String", 19, "typescript", "App.tsx"),
+            None
+        );
+    }
+
+    #[test]
+    fn html_enter_between_tags_splits_and_indents() {
+        let src = "    <div></div>";
+        let cursor = "    <div>".len();
+        let edit = compute_html_enter_between_tags(src, cursor, "html", "index.html", 2, true)
+            .expect("split html tags");
+        let mut out = src.to_string();
+        out.replace_range(edit.byte_range, &edit.replacement);
+        assert_eq!(out, "    <div>\n      \n    </div>");
+        assert_eq!(edit.new_selection, 16..16);
     }
 }

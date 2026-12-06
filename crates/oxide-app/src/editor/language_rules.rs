@@ -45,10 +45,17 @@ pub fn language_config_for(language: &str) -> LanguageConfig {
             .brackets(standard_brackets())
             .auto_closing_pairs(standard_code_pairs(true, false, false))
             .indentation_rules_opt(indent_rules(&PYTHON_INDENT)),
-        "html" => LanguageConfig::default()
-            .brackets(standard_brackets())
-            .auto_closing_pairs(standard_code_pairs(true, false, false))
-            .indentation_rules_opt(indent_rules(&HTML_INDENT)),
+        "html" => {
+            let mut pairs = standard_code_pairs(true, false, false);
+            pairs.push(
+                AutoClosingPair::new("<!--", "-->")
+                    .not_in([SyntaxContext::String, SyntaxContext::Comment]),
+            );
+            LanguageConfig::default()
+                .brackets(standard_brackets())
+                .auto_closing_pairs(pairs)
+                .indentation_rules_opt(indent_rules(&HTML_INDENT))
+        }
         "yaml" => LanguageConfig::default()
             .brackets(standard_brackets())
             .auto_closing_pairs(standard_code_pairs(true, false, false))
