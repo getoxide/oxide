@@ -17,8 +17,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Axis, ClipboardItem, Context, Empty, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
-    img, px, relative,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
+    TestSupportExt as _, Window, div, img, px, relative,
 };
 
 use super::model::{RightTool, TerminalTab, WorkspaceModel};
@@ -203,6 +203,7 @@ impl WorkspaceShell {
             cx.observe_global::<ShortcutsGlobal>(move |_, cx| {
                 menu_bar_for_sub.update(cx, |bar, cx| bar.reload(cx));
                 cx.notify();
+                cx.refresh_windows();
             }),
             cx.on_focus_lost(window, |this, window, cx| {
                 if let Some(target) = window.focus_lost_restore_target(cx) {
@@ -1367,7 +1368,11 @@ impl WorkspaceShell {
                     .min_h(px(SIDEBAR_PANE_MIN_HEIGHT))
                     .border_t_1()
                     .border_color(palette.border)
-                    .child(self.files_view.clone())
+                    .child(
+                        self.files_view
+                            .clone()
+                            .cached(StyleRefinement::default().size_full()),
+                    )
                     .child(
                         resize_handle("sidebar-files-resize-handle", Axis::Vertical)
                             .inside(HandleEdge::Leading)
@@ -1399,7 +1404,11 @@ impl WorkspaceShell {
                 .min_w_0()
                 .h_full()
                 .bg(cx.theme().background)
-                .child(self.settings_view.clone());
+                .child(
+                    self.settings_view
+                        .clone()
+                        .cached(StyleRefinement::default().size_full()),
+                );
         }
 
         let active_tab_id = m.selected_tab_id;
@@ -1479,7 +1488,8 @@ impl WorkspaceShell {
                     .w_full()
                     .when(show_terminal, |row| {
                         let term_el = if let Some(tv) = terminal_view {
-                            div().size_full().child(tv).into_any_element()
+                            tv.cached(StyleRefinement::default().size_full())
+                                .into_any_element()
                         } else {
                             v_flex()
                                 .size_full()
@@ -1521,7 +1531,14 @@ impl WorkspaceShell {
                     })
                     .when(show_code, |row| {
                         if let Some(cv) = code_view {
-                            row.child(div().flex_1().min_w_0().h_full().min_h_0().child(cv))
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .min_h_0()
+                                    .child(cv.cached(StyleRefinement::default().size_full())),
+                            )
                         } else {
                             row
                         }
@@ -1633,10 +1650,20 @@ impl WorkspaceShell {
                             .child(RightTool::PullRequests.label()),
                     ),
             )
-            .child(div().flex_1().min_h_0().w_full().child(match active_tool {
-                RightTool::Issues => self.issues_view.clone().into_any_element(),
-                RightTool::PullRequests => self.prs_view.clone().into_any_element(),
-            }))
+            .child(
+                div().flex_1().min_h_0().w_full().child(match active_tool {
+                    RightTool::Issues => self
+                        .issues_view
+                        .clone()
+                        .cached(StyleRefinement::default().size_full())
+                        .into_any_element(),
+                    RightTool::PullRequests => self
+                        .prs_view
+                        .clone()
+                        .cached(StyleRefinement::default().size_full())
+                        .into_any_element(),
+                }),
+            )
             .child(
                 resize_handle("tools-resize-handle", Axis::Horizontal)
                     .inside(HandleEdge::Leading)

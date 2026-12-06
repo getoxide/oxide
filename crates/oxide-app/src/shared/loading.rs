@@ -29,6 +29,7 @@ pub enum GithubListSkeletonKind {
 fn pulse_animation() -> Animation {
     Animation::new(Duration::from_millis(PULSE_DURATION_MS))
         .repeat_synced()
+        .with_max_fps(30.0)
         .with_easing(bounce(ease_in_out))
 }
 

@@ -1,21 +1,23 @@
 //! GitHub-flavored Markdown cleaning, image extraction with Lightbox preview,
 //! label pills, and compact ISO relative time formatting.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::text::{TextView, TextViewStyle};
+use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, ElementId, Entity, Hsla, ImageSource, InteractiveElement as _,
-    IntoElement as _, ObjectFit, ParentElement as _, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, div, img, px, rems, rgb,
+    AnyElement, App, AppContext as _, ElementId, Entity, Hsla, ImageSource,
+    InteractiveElement as _, IntoElement as _, ObjectFit, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, div, img, px, rems, rgb,
 };
 use oxide_core::{LockExt as _, PullRequestLabel, SignedImage};
 
@@ -34,6 +36,7 @@ pub struct MarkdownContext<'a> {
     pub project_id: Option<u32>,
     pub signed_images: &'a [SignedImage],
     pub workspace_model: Entity<WorkspaceModel>,
+    pub text_views: Option<Rc<RefCell<MarkdownViewCache>>>,
 }
 
 /// A cleaned segment of GitHub Markdown: either prose/blocks or an embedded image.
@@ -41,6 +44,90 @@ pub struct MarkdownContext<'a> {
 pub enum MarkdownSegment {
     Text(SharedString),
     Image { alt: String, url: String },
+}
+
+/// A virtualizable top-level block of GitHub Markdown for `list(...)` rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarkdownBlock {
+    Text {
+        markdown: SharedString,
+        /// True for individual list items split from a contiguous list so
+        /// adjacent list slots use tight vertical spacing.
+        compact_gap: bool,
+    },
+    Image {
+        alt: String,
+        url: String,
+    },
+}
+
+const MAX_MARKDOWN_VIEW_CACHE_ENTRIES: usize = 128;
+
+/// Retained per-surface LRU cache of parsed [`TextViewState`] entities keyed by slot id.
+///
+/// Keeping [`TextViewState`] alive across virtualized `list(...)` scroll eviction prevents GPUI
+/// from re-parsing Markdown and re-running tree-sitter syntax highlighting when items scroll back
+/// into view.
+#[derive(Default)]
+pub struct MarkdownViewCache {
+    entries: HashMap<SharedString, (SharedString, Entity<TextViewState>, u64)>,
+    clock: u64,
+}
+
+impl MarkdownViewCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.clock = 0;
+    }
+
+    pub fn get_or_create(
+        &mut self,
+        key: SharedString,
+        markdown: &SharedString,
+        cx: &mut App,
+    ) -> Entity<TextViewState> {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if let Some((cached_md, entity, last_used)) = self.entries.get_mut(&key) {
+            *last_used = tick;
+            if cached_md != markdown {
+                *cached_md = markdown.clone();
+                entity.update(cx, |state, cx| {
+                    state.set_text(markdown.as_str(), cx);
+                });
+            }
+            return entity.clone();
+        }
+        if self.entries.len() >= MAX_MARKDOWN_VIEW_CACHE_ENTRIES
+            && let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, _, used))| *used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&lru_key);
+        }
+        let entity = cx.new(|cx| TextViewState::markdown(markdown.as_str(), cx));
+        self.entries
+            .insert(key, (markdown.clone(), entity.clone(), tick));
+        entity
+    }
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 fn decode_html_entities(value: &str) -> String {
@@ -414,7 +501,7 @@ impl MarkdownSegmentCache {
 
 fn cached_markdown_segments(trimmed: &str) -> Arc<[MarkdownSegment]> {
     // `<relative-time>` renders relative to wall-clock `now`, so bypass the static segment cache.
-    if trimmed.to_ascii_lowercase().contains("<relative-time") {
+    if contains_ascii_ignore_case(trimmed, "<relative-time") {
         return Arc::from(split_markdown_segments(trimmed));
     }
     static CACHE: OnceLock<Mutex<MarkdownSegmentCache>> = OnceLock::new();
@@ -427,6 +514,685 @@ fn cached_markdown_segments(trimmed: &str) -> Arc<[MarkdownSegment]> {
         .lock_recover()
         .insert(trimmed.to_string(), Arc::clone(&segments));
     segments
+}
+
+fn parse_fence_open(line: &str) -> Option<(u8, usize)> {
+    let trimmed = line.trim_start();
+    let indent = line.len() - trimmed.len();
+    if indent > 3 {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let ch = *bytes.first()?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let len = bytes.iter().take_while(|&&b| b == ch).count();
+    if len < 3 {
+        return None;
+    }
+    if ch == b'`' && trimmed[len..].contains('`') {
+        return None;
+    }
+    Some((ch, len))
+}
+
+fn is_fence_close(line: &str, fence_ch: u8, fence_len: usize) -> bool {
+    let trimmed = line.trim_start();
+    let indent = line.len() - trimmed.len();
+    if indent > 3 {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let count = bytes.iter().take_while(|&&b| b == fence_ch).count();
+    count >= fence_len && trimmed[count..].trim().is_empty()
+}
+
+fn is_atx_heading(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let indent = line.len() - trimmed.len();
+    if indent > 3 {
+        return false;
+    }
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    (1..=6).contains(&hashes)
+        && trimmed
+            .as_bytes()
+            .get(hashes)
+            .is_some_and(|&b| b == b' ' || b == b'\t')
+}
+
+fn is_setext_underline(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let indent = line.len() - line.trim_start().len();
+    if indent > 3 {
+        return false;
+    }
+    let first = trimmed.as_bytes()[0];
+    (first == b'=' || first == b'-') && trimmed.bytes().all(|b| b == first)
+}
+
+fn is_thematic_break(line: &str) -> bool {
+    let trimmed = line.trim();
+    let indent = line.len() - line.trim_start().len();
+    if indent > 3 || trimmed.is_empty() {
+        return false;
+    }
+    let first = trimmed.as_bytes()[0];
+    if first != b'-' && first != b'*' && first != b'_' {
+        return false;
+    }
+    let mut count = 0usize;
+    for b in trimmed.bytes() {
+        if b == first {
+            count += 1;
+        } else if b != b' ' && b != b'\t' {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn is_blockquote_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let indent = line.len() - trimmed.len();
+    indent <= 3 && trimmed.starts_with('>')
+}
+
+fn is_table_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.contains('|') && (trimmed.starts_with('|') || trimmed.ends_with('|'))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TopListKind {
+    Unordered,
+    Ordered { num: u32, sep: char },
+}
+
+fn parse_top_list_marker(line: &str) -> Option<(TopListKind, usize)> {
+    let trimmed = line.trim_start();
+    let indent = line.len() - trimmed.len();
+    if indent > 1 {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if let Some(&first) = bytes.first()
+        && (first == b'-' || first == b'*' || first == b'+')
+        && bytes.get(1).is_some_and(|&b| b == b' ' || b == b'\t')
+    {
+        return Some((TopListKind::Unordered, indent + 2));
+    }
+    let digits_len = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if (1..=9).contains(&digits_len)
+        && let Some(&sep) = bytes.get(digits_len)
+        && (sep == b'.' || sep == b')')
+        && bytes
+            .get(digits_len + 1)
+            .is_some_and(|&b| b == b' ' || b == b'\t')
+        && let Ok(num) = trimmed[..digits_len].parse::<u32>()
+    {
+        return Some((
+            TopListKind::Ordered {
+                num,
+                sep: sep as char,
+            },
+            indent + digits_len + 2,
+        ));
+    }
+    None
+}
+
+fn is_indented_continuation(line: &str) -> bool {
+    line.starts_with("  ") || line.starts_with('\t')
+}
+
+fn is_ref_link_definition(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let indent = line.len() - trimmed.len();
+    if indent > 3 || !trimmed.starts_with('[') {
+        return false;
+    }
+    let Some(close_bracket) = trimmed[1..].find("]:") else {
+        return false;
+    };
+    let label = &trimmed[1..1 + close_bracket];
+    !label.is_empty()
+        && !label.contains('[')
+        && !label.contains(']')
+        && !trimmed[1 + close_bracket + 2..].trim().is_empty()
+}
+
+fn extract_ref_link_definitions(chunk: &str, ref_defs: &mut Vec<String>) -> String {
+    let mut kept = Vec::new();
+    let mut in_fence: Option<(u8, usize)> = None;
+    for line in chunk.lines() {
+        if let Some((fch, flen)) = in_fence {
+            if is_fence_close(line, fch, flen) {
+                in_fence = None;
+            }
+            kept.push(line);
+            continue;
+        }
+        if let Some(fence) = parse_fence_open(line) {
+            in_fence = Some(fence);
+            kept.push(line);
+            continue;
+        }
+        if is_ref_link_definition(line) {
+            ref_defs.push(line.trim().to_string());
+        } else {
+            kept.push(line);
+        }
+    }
+    kept.join("\n")
+}
+
+fn split_text_chunk_into_blocks(
+    chunk: &str,
+    ref_defs_block: Option<&str>,
+    out: &mut Vec<MarkdownBlock>,
+) {
+    let content_lines: Vec<&str> = chunk.lines().collect();
+    if content_lines.is_empty() {
+        return;
+    }
+
+    let mut raw_blocks: Vec<(String, bool)> = Vec::new();
+    let mut i = 0usize;
+    let mut ordered_next: Option<u32> = None;
+
+    while i < content_lines.len() {
+        let line = content_lines[i];
+        if line.trim().is_empty() {
+            i += 1;
+            if content_lines
+                .get(i)
+                .is_some_and(|next| next.trim().is_empty())
+            {
+                ordered_next = None;
+            }
+            continue;
+        }
+
+        // 1. Fenced code block
+        if let Some((fch, flen)) = parse_fence_open(line) {
+            ordered_next = None;
+            let start = i;
+            i += 1;
+            while i < content_lines.len() {
+                if is_fence_close(content_lines[i], fch, flen) {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            raw_blocks.push((content_lines[start..i].join("\n"), false));
+            continue;
+        }
+
+        // 2. ATX heading or thematic break
+        if is_atx_heading(line) || is_thematic_break(line) {
+            ordered_next = None;
+            raw_blocks.push((line.to_string(), false));
+            i += 1;
+            continue;
+        }
+
+        // 3. Blockquote
+        if is_blockquote_line(line) {
+            ordered_next = None;
+            let start = i;
+            i += 1;
+            while i < content_lines.len() {
+                let next = content_lines[i];
+                if next.trim().is_empty() {
+                    break;
+                }
+                if is_blockquote_line(next)
+                    || (!is_atx_heading(next)
+                        && !is_thematic_break(next)
+                        && parse_fence_open(next).is_none()
+                        && parse_top_list_marker(next).is_none())
+                {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            raw_blocks.push((content_lines[start..i].join("\n"), false));
+            continue;
+        }
+
+        // 4. Table
+        if is_table_line(line) && content_lines.get(i + 1).is_some_and(|n| is_table_line(n)) {
+            ordered_next = None;
+            let start = i;
+            i += 1;
+            while i < content_lines.len() && is_table_line(content_lines[i]) {
+                i += 1;
+            }
+            raw_blocks.push((content_lines[start..i].join("\n"), false));
+            continue;
+        }
+
+        // 5. List item (top-level item + any indented continuations / nested sub-items)
+        if let Some((kind, marker_end)) = parse_top_list_marker(line) {
+            let start = i;
+            i += 1;
+            let mut item_fence: Option<(u8, usize)> = None;
+            while i < content_lines.len() {
+                let next = content_lines[i];
+                if let Some((fch, flen)) = item_fence {
+                    i += 1;
+                    if is_fence_close(next.trim_start(), fch, flen) {
+                        item_fence = None;
+                    }
+                    continue;
+                }
+                if next.trim().is_empty() {
+                    // Keep blank lines inside the item only if followed by an indented line.
+                    let mut peek = i + 1;
+                    while peek < content_lines.len() && content_lines[peek].trim().is_empty() {
+                        peek += 1;
+                    }
+                    if peek < content_lines.len() && is_indented_continuation(content_lines[peek]) {
+                        i = peek;
+                        continue;
+                    }
+                    break;
+                }
+                if is_indented_continuation(next) {
+                    if let Some(fence) = parse_fence_open(next.trim_start()) {
+                        item_fence = Some(fence);
+                    }
+                    i += 1;
+                    continue;
+                }
+                if parse_top_list_marker(next).is_some()
+                    || is_atx_heading(next)
+                    || is_thematic_break(next)
+                    || is_blockquote_line(next)
+                    || parse_fence_open(next).is_some()
+                {
+                    break;
+                }
+                // Lazy continuation line of the current list item.
+                i += 1;
+            }
+
+            let mut item_text = match kind {
+                TopListKind::Unordered => {
+                    ordered_next = None;
+                    content_lines[start..i].join("\n")
+                }
+                TopListKind::Ordered { num, sep } => {
+                    let actual_num = ordered_next.unwrap_or(num);
+                    ordered_next = Some(actual_num.saturating_add(1));
+                    let first_line = content_lines[start];
+                    let indent_len = first_line.len() - first_line.trim_start().len();
+                    let rest = first_line.get(marker_end..).unwrap_or_default();
+                    let mut rewritten = format!(
+                        "{}{}{} {}",
+                        &first_line[..indent_len],
+                        actual_num,
+                        sep,
+                        rest
+                    );
+                    for &cont in &content_lines[start + 1..i] {
+                        rewritten.push('\n');
+                        rewritten.push_str(cont);
+                    }
+                    rewritten
+                }
+            };
+            if let Some(defs) = ref_defs_block
+                && item_text.contains('[')
+            {
+                item_text.push_str("\n\n");
+                item_text.push_str(defs);
+            }
+            raw_blocks.push((item_text, true));
+            continue;
+        }
+
+        // 6. Paragraph (or Setext heading)
+        ordered_next = None;
+        let start = i;
+        i += 1;
+        if i < content_lines.len() && is_setext_underline(content_lines[i]) {
+            i += 1;
+            raw_blocks.push((content_lines[start..i].join("\n"), false));
+            continue;
+        }
+        while i < content_lines.len() {
+            let next = content_lines[i];
+            if next.trim().is_empty()
+                || parse_fence_open(next).is_some()
+                || is_atx_heading(next)
+                || is_thematic_break(next)
+                || is_blockquote_line(next)
+                || parse_top_list_marker(next).is_some()
+                || (is_table_line(next)
+                    && content_lines.get(i + 1).is_some_and(|n| is_table_line(n)))
+            {
+                break;
+            }
+            i += 1;
+        }
+        let mut para = content_lines[start..i].join("\n");
+        if let Some(defs) = ref_defs_block
+            && para.contains('[')
+        {
+            para.push_str("\n\n");
+            para.push_str(defs);
+        }
+        raw_blocks.push((para, false));
+    }
+
+    for (text, compact_gap) in raw_blocks {
+        if !text.trim().is_empty() {
+            out.push(MarkdownBlock::Text {
+                markdown: SharedString::from(text),
+                compact_gap,
+            });
+        }
+    }
+}
+
+/// Cleans GitHub Markdown and splits it into virtualizable top-level blocks and images.
+pub fn split_markdown_blocks(src: &str) -> Vec<MarkdownBlock> {
+    let segments = split_markdown_segments(src);
+    let mut ref_defs = Vec::new();
+    let stripped: Vec<MarkdownSegment> = segments
+        .into_iter()
+        .map(|seg| match seg {
+            MarkdownSegment::Text(chunk) => MarkdownSegment::Text(SharedString::from(
+                extract_ref_link_definitions(chunk.as_ref(), &mut ref_defs),
+            )),
+            img @ MarkdownSegment::Image { .. } => img,
+        })
+        .collect();
+    let ref_defs_block = (!ref_defs.is_empty()).then(|| ref_defs.join("\n"));
+
+    let mut blocks = Vec::with_capacity(stripped.len() * 2);
+    for segment in stripped {
+        match segment {
+            MarkdownSegment::Text(chunk) => {
+                split_text_chunk_into_blocks(chunk.as_ref(), ref_defs_block.as_deref(), &mut blocks)
+            }
+            MarkdownSegment::Image { alt, url } => blocks.push(MarkdownBlock::Image { alt, url }),
+        }
+    }
+    blocks
+}
+
+struct MarkdownBlockCache {
+    entries: HashMap<String, (Arc<[MarkdownBlock]>, u64)>,
+    clock: u64,
+}
+
+impl MarkdownBlockCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            clock: 0,
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<Arc<[MarkdownBlock]>> {
+        let (blocks, last_used) = self.entries.get_mut(key)?;
+        self.clock = self.clock.wrapping_add(1);
+        *last_used = self.clock;
+        Some(Arc::clone(blocks))
+    }
+
+    fn insert(&mut self, key: String, blocks: Arc<[MarkdownBlock]>) {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        if let Some((existing, last_used)) = self.entries.get_mut(&key) {
+            *existing = blocks;
+            *last_used = tick;
+            return;
+        }
+        if self.entries.len() >= MAX_MARKDOWN_CACHE_ENTRIES
+            && let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&lru_key);
+        }
+        self.entries.insert(key, (blocks, tick));
+    }
+}
+
+/// Returns cached virtualizable Markdown blocks for `body`.
+pub fn cached_markdown_blocks(body: &str) -> Arc<[MarkdownBlock]> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Arc::from([]);
+    }
+    if contains_ascii_ignore_case(trimmed, "<relative-time") {
+        return Arc::from(split_markdown_blocks(trimmed));
+    }
+    static CACHE: OnceLock<Mutex<MarkdownBlockCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(MarkdownBlockCache::new()));
+    if let Some(hit) = cache.lock_recover().get(trimmed) {
+        return hit;
+    }
+    let blocks: Arc<[MarkdownBlock]> = Arc::from(split_markdown_blocks(trimmed));
+    cache
+        .lock_recover()
+        .insert(trimmed.to_string(), Arc::clone(&blocks));
+    blocks
+}
+
+fn markdown_text_view_style() -> TextViewStyle {
+    let base_font = px(14.0);
+    let mut md_style = TextViewStyle::default()
+        .paragraph_gap(rems(0.45))
+        .heading_font_size(|level, base| match level {
+            1 => base * 1.2,
+            2 => base * 1.12,
+            _ => base * 1.04,
+        });
+    md_style.heading_base_font_size = base_font;
+    md_style
+}
+
+fn render_markdown_text_chunk(
+    seg_id: SharedString,
+    chunk: &SharedString,
+    md: &MarkdownContext<'_>,
+    md_style: TextViewStyle,
+    cx: &mut App,
+) -> AnyElement {
+    let fg = cx.theme().foreground;
+    let wm = md.workspace_model.clone();
+    let tv = if let Some(cache) = &md.text_views {
+        let state = cache.borrow_mut().get_or_create(seg_id, chunk, cx);
+        TextView::new(&state)
+    } else {
+        TextView::markdown(seg_id, chunk.clone())
+    }
+    .style(md_style)
+    .selectable(true)
+    .on_link_click(move |url: &SharedString, _, window, cx| {
+        wm.update(cx, |m, cx| m.open_external_link(url.as_ref(), window, cx));
+    });
+
+    div()
+        .w_full()
+        .min_w_0()
+        .text_sm()
+        .line_height(px(21.0))
+        .text_color(fg)
+        .child(tv)
+        .into_any_element()
+}
+
+fn render_markdown_image(
+    base_id: &ElementId,
+    seg_idx: usize,
+    alt: &str,
+    url: &str,
+    md: &MarkdownContext<'_>,
+    cx: &mut App,
+) -> AnyElement {
+    let palette = OxideTheme::read(cx).palette;
+    let radius = cx.theme().radius;
+    let alt = alt.to_string();
+    let url = url.to_string();
+    let loadable = md.project_id.is_some() && is_github_image_url(&url);
+    let fetch_url = resolve_signed_url(&url, md.signed_images).to_string();
+    let cache_entry = if loadable {
+        GithubImageCache::try_entity(cx).and_then(|cache| cache.read(cx).get(&url).cloned())
+    } else {
+        None
+    };
+
+    if loadable
+        && cache_entry.is_none()
+        && let Some(pid) = md.project_id
+    {
+        request_cached_image(pid, url.clone(), fetch_url.clone(), cx);
+    }
+
+    match cache_entry {
+        Some(ImageEntry::Loaded {
+            image,
+            natural_size,
+            ..
+        }) => {
+            let img_for_click = Arc::clone(&image);
+            let alt_for_click = alt;
+            let url_for_click = url;
+            let wm_for_click = md.workspace_model.clone();
+            let img_id = SharedString::from(format!("{base_id}-img-{seg_idx}"));
+            div()
+                .id(img_id)
+                .relative()
+                .w_full()
+                .rounded(radius)
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.background)
+                .overflow_hidden()
+                .cursor_pointer()
+                .hover(|s| s.border_color(palette.border_focused))
+                .active(|s| s.opacity(0.88).border_color(palette.accent))
+                .tooltip(|window, cx| Tooltip::new("Click to view full size").build(window, cx))
+                .on_click(move |_, window, cx| {
+                    open_image_lightbox(
+                        Arc::clone(&img_for_click),
+                        natural_size,
+                        alt_for_click.clone(),
+                        url_for_click.clone(),
+                        wm_for_click.clone(),
+                        window,
+                        cx,
+                    );
+                })
+                .child(
+                    img(ImageSource::Image(image))
+                        .w_full()
+                        .max_h(px(260.0))
+                        .object_fit(ObjectFit::Contain),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(6.0))
+                        .bottom(px(6.0))
+                        .px(px(5.0))
+                        .py(px(3.0))
+                        .rounded(px(4.0))
+                        .bg(palette.tint(palette.background, 0.82))
+                        .border_1()
+                        .border_color(palette.border)
+                        .child(
+                            Icon::new(LucideIcon::Maximize2)
+                                .xsmall()
+                                .text_color(palette.text_muted),
+                        ),
+                )
+                .into_any_element()
+        }
+        None if loadable => render_image_loading_placeholder(&alt, radius, cx),
+        Some(ImageEntry::Loading) => render_image_loading_placeholder(&alt, radius, cx),
+        _ => {
+            let wm = md.workspace_model.clone();
+            let open_url = url.clone();
+            let retry_url = url;
+            let retry_fetch = fetch_url;
+            let pid_opt = md.project_id;
+            h_flex()
+                .flex_wrap()
+                .gap_2()
+                .items_center()
+                .px_2()
+                .py_1()
+                .rounded(radius)
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.elevated)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child(if alt.is_empty() {
+                            "Image".to_string()
+                        } else {
+                            alt
+                        }),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("{base_id}-img-open-{seg_idx}")))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ExternalLink)
+                        .label("Open image")
+                        .on_click(move |_, window, cx| {
+                            wm.update(cx, |m, cx| m.open_external_link(&open_url, window, cx));
+                        }),
+                )
+                .when(loadable && pid_opt.is_some(), |row| {
+                    let pid = pid_opt.unwrap_or_default();
+                    row.child(
+                        Button::new(SharedString::from(format!("{base_id}-img-retry-{seg_idx}")))
+                            .ghost()
+                            .xsmall()
+                            .label("Retry")
+                            .on_click(move |_, _, cx| {
+                                retry_cached_image(pid, retry_url.clone(), retry_fetch.clone(), cx);
+                            }),
+                    )
+                })
+                .into_any_element()
+        }
+    }
+}
+
+/// Renders a single virtualized [`MarkdownBlock`] (one top-level prose block or embedded image).
+pub fn render_markdown_block(
+    id: impl Into<ElementId>,
+    block: &MarkdownBlock,
+    md: &MarkdownContext<'_>,
+    cx: &mut App,
+) -> AnyElement {
+    let base_id: ElementId = id.into();
+    match block {
+        MarkdownBlock::Text { markdown, .. } => {
+            let seg_id = SharedString::from(format!("{base_id}-txt"));
+            render_markdown_text_chunk(seg_id, markdown, md, markdown_text_view_style(), cx)
+        }
+        MarkdownBlock::Image { alt, url } => render_markdown_image(&base_id, 0, alt, url, md, cx),
+    }
 }
 
 /// Renders GitHub-flavored Markdown with clickable links, `@mentions`, and clickable GitHub images
@@ -458,189 +1224,22 @@ pub fn render_markdown(
             .into_any_element();
     }
 
-    let palette = OxideTheme::read(cx).palette;
-    let fg = cx.theme().foreground;
-    let radius = cx.theme().radius;
-    let base_font = px(14.0);
-    let mut md_style = TextViewStyle::default()
-        .paragraph_gap(rems(0.45))
-        .heading_font_size(|level, base| match level {
-            1 => base * 1.2,
-            2 => base * 1.12,
-            _ => base * 1.04,
-        });
-    md_style.heading_base_font_size = base_font;
-
+    let md_style = markdown_text_view_style();
     let mut children: Vec<AnyElement> = Vec::with_capacity(segments.len());
     for (seg_idx, segment) in segments.iter().enumerate() {
         match segment {
             MarkdownSegment::Text(chunk) => {
-                let wm = md.workspace_model.clone();
                 let seg_id = SharedString::from(format!("{base_id}-txt-{seg_idx}"));
-                let tv = TextView::markdown(seg_id, chunk.clone())
-                    .style(md_style.clone())
-                    .selectable(true)
-                    .on_link_click(move |url: &SharedString, _, window, cx| {
-                        wm.update(cx, |m, cx| m.open_external_link(url.as_ref(), window, cx));
-                    });
-                children.push(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .text_sm()
-                        .line_height(px(21.0))
-                        .text_color(fg)
-                        .child(tv)
-                        .into_any_element(),
-                );
+                children.push(render_markdown_text_chunk(
+                    seg_id,
+                    chunk,
+                    md,
+                    md_style.clone(),
+                    cx,
+                ));
             }
             MarkdownSegment::Image { alt, url } => {
-                let alt = alt.clone();
-                let url = url.clone();
-                let loadable = md.project_id.is_some() && is_github_image_url(&url);
-                let fetch_url = resolve_signed_url(&url, md.signed_images).to_string();
-                let cache_entry = if loadable {
-                    GithubImageCache::try_entity(cx)
-                        .and_then(|cache| cache.read(cx).get(&url).cloned())
-                } else {
-                    None
-                };
-
-                if loadable
-                    && cache_entry.is_none()
-                    && let Some(pid) = md.project_id
-                {
-                    request_cached_image(pid, url.clone(), fetch_url.clone(), cx);
-                }
-
-                let el = match cache_entry {
-                    Some(ImageEntry::Loaded {
-                        image,
-                        natural_size,
-                        ..
-                    }) => {
-                        let img_for_click = Arc::clone(&image);
-                        let alt_for_click = alt;
-                        let url_for_click = url;
-                        let wm_for_click = md.workspace_model.clone();
-                        let img_id = SharedString::from(format!("{base_id}-img-{seg_idx}"));
-                        div()
-                            .id(img_id)
-                            .relative()
-                            .w_full()
-                            .rounded(radius)
-                            .border_1()
-                            .border_color(palette.border)
-                            .bg(palette.background)
-                            .overflow_hidden()
-                            .cursor_pointer()
-                            .hover(|s| s.border_color(palette.border_focused))
-                            .active(|s| s.opacity(0.88).border_color(palette.accent))
-                            .tooltip(|window, cx| {
-                                Tooltip::new("Click to view full size").build(window, cx)
-                            })
-                            .on_click(move |_, window, cx| {
-                                open_image_lightbox(
-                                    Arc::clone(&img_for_click),
-                                    natural_size,
-                                    alt_for_click.clone(),
-                                    url_for_click.clone(),
-                                    wm_for_click.clone(),
-                                    window,
-                                    cx,
-                                );
-                            })
-                            .child(
-                                img(ImageSource::Image(image))
-                                    .w_full()
-                                    .max_h(px(260.0))
-                                    .object_fit(ObjectFit::Contain),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .right(px(6.0))
-                                    .bottom(px(6.0))
-                                    .px(px(5.0))
-                                    .py(px(3.0))
-                                    .rounded(px(4.0))
-                                    .bg(palette.tint(palette.background, 0.82))
-                                    .border_1()
-                                    .border_color(palette.border)
-                                    .child(
-                                        Icon::new(LucideIcon::Maximize2)
-                                            .xsmall()
-                                            .text_color(palette.text_muted),
-                                    ),
-                            )
-                            .into_any_element()
-                    }
-                    None if loadable => render_image_loading_placeholder(&alt, radius, cx),
-                    Some(ImageEntry::Loading) => render_image_loading_placeholder(&alt, radius, cx),
-                    _ => {
-                        let wm = md.workspace_model.clone();
-                        let open_url = url.clone();
-                        let retry_url = url;
-                        let retry_fetch = fetch_url;
-                        let pid_opt = md.project_id;
-                        h_flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .items_center()
-                            .px_2()
-                            .py_1()
-                            .rounded(radius)
-                            .border_1()
-                            .border_color(palette.border)
-                            .bg(palette.elevated)
-                            .child(div().text_xs().text_color(palette.text_muted).child(
-                                if alt.is_empty() {
-                                    "Image".to_string()
-                                } else {
-                                    alt
-                                },
-                            ))
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "{base_id}-img-open-{seg_idx}"
-                                )))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::ExternalLink)
-                                .label("Open image")
-                                .on_click(
-                                    move |_, window, cx| {
-                                        wm.update(cx, |m, cx| {
-                                            m.open_external_link(&open_url, window, cx)
-                                        });
-                                    },
-                                ),
-                            )
-                            .when(loadable && pid_opt.is_some(), |row| {
-                                let pid = pid_opt.unwrap_or_default();
-                                row.child(
-                                    Button::new(SharedString::from(format!(
-                                        "{base_id}-img-retry-{seg_idx}"
-                                    )))
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Retry")
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            retry_cached_image(
-                                                pid,
-                                                retry_url.clone(),
-                                                retry_fetch.clone(),
-                                                cx,
-                                            );
-                                        },
-                                    ),
-                                )
-                            })
-                            .into_any_element()
-                    }
-                };
-                children.push(el);
+                children.push(render_markdown_image(&base_id, seg_idx, alt, url, md, cx));
             }
         }
     }
@@ -844,5 +1443,86 @@ updated-dependencies:
             "2026-05-02"
         );
         assert_eq!(format_relative_at("yesterday", base), "yesterday");
+    }
+
+    #[test]
+    fn contains_ascii_ignore_case_matches_without_alloc() {
+        assert!(contains_ascii_ignore_case(
+            "Updated <RELATIVE-TIME datetime=\"2026-01-01\">",
+            "<relative-time"
+        ));
+        assert!(!contains_ascii_ignore_case("hello world", "<relative-time"));
+        assert!(contains_ascii_ignore_case("abc", ""));
+        assert!(!contains_ascii_ignore_case("ab", "abc"));
+    }
+
+    #[test]
+    fn splits_markdown_into_virtualizable_blocks() {
+        let src = "\
+## Summary
+
+First paragraph with [ref][r1].
+
+- **Item 1** with `code`
+  - nested child
+- [x] Task 2
+  ```rust
+  let x = 1;
+  ```
+
+1. Step one
+1. Step two
+
+> Quoted line
+
+| A | B |
+| --- | --- |
+| 1 | 2 |
+
+![img](https://raw.githubusercontent.com/org/repo/main/a.png)
+
+[r1]: https://example.com
+";
+        let blocks = split_markdown_blocks(src);
+        assert!(matches!(
+            &blocks[0],
+            MarkdownBlock::Text { markdown, compact_gap: false } if markdown.as_ref() == "## Summary"
+        ));
+        assert!(matches!(
+            &blocks[1],
+            MarkdownBlock::Text { markdown, compact_gap: false }
+            if markdown.contains("First paragraph")
+        ));
+        assert!(matches!(
+            &blocks[2],
+            MarkdownBlock::Text { markdown, compact_gap: true }
+            if markdown.contains("- **Item 1**") && markdown.contains("  - nested child")
+        ));
+        assert!(matches!(
+            &blocks[3],
+            MarkdownBlock::Text { markdown, compact_gap: true }
+            if markdown.contains("- [x] Task 2") && markdown.contains("let x = 1;")
+        ));
+        assert!(matches!(
+            &blocks[4],
+            MarkdownBlock::Text { markdown, compact_gap: true } if markdown.as_ref() == "1. Step one"
+        ));
+        assert!(matches!(
+            &blocks[5],
+            MarkdownBlock::Text { markdown, compact_gap: true } if markdown.as_ref() == "2. Step two"
+        ));
+        assert!(matches!(
+            &blocks[6],
+            MarkdownBlock::Text { markdown, compact_gap: false } if markdown.as_ref() == "> Quoted line"
+        ));
+        assert!(matches!(
+            &blocks[7],
+            MarkdownBlock::Text { markdown, compact_gap: false } if markdown.contains("| A | B |")
+        ));
+        assert!(matches!(
+            &blocks[8],
+            MarkdownBlock::Image { alt, url }
+            if alt == "img" && url == "https://raw.githubusercontent.com/org/repo/main/a.png"
+        ));
     }
 }

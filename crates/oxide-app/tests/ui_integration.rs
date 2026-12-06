@@ -670,7 +670,7 @@ sys.exit(0)
             window.dispatch_event(
                 gpui_kit::PlatformInput::Scroll(ScrollEvent {
                     position: scroll_pos,
-                    delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
                     ..Default::default()
                 }),
                 cx,
