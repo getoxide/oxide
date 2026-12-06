@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use gpui_kit::component::IconName;
 use gpui_kit::component::menu::PopupMenu;
-use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AppContext as _, Bounds, Context, Entity, IntoElement, MouseButton, ParentElement as _, Render,
     Styled as _, TestAppContext, Window, WindowBounds, WindowOptions, div, px, size,
@@ -7380,4 +7380,53 @@ fn fast_exiting_rustup_proxy_reports_not_installed_and_renders_popover(cx: &mut 
     window.update(|window, cx| {
         window.render_frame(cx);
     });
+}
+
+#[gpui_kit::test]
+fn titlebar_menu_bar_renders_expanded_menus_on_non_macos(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(1280.), px(800.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |window, cx| cx.new(|cx| WorkspaceShell::new_without_pty(window, cx)),
+        )
+        .expect("open test window")
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        let menus = cx.get_menus().expect("application menus registered");
+        let names: Vec<&str> = menus.iter().map(|m| m.name.as_ref()).collect();
+        assert_eq!(names, ["Oxide", "File", "Edit", "Code", "Terminal", "View"]);
+
+        if cfg!(target_os = "macos") {
+            assert!(window.try_find_by_label("Oxide").is_none());
+        } else {
+            for label in ["Oxide", "File", "Edit", "Code", "Terminal", "View"] {
+                let snapshot = window.try_find_by_label(label).unwrap_or_else(|| {
+                    panic!("{label} menu must be rendered in top-left titlebar")
+                });
+                let bounds = snapshot.bounds();
+                assert!(
+                    f32::from(bounds.size.width) > 0.0 && f32::from(bounds.size.height) > 0.0,
+                    "{label} menu must have non-zero bounds, got {:?}",
+                    bounds
+                );
+                assert!(f32::from(bounds.origin.y) < 40.0);
+            }
+        }
+    })
+    .expect("update window");
 }
