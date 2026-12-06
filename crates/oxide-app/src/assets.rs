@@ -63,8 +63,6 @@ icon_assets!(
     ]
 );
 
-const APP_ICON_SVG: &[u8] = include_bytes!("../assets/icons/oxide-app-icon.svg");
-const APP_ICON_DEV_SVG: &[u8] = include_bytes!("../assets/icons/oxide-app-icon-dev.svg");
 const DEV_DOCK_ICON_PNG: &[u8] = include_bytes!("../icons-dev/128x128@2x.png");
 
 const FONT_INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter.ttf");
@@ -177,12 +175,6 @@ impl OxideAssets {
 
 impl AssetSource for OxideAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if path == "icons/oxide-app-icon.svg" {
-            return Ok(Some(Cow::Borrowed(APP_ICON_SVG)));
-        }
-        if path == "icons/oxide-app-icon-dev.svg" {
-            return Ok(Some(Cow::Borrowed(APP_ICON_DEV_SVG)));
-        }
         if let Some(bytes) = crate::editor::file_icons::load_svg(path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
@@ -199,10 +191,6 @@ impl AssetSource for OxideAssets {
         let mut items = gpui_kit::assets::Assets.list(path)?;
         if let Ok(extra) = OxideExtraIcons.list(path) {
             items.extend(extra);
-        }
-        if path.is_empty() || path == "icons" {
-            items.push("icons/oxide-app-icon.svg".into());
-            items.push("icons/oxide-app-icon-dev.svg".into());
         }
         if path.is_empty() || path == "file-icons" {
             items.extend(crate::editor::file_icons::asset_paths());

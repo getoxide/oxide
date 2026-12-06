@@ -8,7 +8,7 @@ What the app and its tests read. The full brand kit (marks, logos, favicon, avat
 
 `icons/oxide-app-icon-dev.svg` is the same icon with an amber hazard band along the bottom edge, for development builds (`Oxide Dev`). It never ships in a release.
 
-`crates/oxide-app/icons/` and `crates/oxide-app/icons-dev/` hold the pre-rendered icon sizes (`32x32.png`, `64x64.png`, `128x128.png`, `128x128@2x.png`, `icon.icns`, `icon.ico`, `icon.png`). `crates/oxide-app/src/assets.rs` embeds the SVGs (from `crates/oxide-app/assets/icons/`) and `crates/oxide-app/icons-dev/128x128@2x.png` (for the macOS dev Dock icon).
+`crates/oxide-app/icons/` holds the pre-rendered release icon sizes (`32x32.png`, `64x64.png`, `128x128.png`, `128x128@2x.png`, `icon.icns`, `icon.ico`, `icon.png`). `crates/oxide-app/src/assets.rs` embeds `crates/oxide-app/icons-dev/128x128@2x.png` for the macOS dev Dock icon.
 
 ## File icons
 
