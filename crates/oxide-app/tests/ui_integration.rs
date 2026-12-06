@@ -1128,7 +1128,7 @@ fn code_workbench_soft_tab_backspace_aligned_tab_and_partial_outdent(cx: &mut Te
     window.run_until_parked();
 
     // 1. Tab on empty line inserts 4 spaces; Backspace deletes all 4 at once.
-    window.simulate_keystrokes("tab");
+    cx.simulate_keystrokes(handle, "tab");
     window.run_until_parked();
     window.read_entity(&editor_state, |s, _| {
         assert_eq!(s.value(), "    ");
@@ -1218,7 +1218,7 @@ fn code_workbench_soft_tab_backspace_aligned_tab_and_partial_outdent(cx: &mut Te
             s.set_selected_range(2..2, cx);
         });
     });
-    window.simulate_keystrokes("tab");
+    cx.simulate_keystrokes(handle, "tab");
     window.run_until_parked();
     window.read_entity(&editor_state, |s, _| {
         assert_eq!(s.value(), "    foo");
@@ -1322,7 +1322,7 @@ fn code_workbench_multiline_indent_outdent_undo_atomicity(cx: &mut TestAppContex
     window.run_until_parked();
 
     // Multi-line Tab indents both lines in one undo step, and Mod+Z restores text + selection.
-    window.simulate_keystrokes("tab");
+    cx.simulate_keystrokes(handle, "tab");
     window.run_until_parked();
     window.read_entity(&editor_state, |s, _| {
         assert_eq!(s.value(), "      one\n        two\nthree");
@@ -1452,7 +1452,7 @@ fn code_workbench_status_bar_indentation_popover_encoding_and_line_ending(cx: &m
             s.focus(win, cx);
         });
     });
-    window.simulate_keystrokes("tab");
+    cx.simulate_keystrokes(handle, "tab");
     window.run_until_parked();
     window.read_entity(&editor_state, |s, _| {
         assert_eq!(s.value(), "\t");
@@ -1518,7 +1518,7 @@ fn terminal_priority_unaffected_by_code_indentation_bindings(cx: &mut TestAppCon
     });
     window.run_until_parked();
 
-    window.simulate_keystrokes("tab");
+    cx.simulate_keystrokes(handle, "tab");
     window.simulate_keystrokes("shift-tab");
     window.simulate_keystrokes("backspace");
     window.run_until_parked();
@@ -2123,6 +2123,7 @@ while True:
             items = [
                 {{
                     "label": "println!(...)",
+                    "filterText": "snip",
                     "kind": 15,
                     "insertText": "println!($1)$0",
                     "insertTextFormat": 2,
@@ -7379,6 +7380,380 @@ fn fast_exiting_rustup_proxy_reports_not_installed_and_renders_popover(cx: &mut 
     cx.run_until_parked();
     window.update(|window, cx| {
         window.render_frame(cx);
+    });
+}
+
+#[gpui_kit::test]
+fn code_workbench_filters_unfiltered_lsp_and_merges_buffer_constants(cx: &mut TestAppContext) {
+    use oxide_app_lib::editor::lsp::LanguageServerStatus;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let script_path = temp.path().join("unfiltered_lsp.py");
+    let script = r#"import json, sys
+
+def read_msg():
+    headers = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            return None
+        if line in (b"\r\n", b"\n"):
+            break
+        k, v = line.decode("utf-8").split(":", 1)
+        headers[k.strip().lower()] = v.strip()
+    length = int(headers.get("content-length", "0"))
+    if length <= 0:
+        return None
+    return json.loads(sys.stdin.buffer.read(length).decode("utf-8"))
+
+def send(msg):
+    body = json.dumps(msg).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode("utf-8") + body)
+    sys.stdout.buffer.flush()
+
+while True:
+    req = read_msg()
+    if req is None:
+        break
+    method = req.get("method")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "result": {
+                "capabilities": {
+                    "textDocumentSync": 1,
+                    "completionProvider": {"triggerCharacters": [".", ":"], "resolveProvider": False}
+                }
+            }
+        })
+    elif method == "textDocument/completion":
+        items = [
+            {"label": "pub(crate)", "kind": 14},
+            {"label": "pub(super)", "kind": 14},
+            {"label": "pub", "kind": 14},
+            {"label": "enum", "kind": 14},
+            {"label": "mod", "kind": 14},
+            {"label": "static", "kind": 14},
+            {"label": "struct", "kind": 14},
+            {"label": "trait", "kind": 14},
+            {"label": "union", "kind": 14},
+            {"label": "use", "kind": 14},
+        ]
+        send({"jsonrpc": "2.0", "id": req["id"], "result": items})
+    elif "id" in req:
+        send({"jsonrpc": "2.0", "id": req["id"], "result": None})
+"#;
+    std::fs::write(&script_path, script).expect("write unfiltered_lsp.py");
+    let python = find_python_executable();
+    std::fs::write(
+        temp.path().join("language-servers.json"),
+        serde_json::json!({
+            "rust": {
+                "command": python,
+                "args": [script_path],
+                "interpreter": null
+            }
+        })
+        .to_string(),
+    )
+    .expect("write language-servers.json");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("unfiltered-lsp-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(
+        repo_dir.join("main.rs"),
+        "pub const MAX_FILE_BYTES: u64 = 1_048_576;\n",
+    )
+    .expect("write main.rs");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+    window.update(|window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, window, cx);
+        });
+    });
+
+    wait_until(cx, "rust fixture server ready", |_cx| {
+        window.update(|window, cx| {
+            window.render_frame(cx);
+            wb.read(cx).language_server_status("rust") == LanguageServerStatus::Ready
+        })
+    });
+
+    window.update(|window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        editor.update(cx, |s, cx| {
+            s.focus(window, cx);
+            let end = s.value().len();
+            s.set_selected_range(end..end, cx);
+        });
+        window.render_frame(cx);
+    });
+
+    window.simulate_keystrokes("u s");
+    wait_until(cx, "filtered completion menu open for us", |_cx| {
+        window.update(|window, cx| {
+            window.render_frame(cx);
+            wb.read(cx)
+                .active_editor_state()
+                .unwrap()
+                .read(cx)
+                .completion_menu_state()
+                .open
+        })
+    });
+
+    window.update(|_, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        let menu = editor.completion_menu_state();
+        let labels: Vec<&str> = menu.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels.first().copied(), Some("use"));
+        for noise in [
+            "pub(super)",
+            "struct",
+            "trait",
+            "union",
+            "enum",
+            "mod",
+            "static",
+        ] {
+            assert!(!labels.contains(&noise), "unexpected noise item: {noise}");
+        }
+    });
+
+    // Clear line and type MAX_FIL to verify buffer-local constant is suggested and replaces cleanly.
+    window.simulate_keystrokes("escape backspace backspace");
+    cx.run_until_parked();
+    window.simulate_keystrokes("M A X _ F I L");
+    wait_until(cx, "completion menu open for MAX_FIL", |_cx| {
+        window.update(|window, cx| {
+            window.render_frame(cx);
+            let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+            let menu = editor.completion_menu_state();
+            menu.open && menu.items.iter().any(|i| i.label == "MAX_FILE_BYTES")
+        })
+    });
+
+    window.update(|_, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(
+            editor.completion_menu_state().items[0].label,
+            "MAX_FILE_BYTES"
+        );
+    });
+
+    window.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(
+            editor.value().as_ref(),
+            "pub const MAX_FILE_BYTES: u64 = 1_048_576;\nMAX_FILE_BYTES"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn code_workbench_html_completions_and_auto_close_tags(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("html-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("index.html"), "").expect("write index.html");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+    window.update(|window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("index.html".to_string(), true, window, cx);
+        });
+    });
+    cx.run_until_parked();
+
+    window.update(|window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        editor.update(cx, |s, cx| s.focus(window, cx));
+        window.render_frame(cx);
+    });
+
+    window.simulate_keystrokes("< d");
+    wait_until(cx, "HTML tag completion open for <d", |_cx| {
+        window.update(|window, cx| {
+            window.render_frame(cx);
+            let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+            let menu = editor.completion_menu_state();
+            menu.open && menu.items.iter().any(|i| i.label == "div")
+        })
+    });
+
+    window.update(|_, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        let labels: Vec<&str> = editor
+            .completion_menu_state()
+            .items
+            .iter()
+            .map(|i| i.label.as_str())
+            .collect();
+        assert!(!labels.contains(&"href"));
+        assert!(!labels.contains(&"disabled"));
+    });
+
+    window.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    window.simulate_keystrokes(">");
+    cx.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(editor.value().as_ref(), "<div></div>");
+        assert_eq!(editor.selected_range(), 5..5);
+    });
+
+    window.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+        assert_eq!(editor.value().as_ref(), "<div>\n    \n</div>");
+        assert_eq!(editor.selected_range(), 10..10);
+    });
+
+    // Closing-tag completion suggests the innermost unclosed tag.
+    window.update(|window, cx| {
+        let editor = wb.read(cx).active_editor_state().unwrap().clone();
+        editor.update(cx, |s, cx| {
+            s.set_value("<section>hi", window, cx);
+            let end = s.value().len();
+            s.set_selected_range(end..end, cx);
+            s.focus(window, cx);
+        });
+        window.render_frame(cx);
+    });
+    window.simulate_keystrokes("< /");
+    wait_until(cx, "HTML closing tag completion open for </", |_cx| {
+        window.update(|window, cx| {
+            window.render_frame(cx);
+            let editor = wb.read(cx).active_editor_state().unwrap().read(cx);
+            let menu = editor.completion_menu_state();
+            menu.open && menu.items.first().is_some_and(|i| i.label == "section>")
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn code_workbench_language_install_controls_visible_in_narrow_split(cx: &mut TestAppContext) {
+    use oxide_app_lib::editor::lsp::LanguageServerStatus;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        temp.path().join("language-servers.json"),
+        serde_json::json!({
+            "rust": {
+                "command": "/nonexistent/oxide-test-rust-analyzer",
+                "args": [],
+                "interpreter": null
+            }
+        })
+        .to_string(),
+    )
+    .expect("write language-servers.json");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("narrow-install-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
+    let root = repo_dir.to_string_lossy().into_owned();
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, UiStorage::in_memory(), cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(380.), px(600.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |_, cx| {
+                let wb =
+                    cx.new(|cx| CodeWorkbenchView::new(project.id, root, Rc::new(|_, _| {}), cx));
+                wb_slot = Some(wb.clone());
+                wb
+            },
+        )
+        .expect("open narrow workbench window")
+    });
+    let wb = wb_slot.expect("workbench created");
+    let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+
+    window.update(|window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, window, cx);
+        });
+    });
+
+    wait_until(
+        cx,
+        "rust server classified as NotInstalled in narrow split",
+        |cx| {
+            wb.read_with(cx, |view, _| {
+                view.language_server_status("rust") == LanguageServerStatus::NotInstalled
+            })
+        },
+    );
+
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        let notice_btn = window
+            .try_find("lsp-install-notice-btn")
+            .expect("lsp-install-notice-btn rendered")
+            .bounds();
+        assert!(notice_btn.size.width > px(0.));
+        assert!(notice_btn.right() <= px(380.));
+
+        let lang_btn = window
+            .try_find("code-language-btn")
+            .expect("code-language-btn rendered")
+            .bounds();
+        assert!(lang_btn.size.width > px(0.));
+        assert!(lang_btn.right() <= px(380.));
+
+        window.click("code-language-btn", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        let pop_btn = window
+            .try_find("lsp-pop-install")
+            .expect("lsp-pop-install rendered")
+            .bounds();
+        assert!(pop_btn.size.width > px(0.));
+        assert!(pop_btn.right() <= px(380.));
     });
 }
 
