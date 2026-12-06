@@ -54,8 +54,9 @@ use super::languages::{
     ALL_EDITOR_LANGUAGES, editor_language, language_display_label, server_language,
 };
 use super::lsp::{
-    FileDiagnostic, FormatOptions, LanguageServerStatus, LspManager, SignatureHelpRequest,
-    WorkspaceEditApplier, active_parameter_byte_range, should_trigger_signature_help,
+    FileDiagnostic, FormatOptions, LanguageServerState, LanguageServerStatus, LspManager,
+    SignatureHelpRequest, WorkspaceEditApplier, active_parameter_byte_range,
+    server_binary_display_name, server_language_display_name, should_trigger_signature_help,
 };
 use super::navigation::{
     DocumentSymbolItem, clamp_line_col, enclosing_symbol_chain, filter_document_symbols,
@@ -1022,6 +1023,10 @@ impl CodeWorkbenchView {
     }
     pub fn language_server_status(&self, language: &str) -> LanguageServerStatus {
         self.lsp.state_for(language).status
+    }
+
+    pub fn language_server_state(&self, language: &str) -> LanguageServerState {
+        self.lsp.state_for(language)
     }
 
     pub fn is_active_dirty(&self) -> bool {
@@ -4294,7 +4299,10 @@ impl Render for CodeWorkbenchView {
                             div()
                                 .text_xs()
                                 .text_color(theme.foreground)
-                                .child(format!("Language support for {srv} is not installed.")),
+                                .child(format!(
+                                    "{} language server is not installed.",
+                                    server_language_display_name(&srv)
+                                )),
                         )
                         .child(
                             h_flex()
@@ -4985,6 +4993,8 @@ impl Render for CodeWorkbenchView {
                                         this.language_popover_open = *open;
                                         cx.notify();
                                     }))
+                                    .w(px(296.))
+                                    .p(px(0.))
                                     .trigger(
                                         Button::new("code-language-btn")
                                             .ghost()
@@ -4993,29 +5003,39 @@ impl Render for CodeWorkbenchView {
                                             .label(lang_btn_text),
                                     )
                                     .content(move |_, _, cx| {
+                                        let palette = OxideTheme::read(cx).palette;
+                                        let mono_font = cx.theme().mono_font_family.clone();
                                         let srv_snap = srv_state_snapshot.clone();
                                         let v_lang = view_for_lang.clone();
                                         let v_trust = view_for_lang.clone();
                                         let cur_l = current_lang.clone();
+                                        let trust_color = if is_trusted {
+                                            palette.success
+                                        } else {
+                                            palette.warning
+                                        };
                                         v_flex()
-                                            .w(px(260.))
-                                            .gap_2p5()
+                                            .w_full()
                                             .child(
                                                 v_flex()
-                                                    .gap_1()
+                                                    .w_full()
+                                                    .px(px(8.))
+                                                    .py(px(10.))
+                                                    .gap(px(6.))
                                                     .child(
                                                         div()
-                                                            .px_1()
-                                                            .text_xs()
+                                                            .px(px(8.))
+                                                            .text_size(px(11.))
                                                             .font_semibold()
-                                                            .text_color(cx.theme().muted_foreground)
+                                                            .text_color(palette.text_muted)
                                                             .child("Language mode"),
                                                     )
                                                     .child(
                                                         v_flex()
-                                                            .max_h(px(210.))
+                                                            .w_full()
+                                                            .max_h(px(208.))
                                                             .overflow_y_scrollbar()
-                                                            .gap_0p5()
+                                                            .gap(px(2.))
                                                             .children(ALL_EDITOR_LANGUAGES.iter().enumerate().map(
                                                                 |(idx, &lang)| {
                                                                     let is_cur = lang == cur_l;
@@ -5023,31 +5043,36 @@ impl Render for CodeWorkbenchView {
                                                                     h_flex()
                                                                         .id(("lang-mode", idx))
                                                                         .w_full()
-                                                                        .px_2()
-                                                                        .py_1()
-                                                                        .rounded_sm()
+                                                                        .h(px(28.))
+                                                                        .px(px(8.))
+                                                                        .gap(px(8.))
+                                                                        .rounded(px(6.))
                                                                         .justify_between()
                                                                         .items_center()
                                                                         .cursor_pointer()
                                                                         .text_xs()
                                                                         .when(is_cur, |el| {
-                                                                            el.bg(cx.theme().accent.opacity(0.14))
-                                                                                .text_color(cx.theme().foreground)
+                                                                            el.bg(palette.element)
+                                                                                .text_color(palette.text_bright)
                                                                                 .font_semibold()
                                                                         })
                                                                         .when(!is_cur, |el| {
-                                                                            el.text_color(cx.theme().muted_foreground)
-                                                                                .hover(|s| {
-                                                                                    s.bg(cx.theme().secondary)
-                                                                                        .text_color(cx.theme().foreground)
+                                                                            el.text_color(palette.text)
+                                                                                .hover(move |s| {
+                                                                                    s.bg(palette.element_hover)
+                                                                                        .text_color(palette.text_bright)
+                                                                                })
+                                                                                .active(move |s| {
+                                                                                    s.bg(palette.element_active)
+                                                                                        .text_color(palette.text_bright)
                                                                                 })
                                                                         })
                                                                         .child(language_display_label(lang))
                                                                         .when(is_cur, |el| {
                                                                             el.child(
                                                                                 Icon::new(IconName::Check)
-                                                                                    .xsmall()
-                                                                                    .text_color(cx.theme().accent),
+                                                                                    .with_size(px(13.))
+                                                                                    .text_color(palette.text_accent),
                                                                             )
                                                                         })
                                                                         .on_click(move |_, window, cx| {
@@ -5130,10 +5155,10 @@ impl Render for CodeWorkbenchView {
                                                 let v_inst = v_lang.clone();
                                                 let v_rest = v_lang.clone();
                                                 let status_color = match st.status {
-                                                    LanguageServerStatus::Ready => cx.theme().success,
-                                                    LanguageServerStatus::Stopped => cx.theme().danger,
-                                                    LanguageServerStatus::NotInstalled => cx.theme().warning,
-                                                    LanguageServerStatus::Connecting => cx.theme().muted_foreground,
+                                                    LanguageServerStatus::Ready => palette.success,
+                                                    LanguageServerStatus::Stopped => palette.error,
+                                                    LanguageServerStatus::NotInstalled => palette.warning,
+                                                    LanguageServerStatus::Connecting => palette.text_accent,
                                                 };
                                                 let err_msg = st
                                                     .message
@@ -5141,24 +5166,37 @@ impl Render for CodeWorkbenchView {
                                                     .filter(|m| !m.trim().is_empty());
                                                 el.child(
                                                     v_flex()
-                                                        .gap_1p5()
-                                                        .pt_2()
+                                                        .w_full()
+                                                        .px(px(16.))
+                                                        .py(px(12.))
+                                                        .gap(px(8.))
                                                         .border_t_1()
-                                                        .border_color(cx.theme().border)
+                                                        .border_color(palette.border)
+                                                        .bg(palette.surface)
                                                         .child(
                                                             h_flex()
+                                                                .w_full()
                                                                 .justify_between()
                                                                 .items_center()
+                                                                .gap_2()
                                                                 .child(
                                                                     div()
                                                                         .text_xs()
                                                                         .font_semibold()
-                                                                        .child(format!("LSP · {srv}")),
+                                                                        .text_color(palette.text_bright)
+                                                                        .child(format!(
+                                                                            "{} LSP",
+                                                                            server_language_display_name(&srv)
+                                                                        )),
                                                                 )
                                                                 .child(
                                                                     h_flex()
-                                                                        .gap_1p5()
+                                                                        .px(px(7.))
+                                                                        .py(px(2.))
+                                                                        .rounded_full()
+                                                                        .gap(px(5.))
                                                                         .items_center()
+                                                                        .bg(palette.tint(status_color, 0.14))
                                                                         .child(
                                                                             div()
                                                                                 .w(px(6.))
@@ -5168,117 +5206,160 @@ impl Render for CodeWorkbenchView {
                                                                         )
                                                                         .child(
                                                                             div()
-                                                                                .text_xs()
+                                                                                .text_size(px(11.))
+                                                                                .font_medium()
                                                                                 .text_color(status_color)
                                                                                 .child(st.status.label()),
                                                                         ),
                                                                 ),
                                                         )
                                                         .when_some(err_msg, |el, msg| {
+                                                            let (callout_bg, callout_border, callout_fg) =
+                                                                match st.status {
+                                                                    LanguageServerStatus::NotInstalled => (
+                                                                        palette.tint(palette.warning, 0.10),
+                                                                        palette.tint(palette.warning, 0.28),
+                                                                        palette.text,
+                                                                    ),
+                                                                    LanguageServerStatus::Stopped => (
+                                                                        palette.tint(palette.error, 0.10),
+                                                                        palette.tint(palette.error, 0.28),
+                                                                        palette.red_on_tint(),
+                                                                    ),
+                                                                    _ => (
+                                                                        palette.elevated,
+                                                                        palette.border,
+                                                                        palette.text_muted,
+                                                                    ),
+                                                                };
                                                             el.child(
                                                                 div()
-                                                                    .px_2()
-                                                                    .py_1()
-                                                                    .rounded_sm()
-                                                                    .bg(if st.status == LanguageServerStatus::Stopped {
-                                                                        cx.theme().danger.opacity(0.1)
-                                                                    } else {
-                                                                        cx.theme().secondary
-                                                                    })
+                                                                    .w_full()
+                                                                    .px(px(10.))
+                                                                    .py(px(7.))
+                                                                    .rounded(px(6.))
+                                                                    .border_1()
+                                                                    .border_color(callout_border)
+                                                                    .bg(callout_bg)
                                                                     .text_xs()
-                                                                    .text_color(if st.status == LanguageServerStatus::Stopped {
-                                                                        cx.theme().danger
-                                                                    } else {
-                                                                        cx.theme().muted_foreground
-                                                                    })
+                                                                    .text_color(callout_fg)
                                                                     .child(msg),
                                                             )
                                                         })
                                                         .child(
                                                             h_flex()
-                                                                .gap_1p5()
-                                                                .justify_end()
-                                                                .when(
-                                                                    st.status == LanguageServerStatus::NotInstalled,
-                                                                    |b| {
-                                                                        b.child(
-                                                                            Button::new("lsp-pop-install")
-                                                                                .primary()
+                                                                .w_full()
+                                                                .justify_between()
+                                                                .items_center()
+                                                                .gap_2()
+                                                                .child(
+                                                                    div()
+                                                                        .min_w_0()
+                                                                        .truncate()
+                                                                        .text_size(px(11.))
+                                                                        .font_family(mono_font)
+                                                                        .text_color(palette.text_muted)
+                                                                        .child(server_binary_display_name(&srv)),
+                                                                )
+                                                                .child(
+                                                                    h_flex()
+                                                                        .gap_1p5()
+                                                                        .items_center()
+                                                                        .flex_none()
+                                                                        .when(
+                                                                            st.status == LanguageServerStatus::NotInstalled,
+                                                                            |b| {
+                                                                                b.child(
+                                                                                    Button::new("lsp-pop-install")
+                                                                                        .primary()
+                                                                                        .xsmall()
+                                                                                        .loading(installing)
+                                                                                        .disabled(installing)
+                                                                                        .label("Install support")
+                                                                                        .on_click(move |_, _, cx| {
+                                                                                            v_inst.update(cx, |this, cx| {
+                                                                                                this.install_language_support(
+                                                                                                    srv_install.clone(),
+                                                                                                    cx,
+                                                                                                );
+                                                                                            });
+                                                                                        }),
+                                                                                )
+                                                                            },
+                                                                        )
+                                                                        .child(
+                                                                            Button::new("lsp-pop-restart")
+                                                                                .outline()
                                                                                 .xsmall()
-                                                                                .loading(installing)
-                                                                                .disabled(installing)
-                                                                                .label("Install support")
+                                                                                .icon(LucideIcon::RotateCcw)
+                                                                                .label("Restart")
                                                                                 .on_click(move |_, _, cx| {
-                                                                                    v_inst.update(cx, |this, cx| {
-                                                                                        this.install_language_support(
-                                                                                            srv_install.clone(),
+                                                                                    v_rest.update(cx, |this, cx| {
+                                                                                        this.lsp.restart_server(
+                                                                                            &srv_restart,
                                                                                             cx,
+                                                                                            |v| &mut v.lsp,
                                                                                         );
                                                                                     });
                                                                                 }),
-                                                                        )
-                                                                    },
-                                                                )
-                                                                .child(
-                                                                    Button::new("lsp-pop-restart")
-                                                                        .outline()
-                                                                        .xsmall()
-                                                                        .icon(LucideIcon::RotateCcw)
-                                                                        .label("Restart")
-                                                                        .on_click(move |_, _, cx| {
-                                                                            v_rest.update(cx, |this, cx| {
-                                                                                this.lsp.restart_server(
-                                                                                    &srv_restart,
-                                                                                    cx,
-                                                                                    |v| &mut v.lsp,
-                                                                                );
-                                                                            });
-                                                                        }),
+                                                                        ),
                                                                 ),
                                                         ),
                                                 )
                                             })
                                             .child(
                                                 v_flex()
-                                                    .gap_1p5()
-                                                    .pt_2()
+                                                    .w_full()
+                                                    .px(px(16.))
+                                                    .py(px(12.))
+                                                    .gap(px(6.))
                                                     .border_t_1()
-                                                    .border_color(cx.theme().border)
+                                                    .border_color(palette.border)
+                                                    .bg(palette.surface)
+                                                    .rounded_b(cx.theme().radius)
                                                     .child(
                                                         h_flex()
-                                                            .justify_between()
-                                                            .items_center()
-                                                            .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .font_semibold()
-                                                                    .child("Project trust"),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .text_color(if is_trusted {
-                                                                        cx.theme().success
-                                                                    } else {
-                                                                        cx.theme().warning
-                                                                    })
-                                                                    .child(if is_trusted {
-                                                                        "Trusted"
-                                                                    } else {
-                                                                        "Restricted"
-                                                                    }),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        h_flex()
+                                                            .w_full()
                                                             .justify_between()
                                                             .items_center()
                                                             .gap_2()
                                                             .child(
                                                                 div()
+                                                                    .text_xs()
+                                                                    .font_semibold()
+                                                                    .text_color(palette.text_bright)
+                                                                    .child("Project trust"),
+                                                            )
+                                                            .child(
+                                                                h_flex()
+                                                                    .px(px(7.))
+                                                                    .py(px(2.))
+                                                                    .rounded_full()
+                                                                    .bg(palette.tint(trust_color, 0.14))
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(11.))
+                                                                            .font_medium()
+                                                                            .text_color(trust_color)
+                                                                            .child(if is_trusted {
+                                                                                "Trusted"
+                                                                            } else {
+                                                                                "Restricted"
+                                                                            }),
+                                                                    ),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .w_full()
+                                                            .justify_between()
+                                                            .items_center()
+                                                            .gap_3()
+                                                            .child(
+                                                                div()
                                                                     .flex_1()
                                                                     .text_xs()
-                                                                    .text_color(cx.theme().muted_foreground)
+                                                                    .text_color(palette.text_muted)
                                                                     .child(if is_trusted {
                                                                         "Build scripts and LSPs enabled."
                                                                     } else {

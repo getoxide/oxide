@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    AppContext as _, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions, px, size,
+    AppContext as _, Bounds, Entity, PlatformInput, ScrollDelta, ScrollEvent, TestAppContext,
+    WindowBounds, WindowOptions, point, px, size,
 };
 use oxide_app_lib::init_app;
 use oxide_app_lib::issues::surface::IssuesSurface;
@@ -22,8 +23,9 @@ use oxide_app_lib::shared::images::GithubImageCache;
 use oxide_app_lib::storage::UiStorage;
 use oxide_app_lib::workspace::model::WorkspaceModel;
 use oxide_core::{
-    Core, GithubAvailability, IssueDetail, IssueSummary, IssuesState, MergeMethod, MergeState,
-    PullRequest, PullRequestDetail, PullRequestPhase, TimelineComment, TimelineItem,
+    CheckState, Core, GithubAvailability, IssueDetail, IssueSummary, IssuesState, MergeMethod,
+    MergeState, PullRequest, PullRequestCheck, PullRequestDetail, PullRequestPhase,
+    TimelineComment, TimelineItem,
 };
 
 fn heavy_markdown_timeline(count: usize) -> Vec<TimelineItem> {
@@ -294,4 +296,256 @@ async fn github_image_cache_coalesces_burst_notifications(cx: &mut TestAppContex
         (1..=3).contains(&count),
         "expected 1..=3 coalesced notifications, got {count}"
     );
+}
+
+fn heavy_pr_description_markdown() -> String {
+    let mut body = String::from("## Summary\n\n");
+    for section in 1..=4 {
+        body.push_str(&format!(
+            "- **Section {section} (`surface_{section}.rs`)**:\n  \
+             - Rebuilt `component_{section}` at `296px` with `StyleRefinement`, `OxideTheme::read(cx).palette`, `palette.element`, `palette.text_bright`, and `palette.text_accent`.\n  \
+             - Synchronized `Condvar` + `LspManager` generation + `ResponseSlot` draining on `$/oxide/serverExited` so `initialize` cannot overwrite `NotInstalled`.\n  \
+             - [x] Verified `node tools/check.mjs fast` (`rust-fmt`, `process-builders`, `platform-layer`, `adr-numbers`, `maintainer-scripts`).\n\n"
+        ));
+    }
+    body.push_str(
+        "```rust\npub fn check_scroll_budget(ms: f64) -> bool {\n    ms < 8.33\n}\n```\n\n\
+         | Check | Status | Notes |\n\
+         | --- | --- | --- |\n\
+         | `rust-fmt` | Passed | Formatting |\n\
+         | `clippy` | Passed | Zero warnings |\n\n\
+         ## Details\n\n\
+         1. Virtualized `PrDetailSlot` and `IssueDetailSlot`.\n\
+         1. Retained `MarkdownViewCache` across scroll eviction.\n\
+         1. Added `Entity::cached` on `WorkspaceShell` panes.\n",
+    );
+    body
+}
+
+#[gpui_kit::test]
+fn expanded_heavy_pr_and_issue_description_scroll_within_120hz_budget(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    let mut issues_slot: Option<Entity<IssuesSurface>> = None;
+    let mut prs_slot: Option<Entity<PullRequestsSurface>> = None;
+    let (handle, _) = cx.update(|cx| {
+        init_app(&core, storage, cx);
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(480.), px(720.)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            |window, cx| {
+                let model = cx.new(WorkspaceModel::new);
+                let issues = cx.new(|cx| IssuesSurface::new(model.clone(), window, cx));
+                let prs = cx.new(|cx| PullRequestsSurface::new(model, window, cx));
+                issues_slot = Some(issues.clone());
+                prs_slot = Some(prs);
+                issues
+            },
+        )
+        .expect("open window")
+    });
+    let issues = issues_slot.expect("issues surface");
+    let prs = prs_slot.expect("prs surface");
+
+    let heavy_body = heavy_pr_description_markdown();
+    let timeline = heavy_markdown_timeline(60);
+    let checks: Vec<PullRequestCheck> = (0..25)
+        .map(|i| PullRequestCheck {
+            name: format!("ci-job-{i}"),
+            state: match i % 5 {
+                0 => CheckState::Pending,
+                1 => CheckState::Failure,
+                _ => CheckState::Success,
+            },
+            required: i < 10,
+            url: Some(format!("https://github.com/org/repo/runs/{i}")),
+        })
+        .collect();
+
+    let issue_detail = IssueDetail {
+        number: 724,
+        title: "Heavy expanded issue description".to_string(),
+        state: "OPEN".to_string(),
+        state_reason: String::new(),
+        author: "author-1".to_string(),
+        url: "https://github.com/org/repo/issues/724".to_string(),
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        body: heavy_body.clone(),
+        labels: vec![],
+        assignees: vec![],
+        node_id: "I_kwDO724".to_string(),
+        viewer: "viewer".to_string(),
+        participants: vec![],
+        reactions: vec![],
+        signed_images: vec![],
+        parent: None,
+        sub_issues: vec![],
+        sub_issues_total: 0,
+        sub_issues_completed: 0,
+        blocked_by: vec![],
+        blocking: vec![],
+        blocked_by_count: 0,
+        timeline: timeline.clone(),
+        timeline_truncated: false,
+    };
+    let pr_detail = PullRequestDetail {
+        pull_request: PullRequest {
+            number: 724,
+            title: "Heavy expanded PR description".to_string(),
+            draft: false,
+            author: "author-1".to_string(),
+            head: "fix/perf".to_string(),
+            base: "main".to_string(),
+            cross_repository: false,
+            url: "https://github.com/org/repo/pull/724".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        },
+        phase: PullRequestPhase::Open,
+        body: heavy_body,
+        head_sha: "deadbeef".to_string(),
+        labels: vec![],
+        assignees: vec![],
+        reviewers: vec![],
+        node_id: "PR_kwDO724".to_string(),
+        viewer: "viewer".to_string(),
+        participants: vec![],
+        reactions: vec![],
+        timeline,
+        timeline_truncated: false,
+        additions: 120,
+        deletions: 45,
+        changed_files: 6,
+        checks,
+        merge_state: MergeState::Clean,
+        review_decision: None,
+        viewer_can_merge: true,
+        merge_methods: vec![MergeMethod::Squash],
+        default_merge_method: Some(MergeMethod::Squash),
+        delete_branch_on_merge: true,
+        signed_images: vec![],
+    };
+
+    cx.update_window(handle, |_, window, cx| {
+        GithubProjectCache::try_entity(cx)
+            .expect("github cache")
+            .update(cx, |cache, _| {
+                cache.put_state(
+                    1,
+                    IssuesState {
+                        availability: GithubAvailability::Ready,
+                        guidance: None,
+                    },
+                );
+                cache.put_issue_detail(1, 724, issue_detail);
+                cache.put_pr_detail(1, 724, pr_detail);
+            });
+
+        issues.update(cx, |s, cx| {
+            s.set_project(Some(1), cx);
+            s.open_detail(724, cx);
+        });
+        window.render_frame(cx);
+        let scroll_pos = window
+            .try_find("issue-detail-loaded")
+            .expect("issue detail loaded")
+            .bounds()
+            .center();
+        let mut issue_scroll_times = Vec::new();
+        for step in 0..24 {
+            let delta_y = if step < 16 { px(-75.0) } else { px(75.0) };
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: scroll_pos,
+                    delta: ScrollDelta::Pixels(point(px(0.), delta_y)),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            let t0 = Instant::now();
+            window.render_frame(cx);
+            issue_scroll_times.push(t0.elapsed());
+        }
+        let issue_avg_ms = issue_scroll_times
+            .iter()
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .sum::<f64>()
+            / issue_scroll_times.len() as f64;
+        eprintln!(
+            "PERF-02 IssuesSurface expanded description scroll avg: {issue_avg_ms:.2} ms/frame"
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            issue_avg_ms < 4.0,
+            "IssuesSurface expanded description scroll took {issue_avg_ms:.2} ms/frame, expected < 4.0 ms"
+        );
+
+        prs.update(cx, |s, cx| {
+            s.set_project(Some(1), cx);
+            s.open_detail(724, cx);
+        });
+    })
+    .unwrap();
+
+    let pr_handle = cx.update(|cx| {
+        let prs_view = prs.clone();
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(480.), px(720.)),
+                ))),
+                ..Default::default()
+            },
+            move |_, _| prs_view,
+        )
+        .expect("open pr window")
+    });
+    cx.update_window(pr_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("pr-desc-toggle", cx);
+        window.render_frame(cx);
+
+        let scroll_pos = window
+            .try_find("pr-detail-loaded")
+            .expect("pr detail loaded")
+            .bounds()
+            .center();
+        let mut pr_scroll_times = Vec::new();
+        for step in 0..24 {
+            let delta_y = if step < 16 { px(-75.0) } else { px(75.0) };
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: scroll_pos,
+                    delta: ScrollDelta::Pixels(point(px(0.), delta_y)),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            let t0 = Instant::now();
+            window.render_frame(cx);
+            pr_scroll_times.push(t0.elapsed());
+        }
+        let pr_avg_ms = pr_scroll_times
+            .iter()
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .sum::<f64>()
+            / pr_scroll_times.len() as f64;
+        eprintln!(
+            "PERF-02 PullRequestsSurface expanded description scroll avg: {pr_avg_ms:.2} ms/frame"
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            pr_avg_ms < 4.0,
+            "PullRequestsSurface expanded description scroll took {pr_avg_ms:.2} ms/frame, expected < 4.0 ms"
+        );
+    })
+    .unwrap();
 }

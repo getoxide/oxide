@@ -16,7 +16,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 const LANGUAGES: [(&str, &str, &str, &[&str]); 4] = [
@@ -293,8 +294,13 @@ impl LanguageServers {
         });
         let (sender, receiver) = bounded(128);
         let errors = sender.clone();
-        let last_stderr = Arc::new(Mutex::new(None::<String>));
-        let last_stderr_reader = Arc::clone(&last_stderr);
+        #[derive(Default)]
+        struct StderrCapture {
+            lines: Vec<String>,
+            done: bool,
+        }
+        let stderr_capture = Arc::new((Mutex::new(StderrCapture::default()), Condvar::new()));
+        let stderr_capture_reader = Arc::clone(&stderr_capture);
         std::thread::spawn(move || {
             let mut reader = BufReader::new(output);
             let exit_err = loop {
@@ -308,7 +314,29 @@ impl LanguageServers {
                     Err(err) => break Some(err.to_string()),
                 }
             };
-            let reason = last_stderr_reader.lock_recover().clone().or(exit_err);
+            let (lock, cvar) = &*stderr_capture_reader;
+            let deadline = Instant::now() + Duration::from_millis(250);
+            let guard = lock.lock_recover();
+            let (capture, _) = cvar
+                .wait_timeout_while(
+                    guard,
+                    deadline.saturating_duration_since(Instant::now()),
+                    |s| !s.done,
+                )
+                .unwrap_or_else(|e| e.into_inner());
+            let stderr_reason = if capture.lines.is_empty() {
+                None
+            } else {
+                Some(
+                    capture
+                        .lines
+                        .join("\n")
+                        .chars()
+                        .take(600)
+                        .collect::<String>(),
+                )
+            };
+            let reason = stderr_reason.or(exit_err);
             let params = match reason {
                 Some(message) => serde_json::json!({ "message": message }),
                 None => serde_json::json!({}),
@@ -325,10 +353,22 @@ impl LanguageServers {
             {
                 let trimmed = line.trim();
                 if !trimmed.is_empty() {
-                    *last_stderr.lock_recover() =
-                        Some(trimmed.chars().take(300).collect::<String>());
+                    let (lock, _) = &*stderr_capture;
+                    let mut capture = lock.lock_recover();
+                    if capture.lines.len() >= 8 {
+                        capture.lines.remove(0);
+                    }
+                    capture
+                        .lines
+                        .push(trimmed.chars().take(300).collect::<String>());
                 }
                 if errors.send(serde_json::json!({"jsonrpc":"2.0", "method":"window/logMessage", "params":{"type":4,"message":line.chars().take(2000).collect::<String>()}}).to_string()).is_err() { break; }
+            }
+            {
+                let (lock, cvar) = &*stderr_capture;
+                let mut capture = lock.lock_recover();
+                capture.done = true;
+                cvar.notify_all();
             }
             // A line over the cap ends the log feed; keep emptying the pipe so the server never blocks.
             diag::best_effort("copy", std::io::copy(&mut stderr, &mut std::io::sink()));
@@ -568,5 +608,52 @@ mod tests {
             .is_err()
         );
         assert!(read_message(&mut std::io::Cursor::new(b"Content-Length: 1\r\n\r\n\xff")).is_err());
+    }
+
+    #[test]
+    fn captures_stderr_when_server_exits_immediately() {
+        if !crate::test_support::unix_only("sh script") {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let script = home.path().join("fake-rust-analyzer");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\necho \"error: Unknown binary 'rust-analyzer' in official toolchain '1.100.1'.\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        oxide_platform::fs::make_executable(&script).unwrap();
+        configure(home.path(), "rust", config(&script.to_string_lossy(), &[])).unwrap();
+
+        let servers = LanguageServers::default();
+        let registry = Arc::new(ProcessRegistry::open(home.path().join("pids.json")));
+        let (_summary, rx) = servers
+            .start(home.path(), root.path(), "rust", registry)
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut exit_message = None;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(raw) => {
+                    let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                    if val.get("method").and_then(|m| m.as_str()) == Some("$/oxide/serverExited") {
+                        exit_message = val
+                            .pointer("/params/message")
+                            .and_then(|m| m.as_str())
+                            .map(str::to_string);
+                        break;
+                    }
+                }
+                Err(_) => continue,
+            }
+        }
+        servers.shutdown();
+        let msg = exit_message.expect("expected $/oxide/serverExited message");
+        assert!(
+            msg.contains("Unknown binary 'rust-analyzer'"),
+            "expected stderr in exit reason, got: {msg}"
+        );
     }
 }

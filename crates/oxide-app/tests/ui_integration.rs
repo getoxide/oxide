@@ -670,7 +670,7 @@ sys.exit(0)
             window.dispatch_event(
                 gpui_kit::PlatformInput::Scroll(ScrollEvent {
                     position: scroll_pos,
-                    delta: ScrollDelta::Pixels(point(px(0.), px(-240.))),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-40.))),
                     ..Default::default()
                 }),
                 cx,
@@ -7313,4 +7313,71 @@ fn code_workbench_apply_workspace_edit_rolls_back_on_write_failure(cx: &mut Test
 
     // Restore b.py permissions for tempdir cleanup.
     let _res = std::fs::set_permissions(&b_py, orig_perms);
+}
+
+#[gpui_kit::test]
+fn fast_exiting_rustup_proxy_reports_not_installed_and_renders_popover(cx: &mut TestAppContext) {
+    use oxide_app_lib::editor::lsp::LanguageServerStatus;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let script_path = temp.path().join("fake_rustup_proxy.py");
+    std::fs::write(
+        &script_path,
+        "import sys\nsys.stderr.write(\"error: Unknown binary 'rust-analyzer' in official toolchain '1.100.1'.\\n\")\nsys.stderr.flush()\nsys.exit(1)\n",
+    )
+    .expect("write fake_rustup_proxy.py");
+    let config = serde_json::json!({
+        "rust": {
+            "command": find_python_executable(),
+            "args": [script_path.to_string_lossy().to_string()]
+        }
+    });
+    std::fs::write(
+        temp.path().join("language-servers.json"),
+        config.to_string(),
+    )
+    .expect("write language-servers.json");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("rustup-proxy-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+    window.update(|window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, window, cx);
+        });
+    });
+
+    wait_until(cx, "rust server classified as NotInstalled", |cx| {
+        wb.read_with(cx, |view, _| {
+            view.language_server_status("rust") == LanguageServerStatus::NotInstalled
+        })
+    });
+
+    wb.read_with(cx, |view, _| {
+        let state = view.language_server_state("rust");
+        assert_eq!(state.status, LanguageServerStatus::NotInstalled);
+        assert_eq!(
+            state.message.as_deref(),
+            Some("Rust language server is not installed.")
+        );
+    });
+
+    window.update(|window, cx| {
+        window.click("code-language-btn", cx);
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+    });
 }

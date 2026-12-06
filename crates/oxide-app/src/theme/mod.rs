@@ -576,6 +576,7 @@ pub fn apply_theme(appearance: Appearance, cx: &mut App) {
     });
 
     cx.set_global(state);
+    cx.refresh_windows();
 }
 
 /// Adjusts the terminal font size by `delta` (or resets to default when `None`),

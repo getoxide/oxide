@@ -1,6 +1,8 @@
 //! Shared Activity Timeline renderer for Issues and Pull Requests with a continuous
 //! vertical rail, entry cards, and activity rows.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -17,7 +19,9 @@ use gpui_kit::{
 use oxide_core::{CheckState, ReviewState, SignedImage, TimelineItem};
 
 use super::avatar::render_avatar;
-use super::markdown::{MarkdownContext, format_relative_iso, render_label_badge, render_markdown};
+use super::markdown::{
+    MarkdownContext, MarkdownViewCache, format_relative_iso, render_label_badge, render_markdown,
+};
 use super::markdown_editor::{MarkdownEditorProps, render_markdown_editor};
 use super::people::render_review_state_icon;
 use super::reactions::{ReactionToggleCallback, render_reaction_bar};
@@ -55,6 +59,7 @@ pub struct TimelineRenderProps<'a> {
     pub viewer: &'a str,
     pub signed_images: &'a [SignedImage],
     pub workspace_model: &'a Entity<WorkspaceModel>,
+    pub text_views: Option<Rc<RefCell<MarkdownViewCache>>>,
     pub editing_comment: Option<(&'a str, &'a Entity<TextareaState>, bool)>,
     pub submitting: bool,
     pub callbacks: &'a TimelineCallbacks,
@@ -86,6 +91,7 @@ pub struct TimelineItemProps<'a> {
     pub viewer: &'a str,
     pub signed_images: &'a [SignedImage],
     pub workspace_model: &'a Entity<WorkspaceModel>,
+    pub text_views: Option<Rc<RefCell<MarkdownViewCache>>>,
     pub editing_comment: Option<(&'a str, &'a Entity<TextareaState>, bool)>,
     pub submitting: bool,
     pub callbacks: &'a TimelineCallbacks,
@@ -128,6 +134,7 @@ pub fn render_timeline_item(
         project_id: pid,
         signed_images: props.signed_images,
         workspace_model: props.workspace_model.clone(),
+        text_views: props.text_views.clone(),
     };
 
     let row = match item {
@@ -926,6 +933,7 @@ pub fn render_timeline(props: &TimelineRenderProps<'_>, cx: &mut App) -> AnyElem
         viewer: props.viewer,
         signed_images: props.signed_images,
         workspace_model: props.workspace_model,
+        text_views: None,
         editing_comment: props.editing_comment,
         submitting: props.submitting,
         callbacks: props.callbacks,

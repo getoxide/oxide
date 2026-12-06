@@ -1,6 +1,7 @@
 //! Upstream-style Details card (`Reviewers`, `Assignees`, `Labels`) and gear Popover pickers.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
@@ -68,7 +69,7 @@ pub struct PeopleCardProps<'a> {
     /// Present for Pull Requests (`Some(...)`), `None` for Issues.
     pub reviewers: Option<&'a [PullRequestReviewer]>,
     pub show_convert_to_draft: bool,
-    pub candidates: Option<&'a PullRequestCandidates>,
+    pub candidates: Option<&'a Arc<PullRequestCandidates>>,
     pub reviewer_filter: Option<&'a Entity<InputState>>,
     pub assignee_filter: &'a Entity<InputState>,
     pub label_filter: &'a Entity<InputState>,
@@ -97,28 +98,16 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
                 props.reviewer_filter,
                 props.on_toggle_reviewer.clone(),
             ) {
-            let users: Vec<String> = cand
-                .users
-                .iter()
-                .filter(|u| u.as_str() != props.author)
-                .cloned()
-                .collect();
             let selected: Vec<String> = reviewers.iter().map(|r| r.login.clone()).collect();
-            let extra: Vec<String> = selected
-                .iter()
-                .filter(|s| !users.contains(s))
-                .cloned()
-                .collect();
-            let all_users: Vec<String> = extra.into_iter().chain(users).collect();
-            let filter_ent = filter.clone();
             Some(render_user_picker_popover(
                 format!("{id_prefix}-reviewers"),
                 "Request review from",
                 pid,
                 busy,
-                all_users,
+                Arc::clone(cand),
+                Some(props.author.to_string()),
                 selected,
-                filter_ent,
+                filter.clone(),
                 on_toggle,
                 cx,
             ))
@@ -207,20 +196,14 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
 
     // 2. Assignees
     let assignees_picker = if editable && let Some(cand) = props.candidates {
-        let users = cand.users.clone();
         let selected = props.assignees.to_vec();
-        let extra: Vec<String> = selected
-            .iter()
-            .filter(|s| !users.contains(s))
-            .cloned()
-            .collect();
-        let all_users: Vec<String> = extra.into_iter().chain(users).collect();
         Some(render_user_picker_popover(
             format!("{id_prefix}-assignees"),
             "Assign up to 10 people",
             pid,
             busy,
-            all_users,
+            Arc::clone(cand),
+            None,
             selected,
             props.assignee_filter.clone(),
             Rc::clone(&props.on_toggle_assignee),
@@ -293,12 +276,11 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
 
     // 3. Labels
     let labels_picker = if editable && let Some(cand) = props.candidates {
-        let all_labels = cand.labels.clone();
         let selected: Vec<String> = props.labels.iter().map(|l| l.name.clone()).collect();
         Some(render_label_picker_popover(
             format!("{id_prefix}-labels"),
             busy,
-            all_labels,
+            Arc::clone(cand),
             selected,
             props.label_filter.clone(),
             Rc::clone(&props.on_toggle_label),
@@ -399,7 +381,8 @@ fn render_user_picker_popover(
     title: &'static str,
     project_id: Option<u32>,
     busy: bool,
-    users: Vec<String>,
+    candidates: Arc<PullRequestCandidates>,
+    exclude_user: Option<String>,
     selected: Vec<String>,
     filter_input: Entity<InputState>,
     on_toggle: ToggleCandidateCallback,
@@ -417,10 +400,21 @@ fn render_user_picker_popover(
         .trigger(trigger)
         .content(move |_, _, cx| {
             let q = filter_input.read(cx).value().trim().to_ascii_lowercase();
-            let filtered: Vec<String> = users
+            let users: Vec<String> = candidates
+                .users
                 .iter()
-                .filter(|u| q.is_empty() || u.to_ascii_lowercase().contains(&q))
+                .filter(|u| exclude_user.as_deref() != Some(u.as_str()))
                 .cloned()
+                .collect();
+            let extra: Vec<String> = selected
+                .iter()
+                .filter(|s| !users.contains(s))
+                .cloned()
+                .collect();
+            let filtered: Vec<String> = extra
+                .into_iter()
+                .chain(users)
+                .filter(|u| q.is_empty() || u.to_ascii_lowercase().contains(&q))
                 .collect();
 
             v_flex()
@@ -496,7 +490,7 @@ fn render_user_picker_popover(
 fn render_label_picker_popover(
     id_prefix: String,
     busy: bool,
-    labels: Vec<PullRequestLabel>,
+    candidates: Arc<PullRequestCandidates>,
     selected: Vec<String>,
     filter_input: Entity<InputState>,
     on_toggle: ToggleCandidateCallback,
@@ -514,7 +508,8 @@ fn render_label_picker_popover(
         .trigger(trigger)
         .content(move |_, _, cx| {
             let q = filter_input.read(cx).value().trim().to_ascii_lowercase();
-            let filtered: Vec<PullRequestLabel> = labels
+            let filtered: Vec<PullRequestLabel> = candidates
+                .labels
                 .iter()
                 .filter(|l| q.is_empty() || l.name.to_ascii_lowercase().contains(&q))
                 .cloned()

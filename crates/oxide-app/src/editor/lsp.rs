@@ -52,6 +52,71 @@ pub struct LanguageServerState {
     pub message: Option<String>,
 }
 
+pub fn server_language_display_name(server_lang: &str) -> &'static str {
+    match server_lang {
+        "rust" => "Rust",
+        "python" => "Python",
+        "typescript" => "TypeScript",
+        "cpp" => "C/C++",
+        _ => "Language",
+    }
+}
+
+pub fn server_binary_display_name(server_lang: &str) -> &'static str {
+    match server_lang {
+        "rust" => "rust-analyzer",
+        "python" => "Pyright",
+        "typescript" => "typescript-language-server",
+        "cpp" => "clangd",
+        _ => "LSP",
+    }
+}
+
+pub fn not_installed_state(server_lang: &str) -> LanguageServerState {
+    LanguageServerState {
+        status: LanguageServerStatus::NotInstalled,
+        message: Some(format!(
+            "{} language server is not installed.",
+            server_language_display_name(server_lang)
+        )),
+    }
+}
+
+pub fn classify_server_failure(server_lang: &str, raw: Option<&str>) -> LanguageServerState {
+    let text = raw.unwrap_or("").to_ascii_lowercase();
+    let missing_markers = [
+        "unknown binary",
+        "is not installed for the toolchain",
+        "is not installed",
+        "no such file or directory",
+        "cannot find the file",
+        "program not found",
+        "command not found",
+        "not found",
+        "enoent",
+    ];
+    if missing_markers.iter().any(|m| text.contains(m)) {
+        return not_installed_state(server_lang);
+    }
+
+    let name = server_language_display_name(server_lang);
+    let message = if text.contains("timed out") {
+        format!("{name} language server took too long to start.")
+    } else if text.contains("permission denied")
+        || text.contains("access is denied")
+        || text.contains("eacces")
+    {
+        format!("{name} language server could not be executed (permission denied).")
+    } else {
+        format!("{name} language server stopped unexpectedly.")
+    };
+
+    LanguageServerState {
+        status: LanguageServerStatus::Stopped,
+        message: Some(message),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct FileDiagnostic {
     pub path: String,
@@ -883,13 +948,8 @@ impl LspManager {
                 let _updated = this.update(cx, |view, cx| {
                     let mgr = get_mgr(view);
                     if mgr.generations.get(&language).copied() == Some(generation) {
-                        mgr.states.insert(
-                            language,
-                            LanguageServerState {
-                                status: LanguageServerStatus::NotInstalled,
-                                message: Some("Install support from the language button.".into()),
-                            },
-                        );
+                        let state = not_installed_state(&language);
+                        mgr.states.insert(language, state);
                         (mgr.on_update)(cx);
                     }
                 });
@@ -1006,13 +1066,17 @@ impl LspManager {
                                         on_ready(&conn_init, &core_init);
                                     }
                                     Err(err) => {
-                                        mgr.states.insert(
-                                            lang_init,
-                                            LanguageServerState {
-                                                status: LanguageServerStatus::Stopped,
-                                                message: Some(err),
-                                            },
-                                        );
+                                        if let Some(old) = mgr.connections.remove(&lang_init) {
+                                            let core_stop = Arc::clone(&core_init);
+                                            cx.background_executor()
+                                                .spawn(async move {
+                                                    core_stop.stop_language_server(old.server_id);
+                                                })
+                                                .detach();
+                                        }
+                                        mgr.capabilities.remove(&lang_init);
+                                        let state = classify_server_failure(&lang_init, Some(&err));
+                                        mgr.states.insert(lang_init, state);
                                     }
                                 }
                                 (mgr.on_update)(cx);
@@ -1025,13 +1089,8 @@ impl LspManager {
                     let _updated = this.update(cx, |view, cx| {
                         let mgr = get_mgr(view);
                         if mgr.generations.get(&language).copied() == Some(generation) {
-                            mgr.states.insert(
-                                language,
-                                LanguageServerState {
-                                    status: LanguageServerStatus::Stopped,
-                                    message: Some(err.to_string()),
-                                },
-                            );
+                            let state = classify_server_failure(&language, Some(&err.to_string()));
+                            mgr.states.insert(language, state);
                             (mgr.on_update)(cx);
                         }
                     });
@@ -1076,14 +1135,14 @@ impl LspManager {
                 .pointer("/params/message")
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            self.next_generation(language);
+            for (_, slot) in pending.lock_recover().drain() {
+                slot.resolve(Err("Language server exited".to_string()));
+            }
             self.connections.remove(language);
-            self.states.insert(
-                language.to_string(),
-                LanguageServerState {
-                    status: LanguageServerStatus::Stopped,
-                    message: reason,
-                },
-            );
+            self.capabilities.remove(language);
+            let state = classify_server_failure(language, reason.as_deref());
+            self.states.insert(language.to_string(), state);
             (self.on_update)(cx);
             return;
         }
@@ -2014,5 +2073,66 @@ mod tests {
         assert_eq!(filtered.data[0].delta_line, 1);
         assert_eq!(filtered.data[0].delta_start, 3);
         assert_eq!(filtered.data[0].length, 1);
+    }
+
+    #[test]
+    fn classify_server_failure_maps_missing_binaries_and_errors_to_friendly_messages() {
+        assert_eq!(
+            classify_server_failure(
+                "rust",
+                Some(
+                    "error: Unknown binary 'rust-analyzer' in official toolchain '1.100.1-aarch64-apple-darwin'."
+                )
+            ),
+            LanguageServerState {
+                status: LanguageServerStatus::NotInstalled,
+                message: Some("Rust language server is not installed.".to_string()),
+            }
+        );
+
+        assert_eq!(
+            classify_server_failure(
+                "rust",
+                Some("error: 'rust-analyzer' is not installed for the toolchain 'stable'")
+            ),
+            LanguageServerState {
+                status: LanguageServerStatus::NotInstalled,
+                message: Some("Rust language server is not installed.".to_string()),
+            }
+        );
+
+        assert_eq!(
+            classify_server_failure("rust", Some("LSP request timed out")),
+            LanguageServerState {
+                status: LanguageServerStatus::Stopped,
+                message: Some("Rust language server took too long to start.".to_string()),
+            }
+        );
+
+        assert_eq!(
+            classify_server_failure("python", Some("Permission denied (os error 13)")),
+            LanguageServerState {
+                status: LanguageServerStatus::Stopped,
+                message: Some(
+                    "Python language server could not be executed (permission denied).".to_string()
+                ),
+            }
+        );
+
+        assert_eq!(
+            classify_server_failure("typescript", Some("segfault in worker")),
+            LanguageServerState {
+                status: LanguageServerStatus::Stopped,
+                message: Some("TypeScript language server stopped unexpectedly.".to_string()),
+            }
+        );
+
+        assert_eq!(
+            classify_server_failure("typescript", None),
+            LanguageServerState {
+                status: LanguageServerStatus::Stopped,
+                message: Some("TypeScript language server stopped unexpectedly.".to_string()),
+            }
+        );
     }
 }
