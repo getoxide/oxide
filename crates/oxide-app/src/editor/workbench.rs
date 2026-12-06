@@ -13,7 +13,7 @@ use gpui_kit::component::input::{
     IndentInline, Input, InputEditsEvent, InputEvent, InputState, OutdentInline,
     OverviewRulerDecorationCollection, Position as EditorPosition, RangeDecoration,
     RangeDecorationCollection, RangeDecorationStyle, Rope, TabSize, TextDecoration,
-    TextDecorationCollection, ToggleCodeActions, highlight_characters,
+    TextDecorationCollection, ToggleCodeActions,
 };
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
@@ -34,7 +34,9 @@ use lsp_types::{
 };
 use oxide_core::{ProjectTrustState, diag};
 
-use super::completions::{OxideCompositeCompletionProvider, SnippetRegistry};
+use super::completions::{
+    OxideCompositeCompletionProvider, SnippetRegistry, highlight_completion_match,
+};
 use super::diagnostics::{
     ProblemsScopeFilter, ProblemsSeverityFilter, build_line_decorations, filter_file_diagnostics,
     format_diagnostic_metadata, format_hover_diagnostic_message, next_problem_target,
@@ -46,7 +48,8 @@ use super::editing::{
     compute_toggle_block_comment, compute_toggle_line_comment, next_occurrence, word_range_at,
 };
 use super::indentation::{
-    LineEnding, aligned_tab_spaces, byte_range_to_utf16, compute_electric_outdent, compute_outdent,
+    LineEnding, aligned_tab_spaces, byte_range_to_utf16, compute_electric_outdent,
+    compute_html_auto_close_tag, compute_html_enter_between_tags, compute_outdent,
     compute_surround_edit, is_rust_lifetime_context, reindent_pasted_text,
     soft_tab_backspace_range, surround_pair_for,
 };
@@ -1160,7 +1163,7 @@ impl CodeWorkbenchView {
             state.lsp_mut().completion_menu.max_width = px(480.);
             state
                 .lsp_mut()
-                .set_completion_highlighter(Rc::new(highlight_characters));
+                .set_completion_highlighter(Rc::new(highlight_completion_match));
             state.lsp_mut().show_document = Some(Rc::new(move |params, window, cx| {
                 let external = params.external == Some(true)
                     || url::Url::parse(params.uri.as_str())
@@ -3238,6 +3241,53 @@ impl CodeWorkbenchView {
         }
         if self.try_confirm_completion(window, cx) {
             cx.stop_propagation();
+            return;
+        }
+        let smart_indent = matches!(
+            self.settings.auto_indent,
+            AutoIndentOption::Brackets | AutoIndentOption::Advanced | AutoIndentOption::Full
+        );
+        if !smart_indent {
+            return;
+        }
+        let Some((lang, active_path)) = self
+            .active_tab()
+            .map(|t| (t.effective_language(), t.path.clone()))
+        else {
+            return;
+        };
+        let Some((editor_state, truncated)) = self.active_focused_editor(window, cx) else {
+            return;
+        };
+        if truncated {
+            return;
+        }
+        let tab_size = usize::from(self.settings.tab_size);
+        let insert_spaces = self.settings.insert_spaces;
+        let handled = editor_state.update(cx, |state, cx| {
+            if state.marked_text_range(window, cx).is_some() || !state.selected_range().is_empty() {
+                return false;
+            }
+            let text = state.value().to_string();
+            let cursor = state.cursor();
+            let Some(edit) = compute_html_enter_between_tags(
+                &text,
+                cursor,
+                &lang,
+                &active_path,
+                tab_size,
+                insert_spaces,
+            ) else {
+                return false;
+            };
+            state.set_selected_range(cursor..cursor, cx);
+            let utf16 = byte_range_to_utf16(&text, edit.byte_range);
+            state.replace_text_in_range(Some(utf16), &edit.replacement, window, cx);
+            state.set_selected_range(edit.new_selection, cx);
+            true
+        });
+        if handled {
+            cx.stop_propagation();
         }
     }
 
@@ -3407,7 +3457,10 @@ impl CodeWorkbenchView {
         if key_char.is_empty() {
             return;
         }
-        let Some(lang) = self.active_tab().map(EditorTab::effective_language) else {
+        let Some((lang, active_path)) = self
+            .active_tab()
+            .map(|t| (t.effective_language(), t.path.clone()))
+        else {
             return;
         };
         let Some((editor_state, truncated)) = self.active_focused_editor(window, cx) else {
@@ -3482,7 +3535,21 @@ impl CodeWorkbenchView {
                 }
             }
 
-            // 4. Electric closing-delimiter outdent (`}`, `]`, `)`).
+            // 4. HTML / JSX tag auto-closing when typing `>`.
+            if key_char == ">" && settings.auto_closing_brackets {
+                let text = state.value().to_string();
+                let cursor = state.cursor();
+                if let Some(edit) = compute_html_auto_close_tag(&text, cursor, &lang, &active_path)
+                {
+                    state.set_selected_range(cursor..cursor, cx);
+                    let utf16 = byte_range_to_utf16(&text, edit.byte_range);
+                    state.replace_text_in_range(Some(utf16), &edit.replacement, window, cx);
+                    state.set_selected_range(edit.new_selection, cx);
+                    return true;
+                }
+            }
+
+            // 5. Electric closing-delimiter outdent (`}`, `]`, `)`).
             if smart_indent
                 && key_char.len() == 1
                 && let Some(closer) = key_char
@@ -4286,7 +4353,11 @@ impl Render for CodeWorkbenchView {
                 let srv_dismiss = srv.clone();
                 this.child(
                     h_flex()
+                        .id("lsp-install-notice")
+                        .test_support()
                         .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .px_3()
                         .py_2()
                         .gap_2()
@@ -4297,6 +4368,9 @@ impl Render for CodeWorkbenchView {
                         .bg(theme.secondary)
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_xs()
                                 .text_color(theme.foreground)
                                 .child(format!(
@@ -4306,7 +4380,9 @@ impl Render for CodeWorkbenchView {
                         )
                         .child(
                             h_flex()
+                                .flex_none()
                                 .gap_1()
+                                .items_center()
                                 .child(
                                     Button::new("lsp-install-notice-btn")
                                         .primary()
@@ -4340,13 +4416,19 @@ impl Render for CodeWorkbenchView {
                 this.child(
                     h_flex()
                         .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .px_3()
                         .py_1p5()
+                        .gap_2()
                         .justify_between()
                         .items_center()
                         .bg(theme.danger)
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
                                 .text_xs()
                                 .text_color(theme.danger_foreground)
                                 .child(err),
@@ -4807,6 +4889,7 @@ impl Render for CodeWorkbenchView {
                 StatusBar::new()
                     .left(
                         h_flex()
+                            .flex_none()
                             .gap_2()
                             .items_center()
                             .child(
@@ -4847,13 +4930,19 @@ impl Render for CodeWorkbenchView {
                                 ),
                             ),
                     )
-                    .right(
+                    .child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .justify_end()
                             .gap_2()
                             .items_center()
                             .when_some(self.install_progress.clone(), |el, msg| {
                                 el.child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
                                         .child(msg),
@@ -4862,116 +4951,120 @@ impl Render for CodeWorkbenchView {
                             .when_some(cursor_pos, |el, pos| {
                                 el.child(
                                     div()
+                                        .whitespace_nowrap()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
                                         .child(format!("Ln {}, Col {}", pos.line + 1, pos.character + 1)),
                                 )
                             })
-                            .child({
-                                Popover::new("code-indentation-popover")
-                                    .open(self.indentation_popover_open)
-                                    .on_open_change(cx.listener(|this, open: &bool, _, cx| {
-                                        this.indentation_popover_open = *open;
-                                        cx.notify();
-                                    }))
-                                    .trigger(
-                                        Button::new("code-indentation-btn")
-                                            .ghost()
-                                            .xsmall()
-                                            .label(indent_label),
-                                    )
-                                    .content(move |_, _, cx| {
-                                        let v_spaces = view_for_indent.clone();
-                                        let v_tabs = view_for_indent.clone();
-                                        v_flex()
-                                            .w(px(210.))
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_semibold()
-                                                    .child("Indentation"),
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .gap_1()
-                                                    .child(
-                                                        Button::new("indent-mode-spaces")
-                                                            .outline()
-                                                            .xsmall()
-                                                            .flex_1()
-                                                            .selected(insert_spaces)
-                                                            .label("Spaces")
-                                                            .on_click(move |_, _, cx| {
-                                                                v_spaces.update(cx, |this, cx| {
-                                                                    this.apply_indentation_settings(
-                                                                        true,
-                                                                        current_tab_size,
-                                                                        cx,
-                                                                    );
-                                                                });
-                                                            }),
-                                                    )
-                                                    .child(
-                                                        Button::new("indent-mode-tabs")
-                                                            .outline()
-                                                            .xsmall()
-                                                            .flex_1()
-                                                            .selected(!insert_spaces)
-                                                            .label("Tabs")
-                                                            .on_click(move |_, _, cx| {
-                                                                v_tabs.update(cx, |this, cx| {
-                                                                    this.apply_indentation_settings(
-                                                                        false,
-                                                                        current_tab_size,
-                                                                        cx,
-                                                                    );
-                                                                });
-                                                            }),
+                            .child(
+                                div().flex_none().child(
+                                    Popover::new("code-indentation-popover")
+                                        .open(self.indentation_popover_open)
+                                        .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                                            this.indentation_popover_open = *open;
+                                            cx.notify();
+                                        }))
+                                        .trigger(
+                                            Button::new("code-indentation-btn")
+                                                .ghost()
+                                                .xsmall()
+                                                .label(indent_label),
+                                        )
+                                        .content(move |_, _, cx| {
+                                            let v_spaces = view_for_indent.clone();
+                                            let v_tabs = view_for_indent.clone();
+                                            v_flex()
+                                                .w(px(210.))
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .child("Indentation"),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .gap_1()
+                                                        .child(
+                                                            Button::new("indent-mode-spaces")
+                                                                .outline()
+                                                                .xsmall()
+                                                                .flex_1()
+                                                                .selected(insert_spaces)
+                                                                .label("Spaces")
+                                                                .on_click(move |_, _, cx| {
+                                                                    v_spaces.update(cx, |this, cx| {
+                                                                        this.apply_indentation_settings(
+                                                                            true,
+                                                                            current_tab_size,
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                }),
+                                                        )
+                                                        .child(
+                                                            Button::new("indent-mode-tabs")
+                                                                .outline()
+                                                                .xsmall()
+                                                                .flex_1()
+                                                                .selected(!insert_spaces)
+                                                                .label("Tabs")
+                                                                .on_click(move |_, _, cx| {
+                                                                    v_tabs.update(cx, |this, cx| {
+                                                                        this.apply_indentation_settings(
+                                                                            false,
+                                                                            current_tab_size,
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                }),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child("Tab size"),
+                                                )
+                                                .child(
+                                                    h_flex().gap_1().children(
+                                                        TAB_SIZE_OPTIONS.iter().copied().map(|size| {
+                                                            let v_size = view_for_indent.clone();
+                                                            let id = match size {
+                                                                2 => "indent-size-2",
+                                                                4 => "indent-size-4",
+                                                                _ => "indent-size-8",
+                                                            };
+                                                            Button::new(id)
+                                                                .outline()
+                                                                .xsmall()
+                                                                .flex_1()
+                                                                .selected(current_tab_size == size)
+                                                                .label(size.to_string())
+                                                                .on_click(move |_, _, cx| {
+                                                                    v_size.update(cx, |this, cx| {
+                                                                        this.indentation_popover_open =
+                                                                            false;
+                                                                        this.apply_indentation_settings(
+                                                                            insert_spaces,
+                                                                            size,
+                                                                            cx,
+                                                                        );
+                                                                    });
+                                                                })
+                                                        }),
                                                     ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child("Tab size"),
-                                            )
-                                            .child(
-                                                h_flex().gap_1().children(
-                                                    TAB_SIZE_OPTIONS.iter().copied().map(|size| {
-                                                        let v_size = view_for_indent.clone();
-                                                        let id = match size {
-                                                            2 => "indent-size-2",
-                                                            4 => "indent-size-4",
-                                                            _ => "indent-size-8",
-                                                        };
-                                                        Button::new(id)
-                                                            .outline()
-                                                            .xsmall()
-                                                            .flex_1()
-                                                            .selected(current_tab_size == size)
-                                                            .label(size.to_string())
-                                                            .on_click(move |_, _, cx| {
-                                                                v_size.update(cx, |this, cx| {
-                                                                    this.indentation_popover_open =
-                                                                        false;
-                                                                    this.apply_indentation_settings(
-                                                                        insert_spaces,
-                                                                        size,
-                                                                        cx,
-                                                                    );
-                                                                });
-                                                            })
-                                                    }),
-                                                ),
-                                            )
-                                    })
-                            })
+                                                )
+                                        }),
+                                ),
+                            )
                             .when_some(active_line_ending, |el, ending| {
                                 el.child(
                                     div()
                                         .id("code-encoding-label")
                                         .test_support()
+                                        .whitespace_nowrap()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
                                         .child("UTF-8"),
@@ -4980,14 +5073,17 @@ impl Render for CodeWorkbenchView {
                                     div()
                                         .id("code-line-ending-label")
                                         .test_support()
+                                        .whitespace_nowrap()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
                                         .child(ending.label()),
                                 )
-                            })
-                            .child({
-                                let installing = self.installing_language.is_some();
-                                Popover::new("code-language-popover")
+                            }),
+                    )
+                    .right(
+                        h_flex().flex_none().items_center().child({
+                            let installing = self.installing_language.is_some();
+                            Popover::new("code-language-popover")
                                     .open(self.language_popover_open)
                                     .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                                         this.language_popover_open = *open;
@@ -5393,7 +5489,7 @@ impl Render for CodeWorkbenchView {
                                             )
                                             .into_any_element()
                                     })
-                            }),
+                        }),
                     )
             })
             .when_some(

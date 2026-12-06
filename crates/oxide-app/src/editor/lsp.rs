@@ -13,12 +13,13 @@ use gpui_kit::component::input::{
 use gpui_kit::{App, AsyncApp, Context, Entity, SharedString, Task, Window};
 use lsp_types::{
     CodeAction, CodeActionOrCommand, CodeActionProviderCapability, ColorInformation,
-    ColorProviderCapability, CompletionContext, CompletionItem, CompletionResponse, Diagnostic,
-    DocumentSymbolResponse, Hover, InlineCompletionContext, InlineCompletionResponse, Location,
-    LocationLink, OneOf, ParameterLabel, Position, PrepareRenameResponse, Range as LspRange,
-    SemanticToken, SemanticTokens, SemanticTokensFullOptions, SemanticTokensLegend,
-    SemanticTokensServerCapabilities, ServerCapabilities, SignatureHelp, SignatureHelpTriggerKind,
-    SignatureInformation, TextEdit, WorkspaceEdit,
+    ColorProviderCapability, CompletionContext, CompletionItem, CompletionResponse,
+    CompletionTriggerKind, Diagnostic, DocumentSymbolResponse, Hover, InlineCompletionContext,
+    InlineCompletionResponse, Location, LocationLink, OneOf, ParameterLabel, Position,
+    PrepareRenameResponse, Range as LspRange, SemanticToken, SemanticTokens,
+    SemanticTokensFullOptions, SemanticTokensLegend, SemanticTokensServerCapabilities,
+    ServerCapabilities, SignatureHelp, SignatureHelpTriggerKind, SignatureInformation, TextEdit,
+    WorkspaceEdit,
 };
 use oxide_core::{Core, LockExt as _};
 use serde_json::{Value, json};
@@ -290,6 +291,43 @@ pub fn should_trigger_completion(new_text: &str, caps: &ServerCapabilitiesInfo) 
     !new_text.contains('\n')
         && !new_text.contains('\r')
         && new_text.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// Normalizes an editor-provided `CompletionContext` so normal identifier typing
+/// sends `INVOKED` rather than `TRIGGER_CHARACTER` with the whole typed prefix.
+pub fn normalize_completion_context(
+    text: &Rope,
+    offset: usize,
+    trigger: &CompletionContext,
+    caps: &ServerCapabilitiesInfo,
+) -> CompletionContext {
+    if trigger.trigger_kind != CompletionTriggerKind::TRIGGER_CHARACTER {
+        return trigger.clone();
+    }
+    let clamped = offset.min(text.len());
+    let tail: String = text
+        .chars_at(clamped)
+        .reversed()
+        .take(8)
+        .collect::<Vec<char>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let matched = caps
+        .completion_trigger_characters
+        .iter()
+        .filter(|tc| !tc.is_empty() && tail.ends_with(tc.as_str()))
+        .max_by_key(|tc| tc.len());
+    match matched {
+        Some(tc) => CompletionContext {
+            trigger_kind: CompletionTriggerKind::TRIGGER_CHARACTER,
+            trigger_character: Some(tc.clone()),
+        },
+        None => CompletionContext {
+            trigger_kind: CompletionTriggerKind::INVOKED,
+            trigger_character: None,
+        },
+    }
 }
 
 pub fn should_trigger_signature_help(inserted: &str, caps: &ServerCapabilitiesInfo) -> bool {
@@ -1434,9 +1472,88 @@ pub struct OxideLspProvider {
     apply_workspace_edit: Option<WorkspaceEditApplier>,
 }
 
+/// Resolves documentation and extra details for top completion items after filtering.
+#[derive(Clone)]
+pub struct LspCompletionResolver {
+    conn: Arc<ServerConnection>,
+    core: Arc<Core>,
+    executor: gpui_kit::BackgroundExecutor,
+}
+
+impl LspCompletionResolver {
+    pub async fn resolve_items(&self, items: &mut [CompletionItem], indices: &[usize]) {
+        for &idx in indices {
+            let Some(item) = items.get_mut(idx) else {
+                continue;
+            };
+            if item.documentation.is_some() {
+                continue;
+            }
+            if let Ok(item_val) = serde_json::to_value(&*item) {
+                let resolve_slot =
+                    self.conn
+                        .request_async(&self.core, "completionItem/resolve", &item_val);
+                if let Ok(resolved_val) = await_response(
+                    resolve_slot,
+                    Duration::from_millis(500),
+                    self.executor.clone(),
+                )
+                .await
+                    && let Ok(resolved) = serde_json::from_value::<CompletionItem>(resolved_val)
+                {
+                    *item = resolved;
+                }
+            }
+        }
+    }
+}
+
 impl OxideLspProvider {
     pub fn capabilities(&self) -> &ServerCapabilitiesInfo {
         &self.capabilities
+    }
+
+    pub fn resolve_handle(&self, cx: &App) -> Option<LspCompletionResolver> {
+        self.capabilities
+            .completion_resolve_provider
+            .then(|| LspCompletionResolver {
+                conn: Arc::clone(&self.conn),
+                core: Arc::clone(&CoreGlobal::read(cx).core),
+                executor: cx.background_executor().clone(),
+            })
+    }
+
+    pub fn fetch_raw_completions(
+        &self,
+        text: &Rope,
+        offset: usize,
+        trigger: &CompletionContext,
+        cx: &App,
+    ) -> Task<gpui_kit::Result<CompletionResponse>> {
+        let pos = offset_to_lsp_position(text, offset);
+        let normalized_trigger =
+            normalize_completion_context(text, offset, trigger, &self.capabilities);
+        let core = Arc::clone(&CoreGlobal::read(cx).core);
+        let slot = self.flush_and_request(
+            &core,
+            text,
+            "textDocument/completion",
+            &json!({
+                "textDocument": { "uri": self.uri },
+                "position": pos,
+                "context": normalized_trigger,
+            }),
+        );
+        let executor = cx.background_executor().clone();
+        cx.background_executor().spawn(async move {
+            let val = await_response(slot, Duration::from_secs(5), executor)
+                .await
+                .map_err(std::io::Error::other)?;
+            if val.is_null() {
+                return Ok(CompletionResponse::Array(vec![]));
+            }
+            serde_json::from_value(val).map_err(|e| std::io::Error::other(e.to_string()).into())
+        })
     }
 
     pub fn signature_help(
@@ -1505,55 +1622,17 @@ impl CompletionProvider for OxideLspProvider {
         _: &mut Window,
         cx: &mut App,
     ) -> Task<gpui_kit::Result<CompletionResponse>> {
-        let pos = offset_to_lsp_position(text, offset);
-        let core = Arc::clone(&CoreGlobal::read(cx).core);
-        let slot = self.flush_and_request(
-            &core,
-            text,
-            "textDocument/completion",
-            &json!({
-                "textDocument": { "uri": self.uri },
-                "position": pos,
-                "context": trigger,
-            }),
-        );
-        let conn = Arc::clone(&self.conn);
-        let resolve_provider = self.capabilities.completion_resolve_provider;
-        let executor = cx.background_executor().clone();
+        let task = self.fetch_raw_completions(text, offset, &trigger, cx);
+        let resolver = self.resolve_handle(cx);
         cx.background_executor().spawn(async move {
-            let val = await_response(slot, Duration::from_secs(5), executor.clone())
-                .await
-                .map_err(std::io::Error::other)?;
-            if val.is_null() {
-                return Ok(CompletionResponse::Array(vec![]));
-            }
-            let mut response: CompletionResponse =
-                serde_json::from_value(val).map_err(|e| std::io::Error::other(e.to_string()))?;
-            if resolve_provider {
+            let mut response = task.await?;
+            if let Some(resolver) = resolver {
                 let items = match &mut response {
                     CompletionResponse::Array(items) => items,
                     CompletionResponse::List(list) => &mut list.items,
                 };
-                for item in items.iter_mut().take(5) {
-                    if item.documentation.is_some() {
-                        continue;
-                    }
-                    if let Ok(item_val) = serde_json::to_value(&*item) {
-                        let resolve_slot =
-                            conn.request_async(&core, "completionItem/resolve", &item_val);
-                        if let Ok(resolved_val) = await_response(
-                            resolve_slot,
-                            Duration::from_millis(500),
-                            executor.clone(),
-                        )
-                        .await
-                            && let Ok(resolved) =
-                                serde_json::from_value::<CompletionItem>(resolved_val)
-                        {
-                            *item = resolved;
-                        }
-                    }
-                }
+                let indices: Vec<usize> = (0..items.len().min(5)).collect();
+                resolver.resolve_items(items, &indices).await;
             }
             Ok(response)
         })
@@ -1966,6 +2045,47 @@ mod tests {
         assert!(!should_trigger_completion("\t", &caps));
         assert!(!should_trigger_completion("", &caps));
         assert!(!should_trigger_completion(";", &caps));
+    }
+
+    #[test]
+    fn normalize_completion_context_distinguishes_identifier_typing_from_triggers() {
+        let caps = ServerCapabilitiesInfo {
+            completion_trigger_characters: vec![".".to_string(), "::".to_string()],
+            ..Default::default()
+        };
+
+        let rope_ident = Rope::from("us");
+        let ctx_ident = CompletionContext {
+            trigger_kind: CompletionTriggerKind::TRIGGER_CHARACTER,
+            trigger_character: Some("us".to_string()),
+        };
+        let norm_ident = normalize_completion_context(&rope_ident, 2, &ctx_ident, &caps);
+        assert_eq!(norm_ident.trigger_kind, CompletionTriggerKind::INVOKED);
+        assert_eq!(norm_ident.trigger_character, None);
+
+        let rope_dot = Rope::from("foo.");
+        let norm_dot = normalize_completion_context(&rope_dot, 4, &ctx_ident, &caps);
+        assert_eq!(
+            norm_dot.trigger_kind,
+            CompletionTriggerKind::TRIGGER_CHARACTER
+        );
+        assert_eq!(norm_dot.trigger_character.as_deref(), Some("."));
+
+        let rope_colon = Rope::from("std::");
+        let norm_colon = normalize_completion_context(&rope_colon, 5, &ctx_ident, &caps);
+        assert_eq!(
+            norm_colon.trigger_kind,
+            CompletionTriggerKind::TRIGGER_CHARACTER
+        );
+        assert_eq!(norm_colon.trigger_character.as_deref(), Some("::"));
+
+        let ctx_invoked = CompletionContext {
+            trigger_kind: CompletionTriggerKind::INVOKED,
+            trigger_character: None,
+        };
+        let norm_invoked = normalize_completion_context(&rope_dot, 4, &ctx_invoked, &caps);
+        assert_eq!(norm_invoked.trigger_kind, CompletionTriggerKind::INVOKED);
+        assert_eq!(norm_invoked.trigger_character, None);
     }
 
     #[test]
