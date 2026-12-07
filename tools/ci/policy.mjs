@@ -21,7 +21,8 @@ const BUILD_WORKFLOW = ".github/workflows/build.yml";
 export const PATH_RULES = [
   [/^crates\//, { lanes: ["rust"] }],
   [/^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.cargo\/.*|\.config\/nextest\.toml|clippy\.toml)$/, { lanes: ["rust"] }],
-  [/^\.github\/actions\/setup-rust\//, { lanes: ["rust"], bundle: ["all"] }], // the shared Rust setup: toolchain, cache, libclang, Linux libraries
+  [/^\.github\/actions\/setup-rust\//, { lanes: ["rust"], bundle: ["all"] }], // the shared Rust setup: toolchain, cache, libclang
+  [/^\.github\/actions\/install-linux-deps\//, { lanes: ["rust"], bundle: ["linux"] }], // Linux native libraries for GPUI and startup checks
   [/^\.node-version$/, { lanes: ["automation"] }],
   // Packaging inputs and bundled app assets.
   [/^crates\/oxide-app\/(assets\/.*|icons-dev\/.*)$/, { bundle: ["all"] }],

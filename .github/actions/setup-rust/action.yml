@@ -1,5 +1,5 @@
 name: Set up Rust
-description: Pinned toolchain, Rust cache and native build requirements. The single place to change them.
+description: Pinned toolchain, Rust cache and Windows libclang requirement. The single place to change them.
 
 inputs:
   cache-key:
@@ -32,24 +32,6 @@ runs:
       with:
         shared-key: ${{ inputs.cache-key }}
         save-if: ${{ inputs.save-cache }}
-
-    - name: Install the Linux native libraries
-      if: runner.os == 'Linux'
-      shell: bash
-      # What GPUI (Wayland/X11/Vulkan/fontconfig) and Linux packaging need.
-      run: |
-        sudo apt-get update || {
-          echo "::error::Ubuntu APT package index failed to update."
-          exit 1
-        }
-        sudo apt-get install -y --no-install-recommends \
-          build-essential curl file patchelf pkg-config xdg-utils libssl-dev \
-          libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev \
-          libvulkan-dev libfontconfig1-dev libasound2-dev libdbus-1-dev libx11-dev \
-          xvfb mesa-vulkan-drivers || {
-          echo "::error::Ubuntu APT package index failed to install Linux native libraries."
-          exit 1
-        }
 
     - name: Make libclang available (Windows)
       if: runner.os == 'Windows' && runner.arch == 'X64'
