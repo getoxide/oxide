@@ -1481,8 +1481,8 @@ impl TerminalSessionView {
         } else if self.reports.heard() {
             self.reports.status()
         } else {
-            (self.show_running && self.active_block_agent().is_none())
-                .then_some(TerminalStatus::Working)
+            let agent = self.running_program().and_then(|program| program.agent);
+            (self.show_running && agent.is_none()).then_some(TerminalStatus::Working)
         };
         if status != self.status {
             self.status = status;
