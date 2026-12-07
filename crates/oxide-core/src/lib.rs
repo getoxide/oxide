@@ -40,6 +40,15 @@ pub use clock::{Clock, ManualClock, SystemClock};
 pub use db::MIGRATIONS;
 pub use error::{Error, Result};
 pub use files::{FileContent, FileEntry, FolderListing, FolderWatcher};
+
+/// Where a file selected in a Terminal's Files view should open in Code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalFileTarget {
+    /// Inside a registered Project (with its project-relative path).
+    Project { project_id: u32, path: String },
+    /// Outside every registered Project, rooted at the Terminal's folder.
+    Folder { root: String, path: String },
+}
 pub use git::FETCH_INTERVAL;
 pub use github::{
     CheckState, GithubAccountStatus, GithubAvailability, GithubRepository, IssueCloseReason,
@@ -995,6 +1004,35 @@ impl Core {
         Ok(files::watch_folders(Path::new(&folder), dirs))
     }
 
+    /// Where a file of a Terminal's folder should open in Code: inside the innermost Project
+    /// holding it, or directly in the Terminal's folder when outside every Project.
+    /// `path` is resolved inside the folder and may not leave it.
+    pub fn terminal_file_target(
+        &self,
+        terminal_id: u32,
+        expected_folder: &str,
+        path: &str,
+    ) -> Result<TerminalFileTarget> {
+        let folder = self.terminal_folder(terminal_id, expected_folder)?;
+        let folder_path = Path::new(&folder);
+        let full = files::resolve(folder_path, path)?;
+        if let Some((project_id, rel)) = self.project_for_resolved_path(&full) {
+            return Ok(TerminalFileTarget::Project {
+                project_id,
+                path: rel,
+            });
+        }
+        let canonical_folder = folder_path
+            .canonicalize()
+            .unwrap_or_else(|_| folder_path.to_path_buf());
+        let rel = relative_forward_slash_path(&canonical_folder, &full)
+            .ok_or_else(|| Error::InvalidPath(path.to_string()))?;
+        Ok(TerminalFileTarget::Folder {
+            root: folder,
+            path: rel,
+        })
+    }
+
     /// The Project holding a file of the Terminal's folder and the file's path inside that
     /// Project's folder, for opening it in the Code workspace; `None` outside every Project.
     /// `path` is resolved inside the folder and may not leave it.
@@ -1006,19 +1044,18 @@ impl Core {
     ) -> Result<Option<(u32, String)>> {
         let folder = self.terminal_folder(terminal_id, expected_folder)?;
         let full = files::resolve(Path::new(&folder), path)?;
+        Ok(self.project_for_resolved_path(&full))
+    }
+
+    fn project_for_resolved_path(&self, full: &Path) -> Option<(u32, String)> {
         let projects = Arc::clone(&self.known_projects.lock_recover());
-        Ok(projects
+        projects
             .iter()
             .filter(|project| full.starts_with(&project.root))
             .max_by_key(|project| project.root.components().count())
             .and_then(|project| {
-                let inside = full.strip_prefix(&project.root).ok()?;
-                let parts: Vec<_> = inside
-                    .components()
-                    .map(|part| part.as_os_str().to_string_lossy().into_owned())
-                    .collect();
-                Some((project.id, parts.join("/")))
-            }))
+                relative_forward_slash_path(&project.root, full).map(|rel| (project.id, rel))
+            })
     }
 
     /// Shows the Terminal's folder in the OS file manager. Opens something outside the app.
@@ -1043,6 +1080,12 @@ impl Core {
         files::read_file(Path::new(&self.checkout_path(project_id)?), path)
     }
 
+    /// A file inside an absolute folder (for Terminals outside any Project), capped at 1 MiB.
+    pub fn read_folder_file(&self, folder: &str, path: &str) -> Result<FileContent> {
+        let root = resolve_folder_root(folder)?;
+        files::read_file(&root, path)
+    }
+
     pub fn write_file(
         &self,
         project_id: u32,
@@ -1051,6 +1094,19 @@ impl Core {
         content: &str,
     ) -> Result<()> {
         let root = PathBuf::from(self.checkout_path(project_id)?);
+        self.git
+            .mutate(&root, || files::write_file(&root, path, expected, content))
+    }
+
+    /// Saves a file inside an absolute folder (for Terminals outside any Project).
+    pub fn write_folder_file(
+        &self,
+        folder: &str,
+        path: &str,
+        expected: &str,
+        content: &str,
+    ) -> Result<()> {
+        let root = resolve_folder_root(folder)?;
         self.git
             .mutate(&root, || files::write_file(&root, path, expected, content))
     }
@@ -1079,11 +1135,21 @@ impl Core {
         ))
     }
 
+    pub fn find_folder_files(&self, folder: &str, query: &str) -> Result<Vec<String>> {
+        let root = resolve_folder_root(folder)?;
+        Ok(files::find_files(&root, query))
+    }
+
     pub fn list_project_files(&self, project_id: u32, limit: usize) -> Result<(Vec<String>, bool)> {
         Ok(files::list_files_bounded(
             Path::new(&self.checkout_path(project_id)?),
             limit,
         ))
+    }
+
+    pub fn list_folder_files(&self, folder: &str, limit: usize) -> Result<(Vec<String>, bool)> {
+        let root = resolve_folder_root(folder)?;
+        Ok(files::list_files_bounded(&root, limit))
     }
 
     pub fn set_editor_dirty(&self, id: String, dirty: bool) {
@@ -1486,6 +1552,23 @@ fn close_sessions(sessions: &[Arc<TerminalSession>]) {
             scope.spawn(|| session.close());
         }
     });
+}
+
+fn relative_forward_slash_path(root: &Path, full: &Path) -> Option<String> {
+    let inside = full.strip_prefix(root).ok()?;
+    let parts: Vec<_> = inside
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    Some(parts.join("/"))
+}
+
+fn resolve_folder_root(folder: &str) -> Result<PathBuf> {
+    let path = Path::new(folder);
+    if folder.is_empty() || !path.is_absolute() || !path.is_dir() {
+        return Err(Error::InvalidPath(folder.to_string()));
+    }
+    Ok(path.to_path_buf())
 }
 
 impl Drop for Core {

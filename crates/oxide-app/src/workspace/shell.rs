@@ -23,7 +23,9 @@ use gpui_kit::{
 
 use super::model::{RightTool, TerminalTab, WorkspaceModel};
 use super::panel_layout::{LayoutPriority, workspace_layout};
-use super::split_layout::{Half, SplitMode, centre_split, shown_half, split_mode, visible_mode};
+use super::split_layout::{
+    CodeTarget, Half, SplitMode, centre_split, shown_half, split_mode, visible_mode,
+};
 use crate::assets::LucideIcon;
 use crate::editor::files_view::FilesView;
 use crate::editor::workbench::CodeWorkbenchView;
@@ -106,7 +108,7 @@ struct LastSyncedChildren {
 pub struct WorkspaceShell {
     model: Entity<WorkspaceModel>,
     terminal_views: HashMap<u32, Entity<TerminalSessionView>>,
-    code_views: HashMap<u32, Entity<CodeWorkbenchView>>,
+    code_views: HashMap<CodeTarget, Entity<CodeWorkbenchView>>,
     files_view: Entity<FilesView>,
     issues_view: Entity<IssuesSurface>,
     prs_view: Entity<PullRequestsSurface>,
@@ -139,9 +141,14 @@ impl WorkspaceShell {
         let shell_weak = cx.entity().downgrade();
         let files_view = cx.new(|cx| {
             FilesView::new(
-                Rc::new(move |project_id, path, pin, window, cx| {
-                    let _updated = shell_weak.update(cx, |shell, cx| {
-                        shell.open_file_in_project(project_id, path, pin, window, cx);
+                Rc::new(move |target, pin, window, cx| {
+                    let _updated = shell_weak.update(cx, |shell, cx| match target {
+                        oxide_core::TerminalFileTarget::Project { project_id, path } => {
+                            shell.open_file_in_project(project_id, path, pin, window, cx);
+                        }
+                        oxide_core::TerminalFileTarget::Folder { root, path } => {
+                            shell.open_file_in_folder(root, path, pin, window, cx);
+                        }
                     });
                 }),
                 cx,
@@ -293,7 +300,7 @@ impl WorkspaceShell {
     }
 
     pub fn code_view_for_project(&self, project_id: u32) -> Option<&Entity<CodeWorkbenchView>> {
-        self.code_views.get(&project_id)
+        self.code_views.get(&CodeTarget::Project(project_id))
     }
 
     pub fn files_view(&self) -> &Entity<FilesView> {
@@ -321,9 +328,8 @@ impl WorkspaceShell {
             return false;
         }
         let is_max_code = m
-            .selected_project()
-            .and_then(|p| m.layouts.get(&p.id))
-            .is_some_and(|l| l.maximized == Some(Half::Code));
+            .active_code_target()
+            .is_some_and(|t| m.layout_for_target(&t).maximized == Some(Half::Code));
         !is_max_code
     }
 
@@ -365,13 +371,31 @@ impl WorkspaceShell {
         cx.notify();
     }
 
+    pub fn open_file_in_folder(
+        &mut self,
+        root: String,
+        path: String,
+        pin: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let code = self.ensure_folder_code_view(root, cx);
+        code.update(cx, |view, cx| {
+            view.open_file(path, pin, window, cx);
+        });
+        self.model
+            .update(cx, |m, cx| m.set_last_half(Half::Code, cx));
+        cx.notify();
+    }
+
     fn ensure_code_view(
         &mut self,
         project_id: u32,
         root_path: String,
         cx: &mut Context<Self>,
     ) -> Entity<CodeWorkbenchView> {
-        if let Some(existing) = self.code_views.get(&project_id) {
+        let key = CodeTarget::Project(project_id);
+        if let Some(existing) = self.code_views.get(&key) {
             return existing.clone();
         }
         let model = self.model.clone();
@@ -387,7 +411,32 @@ impl WorkspaceShell {
         });
         self._subscriptions
             .push(cx.observe(&entity, |_, _, cx| cx.notify()));
-        self.code_views.insert(project_id, entity.clone());
+        self.code_views.insert(key, entity.clone());
+        entity
+    }
+
+    fn ensure_folder_code_view(
+        &mut self,
+        root_path: String,
+        cx: &mut Context<Self>,
+    ) -> Entity<CodeWorkbenchView> {
+        let key = CodeTarget::Folder(root_path.clone());
+        if let Some(existing) = self.code_views.get(&key) {
+            return existing.clone();
+        }
+        let model = self.model.clone();
+        let entity = cx.new(|cx| {
+            CodeWorkbenchView::new_folder(
+                root_path,
+                Rc::new(move |_, cx| {
+                    model.update(cx, |m, cx| m.toggle_maximize_half(Half::Code, cx));
+                }),
+                cx,
+            )
+        });
+        self._subscriptions
+            .push(cx.observe(&entity, |_, _, cx| cx.notify()));
+        self.code_views.insert(key, entity.clone());
         entity
     }
 
@@ -443,17 +492,16 @@ impl WorkspaceShell {
     /// Points the Files view at the selected Terminal's folder. Cheap when nothing changed, so it
     /// runs on every model change: a command ending is what reloads the listing.
     fn sync_files_view(&mut self, cx: &mut Context<Self>) {
-        let (terminal_id, folder, in_project, busy) = match self.model.read(cx).selected_tab() {
+        let (terminal_id, folder, busy) = match self.model.read(cx).selected_tab() {
             Some(tab) => (
                 tab.shell_id,
                 tab.shell_id.and(tab.folder.clone()),
-                tab.project_id.is_some(),
                 tab.running.is_some(),
             ),
-            None => (None, None, false, false),
+            None => (None, None, false),
         };
         self.files_view.update(cx, |fv, cx| {
-            fv.set_terminal(terminal_id, folder, in_project, busy, cx);
+            fv.set_terminal(terminal_id, folder, busy, cx);
         });
     }
 
@@ -463,6 +511,7 @@ impl WorkspaceShell {
             tab_ids,
             selected_tab,
             selected_project,
+            active_target,
             show_tools,
             show_settings,
             active_tool,
@@ -471,14 +520,15 @@ impl WorkspaceShell {
             let m = self.model.read(cx);
             let ids: Vec<u32> = m.tabs.iter().map(|t| t.id).collect();
             let proj = m.selected_project().cloned();
-            let max_code = proj
+            let target = m.active_code_target();
+            let max_code = target
                 .as_ref()
-                .and_then(|p| m.layouts.get(&p.id))
-                .is_some_and(|l| l.maximized == Some(Half::Code));
+                .is_some_and(|t| m.layout_for_target(t).maximized == Some(Half::Code));
             (
                 ids,
                 m.selected_tab().cloned(),
                 proj,
+                target,
                 m.show_tools,
                 m.show_settings,
                 m.active_tool,
@@ -532,6 +582,11 @@ impl WorkspaceShell {
             self.prs_view
                 .update(cx, |pv, cx| pv.set_project(Some(pid), cx));
         } else {
+            if let Some(CodeTarget::Folder(folder)) = active_target
+                && let Some(cv) = self.code_views.get(&CodeTarget::Folder(folder))
+            {
+                cv.update(cx, |v, cx| v.set_maximized_code(is_max_code, cx));
+            }
             self.issues_view
                 .update(cx, |iv, cx| iv.set_project(None, cx));
             self.prs_view.update(cx, |pv, cx| pv.set_project(None, cx));
@@ -701,9 +756,9 @@ impl WorkspaceShell {
     }
 
     fn on_save_file(&mut self, _: &SaveFile, window: &mut Window, cx: &mut Context<Self>) {
-        let pid = self.model.read(cx).selected_project().map(|p| p.id);
-        if let Some(pid) = pid
-            && let Some(cv) = self.code_views.get(&pid)
+        let target = self.model.read(cx).active_code_target();
+        if let Some(target) = target
+            && let Some(cv) = self.code_views.get(&target)
         {
             cv.update(cx, |view, cx| view.save_active(window, cx));
         }
@@ -1412,7 +1467,12 @@ impl WorkspaceShell {
             )
     }
 
-    fn render_centre(&self, centre_width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_centre(
+        &self,
+        centre_width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let m = self.model.read(cx);
 
         if m.show_settings {
@@ -1431,24 +1491,33 @@ impl WorkspaceShell {
         }
 
         let active_tab_id = m.selected_tab_id;
-        let selected_project_id = m.selected_project().map(|p| p.id);
+        let active_target = m.active_code_target();
         let terminal_view = active_tab_id.and_then(|id| self.terminal_views.get(&id).cloned());
-        let code_view = selected_project_id.and_then(|pid| self.code_views.get(&pid).cloned());
+        let code_view = active_target
+            .as_ref()
+            .and_then(|t| self.code_views.get(t).cloned());
 
         let terminals_open = terminal_view.is_some();
         let code_open = code_view
             .as_ref()
             .is_some_and(|cv| cv.read(cx).has_open_tabs());
         let raw_mode = split_mode(terminals_open, code_open);
-        let layout_for_project = selected_project_id
-            .and_then(|pid| m.layouts.get(&pid).copied())
+        let layout_for_project = active_target
+            .as_ref()
+            .map(|t| m.layout_for_target(t))
             .unwrap_or_default();
-        let last_half = selected_project_id
-            .and_then(|pid| m.last_half.get(&pid).copied())
+        let last_half = active_target
+            .as_ref()
+            .map(|t| m.last_half_for_target(t))
             .unwrap_or(Half::Terminal);
         let forced = shown_half(centre_width, layout_for_project.maximized, last_half);
         let effective_mode = visible_mode(raw_mode, forced);
         let split_bounds = centre_split(centre_width, layout_for_project.divider);
+
+        let terminal_focused = terminal_view
+            .as_ref()
+            .is_some_and(|tv| tv.read(cx).has_input_focus(window, cx));
+        let palette = OxideTheme::read(cx).palette;
 
         let show_terminal = matches!(effective_mode, SplitMode::Terminal | SplitMode::Split);
         let show_code = matches!(effective_mode, SplitMode::Code | SplitMode::Split);
@@ -1529,34 +1598,47 @@ impl WorkspaceShell {
                                     .min_w(px(split_bounds.min))
                                     .h_full()
                                     .min_h_0()
+                                    .border_t_2()
+                                    .border_color(if terminal_focused {
+                                        palette.text_accent
+                                    } else {
+                                        cx.theme().transparent
+                                    })
                                     .child(term_el),
                             )
                         } else {
                             row.child(div().flex_1().min_w_0().h_full().min_h_0().child(term_el))
                         }
                     })
-                    .when(show_terminal && show_code, |row| {
-                        let m_reset_split = self.model.clone();
-                        row.child(
-                            resize_handle("centre-split-handle", Axis::Horizontal)
-                                .on_drag(DragCentreSplit, |drag, _, _, cx| cx.new(|_| drag.clone()))
-                                .when_some(selected_project_id, |h, pid| {
-                                    h.on_double_click(move |_, _, cx| {
-                                        m_reset_split
-                                            .update(cx, |m, cx| m.set_split_divider(pid, None, cx));
-                                    })
-                                }),
-                        )
-                    })
                     .when(show_code, |row| {
                         if let Some(cv) = code_view {
+                            let m_reset_split = self.model.clone();
                             row.child(
                                 div()
+                                    .relative()
                                     .flex_1()
                                     .min_w_0()
                                     .h_full()
                                     .min_h_0()
-                                    .child(cv.cached(StyleRefinement::default().size_full())),
+                                    .child(cv.cached(StyleRefinement::default().size_full()))
+                                    .when(show_terminal, |pane| {
+                                        pane.child(
+                                            resize_handle("centre-split-handle", Axis::Horizontal)
+                                                .inside(HandleEdge::Leading)
+                                                .on_drag(DragCentreSplit, |drag, _, _, cx| {
+                                                    cx.new(|_| drag.clone())
+                                                })
+                                                .when_some(active_target.clone(), |h, target| {
+                                                    h.on_double_click(move |_, _, cx| {
+                                                        m_reset_split.update(cx, |m, cx| {
+                                                            m.set_target_split_divider(
+                                                                &target, None, cx,
+                                                            )
+                                                        });
+                                                    })
+                                                }),
+                                        )
+                                    }),
                             )
                         } else {
                             row
@@ -1725,9 +1807,10 @@ impl Render for WorkspaceShell {
             0.0
         };
         let centre_width = (viewport_width - sidebar_w - tools_w).max(0.0);
-        let selected_project_id = m.selected_project().map(|p| p.id);
-        let split_divider =
-            selected_project_id.and_then(|pid| m.layouts.get(&pid).and_then(|l| l.divider));
+        let active_target = m.active_code_target();
+        let split_divider = active_target
+            .as_ref()
+            .and_then(|t| m.layout_for_target(t).divider);
         let split_bounds = centre_split(centre_width, split_divider);
         let error_text = m.open_error.clone();
         let update_state = UpdatesGlobal::read(cx).model.read(cx).state();
@@ -1825,17 +1908,18 @@ impl Render for WorkspaceShell {
                         model_drag_tools.update(cx, |m, cx| m.set_tools_width(Some(next), cx));
                     })
                     .on_drag_move::<DragCentreSplit>(move |ev, _, cx| {
-                        if let Some(pid) = selected_project_id {
+                        if let Some(ref target) = active_target {
                             let x: f32 = ev.event.position.x.into();
                             let next = (x - sidebar_w).clamp(split_bounds.min, split_bounds.max);
-                            model_drag_split
-                                .update(cx, |m, cx| m.set_split_divider(pid, Some(next), cx));
+                            model_drag_split.update(cx, |m, cx| {
+                                m.set_target_split_divider(target, Some(next), cx)
+                            });
                         }
                     })
                     .when(sidebar_visible, |row| {
                         row.child(self.render_sidebar(layout.sidebar.value, cx))
                     })
-                    .child(self.render_centre(centre_width, cx))
+                    .child(self.render_centre(centre_width, window, cx))
                     .when(dock_visible, |row| {
                         row.child(self.render_right_dock(layout.tools.value, cx))
                     }),

@@ -2473,6 +2473,16 @@ fn translate_pty_key(event: &KeyDownEvent, app_cursor: bool) -> Option<Vec<u8>> 
             "enter" => return Some(b"\x1b\r".to_vec()),
             "backspace" => return Some(b"\x1b\x7f".to_vec()),
             _ if key.len() == 1 => {
+                // On macOS non-US layouts (e.g. Italian Option++ -> ']'), Option composes a
+                // printable ASCII symbol into `key_char` while `key` remains the base keycap.
+                if let Some(kc) = event.keystroke.key_char.as_deref()
+                    && kc.len() == 1
+                    && kc.is_ascii()
+                    && !kc.as_bytes()[0].is_ascii_control()
+                    && !kc.eq_ignore_ascii_case(key)
+                {
+                    return Some(kc.as_bytes().to_vec());
+                }
                 let mut out = vec![0x1b];
                 out.extend_from_slice(key.as_bytes());
                 return Some(out);
@@ -3387,6 +3397,7 @@ impl Render for TerminalSessionView {
                         .when(!menu_rows.is_empty(), |composer| {
                             composer.child(
                                 v_flex()
+                                    .id(("terminal-completion-popover", self.tab_id))
                                     .debug_selector(|| "completion-menu".into())
                                     .absolute()
                                     .bottom_full()
@@ -3399,6 +3410,15 @@ impl Render for TerminalSessionView {
                                     .border_color(palette.border)
                                     .rounded(px(6.))
                                     .shadow_lg()
+                                    .occlude()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                        if this.completion.take().is_some() {
+                                            cx.notify();
+                                        }
+                                    }))
                                     .font_family(mono_font.clone())
                                     .text_size(px(term_font_size))
                                     .child(
@@ -3733,20 +3753,26 @@ mod tests {
 
     #[test]
     fn translates_pty_keys_with_app_cursor_and_modifiers() {
-        let make_event = |key: &str, control: bool, alt: bool, shift: bool| KeyDownEvent {
-            keystroke: gpui_kit::Keystroke {
-                modifiers: gpui_kit::Modifiers {
-                    control,
-                    alt,
-                    shift,
-                    platform: false,
-                    function: false,
-                },
-                key: key.to_string(),
-                key_char: None,
-            },
-            is_held: false,
-            prefer_character_input: false,
+        let make_event_with_char =
+            |key: &str, key_char: Option<&str>, control: bool, alt: bool, shift: bool| {
+                KeyDownEvent {
+                    keystroke: gpui_kit::Keystroke {
+                        modifiers: gpui_kit::Modifiers {
+                            control,
+                            alt,
+                            shift,
+                            platform: false,
+                            function: false,
+                        },
+                        key: key.to_string(),
+                        key_char: key_char.map(str::to_string),
+                    },
+                    is_held: false,
+                    prefer_character_input: false,
+                }
+            };
+        let make_event = |key: &str, control: bool, alt: bool, shift: bool| {
+            make_event_with_char(key, None, control, alt, shift)
         };
 
         assert_eq!(
@@ -3772,6 +3798,33 @@ mod tests {
         assert_eq!(
             translate_pty_key(&make_event("enter", false, false, true), false),
             Some(b"\x1b\r".to_vec())
+        );
+        // Italian macOS Option++ produces ']', Option+Shift++ produces '}'.
+        assert_eq!(
+            translate_pty_key(
+                &make_event_with_char("+", Some("]"), false, true, false),
+                false
+            ),
+            Some(b"]".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(
+                &make_event_with_char("+", Some("}"), false, true, true),
+                false
+            ),
+            Some(b"}".to_vec())
+        );
+        // US macOS Option+b produces non-ASCII '∫' in key_char; keep sending Meta+b (ESC b).
+        assert_eq!(
+            translate_pty_key(
+                &make_event_with_char("b", Some("∫"), false, true, false),
+                false
+            ),
+            Some(b"\x1bb".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("b", false, true, false), false),
+            Some(b"\x1bb".to_vec())
         );
     }
 

@@ -79,7 +79,7 @@ impl Render for DraggedFileGhost {
     }
 }
 
-type OpenFileCallback = Rc<dyn Fn(u32, String, bool, &mut Window, &mut App)>;
+type OpenFileCallback = Rc<dyn Fn(oxide_core::TerminalFileTarget, bool, &mut Window, &mut App)>;
 
 /// The sidebar's Files view: the folder of the selected Terminal, following it as the shell moves.
 pub struct FilesView {
@@ -87,8 +87,6 @@ pub struct FilesView {
     terminal_id: Option<u32>,
     /// The folder that shell reported last.
     folder: Option<String>,
-    /// Whether the folder is inside a Project, so its files open in the Code workspace.
-    in_project: bool,
     /// Whether the Terminal is running a command; the listing reloads when it ends.
     busy: bool,
     expanded: BTreeSet<String>,
@@ -121,7 +119,6 @@ impl FilesView {
         Self {
             terminal_id: None,
             folder: None,
-            in_project: false,
             busy: false,
             expanded: BTreeSet::new(),
             entries: BTreeMap::new(),
@@ -175,14 +172,12 @@ impl FilesView {
         &mut self,
         terminal_id: Option<u32>,
         folder: Option<String>,
-        in_project: bool,
         busy: bool,
         cx: &mut Context<Self>,
     ) {
         let moved = self.terminal_id != terminal_id || self.folder != folder;
         let finished = self.busy && !busy;
-        let changed = moved || self.in_project != in_project || self.busy != busy;
-        self.in_project = in_project;
+        let changed = moved || self.busy != busy;
         self.busy = busy;
         if moved {
             self.terminal_id = terminal_id;
@@ -593,8 +588,7 @@ impl FilesView {
     }
 
     /// Opens a file of the folder in the Code workspace of the innermost Project holding it,
-    /// which may sit below a folder outside every Project; a file outside every Project has no
-    /// Code workspace to open it in, so nothing happens.
+    /// or in the Terminal's folder workspace when outside every Project.
     fn open_file(&mut self, rel_path: String, pin: bool, cx: &mut Context<Self>) {
         let (Some(terminal_id), Some(folder)) = (self.terminal_id, self.folder.clone()) else {
             return;
@@ -602,16 +596,15 @@ impl FilesView {
         let on_open_file = Rc::clone(&self.on_open_file);
         run_core(
             cx,
-            move |core| core.terminal_file_in_project(terminal_id, &folder, &rel_path),
+            move |core| core.terminal_file_target(terminal_id, &folder, &rel_path),
             move |this, result, cx| match result {
-                Ok(Some((project_id, project_path))) => {
+                Ok(target) => {
                     if let Some(window) = cx.active_window() {
                         let _updated = window.update(cx, |_, window, cx| {
-                            on_open_file(project_id, project_path, pin, window, cx);
+                            on_open_file(target, pin, window, cx);
                         });
                     }
                 }
-                Ok(None) => {}
                 Err(err) => {
                     this.error = Some(err.to_string());
                     cx.notify();
@@ -1006,7 +999,6 @@ impl Render for FilesView {
                                         let path_for_click = path.clone();
                                         let path_for_copy = path.clone();
                                         let path_for_ctx = path;
-                                        let in_project = this.in_project;
                                         let entity_ctx = entity.clone();
 
                                         h_flex()
@@ -1074,38 +1066,36 @@ impl Render for FilesView {
                                                 let ent_copy = entity_ctx.clone();
                                                 let ent_copy_rel = entity_ctx.clone();
                                                 let ent_reveal = entity_ctx.clone();
-                                                menu.when(is_dir || in_project, |menu| {
-                                                    menu.item(context_menu_item(
-                                                        SharedString::from(format!(
-                                                            "ctx-file-open-{p_open}"
-                                                        )),
-                                                        if !is_dir {
-                                                            "Open in Code"
-                                                        } else if is_expanded {
-                                                            "Collapse"
-                                                        } else {
-                                                            "Expand"
-                                                        },
-                                                        None,
-                                                        true,
-                                                        move |_, _, cx| {
-                                                            ent_open.update(cx, |this, cx| {
-                                                                if is_dir {
-                                                                    this.toggle_dir(
-                                                                        p_open.clone(),
-                                                                        cx,
-                                                                    );
-                                                                } else {
-                                                                    this.open_file(
-                                                                        p_open.clone(),
-                                                                        true,
-                                                                        cx,
-                                                                    );
-                                                                }
-                                                            });
-                                                        },
-                                                    ))
-                                                })
+                                                menu.item(context_menu_item(
+                                                    SharedString::from(format!(
+                                                        "ctx-file-open-{p_open}"
+                                                    )),
+                                                    if !is_dir {
+                                                        "Open in Code"
+                                                    } else if is_expanded {
+                                                        "Collapse"
+                                                    } else {
+                                                        "Expand"
+                                                    },
+                                                    None,
+                                                    true,
+                                                    move |_, _, cx| {
+                                                        ent_open.update(cx, |this, cx| {
+                                                            if is_dir {
+                                                                this.toggle_dir(
+                                                                    p_open.clone(),
+                                                                    cx,
+                                                                );
+                                                            } else {
+                                                                this.open_file(
+                                                                    p_open.clone(),
+                                                                    true,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        });
+                                                    },
+                                                ))
                                                 .item(context_menu_item(
                                                     SharedString::from(format!(
                                                         "ctx-file-new-file-{p_new_file}"

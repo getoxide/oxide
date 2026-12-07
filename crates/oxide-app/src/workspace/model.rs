@@ -11,7 +11,7 @@ use super::session::{
     PersistedTerminalTab, PersistedTerminals, SessionSnapshot, read_session, read_terminal_cwd,
     write_session,
 };
-use super::split_layout::{Half, ProjectLayouts};
+use super::split_layout::{CodeTarget, Half, ProjectLayout, ProjectLayouts};
 use crate::bridge::{CoreGlobal, run_core};
 use crate::shared::github_cache::GithubProjectCache;
 use crate::storage::{UiStorage, keys};
@@ -79,6 +79,8 @@ pub struct WorkspaceModel {
     pub tools_width: Option<f32>,
     pub layouts: ProjectLayouts,
     pub last_half: BTreeMap<u32, Half>,
+    pub folder_layouts: BTreeMap<String, ProjectLayout>,
+    pub folder_last_half: BTreeMap<String, Half>,
     pub open_error: Option<String>,
     /// A native "Quit Oxide?" dialog is waiting for an answer, so another quit request waits.
     quit_prompt_open: bool,
@@ -161,6 +163,8 @@ impl WorkspaceModel {
             tools_width,
             layouts,
             last_half,
+            folder_layouts: BTreeMap::new(),
+            folder_last_half: BTreeMap::new(),
             open_error: None,
             quit_prompt_open: false,
             closing_tabs: BTreeSet::new(),
@@ -632,22 +636,65 @@ impl WorkspaceModel {
         storage.write(keys::SPLIT_LAYOUTS, &self.layouts);
     }
 
+    pub fn active_code_target(&self) -> Option<CodeTarget> {
+        if let Some(project) = self.selected_project() {
+            return Some(CodeTarget::Project(project.id));
+        }
+        self.selected_tab()
+            .and_then(|t| t.folder.as_ref())
+            .map(|folder| CodeTarget::Folder(folder.clone()))
+    }
+
+    pub fn layout_for_target(&self, target: &CodeTarget) -> ProjectLayout {
+        match target {
+            CodeTarget::Project(pid) => self.layouts.get(pid).copied().unwrap_or_default(),
+            CodeTarget::Folder(folder) => {
+                self.folder_layouts.get(folder).copied().unwrap_or_default()
+            }
+        }
+    }
+
+    pub fn last_half_for_target(&self, target: &CodeTarget) -> Half {
+        match target {
+            CodeTarget::Project(pid) => self.last_half.get(pid).copied().unwrap_or(Half::Terminal),
+            CodeTarget::Folder(folder) => self
+                .folder_last_half
+                .get(folder)
+                .copied()
+                .unwrap_or(Half::Terminal),
+        }
+    }
+
     pub fn set_split_divider(
         &mut self,
         project_id: u32,
         divider: Option<f32>,
         cx: &mut Context<Self>,
     ) {
-        let entry = self.layouts.entry(project_id).or_default();
+        self.set_target_split_divider(&CodeTarget::Project(project_id), divider, cx);
+    }
+
+    pub fn set_target_split_divider(
+        &mut self,
+        target: &CodeTarget,
+        divider: Option<f32>,
+        cx: &mut Context<Self>,
+    ) {
+        let entry = match target {
+            CodeTarget::Project(pid) => self.layouts.entry(*pid).or_default(),
+            CodeTarget::Folder(folder) => self.folder_layouts.entry(folder.clone()).or_default(),
+        };
         if entry.divider == divider {
             return;
         }
         entry.divider = divider;
-        if divider.is_some() {
-            self.schedule_layout_save(cx);
-        } else {
-            self._layout_save_task = None;
-            self.persist_layouts(cx);
+        if matches!(target, CodeTarget::Project(_)) {
+            if divider.is_some() {
+                self.schedule_layout_save(cx);
+            } else {
+                self._layout_save_task = None;
+                self.persist_layouts(cx);
+            }
         }
         cx.notify();
     }
@@ -693,27 +740,47 @@ impl WorkspaceModel {
     }
 
     pub fn toggle_maximize_half(&mut self, half: Half, cx: &mut Context<Self>) {
-        let Some(project_id) = self.selected_project().map(|p| p.id) else {
+        let Some(target) = self.active_code_target() else {
             return;
         };
-        let entry = self.layouts.entry(project_id).or_default();
-        entry.maximized = if entry.maximized == Some(half) {
-            None
-        } else {
-            Some(half)
-        };
-        self.last_half.insert(project_id, half);
-        self.persist_layouts(cx);
-        self.persist_session(&CoreGlobal::read(cx).storage);
+        match &target {
+            CodeTarget::Project(pid) => {
+                let entry = self.layouts.entry(*pid).or_default();
+                entry.maximized = if entry.maximized == Some(half) {
+                    None
+                } else {
+                    Some(half)
+                };
+                self.last_half.insert(*pid, half);
+                self.persist_layouts(cx);
+                self.persist_session(&CoreGlobal::read(cx).storage);
+            }
+            CodeTarget::Folder(folder) => {
+                let entry = self.folder_layouts.entry(folder.clone()).or_default();
+                entry.maximized = if entry.maximized == Some(half) {
+                    None
+                } else {
+                    Some(half)
+                };
+                self.folder_last_half.insert(folder.clone(), half);
+            }
+        }
         cx.notify();
     }
 
     pub fn set_last_half(&mut self, half: Half, cx: &mut Context<Self>) {
-        let Some(project_id) = self.selected_project().map(|p| p.id) else {
+        let Some(target) = self.active_code_target() else {
             return;
         };
-        self.last_half.insert(project_id, half);
-        self.persist_session(&CoreGlobal::read(cx).storage);
+        match target {
+            CodeTarget::Project(pid) => {
+                self.last_half.insert(pid, half);
+                self.persist_session(&CoreGlobal::read(cx).storage);
+            }
+            CodeTarget::Folder(folder) => {
+                self.folder_last_half.insert(folder, half);
+            }
+        }
         cx.notify();
     }
 
