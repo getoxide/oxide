@@ -23,10 +23,10 @@ pub fn register_language_rules(cx: &mut App) {
 pub fn language_config_for(language: &str) -> LanguageConfig {
     match language {
         "rust" => c_like_config(true, false, indent_rules(&RUST_INDENT)),
-        "c" | "cpp" | "java" | "css" | "scss" => {
+        "c" | "cpp" | "java" | "css" | "scss" | "swift" | "csharp" | "proto" => {
             c_like_config(true, false, indent_rules(&C_LIKE_INDENT))
         }
-        "typescript" | "javascript" | "go" => {
+        "typescript" | "tsx" | "javascript" | "go" => {
             c_like_config(true, true, indent_rules(&C_LIKE_INDENT))
         }
         "json" => LanguageConfig::default()
@@ -64,7 +64,7 @@ pub fn language_config_for(language: &str) -> LanguageConfig {
             .brackets(standard_brackets())
             .auto_closing_pairs(standard_code_pairs(true, false, false))
             .indentation_rules_opt(indent_rules(&TOML_INDENT)),
-        "bash" => LanguageConfig::default()
+        "bash" | "cmake" => LanguageConfig::default()
             .brackets(standard_brackets())
             .auto_closing_pairs(standard_code_pairs(true, true, false))
             .indentation_rules_opt(indent_rules(&BASH_INDENT)),

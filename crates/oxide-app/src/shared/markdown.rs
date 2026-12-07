@@ -281,6 +281,7 @@ fn clean_markdown_source(src: &str) -> String {
     for line in with_imgs.lines() {
         let trimmed = line.trim_start();
         if trimmed.starts_with('[')
+            && !trimmed.starts_with("[^")
             && let Some(close) = trimmed.find("]:")
         {
             let after = trimmed[close + 2..].trim();
@@ -653,7 +654,7 @@ fn is_indented_continuation(line: &str) -> bool {
 fn is_ref_link_definition(line: &str) -> bool {
     let trimmed = line.trim_start();
     let indent = line.len() - trimmed.len();
-    if indent > 3 || !trimmed.starts_with('[') {
+    if indent > 3 || !trimmed.starts_with('[') || trimmed.starts_with("[^") {
         return false;
     }
     let Some(close_bracket) = trimmed[1..].find("]:") else {
@@ -1524,5 +1525,24 @@ First paragraph with [ref][r1].
             MarkdownBlock::Image { alt, url }
             if alt == "img" && url == "https://raw.githubusercontent.com/org/repo/main/a.png"
         ));
+    }
+
+    #[test]
+    fn preserves_markdown_footnotes_while_stripping_link_ref_definitions() {
+        let src = "Body with footnote[^1].\n\n[^1]: Footnote text\n\n[vc]: https://example.com\n";
+        let segments = split_markdown_segments(src);
+        assert_eq!(segments.len(), 1);
+        let MarkdownSegment::Text(text) = &segments[0] else {
+            panic!("expected text segment");
+        };
+        assert!(text.contains("[^1]: Footnote text"));
+        assert!(!text.contains("[vc]: https://example.com"));
+
+        let blocks = split_markdown_blocks(src);
+        assert!(
+            blocks.iter().any(
+                |b| matches!(b, MarkdownBlock::Text { markdown, .. } if markdown.contains("[^1]: Footnote text"))
+            )
+        );
     }
 }

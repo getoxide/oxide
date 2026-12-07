@@ -1,9 +1,12 @@
 //! New Terminal picker dialog (`Mod+N`) with Home, MRU Projects, and project creation flows.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::DialogId;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
@@ -61,7 +64,16 @@ pub struct NewTerminalPicker {
     github_search_gen: u64,
     github_search_debounce: Option<Task<()>>,
     focus_handle: FocusHandle,
+    dialog_id: Rc<Cell<Option<DialogId>>>,
     _subscriptions: Vec<Subscription>,
+}
+
+fn close_dialog_slot(slot: &Cell<Option<DialogId>>, window: &mut Window, cx: &mut App) {
+    if let Some(id) = slot.get() {
+        window.close_dialog_by_id(id, cx);
+    } else {
+        window.close_dialog(cx);
+    }
 }
 
 impl NewTerminalPicker {
@@ -165,8 +177,17 @@ impl NewTerminalPicker {
             github_search_gen: 0,
             github_search_debounce: None,
             focus_handle: cx.focus_handle(),
+            dialog_id: Rc::new(Cell::new(None)),
             _subscriptions,
         }
+    }
+
+    pub fn set_dialog_id(&self, id: DialogId) {
+        self.dialog_id.set(Some(id));
+    }
+
+    fn close_self(&self, window: &mut Window, cx: &mut App) {
+        close_dialog_slot(&self.dialog_id, window, cx);
     }
 
     fn current_rows(&self, cx: &App) -> Vec<PickerRow> {
@@ -186,13 +207,13 @@ impl NewTerminalPicker {
             match &rows[ix] {
                 PickerRow::Home => {
                     let cb = Arc::clone(&self.callbacks.on_open_home);
-                    window.close_dialog(cx);
+                    self.close_self(window, cx);
                     cb(window, cx);
                 }
                 PickerRow::Project(project) => {
                     let project = project.clone();
                     let cb = Arc::clone(&self.callbacks.on_open_project);
-                    window.close_dialog(cx);
+                    self.close_self(window, cx);
                     cb(project, window, cx);
                 }
             }
@@ -266,6 +287,7 @@ impl NewTerminalPicker {
                 cx.notify();
                 let cb = Arc::clone(&this.callbacks.on_open_project);
                 let window_handle = window.window_handle();
+                let dialog_id = Rc::clone(&this.dialog_id);
                 run_core(
                     cx,
                     move |core| core.add_project(&path),
@@ -274,7 +296,7 @@ impl NewTerminalPicker {
                         match result {
                             Ok(project) => {
                                 let _updated = window_handle.update(cx, |_, window, cx| {
-                                    window.close_dialog(cx);
+                                    close_dialog_slot(&dialog_id, window, cx);
                                     cb(project, window, cx);
                                 });
                             }
@@ -303,6 +325,7 @@ impl NewTerminalPicker {
         cx.notify();
         let cb = Arc::clone(&self.callbacks.on_open_project);
         let window_handle = window.window_handle();
+        let dialog_id = Rc::clone(&self.dialog_id);
         run_core(
             cx,
             move |core| core.create_project(&parent, &name),
@@ -311,7 +334,7 @@ impl NewTerminalPicker {
                 match result {
                     Ok(project) => {
                         let _updated = window_handle.update(cx, |_, window, cx| {
-                            window.close_dialog(cx);
+                            close_dialog_slot(&dialog_id, window, cx);
                             cb(project, window, cx);
                         });
                     }
@@ -338,6 +361,7 @@ impl NewTerminalPicker {
         cx.notify();
         let cb = Arc::clone(&self.callbacks.on_open_project);
         let window_handle = window.window_handle();
+        let dialog_id = Rc::clone(&self.dialog_id);
         run_core(
             cx,
             move |core| core.clone_project(&url, &parent),
@@ -346,7 +370,7 @@ impl NewTerminalPicker {
                 match result {
                     Ok(project) => {
                         let _updated = window_handle.update(cx, |_, window, cx| {
-                            window.close_dialog(cx);
+                            close_dialog_slot(&dialog_id, window, cx);
                             cb(project, window, cx);
                         });
                     }
@@ -403,6 +427,7 @@ impl NewTerminalPicker {
         cx.notify();
         let cb = Arc::clone(&self.callbacks.on_open_project);
         let window_handle = window.window_handle();
+        let dialog_id = Rc::clone(&self.dialog_id);
         run_core(
             cx,
             move |core| core.clone_github_repository(&name_with_owner, &parent),
@@ -411,7 +436,7 @@ impl NewTerminalPicker {
                 match result {
                     Ok(project) => {
                         let _updated = window_handle.update(cx, |_, window, cx| {
-                            window.close_dialog(cx);
+                            close_dialog_slot(&dialog_id, window, cx);
                             cb(project, window, cx);
                         });
                     }
@@ -453,7 +478,7 @@ impl NewTerminalPicker {
                 cx.stop_propagation();
             }
             "escape" => {
-                window.close_dialog(cx);
+                self.close_self(window, cx);
                 cx.stop_propagation();
             }
             _ => {}
@@ -530,7 +555,7 @@ impl Render for NewTerminalPicker {
                                         .active(|s| s.bg(cx.theme().list_active))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             let cb = Arc::clone(&this.callbacks.on_open_home);
-                                            window.close_dialog(cx);
+                                            this.close_self(window, cx);
                                             cb(window, cx);
                                         }))
                                         .child(
@@ -570,7 +595,7 @@ impl Render for NewTerminalPicker {
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 let cb =
                                                     Arc::clone(&this.callbacks.on_open_project);
-                                                window.close_dialog(cx);
+                                                this.close_self(window, cx);
                                                 cb(project_click.clone(), window, cx);
                                             }))
                                             .child(

@@ -1,14 +1,23 @@
 //! File extension to editor language, tree-sitter grammar, and managed LSP server mapping.
 
-/// Maps a file path's extension to Oxide's editor language ID.
+/// Maps a file path's extension (or filename) to Oxide's editor language ID.
 pub fn editor_language(path: &str) -> &'static str {
-    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    if file_name.eq_ignore_ascii_case("cmakelists.txt") {
+        return "cmake";
+    }
+    let ext = file_name
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     match ext.as_str() {
         "py" => "python",
         "rs" => "rust",
         "c" | "h" => "c",
         "cc" | "cpp" | "cxx" | "hpp" => "cpp",
-        "ts" | "tsx" => "typescript",
+        "ts" => "typescript",
+        "tsx" => "tsx",
         "js" | "jsx" | "mjs" => "javascript",
         "json" => "json",
         "css" => "css",
@@ -22,6 +31,10 @@ pub fn editor_language(path: &str) -> &'static str {
         "sql" => "sql",
         "go" => "go",
         "java" => "java",
+        "swift" => "swift",
+        "cs" => "csharp",
+        "proto" => "proto",
+        "cmake" => "cmake",
         "diff" | "patch" => "diff",
         _ => "plaintext",
     }
@@ -31,7 +44,7 @@ pub fn editor_language(path: &str) -> &'static str {
 pub fn server_language(language: &str) -> Option<&'static str> {
     match language {
         "c" | "cpp" => Some("cpp"),
-        "javascript" | "typescript" => Some("typescript"),
+        "javascript" | "typescript" | "tsx" => Some("typescript"),
         "python" => Some("python"),
         "rust" => Some("rust"),
         "java" => Some("java"),
@@ -64,6 +77,7 @@ pub fn language_display_label(language: &str) -> &'static str {
         "c" => "C",
         "cpp" => "C++",
         "typescript" => "TypeScript",
+        "tsx" => "TSX",
         "javascript" => "JavaScript",
         "json" => "JSON",
         "css" => "CSS",
@@ -77,6 +91,10 @@ pub fn language_display_label(language: &str) -> &'static str {
         "sql" => "SQL",
         "go" => "Go",
         "java" => "Java",
+        "swift" => "Swift",
+        "csharp" => "C#",
+        "proto" => "Protobuf",
+        "cmake" => "CMake",
         "diff" => "Diff",
         _ => "Plain Text",
     }
@@ -87,6 +105,7 @@ pub const ALL_EDITOR_LANGUAGES: &[&str] = &[
     "rust",
     "python",
     "typescript",
+    "tsx",
     "javascript",
     "c",
     "cpp",
@@ -102,5 +121,9 @@ pub const ALL_EDITOR_LANGUAGES: &[&str] = &[
     "sql",
     "go",
     "java",
+    "swift",
+    "csharp",
+    "proto",
+    "cmake",
     "diff",
 ];

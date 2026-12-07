@@ -1,12 +1,14 @@
 //! Multi-tab Code workbench with `gpui-kit` `Editor`, optimistic saves, Quick Open,
 //! Problems drawer, Language popover, and native LSP integration.
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::DialogId;
 use gpui_kit::component::input::{
     DocumentColorProvider, DocumentRangeSemanticTokensProvider, Editor, EditorState, Enter,
     Escape as InputEscape, GoToDefinition as EditorGoToDefinition, GutterDecorationCollection,
@@ -45,7 +47,7 @@ use super::diagnostics::{
 use super::editing::{
     TextEdit, all_occurrences, compute_delete_lines, compute_duplicate_lines,
     compute_insert_line_below, compute_move_lines_down, compute_move_lines_up,
-    compute_toggle_block_comment, compute_toggle_line_comment, next_occurrence, word_range_at,
+    compute_toggle_block_comment, compute_toggle_line_comment, word_range_at,
 };
 use super::indentation::{
     LineEnding, aligned_tab_spaces, byte_range_to_utf16, compute_electric_outdent,
@@ -113,6 +115,7 @@ struct EditorTab {
     bracket_color_decorations: TextDecorationCollection,
     word_occurrence_decorations: RangeDecorationCollection,
     last_selection: Range<usize>,
+    cached_bracket_pairs: Vec<super::visuals::BracketPairInfo>,
     last_bracket_match_ranges: Vec<Range<usize>>,
     last_word_occurrence_ranges: Vec<Range<usize>>,
     symbols: Vec<DocumentSymbolItem>,
@@ -192,6 +195,21 @@ fn filter_cached_files(files: &[(String, String)], query: &str, limit: usize) ->
         .collect()
 }
 
+fn close_dialog_slot(slot: &Cell<Option<DialogId>>, window: &mut Window, cx: &mut App) {
+    if let Some(id) = slot.get() {
+        window.close_dialog_by_id(id, cx);
+    } else {
+        window.close_dialog(cx);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorModalKind {
+    QuickOpen,
+    GoToLine,
+    GoToSymbol,
+}
+
 struct QuickOpenModal {
     project_id: Option<u32>,
     root_path: String,
@@ -203,6 +221,7 @@ struct QuickOpenModal {
     cached_files: Option<Vec<(String, String)>>,
     on_pick: QuickOpenPickCallback,
     on_goto_line: Option<GoToLineCallback>,
+    dialog_id: Rc<Cell<Option<DialogId>>>,
     _index_task: Option<Task<()>>,
     _search_task: Option<Task<()>>,
     _sub: Subscription,
@@ -237,12 +256,12 @@ impl QuickOpenModal {
                             && let Some(cb) = &this.on_goto_line
                         {
                             let cb = Rc::clone(cb);
-                            window.close_dialog(cx);
+                            close_dialog_slot(&this.dialog_id, window, cx);
                             cb(line, col, window, cx);
                         }
                     } else if let Some(path) = this.results.get(this.selected).cloned() {
                         let on_pick = Rc::clone(&this.on_pick);
-                        window.close_dialog(cx);
+                        close_dialog_slot(&this.dialog_id, window, cx);
                         on_pick(path, window, cx);
                     }
                 }
@@ -261,6 +280,7 @@ impl QuickOpenModal {
             cached_files: None,
             on_pick,
             on_goto_line,
+            dialog_id: Rc::new(Cell::new(None)),
             _index_task: None,
             _search_task: None,
             _sub: sub,
@@ -384,6 +404,7 @@ impl Render for QuickOpenModal {
         let active_path = self.active_path.clone();
         let results = self.results.clone();
         let selected = self.selected;
+        let dialog_id = Rc::clone(&self.dialog_id);
         v_flex()
             .w_full()
             .gap_2()
@@ -410,7 +431,7 @@ impl Render for QuickOpenModal {
                                 && let Some(cb) = &this.on_goto_line
                             {
                                 let cb = Rc::clone(cb);
-                                window.close_dialog(cx);
+                                close_dialog_slot(&this.dialog_id, window, cx);
                                 cb(line, col, window, cx);
                             }
                             cx.stop_propagation();
@@ -418,7 +439,7 @@ impl Render for QuickOpenModal {
                         }
                         if let Some(path) = this.results.get(this.selected).cloned() {
                             let on_pick = Rc::clone(&this.on_pick);
-                            window.close_dialog(cx);
+                            close_dialog_slot(&this.dialog_id, window, cx);
                             on_pick(path, window, cx);
                         }
                         cx.stop_propagation();
@@ -441,6 +462,7 @@ impl Render for QuickOpenModal {
                     ),
                 };
                 let on_goto_line = self.on_goto_line_cb();
+                let dialog_id_row = Rc::clone(&dialog_id);
                 v_flex()
                     .child(
                         h_flex()
@@ -457,7 +479,7 @@ impl Render for QuickOpenModal {
                                         if let (Some((line, col)), Some(cb)) =
                                             (parsed_line_col, on_goto_line.as_ref())
                                         {
-                                            window.close_dialog(cx);
+                                            close_dialog_slot(&dialog_id_row, window, cx);
                                             cb(line, col, window, cx);
                                         }
                                     })
@@ -486,6 +508,7 @@ impl Render for QuickOpenModal {
                         let p_click = path.clone();
                         let on_pick = Rc::clone(&self.on_pick);
                         let palette = OxideTheme::read(cx).palette;
+                        let dialog_id_row = Rc::clone(&dialog_id);
                         h_flex()
                             .id(("qo-row", idx))
                             .px_2p5()
@@ -496,7 +519,7 @@ impl Render for QuickOpenModal {
                             .hover(|el| el.bg(theme.list_hover))
                             .active(|el| el.bg(palette.element_active))
                             .on_click(move |_, window, cx| {
-                                window.close_dialog(cx);
+                                close_dialog_slot(&dialog_id_row, window, cx);
                                 on_pick(p_click.clone(), window, cx);
                             })
                             .child(
@@ -523,6 +546,7 @@ struct GoToLineModal {
     current_line: u32,
     total_lines: u32,
     on_submit: GoToLineCallback,
+    dialog_id: Rc<Cell<Option<DialogId>>>,
     _sub: Subscription,
 }
 
@@ -546,7 +570,7 @@ impl GoToLineModal {
                     let raw = state.read(cx).value().to_string();
                     if let Some((line, col)) = parse_line_col_input(&raw) {
                         let on_submit = Rc::clone(&this.on_submit);
-                        window.close_dialog(cx);
+                        close_dialog_slot(&this.dialog_id, window, cx);
                         on_submit(line, col, window, cx);
                     }
                 }
@@ -559,6 +583,7 @@ impl GoToLineModal {
             current_line,
             total_lines,
             on_submit,
+            dialog_id: Rc::new(Cell::new(None)),
             _sub: sub,
         }
     }
@@ -588,7 +613,7 @@ impl Render for GoToLineModal {
                     let raw = this.input.read(cx).value().to_string();
                     if let Some((line, col)) = parse_line_col_input(&raw) {
                         let on_submit = Rc::clone(&this.on_submit);
-                        window.close_dialog(cx);
+                        close_dialog_slot(&this.dialog_id, window, cx);
                         on_submit(line, col, window, cx);
                     }
                     cx.stop_propagation();
@@ -612,6 +637,7 @@ struct GoToSymbolModal {
     loading: bool,
     unavailable_message: Option<String>,
     on_pick: GoToSymbolPickCallback,
+    dialog_id: Rc<Cell<Option<DialogId>>>,
     _sub: Subscription,
     _fetch_task: Option<Task<()>>,
 }
@@ -637,7 +663,7 @@ impl GoToSymbolModal {
                 InputEvent::PressEnter { .. } => {
                     if let Some(sym) = this.filtered.get(this.selected).cloned() {
                         let on_pick = Rc::clone(&this.on_pick);
-                        window.close_dialog(cx);
+                        close_dialog_slot(&this.dialog_id, window, cx);
                         on_pick(sym, window, cx);
                     }
                 }
@@ -675,6 +701,7 @@ impl GoToSymbolModal {
             loading: true,
             unavailable_message: None,
             on_pick,
+            dialog_id: Rc::new(Cell::new(None)),
             _sub: sub,
             _fetch_task: Some(fetch_task),
         }
@@ -708,7 +735,7 @@ impl Render for GoToSymbolModal {
                     "enter" => {
                         if let Some(sym) = this.filtered.get(this.selected).cloned() {
                             let on_pick = Rc::clone(&this.on_pick);
-                            window.close_dialog(cx);
+                            close_dialog_slot(&this.dialog_id, window, cx);
                             on_pick(sym, window, cx);
                         }
                         cx.stop_propagation();
@@ -759,6 +786,7 @@ impl Render for GoToSymbolModal {
                     .children(filtered.into_iter().enumerate().map(|(idx, sym)| {
                         let s_click = sym.clone();
                         let on_pick = Rc::clone(&self.on_pick);
+                        let dialog_id_row = Rc::clone(&self.dialog_id);
                         let kind = symbol_kind_label(sym.kind);
                         let line_1based = sym.selection_range.start.line + 1;
                         let indent = (sym.depth.min(4) as f32) * 12.0;
@@ -775,7 +803,7 @@ impl Render for GoToSymbolModal {
                             .hover(|el| el.bg(theme.list_hover))
                             .active(|el| el.bg(palette.element_active))
                             .on_click(move |_, window, cx| {
-                                window.close_dialog(cx);
+                                close_dialog_slot(&dialog_id_row, window, cx);
                                 on_pick(s_click.clone(), window, cx);
                             })
                             .child(
@@ -872,6 +900,7 @@ pub struct CodeWorkbenchView {
     signature_help: Option<SignatureHelpState>,
     _signature_help_task: Task<()>,
     signature_help_seq: u64,
+    active_modal_dialog: Option<(EditorModalKind, DialogId)>,
 }
 
 impl CodeWorkbenchView {
@@ -961,6 +990,7 @@ impl CodeWorkbenchView {
             signature_help: None,
             _signature_help_task: Task::ready(()),
             signature_help_seq: 0,
+            active_modal_dialog: None,
         }
     }
 
@@ -1362,6 +1392,7 @@ impl CodeWorkbenchView {
             bracket_color_decorations,
             word_occurrence_decorations,
             last_selection: 0..0,
+            cached_bracket_pairs: Vec::new(),
             last_bracket_match_ranges: Vec::new(),
             last_word_occurrence_ranges: Vec::new(),
             symbols: Vec::new(),
@@ -1794,43 +1825,35 @@ impl CodeWorkbenchView {
             (state.value().to_string(), state.selected_range())
         };
 
-        let pairs = if full_rescan || sel.is_empty() {
-            Some(scan_brackets(&text, &lang))
-        } else {
-            None
-        };
-
         if full_rescan {
+            let pairs = scan_brackets(&text, &lang);
             let color_coll = self.tabs[tab_idx].bracket_color_decorations.clone();
             if colorize {
                 let colors = bracket_pair_colors(&palette);
-                let mut decs = Vec::new();
-                if let Some(pairs) = &pairs {
-                    decs.reserve(pairs.len() * 2);
-                    for pair in pairs {
-                        let color = colors[pair.depth % colors.len()];
-                        let style = HighlightStyle {
-                            color: Some(color),
-                            ..Default::default()
-                        };
-                        decs.push(TextDecoration::new(pair.open.clone(), style));
-                        decs.push(TextDecoration::new(pair.close.clone(), style));
-                    }
+                let mut decs = Vec::with_capacity(pairs.len() * 2);
+                for pair in &pairs {
+                    let color = colors[pair.depth % colors.len()];
+                    let style = HighlightStyle {
+                        color: Some(color),
+                        ..Default::default()
+                    };
+                    decs.push(TextDecoration::new(pair.open.clone(), style));
+                    decs.push(TextDecoration::new(pair.close.clone(), style));
                 }
                 color_coll.set(decs, cx);
             } else {
                 color_coll.clear(cx);
             }
+            self.tabs[tab_idx].cached_bracket_pairs = pairs;
         }
 
         let match_ranges = if sel.is_empty() {
-            pairs
-                .as_deref()
-                .and_then(|p| {
-                    super::visuals::find_matching_bracket_in_pairs(p, sel.start)
-                        .map(|m| vec![m.bracket, m.matching])
-                })
-                .unwrap_or_default()
+            super::visuals::find_matching_bracket_in_pairs(
+                &self.tabs[tab_idx].cached_bracket_pairs,
+                sel.start,
+            )
+            .map(|m| vec![m.bracket, m.matching])
+            .unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -2439,11 +2462,16 @@ impl CodeWorkbenchView {
         let path_for_discard = rel_path.to_string();
         let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path).to_string();
 
-        window.open_alert_dialog(cx, move |dialog, _, _| {
+        let dialog_id = Rc::new(Cell::new(None));
+        let dialog_id_build = Rc::clone(&dialog_id);
+        let opened_id = window.open_alert_dialog(cx, move |dialog, _, _| {
             let es = entity.clone();
             let ed = entity.clone();
             let ps = path_for_save.clone();
             let pd = path_for_discard.clone();
+            let id_cancel = Rc::clone(&dialog_id_build);
+            let id_discard = Rc::clone(&dialog_id_build);
+            let id_save = Rc::clone(&dialog_id_build);
             dialog
                 .title("Unsaved changes")
                 .description(format!(
@@ -2457,7 +2485,9 @@ impl CodeWorkbenchView {
                             Button::new("tab-close-cancel")
                                 .ghost()
                                 .label("Cancel")
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                                .on_click(move |_, window, cx| {
+                                    close_dialog_slot(&id_cancel, window, cx);
+                                }),
                         )
                         .child(
                             Button::new("tab-close-discard")
@@ -2465,7 +2495,7 @@ impl CodeWorkbenchView {
                                 .label("Discard")
                                 .on_click(move |_, window, cx| {
                                     ed.update(cx, |this, cx| this.force_close_tab(&pd, cx));
-                                    window.close_dialog(cx);
+                                    close_dialog_slot(&id_discard, window, cx);
                                 }),
                         )
                         .child(
@@ -2476,11 +2506,12 @@ impl CodeWorkbenchView {
                                     es.update(cx, |this, cx| {
                                         this.save_file(&ps, true, window, cx);
                                     });
-                                    window.close_dialog(cx);
+                                    close_dialog_slot(&id_save, window, cx);
                                 }),
                         ),
                 )
         });
+        dialog_id.set(Some(opened_id));
     }
 
     fn force_close_tab(&mut self, rel_path: &str, cx: &mut Context<Self>) {
@@ -2543,13 +2574,28 @@ impl CodeWorkbenchView {
         Some((segments, symbol_chain))
     }
 
+    fn take_or_toggle_modal(
+        &mut self,
+        kind: EditorModalKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some((open_kind, id)) = self.active_modal_dialog.take() {
+            window.close_dialog_by_id(id, cx);
+            if open_kind == kind {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn toggle_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if window.has_active_dialog(cx) {
-            window.close_dialog(cx);
+        if self.take_or_toggle_modal(EditorModalKind::QuickOpen, window, cx) {
             return;
         }
         let weak_pick = cx.entity().downgrade();
         let weak_goto = cx.entity().downgrade();
+        let weak_close = cx.entity().downgrade();
         let active_path = self.active_path.clone();
         let modal = cx.new(|cx| {
             QuickOpenModal::new(
@@ -2570,9 +2616,26 @@ impl CodeWorkbenchView {
                 cx,
             )
         });
-        window.open_dialog(cx, move |dialog, _, _| {
-            dialog.title("Quick Open").w(px(560.)).child(modal.clone())
+        let modal_for_dialog = modal.clone();
+        let dialog_id = window.open_dialog(cx, move |dialog, _, _| {
+            let weak_close = weak_close.clone();
+            dialog
+                .title("Quick Open")
+                .w(px(560.))
+                .on_close(move |_, _, cx| {
+                    let _updated = weak_close.update(cx, |this, _| {
+                        if this
+                            .active_modal_dialog
+                            .is_some_and(|(k, _)| k == EditorModalKind::QuickOpen)
+                        {
+                            this.active_modal_dialog = None;
+                        }
+                    });
+                })
+                .child(modal_for_dialog.clone())
         });
+        modal.read(cx).dialog_id.set(Some(dialog_id));
+        self.active_modal_dialog = Some((EditorModalKind::QuickOpen, dialog_id));
     }
 
     pub fn go_to_line_1based(
@@ -2595,8 +2658,7 @@ impl CodeWorkbenchView {
     }
 
     pub fn toggle_go_to_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if window.has_active_dialog(cx) {
-            window.close_dialog(cx);
+        if self.take_or_toggle_modal(EditorModalKind::GoToLine, window, cx) {
             return;
         }
         let Some(tab) = self.active_tab() else {
@@ -2613,6 +2675,7 @@ impl CodeWorkbenchView {
             (pos.line + 1, lines)
         };
         let weak = cx.entity().downgrade();
+        let weak_close = cx.entity().downgrade();
         let modal = cx.new(|cx| {
             GoToLineModal::new(
                 current_line,
@@ -2626,14 +2689,30 @@ impl CodeWorkbenchView {
                 cx,
             )
         });
-        window.open_dialog(cx, move |dialog, _, _| {
-            dialog.title("Go to Line").w(px(460.)).child(modal.clone())
+        let modal_for_dialog = modal.clone();
+        let dialog_id = window.open_dialog(cx, move |dialog, _, _| {
+            let weak_close = weak_close.clone();
+            dialog
+                .title("Go to Line")
+                .w(px(460.))
+                .on_close(move |_, _, cx| {
+                    let _updated = weak_close.update(cx, |this, _| {
+                        if this
+                            .active_modal_dialog
+                            .is_some_and(|(k, _)| k == EditorModalKind::GoToLine)
+                        {
+                            this.active_modal_dialog = None;
+                        }
+                    });
+                })
+                .child(modal_for_dialog.clone())
         });
+        modal.read(cx).dialog_id.set(Some(dialog_id));
+        self.active_modal_dialog = Some((EditorModalKind::GoToLine, dialog_id));
     }
 
     pub fn toggle_go_to_symbol(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if window.has_active_dialog(cx) {
-            window.close_dialog(cx);
+        if self.take_or_toggle_modal(EditorModalKind::GoToSymbol, window, cx) {
             return;
         }
         let Some(tab) = self.active_tab() else {
@@ -2654,6 +2733,7 @@ impl CodeWorkbenchView {
             )),
         };
         let weak = cx.entity().downgrade();
+        let weak_close = cx.entity().downgrade();
         let path_for_pick = path;
         let modal = cx.new(|cx| {
             GoToSymbolModal::new(
@@ -2668,12 +2748,26 @@ impl CodeWorkbenchView {
                 cx,
             )
         });
-        window.open_dialog(cx, move |dialog, _, _| {
+        let modal_for_dialog = modal.clone();
+        let dialog_id = window.open_dialog(cx, move |dialog, _, _| {
+            let weak_close = weak_close.clone();
             dialog
                 .title("Go to Symbol in File")
                 .w(px(560.))
-                .child(modal.clone())
+                .on_close(move |_, _, cx| {
+                    let _updated = weak_close.update(cx, |this, _| {
+                        if this
+                            .active_modal_dialog
+                            .is_some_and(|(k, _)| k == EditorModalKind::GoToSymbol)
+                        {
+                            this.active_modal_dialog = None;
+                        }
+                    });
+                })
+                .child(modal_for_dialog.clone())
         });
+        modal.read(cx).dialog_id.set(Some(dialog_id));
+        self.active_modal_dialog = Some((EditorModalKind::GoToSymbol, dialog_id));
     }
 
     fn on_go_to_line_action(&mut self, _: &GoToLine, window: &mut Window, cx: &mut Context<Self>) {
@@ -3960,8 +4054,20 @@ impl CodeWorkbenchView {
                     state.set_selected_range(range, cx);
                 }
             } else {
+                let existing = state.selections();
                 let needle = &text[sel.clone()];
-                if let Some(next) = next_occurrence(&text, needle, sel.end, sel) {
+                let matches = all_occurrences(&text, needle);
+                let last_end = existing.iter().map(|(r, _)| r.end).max().unwrap_or(sel.end);
+                let next = matches
+                    .iter()
+                    .find(|m| m.start >= last_end && !existing.iter().any(|(r, _)| r == *m))
+                    .or_else(|| {
+                        matches
+                            .iter()
+                            .find(|m| !existing.iter().any(|(r, _)| r == *m))
+                    })
+                    .cloned();
+                if let Some(next) = next {
                     state.add_selection(next, cx);
                 }
             }
@@ -3986,11 +4092,10 @@ impl CodeWorkbenchView {
                 return;
             };
             let matches = all_occurrences(&text, &text[range]);
-            if let Some((first, rest)) = matches.split_first() {
-                state.set_selected_range(first.clone(), cx);
-                for m in rest {
-                    state.add_selection(m.clone(), cx);
-                }
+            if !matches.is_empty() {
+                let selections: Vec<(Range<usize>, bool)> =
+                    matches.into_iter().map(|r| (r, false)).collect();
+                state.set_selections(selections, cx);
             }
         });
     }
@@ -4280,6 +4385,7 @@ impl Render for CodeWorkbenchView {
                                             },
                                         ))
                                     })
+                                    .occlude(true)
                                     .when(is_dirty, |row| {
                                         row.child(
                                             div()

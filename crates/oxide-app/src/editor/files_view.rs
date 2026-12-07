@@ -1208,6 +1208,7 @@ impl Render for FilesView {
                                                     },
                                                 ))
                                             })
+                                            .occlude(true)
                                             .child(
                                                 h_flex()
                                                     .flex_1()

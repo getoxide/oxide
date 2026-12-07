@@ -16,7 +16,7 @@ x11 = ["gpui-kit/x11"]
 base64 = { workspace = true }
 crossbeam-channel = { workspace = true }
 flate2 = "1"
-gpui-kit = { version = "0.12.0", default-features = false, features = [
+gpui-kit = { version = "0.13.0", default-features = false, features = [
     "gpui-pre",
     "component",
     "assets",
@@ -40,6 +40,10 @@ gpui-kit = { version = "0.12.0", default-features = false, features = [
     "tree-sitter-go",
     "tree-sitter-java",
     "tree-sitter-diff",
+    "tree-sitter-swift",
+    "tree-sitter-csharp",
+    "tree-sitter-proto",
+    "tree-sitter-cmake",
 ] }
 lsp-types = { version = "0.97.0", features = ["proposed"] }
 minisign-verify = "0.3.0"
@@ -51,12 +55,12 @@ semver = "1.0.28"
 serde = { workspace = true }
 serde_json = { workspace = true }
 tar = "0.4"
-tree-sitter = "0.26"
+tree-sitter = "0.27"
 url = "2"
 vt100 = "0.18.1"
 
 [dev-dependencies]
-gpui-kit = { version = "0.12.0", default-features = false, features = ["gpui-pre", "component", "assets", "web-threads", "test-support"] }
+gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "component", "assets", "web-threads", "test-support"] }
 tempfile = { workspace = true }
 
 [build-dependencies]

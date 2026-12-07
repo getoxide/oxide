@@ -3081,6 +3081,7 @@ impl Render for TerminalSessionView {
                                     },
                                 ))
                             })
+                            .occlude(true)
                             .child(div().flex_1())
                             .children(self.blocks.iter().enumerate().map(|(ix, block)| {
                                 let is_running = block.started && !block.ended && !blocks_closed;
@@ -3245,6 +3246,7 @@ impl Render for TerminalSessionView {
                                                     },
                                                 ))
                                             })
+                                            .occlude(true)
                                             .child(
                                                 // The $ hangs in the gutter, so the command keeps its output's text edge.
                                                 h_flex()

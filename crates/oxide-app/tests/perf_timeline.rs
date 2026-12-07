@@ -5,7 +5,7 @@
     reason = "performance regression tests: unwrap/expect/panic are test failures"
 )]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,6 +27,18 @@ use oxide_core::{
     MergeState, PullRequest, PullRequestCheck, PullRequestDetail, PullRequestPhase,
     TimelineComment, TimelineItem,
 };
+
+fn ready_task<T: 'static>(task: gpui_kit::Task<T>) -> T {
+    use std::future::Future as _;
+    let mut task = std::pin::pin!(task);
+    match task
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    {
+        std::task::Poll::Ready(output) => output,
+        std::task::Poll::Pending => panic!("the task has not finished; run the executor first"),
+    }
+}
 
 fn heavy_markdown_timeline(count: usize) -> Vec<TimelineItem> {
     (0..count)
@@ -58,9 +70,9 @@ fn issues_and_pr_450_item_timelines_render_in_viewport_time(cx: &mut TestAppCont
     let core = Arc::new(Core::open(temp.path()).expect("open core"));
     let storage = UiStorage::in_memory();
 
-    let mut issues_slot: Option<Entity<IssuesSurface>> = None;
-    let mut prs_slot: Option<Entity<PullRequestsSurface>> = None;
-    let (handle, _) = cx.update(|cx| {
+    let prs_slot: Rc<RefCell<Option<Entity<PullRequestsSurface>>>> = Rc::new(RefCell::new(None));
+    let prs_slot_build = Rc::clone(&prs_slot);
+    let task = cx.update(|cx| {
         init_app(&core, storage, cx);
         gpui_kit::open_window(
             WindowOptions {
@@ -71,19 +83,18 @@ fn issues_and_pr_450_item_timelines_render_in_viewport_time(cx: &mut TestAppCont
                 ..Default::default()
             },
             cx,
-            |window, cx| {
+            move |window, cx| {
                 let model = cx.new(WorkspaceModel::new);
                 let issues = cx.new(|cx| IssuesSurface::new(model.clone(), window, cx));
                 let prs = cx.new(|cx| PullRequestsSurface::new(model, window, cx));
-                issues_slot = Some(issues.clone());
-                prs_slot = Some(prs);
+                *prs_slot_build.borrow_mut() = Some(prs);
                 issues
             },
         )
-        .expect("open window")
     });
-    let issues = issues_slot.expect("issues surface");
-    let prs = prs_slot.expect("prs surface");
+    cx.run_until_parked();
+    let (handle, issues) = ready_task(task).expect("open window");
+    let prs = prs_slot.borrow_mut().take().expect("prs surface");
 
     let item_count = if cfg!(debug_assertions) { 60 } else { 450 };
     let timeline = heavy_markdown_timeline(item_count);
@@ -222,7 +233,7 @@ fn issues_and_pr_450_item_timelines_render_in_viewport_time(cx: &mut TestAppCont
     })
     .unwrap();
 
-    let pr_handle = cx.update(|cx| {
+    let pr_task = cx.update(|cx| {
         let prs_view = prs.clone();
         cx.open_window(
             WindowOptions {
@@ -234,8 +245,9 @@ fn issues_and_pr_450_item_timelines_render_in_viewport_time(cx: &mut TestAppCont
             },
             move |_, _| prs_view,
         )
-        .expect("open pr window")
     });
+    cx.run_until_parked();
+    let pr_handle = ready_task(pr_task).expect("open pr window");
     cx.update_window(pr_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         let mut pr_steady = Vec::new();
@@ -328,9 +340,9 @@ fn expanded_heavy_pr_and_issue_description_scroll_within_120hz_budget(cx: &mut T
     let core = Arc::new(Core::open(temp.path()).expect("open core"));
     let storage = UiStorage::in_memory();
 
-    let mut issues_slot: Option<Entity<IssuesSurface>> = None;
-    let mut prs_slot: Option<Entity<PullRequestsSurface>> = None;
-    let (handle, _) = cx.update(|cx| {
+    let prs_slot: Rc<RefCell<Option<Entity<PullRequestsSurface>>>> = Rc::new(RefCell::new(None));
+    let prs_slot_build = Rc::clone(&prs_slot);
+    let task = cx.update(|cx| {
         init_app(&core, storage, cx);
         gpui_kit::open_window(
             WindowOptions {
@@ -341,19 +353,18 @@ fn expanded_heavy_pr_and_issue_description_scroll_within_120hz_budget(cx: &mut T
                 ..Default::default()
             },
             cx,
-            |window, cx| {
+            move |window, cx| {
                 let model = cx.new(WorkspaceModel::new);
                 let issues = cx.new(|cx| IssuesSurface::new(model.clone(), window, cx));
                 let prs = cx.new(|cx| PullRequestsSurface::new(model, window, cx));
-                issues_slot = Some(issues.clone());
-                prs_slot = Some(prs);
+                *prs_slot_build.borrow_mut() = Some(prs);
                 issues
             },
         )
-        .expect("open window")
     });
-    let issues = issues_slot.expect("issues surface");
-    let prs = prs_slot.expect("prs surface");
+    cx.run_until_parked();
+    let (handle, issues) = ready_task(task).expect("open window");
+    let prs = prs_slot.borrow_mut().take().expect("prs surface");
 
     let heavy_body = heavy_pr_description_markdown();
     let timeline = heavy_markdown_timeline(60);
@@ -494,7 +505,7 @@ fn expanded_heavy_pr_and_issue_description_scroll_within_120hz_budget(cx: &mut T
     })
     .unwrap();
 
-    let pr_handle = cx.update(|cx| {
+    let pr_task = cx.update(|cx| {
         let prs_view = prs.clone();
         cx.open_window(
             WindowOptions {
@@ -506,8 +517,9 @@ fn expanded_heavy_pr_and_issue_description_scroll_within_120hz_budget(cx: &mut T
             },
             move |_, _| prs_view,
         )
-        .expect("open pr window")
     });
+    cx.run_until_parked();
+    let pr_handle = ready_task(pr_task).expect("open pr window");
     cx.update_window(pr_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         window.click("pr-desc-toggle", cx);

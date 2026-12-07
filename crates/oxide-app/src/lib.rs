@@ -278,31 +278,40 @@ pub fn run() {
 
             let (window_bounds, display_id) = main_window_placement(cx);
             let options = main_window_options(window_bounds, display_id);
-            let window_result = gpui_kit::open_window(options, cx, |window, cx| {
+            let open_task = gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| WorkspaceShell::new(window, cx))
             });
-            oxide_platform::system::configure_hybrid_window();
-
-            if startup_check {
-                match window_result {
-                    Ok(_) => {
-                        schedule_startup_check(true, cx, || {
-                            use std::io::Write as _;
-                            println!("{STARTUP_READY_LINE}");
-                            diag::best_effort(
-                                "flush startup ready line",
-                                std::io::stdout().flush(),
-                            );
-                        });
+            cx.spawn(async move |cx| {
+                let window_result = open_task.await;
+                cx.update(|cx| {
+                    if window_result.is_ok() {
+                        oxide_platform::system::configure_hybrid_window();
                     }
-                    Err(err) => {
-                        eprintln!("oxide startup check failed to open main window: {err:#}");
-                        std::process::exit(1);
+                    if startup_check {
+                        match window_result {
+                            Ok(_) => {
+                                schedule_startup_check(true, cx, || {
+                                    use std::io::Write as _;
+                                    println!("{STARTUP_READY_LINE}");
+                                    diag::best_effort(
+                                        "flush startup ready line",
+                                        std::io::stdout().flush(),
+                                    );
+                                });
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "oxide startup check failed to open main window: {err:#}"
+                                );
+                                std::process::exit(1);
+                            }
+                        }
+                    } else {
+                        diag::best_effort("open main window", window_result);
                     }
-                }
-            } else {
-                diag::best_effort("open main window", window_result);
-            }
+                });
+            })
+            .detach();
         });
 }
 
