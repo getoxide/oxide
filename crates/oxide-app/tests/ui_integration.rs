@@ -152,6 +152,8 @@ fn workspace_shell_vertical_slice_flows(cx: &mut TestAppContext) {
         assert!(window.try_find("new-terminal-picker").is_some());
         window.click("picker-row-home", cx);
         assert_eq!(shell.read(cx).model().read(cx).tabs.len(), 2);
+        // The close button has no width until the pointer is over its row.
+        window.hover(("sidebar-terminal", 2u32), cx);
         window.click(("sidebar-close-terminal", 2u32), cx);
         assert_eq!(shell.read(cx).model().read(cx).tabs.len(), 1);
     })

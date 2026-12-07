@@ -8,12 +8,12 @@ The sidebar showed one still blue dot for any running command, so an agent CLI w
 
 ## Decision
 
-- A Terminal's row shows at most one mark: **working** (pulsing blue), **needs input** (amber), **done** (green), **failed** (red). A folded group shows the most urgent mark of the Terminals it hides.
+- A Terminal's row shows at most one mark: **working** (a turning blue arc), **needs input** (an amber speech bubble), **done** (a green check), **failed** (a red triangle). Each has its own shape, so colour is not the only cue. The last three also tint the row. A folded group shows the most urgent mark of the Terminals it hides.
 - Done, failed and needs input are alerts: they go once the Terminal is on screen with Oxide in front, and never appear for a Terminal the user is already looking at.
 - A program that sends OSC 7501 (the Program Status Protocol) reports is believed, and Oxide answers its `7501;?` query. Claude Code, Codex, OpenCode and Antigravity CLI do so with no configuration. A turn that ends in `idle` instead of `done` is done.
 - Any other command is working while it runs and, when it ends, done (exit 0) or failed; exit 130, the user's own Ctrl+C, leaves nothing.
 - A recognised agent CLI that sends no report has no mark while it runs: being open is not working.
-- Nothing is read from screen text or window titles, and Oxide adds no launch flags, hooks or provider configuration. The status changes only the mark.
+- Nothing is read from screen text or window titles, and Oxide adds no launch flags, hooks or provider configuration. The status changes only how the row looks.
 
 ## Considered options
 

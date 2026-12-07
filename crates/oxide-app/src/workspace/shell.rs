@@ -47,7 +47,7 @@ use crate::terminal::sidebar_entries::{
     SidebarEntry, readable_path, sidebar_entries, sidebar_order, terminal_display_title,
 };
 use crate::terminal::status::TerminalStatus;
-use crate::terminal::status_mark::status_mark;
+use crate::terminal::status_mark::{status_color, status_mark};
 use crate::theme::OxideTheme;
 use crate::updates::{self, UpdatesGlobal};
 
@@ -117,6 +117,8 @@ pub struct WorkspaceShell {
     settings_view: Entity<SettingsView>,
     menu_bar: Entity<AppMenuBar>,
     renaming_tab: Option<(u32, Entity<InputState>, Subscription)>,
+    /// The Terminal whose sidebar row is under the pointer.
+    hovered_terminal: Option<u32>,
     last_synced: Option<LastSyncedChildren>,
     auto_start_terminals: bool,
     focus_handle: FocusHandle,
@@ -280,6 +282,7 @@ impl WorkspaceShell {
             settings_view,
             menu_bar,
             renaming_tab: None,
+            hovered_terminal: None,
             last_synced: None,
             auto_start_terminals,
             focus_handle,
@@ -845,11 +848,14 @@ impl WorkspaceShell {
             .as_ref()
             .is_some_and(|(id, _, _)| *id == tab_id);
         let title = terminal_display_title(tab);
-        let folder_for_copy = tab.folder.clone();
         let can_add_project = project_id.is_none() && tab.shell_id.is_some();
         let agent = tab.running.as_ref().and_then(|running| running.agent);
         let status = tab.status;
-        let row_group: gpui_kit::SharedString = format!("sidebar-row-{tab_id}").into();
+        // An alert tints the whole row; the selected row keeps the selection colour.
+        let tint = status
+            .filter(|s| s.is_alert())
+            .map(|s| status_color(s, &palette));
+        let is_hovered = self.hovered_terminal == Some(tab_id);
 
         let model_select = self.model.clone();
         let model_close = self.model.clone();
@@ -861,7 +867,15 @@ impl WorkspaceShell {
 
         h_flex()
             .id(("sidebar-terminal", tab_id))
-            .group(row_group.clone())
+            .test_support()
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.hovered_terminal = Some(tab_id);
+                } else if this.hovered_terminal == Some(tab_id) {
+                    this.hovered_terminal = None;
+                }
+                cx.notify();
+            }))
             .relative()
             .w_full()
             .min_h(px(30.0))
@@ -875,7 +889,12 @@ impl WorkspaceShell {
             .when(is_selected, |row| {
                 row.bg(palette.element).text_color(palette.text_bright)
             })
-            .when(!is_selected, |row| row.hover(|s| s.bg(palette.elevated)))
+            .when(!is_selected, |row| match tint {
+                Some(color) => row
+                    .bg(color.opacity(0.10))
+                    .hover(move |s| s.bg(color.opacity(0.16))),
+                None => row.hover(|s| s.bg(palette.elevated)),
+            })
             .active(|s| s.bg(palette.element_active))
             .on_click(
                 cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {
@@ -1072,31 +1091,29 @@ impl WorkspaceShell {
                     .into_any_element()
             })
             .child(
+                // The close button takes room only under the pointer, so the status mark sits at
+                // the row's edge. A hover style can't do this: it repaints but doesn't lay out.
                 h_flex()
                     .gap_1()
                     .items_center()
                     .when_some(status, |el, status| {
                         el.child(status_mark(status, tab_id, &palette))
                     })
-                    .child(
-                        div()
-                            .opacity(0.0)
-                            .group_hover(row_group, |s| s.opacity(1.0))
-                            .child(
-                                Button::new(("sidebar-close-terminal", tab_id))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Close)
-                                    .tooltip("Close terminal")
-                                    .on_click(move |_, window, cx| {
-                                        cx.stop_propagation();
-                                        let _ = &folder_for_copy;
-                                        model_close.update(cx, |m, cx| {
-                                            m.request_close_terminal(tab_id, window, cx)
-                                        });
-                                    }),
-                            ),
-                    ),
+                    .when(is_hovered, |el| {
+                        el.child(
+                            Button::new(("sidebar-close-terminal", tab_id))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .tooltip("Close terminal")
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    model_close.update(cx, |m, cx| {
+                                        m.request_close_terminal(tab_id, window, cx)
+                                    });
+                                }),
+                        )
+                    }),
             )
     }
 

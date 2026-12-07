@@ -17,7 +17,7 @@ A shell session in a folder, shown in the centre of the window and listed in the
 _Avoid_: Thread, session, console, tab, Agent terminal
 
 **Terminal status**:
-The mark on a Terminal's sidebar row: working (pulsing), needs input, done or failed; no mark when there is nothing to tell. An agent CLI says it through OSC 7501 (an idle one has no mark); any other command is working while it runs and ends done or failed by its exit status. Done, failed and needs input go once the user looks at the Terminal. A folded group shows its most urgent one. See ADR-0029.
+The mark on a Terminal's sidebar row: working (a turning arc), needs input, done or failed (each its own glyph, with the row tinted); no mark when there is nothing to tell. An agent CLI says it through OSC 7501 (an idle one has no mark); any other command is working while it runs and ends done or failed by its exit status. Done, failed and needs input go once the user looks at the Terminal. A folded group shows its most urgent one. See ADR-0029.
 _Avoid_: Thread status, running dot, badge
 
 **New Terminal picker**:

@@ -60,6 +60,8 @@ icon_assets!(
         RotateCcw,
         Keyboard,
         Download,
+        Check,
+        MessageSquareWarning,
     ]
 );
 
@@ -162,6 +164,18 @@ const AGENT_ICONS: &[(&str, &[u8])] = &[
     ),
 ];
 
+/// The two layers of the working spinner of a Terminal's row.
+const STATUS_ICONS: &[(&str, &[u8])] = &[
+    (
+        "status-icons/arc.svg",
+        include_bytes!("../assets/status-icons/arc.svg"),
+    ),
+    (
+        "status-icons/track.svg",
+        include_bytes!("../assets/status-icons/track.svg"),
+    ),
+];
+
 /// GPUI [`AssetSource`] serving Oxide's embedded icons and delegating standard UI icons to `gpui-kit`.
 #[derive(Default, Clone, Copy)]
 pub struct OxideAssets;
@@ -178,7 +192,8 @@ impl AssetSource for OxideAssets {
         if let Some(bytes) = crate::editor::file_icons::load_svg(path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
-        if let Some((_, bytes)) = AGENT_ICONS.iter().find(|(key, _)| *key == path) {
+        let mut embedded = AGENT_ICONS.iter().chain(STATUS_ICONS);
+        if let Some((_, bytes)) = embedded.find(|(key, _)| *key == path) {
             return Ok(Some(Cow::Borrowed(*bytes)));
         }
         if let Ok(Some(bytes)) = OxideExtraIcons.load(path) {
@@ -197,6 +212,11 @@ impl AssetSource for OxideAssets {
         }
         if path.is_empty() || path == "agent-icons" {
             for (key, _) in AGENT_ICONS {
+                items.push((*key).into());
+            }
+        }
+        if path.is_empty() || path == "status-icons" {
+            for (key, _) in STATUS_ICONS {
                 items.push((*key).into());
             }
         }
