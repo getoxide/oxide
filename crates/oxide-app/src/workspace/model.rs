@@ -16,6 +16,7 @@ use crate::bridge::{CoreGlobal, run_core};
 use crate::shared::github_cache::GithubProjectCache;
 use crate::storage::{UiStorage, keys};
 use crate::terminal::agent_icons::CliAgent;
+use crate::terminal::status::TerminalStatus;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightTool {
@@ -42,6 +43,8 @@ pub struct TerminalTab {
     pub name: String,
     pub custom_name: bool,
     pub running: Option<RunningProgram>,
+    /// What the row's status mark says; an alert goes once the Terminal is seen (ADR-0029).
+    pub status: Option<TerminalStatus>,
 }
 
 /// The command a Terminal runs, as its sidebar row shows it.
@@ -84,6 +87,8 @@ pub struct WorkspaceModel {
     pub folder_layouts: BTreeMap<String, ProjectLayout>,
     pub folder_last_half: BTreeMap<String, Half>,
     pub open_error: Option<String>,
+    /// Whether Oxide's window is in front; in the background no Terminal is being looked at.
+    window_active: bool,
     /// A native "Quit Oxide?" dialog is waiting for an answer, so another quit request waits.
     quit_prompt_open: bool,
     /// Tabs whose "Close terminal?" check or dialog is still open, so a repeated request waits.
@@ -111,6 +116,7 @@ impl WorkspaceModel {
                         name: t.name,
                         custom_name: t.custom_name,
                         running: None,
+                        status: None,
                     })
                     .collect();
                 (
@@ -130,6 +136,7 @@ impl WorkspaceModel {
                     name: "Terminal 1".to_string(),
                     custom_name: false,
                     running: None,
+                    status: None,
                 };
                 (
                     vec![default_tab],
@@ -168,6 +175,7 @@ impl WorkspaceModel {
             folder_layouts: BTreeMap::new(),
             folder_last_half: BTreeMap::new(),
             open_error: None,
+            window_active: true,
             quit_prompt_open: false,
             closing_tabs: BTreeSet::new(),
             _layout_save_task: None,
@@ -246,6 +254,7 @@ impl WorkspaceModel {
         self.show_tools = !self.show_tools;
         if self.show_tools {
             self.show_settings = false;
+            self.acknowledge_watched();
         }
         cx.notify();
     }
@@ -254,11 +263,13 @@ impl WorkspaceModel {
         self.active_tool = tool;
         self.show_tools = true;
         self.show_settings = false;
+        self.acknowledge_watched();
         cx.notify();
     }
 
     pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
         self.show_settings = !self.show_settings;
+        self.acknowledge_watched();
         cx.notify();
     }
 
@@ -338,6 +349,7 @@ impl WorkspaceModel {
             name: format!("Terminal {id}"),
             custom_name: false,
             running: None,
+            status: None,
         };
         self.tabs.push(tab);
         self.selected_tab_id = Some(id);
@@ -359,6 +371,7 @@ impl WorkspaceModel {
         if let Some(project_id) = self.selected_tab().and_then(|t| t.project_id) {
             self.folded_projects.remove(&project_id);
         }
+        self.acknowledge_watched();
         self.persist_session(&CoreGlobal::read(cx).storage);
         cx.notify();
     }
@@ -399,6 +412,7 @@ impl WorkspaceModel {
                 Some(self.tabs[next_ix].id)
             };
         }
+        self.acknowledge_watched();
         let storage = &CoreGlobal::read(cx).storage;
         storage.remove(&keys::terminal_session(&tab_id.to_string()));
         self.persist_session(storage);
@@ -601,6 +615,51 @@ impl WorkspaceModel {
         }
     }
 
+    /// Whether the user is looking at this Terminal right now.
+    fn is_watched(&self, tab_id: u32) -> bool {
+        self.window_active
+            && !self.show_settings
+            && self.selected_tab_id == Some(tab_id)
+            && self
+                .active_code_target()
+                .is_none_or(|t| self.layout_for_target(&t).maximized != Some(Half::Code))
+    }
+
+    /// Drops the alert of the Terminal now on screen, if any: the user has seen it.
+    fn acknowledge_watched(&mut self) {
+        let Some(id) = self.selected_tab_id.filter(|id| self.is_watched(*id)) else {
+            return;
+        };
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
+            && tab.status.is_some_and(TerminalStatus::is_alert)
+        {
+            tab.status = None;
+        }
+    }
+
+    pub fn set_terminal_status(
+        &mut self,
+        tab_id: u32,
+        status: Option<TerminalStatus>,
+        cx: &mut Context<Self>,
+    ) {
+        let watched = self.is_watched(tab_id);
+        let status = status.filter(|s| !(watched && s.is_alert()));
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+            && tab.status != status
+        {
+            tab.status = status;
+            cx.notify();
+        }
+    }
+
+    /// Whether Oxide's window is the one in front.
+    pub fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.window_active = active;
+        self.acknowledge_watched();
+        cx.notify();
+    }
+
     pub fn set_terminal_shell_id(&mut self, tab_id: u32, shell_id: u32, cx: &mut Context<Self>) {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
             tab.shell_id = Some(shell_id);
@@ -754,6 +813,7 @@ impl WorkspaceModel {
                     Some(half)
                 };
                 self.last_half.insert(*pid, half);
+                self.acknowledge_watched();
                 self.persist_layouts(cx);
                 self.persist_session(&CoreGlobal::read(cx).storage);
             }
@@ -765,6 +825,7 @@ impl WorkspaceModel {
                     Some(half)
                 };
                 self.folder_last_half.insert(folder.clone(), half);
+                self.acknowledge_watched();
             }
         }
         cx.notify();

@@ -126,6 +126,7 @@ mod tests {
             name: format!("Terminal {id}"),
             custom_name: false,
             running: None,
+            status: None,
         }
     }
 

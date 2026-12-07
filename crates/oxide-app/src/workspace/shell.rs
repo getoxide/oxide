@@ -42,10 +42,12 @@ use crate::shortcuts::{
     TerminalZoomOut, TerminalZoomReset, ToggleMaximizeHalf, ToggleSidebar, ToggleTools,
     WORKSPACE_CONTEXT,
 };
-use crate::terminal::session_view::TerminalSessionView;
+use crate::terminal::session_view::{TerminalSessionView, TerminalStatusChanged};
 use crate::terminal::sidebar_entries::{
     SidebarEntry, readable_path, sidebar_entries, sidebar_order, terminal_display_title,
 };
+use crate::terminal::status::TerminalStatus;
+use crate::terminal::status_mark::status_mark;
 use crate::theme::OxideTheme;
 use crate::updates::{self, UpdatesGlobal};
 
@@ -221,7 +223,10 @@ impl WorkspaceShell {
                 }
             }),
             cx.observe_window_activation(window, |this, window, cx| {
-                if window.is_window_active() {
+                let active = window.is_window_active();
+                this.model
+                    .update(cx, |m, cx| m.set_window_active(active, cx));
+                if active {
                     this.restore_terminal_focus_if_unfocused(window, cx);
                 }
             }),
@@ -485,6 +490,14 @@ impl WorkspaceShell {
                 cx,
             )
         });
+        cx.subscribe(
+            &entity,
+            move |this, _, event: &TerminalStatusChanged, cx| {
+                this.model
+                    .update(cx, |m, cx| m.set_terminal_status(tab_id, event.0, cx));
+            },
+        )
+        .detach();
         self.terminal_views.insert(tab_id, entity.clone());
         entity
     }
@@ -835,7 +848,7 @@ impl WorkspaceShell {
         let folder_for_copy = tab.folder.clone();
         let can_add_project = project_id.is_none() && tab.shell_id.is_some();
         let agent = tab.running.as_ref().and_then(|running| running.agent);
-        let is_running = tab.running.is_some();
+        let status = tab.status;
         let row_group: gpui_kit::SharedString = format!("sidebar-row-{tab_id}").into();
 
         let model_select = self.model.clone();
@@ -1062,8 +1075,8 @@ impl WorkspaceShell {
                 h_flex()
                     .gap_1()
                     .items_center()
-                    .when(is_running, |el| {
-                        el.child(div().size(px(6.0)).rounded_full().bg(palette.text_accent))
+                    .when_some(status, |el, status| {
+                        el.child(status_mark(status, tab_id, &palette))
                     })
                     .child(
                         div()
@@ -1124,6 +1137,12 @@ impl WorkspaceShell {
                         let folded = folded_projects.contains(&pid);
                         let is_active_project = active_project_id == Some(pid);
                         let count = tabs.len();
+                        // Folded, the group speaks for the rows it hides.
+                        let group_status = folded
+                            .then(|| {
+                                TerminalStatus::most_urgent(tabs.iter().filter_map(|t| t.status))
+                            })
+                            .flatten();
                         let group_name: gpui_kit::SharedString =
                             format!("sidebar-group-{pid}").into();
                         let model_fold = self.model.clone();
@@ -1293,6 +1312,9 @@ impl WorkspaceShell {
                                         h_flex()
                                             .gap_1()
                                             .items_center()
+                                            .when_some(group_status, |row, status| {
+                                                row.child(status_mark(status, pid, &palette))
+                                            })
                                             .when(folded, |row| {
                                                 row.child(
                                                     div()
