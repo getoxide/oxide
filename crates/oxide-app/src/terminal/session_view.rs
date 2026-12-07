@@ -29,7 +29,7 @@ use gpui_kit::{
 };
 use oxide_core::{BranchChoice, TerminalBranch, TerminalPlace, diag};
 
-use super::agent_icons::{CliAgent, detect_cli_agent, detect_cli_agent_in_output};
+use super::agent_icons::{CliAgent, detect_cli_agent, detect_cli_agent_in_output, session_name};
 use super::block_parser::{
     AltScreenFilter, BlockEvent, BlockParser, CommandHistory, history_matches,
     normalize_vt_sequences,
@@ -68,6 +68,8 @@ const REMOTE_CHECK_INTERVAL: Duration = Duration::from_secs(300);
 const RUNNING_INDICATOR_DELAY: Duration = Duration::from_millis(250);
 /// How much earlier output agent detection looks back over, for a title split across reads.
 const AGENT_LOOKBACK: usize = 4096;
+/// When a command's processes are looked at again, for an agent a script takes a while to start.
+const AGENT_PROCESS_RECHECK: Duration = Duration::from_secs(2);
 
 type PlaceChangeCallback = Arc<dyn Fn(TerminalPlace, &mut App)>;
 type RunningChangeCallback = Arc<dyn Fn(Option<RunningProgram>, &mut App)>;
@@ -81,8 +83,10 @@ pub struct CommandBlock {
     pub output: String,
     pub parser: Arc<std::sync::Mutex<vt100::Parser<TerminalQueryHandler>>>,
     pub exit_code: Option<i32>,
-    /// The agent CLI this block ran, known from its command or from what it printed.
+    /// The agent CLI this block ran, known from its command, its process or what it printed.
     pub agent: Option<CliAgent>,
+    /// The last window title the command set while it ran.
+    pub window_title: Option<String>,
     pub started: bool,
     pub ended: bool,
     pub truncated: bool,
@@ -114,6 +118,7 @@ impl CommandBlock {
     fn new(token: String, command: String, rows: u16, cols: u16) -> Self {
         Self {
             agent: detect_cli_agent(Some(&command)),
+            window_title: None,
             token,
             command,
             output: String::new(),
@@ -156,6 +161,7 @@ impl CommandBlock {
         Self {
             agent: detect_cli_agent(Some(&block.command))
                 .or_else(|| detect_cli_agent_in_output(&block.output)),
+            window_title: None,
             token: format!("restored-{}", block.at),
             command: block.command,
             output: split.main,
@@ -337,9 +343,14 @@ pub struct TerminalQueryHandler {
     sync_output: bool,
     fg_rgb: (u8, u8, u8),
     bg_rgb: (u8, u8, u8),
+    window_title: Option<String>,
 }
 
 impl vt100::Callbacks for TerminalQueryHandler {
+    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+        self.window_title = Some(String::from_utf8_lossy(title).into_owned());
+    }
+
     fn unhandled_csi(
         &mut self,
         screen: &mut vt100::Screen,
@@ -1153,26 +1164,73 @@ impl TerminalSessionView {
     }
 
     fn process_pty_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
-        let agent_before = self.active_block_agent();
+        let before = self.running_program();
         self.feed_pty_bytes(bytes, cx);
-        // A command started through an alias, a function or a script is only recognised as an
-        // agent CLI once it prints its window title or interface, so the row learns it then.
-        if self.show_running && self.active_block_agent().is_some() && agent_before.is_none() {
-            (self.on_running_change)(self.running_program(), cx);
+        self.report_running_change(before.as_ref(), cx);
+    }
+
+    /// Tells the sidebar row what changed since `before`: the agent CLI, recognised only once a
+    /// command started through an alias prints something, or the session it is in.
+    fn report_running_change(&self, before: Option<&RunningProgram>, cx: &mut Context<Self>) {
+        let now = self.running_program();
+        if self.show_running && now.is_some() && now.as_ref() != before {
+            (self.on_running_change)(now, cx);
         }
     }
 
-    /// The agent CLI the running Command block was recognised as, if any.
-    fn active_block_agent(&self) -> Option<CliAgent> {
-        let token = self.active_token.as_deref()?;
-        self.blocks.iter().find(|b| b.token == token)?.agent
+    /// Looks for the running block's agent CLI among the foreground processes of its shell, which
+    /// name it whatever alias, function or script started it.
+    fn probe_foreground_programs(&self, cx: &mut Context<Self>) {
+        let (Some(token), Some(shell_id)) = (self.active_token.clone(), self.shell_id) else {
+            return;
+        };
+        run_core(
+            cx,
+            move |core| core.terminal_running_programs(&[shell_id]),
+            move |this, programs, cx| this.learn_foreground_programs(&token, &programs, cx),
+        )
+        .detach();
+    }
+
+    /// A process that is an agent CLI outranks what the output suggested: a session about one
+    /// agent may name it in another agent's title.
+    fn learn_foreground_programs(
+        &mut self,
+        token: &str,
+        programs: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_token.as_deref() != Some(token) {
+            return;
+        }
+        let found: Vec<CliAgent> = programs
+            .iter()
+            .filter_map(|program| detect_cli_agent(Some(program)))
+            .collect();
+        let before = self.running_program();
+        if let Some(&first) = found.first()
+            && let Some(block) = self.blocks.iter_mut().find(|b| b.token == token)
+        {
+            block.agent = Some(block.agent.filter(|a| found.contains(a)).unwrap_or(first));
+        }
+        self.report_running_change(before.as_ref(), cx);
     }
 
     /// What the sidebar row shows while a command runs.
     fn running_program(&self) -> Option<RunningProgram> {
+        let block = self
+            .active_token
+            .as_deref()
+            .and_then(|token| self.blocks.iter().find(|b| b.token == token));
+        let agent = block.and_then(|b| b.agent);
+        let session = block
+            .and_then(|b| b.window_title.as_deref())
+            .zip(agent)
+            .and_then(|(title, agent)| session_name(agent.id, title));
         self.running.then(|| RunningProgram {
             command: self.running_command.clone(),
-            agent: self.active_block_agent(),
+            agent,
+            session,
         })
     }
 
@@ -1201,6 +1259,7 @@ impl TerminalSessionView {
                     if !split.alt.is_empty() {
                         self.feed_fullscreen_parser(split.alt.as_bytes(), &palette, cx);
                     }
+                    let alt_title = self.fullscreen_parser.callbacks_mut().window_title.take();
 
                     let mut pending_replies = Vec::new();
                     let mut next_sync = self.sync_output;
@@ -1209,6 +1268,9 @@ impl TerminalSessionView {
                         && block.started
                         && !block.ended
                     {
+                        if let Some(title) = alt_title {
+                            block.window_title = Some(title);
+                        }
                         if split.used_alt {
                             block.used_alt_screen = true;
                             if block.agent.is_none() {
@@ -1225,6 +1287,9 @@ impl TerminalSessionView {
                                     next_sync,
                                 );
                                 let has_visible = has_visible_content(parser.screen());
+                                if let Some(title) = parser.callbacks_mut().window_title.take() {
+                                    block.window_title = Some(title);
+                                }
                                 (replies, sync_out, has_visible)
                             };
                             pending_replies = replies;
@@ -1371,6 +1436,8 @@ impl TerminalSessionView {
             return;
         }
         self.history_modal = None;
+        // A command line that names the agent needs no look at its processes.
+        let probe = detect_cli_agent(Some(&self.running_command)).is_none();
         self._indicator_task = Some(cx.spawn(async move |this, cx: &mut AsyncApp| {
             cx.background_executor()
                 .timer(RUNNING_INDICATOR_DELAY)
@@ -1379,9 +1446,16 @@ impl TerminalSessionView {
                 if this.running {
                     this.show_running = true;
                     (this.on_running_change)(this.running_program(), cx);
+                    if probe {
+                        this.probe_foreground_programs(cx);
+                    }
                     cx.notify();
                 }
             });
+            if probe {
+                cx.background_executor().timer(AGENT_PROCESS_RECHECK).await;
+                let _updated = this.update(cx, |this, cx| this.probe_foreground_programs(cx));
+            }
         }));
     }
 
@@ -3569,6 +3643,60 @@ mod tests {
             .as_ref()
             .and_then(|p| p.agent)
             .map(|a| a.id)
+    }
+
+    fn reported_session(seen: &std::sync::Mutex<Option<RunningProgram>>) -> Option<String> {
+        seen.lock_recover().as_ref().and_then(|p| p.session.clone())
+    }
+
+    #[gpui_kit::test]
+    async fn the_sidebar_follows_the_session_name_in_the_window_title(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, seen) = view_reporting_running(cx);
+        view.update(window, |v, cx| start_block(v, "claude", cx));
+        window.executor().advance_clock(RUNNING_INDICATOR_DELAY * 2);
+        window.run_until_parked();
+        let mut title = |bytes: &str| {
+            view.update(window, |v, cx| v.process_pty_bytes(bytes.as_bytes(), cx));
+            window.run_until_parked();
+            reported_session(&seen)
+        };
+
+        assert_eq!(title("\x1b]0;\u{2733} Claude Code\x07"), None);
+        assert_eq!(
+            title("\x1b]0;\u{25d0} Login button color\x07").as_deref(),
+            Some("Login button color")
+        );
+        // Full-screen interfaces set it from the alternate screen.
+        assert_eq!(
+            title("\x1b[?1049h\x1b]0;\u{2733} Fix the footer\x07").as_deref(),
+            Some("Fix the footer")
+        );
+        // `/clear` starts a new session.
+        assert_eq!(title("\x1b]0;\u{2733} Claude Code\x07"), None);
+    }
+
+    /// `cx` for `codex` prints nothing that names Codex, so its process does.
+    #[gpui_kit::test]
+    async fn the_sidebar_learns_an_aliased_agent_from_its_process(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, seen) = view_reporting_running(cx);
+        view.update(window, |v, cx| {
+            start_block(v, "cx", cx);
+            // A thread about another agent must not pass for that agent.
+            v.process_pty_bytes(b"\x1b]0;Fix claude hooks | repo\x07", cx);
+        });
+        window.executor().advance_clock(RUNNING_INDICATOR_DELAY * 2);
+        window.run_until_parked();
+
+        view.update(window, |v, cx| {
+            v.learn_foreground_programs("blk-cx", &["codex".into(), "node".into()], cx)
+        });
+
+        assert_eq!(reported_agent(&seen), Some("codex"));
+        assert_eq!(reported_session(&seen).as_deref(), Some("Fix claude hooks"));
     }
 
     /// An agent started through an alias (`cc` for `claude`) is only recognised once it prints

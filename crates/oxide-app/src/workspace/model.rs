@@ -49,9 +49,11 @@ pub struct TerminalTab {
 pub struct RunningProgram {
     /// The command line as typed, an alias included.
     pub command: String,
-    /// The agent CLI it is, from the command or from what it printed so far. Cosmetic: it only
-    /// picks the row icon, so a program that names an agent in its title gets that icon.
+    /// The agent CLI it is, from the command, its foreground process or what it printed so far.
+    /// Cosmetic: it only picks the row's icon and name (ADR-0028).
     pub agent: Option<CliAgent>,
+    /// The name of the session the agent is in, from the window title it set.
+    pub session: Option<String>,
 }
 
 /// The storage name of the Files view's share of the sidebar.

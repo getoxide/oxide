@@ -35,7 +35,7 @@ Oxide is a free, open-source desktop terminal app that knows your GitHub Project
 
 <!-- /site:definition -->
 
-Oxide does not know about agents. A terminal is a plain shell that Oxide does not interpret, so if you want an agent you type `claude`, `codex` or anything else in it, like any other command. No Oxide launch flags, prompts, statuses or permissions are involved ([ADR-0018](docs/adr/0018-projects-and-plain-terminals.md)).
+Oxide does not know about agents. A terminal is a plain shell that Oxide does not interpret, so if you want an agent you type `claude`, `codex` or anything else in it, like any other command. No Oxide launch flags, prompts, statuses or permissions are involved ([ADR-0018](docs/adr/0018-projects-and-plain-terminals.md)). The sidebar only labels such a terminal with the agent's name, or the session name it puts in the window title ([ADR-0028](docs/adr/0028-agent-clis-name-their-terminal-row.md)).
 
 > [!NOTE]
 > **Oxide is pre-release software.** Official builds target **macOS on Apple Silicon**, **Windows** (x64 and arm64) and **Linux** (x64 and arm64). Expect rough edges and breaking changes between versions.

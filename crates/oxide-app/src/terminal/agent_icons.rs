@@ -37,7 +37,7 @@ fn agent_for_token(token: &str) -> Option<CliAgent> {
         }),
         "codex" | "codex-cli" | "@openai/codex" => Some(CliAgent {
             id: "codex",
-            name: "OpenAI Codex",
+            name: "Codex",
             asset_path: "agent-icons/codex.svg",
         }),
         "gemini" | "gemini-cli" | "@google/gemini-cli" => Some(CliAgent {
@@ -278,6 +278,46 @@ const SCREEN_MARKS: &[(&str, &str)] = &[
     ("Gemini CLI", "gemini"),
 ];
 
+/// The longest session name kept from a window title, in characters.
+const SESSION_NAME_LIMIT: usize = 80;
+
+/// The name of the session an agent CLI is in, read from the window title it set, or `None` when
+/// the title only names the product or the folder (a new or cleared session). Only the agents whose
+/// title format is known are read; the title is program output, so it is stripped and bounded.
+pub fn session_name(agent: &str, window_title: &str) -> Option<String> {
+    let title: String = window_title.chars().filter(|c| !c.is_control()).collect();
+    let title = without_status_glyph(title.trim());
+    let name = match agent {
+        "claude" => (title != "Claude Code").then_some(title)?,
+        "codex" => {
+            let title = ["[ ! ] Action Required", "[ . ] Action Required"]
+                .iter()
+                .find_map(|prefix| title.strip_prefix(prefix))
+                .map_or(title, |rest| rest.trim_start_matches([' ', '|']));
+            // `thread | project`: a lone item is the project folder, not a thread name.
+            title.rsplit_once(" | ")?.0
+        }
+        "opencode" => title.strip_prefix("OC | ")?,
+        "antigravity" => (!matches!(title, "Antigravity" | "Antigravity CLI")).then_some(title)?,
+        _ => return None,
+    };
+    let name: String = name.trim().chars().take(SESSION_NAME_LIMIT).collect();
+    (!name.is_empty()).then_some(name)
+}
+
+/// `title` without the spinner or state symbol agents put before it (`✳`, `◐`, a braille frame).
+fn without_status_glyph(title: &str) -> &str {
+    match title.split_once(' ') {
+        Some((first, rest))
+            if first.chars().count() == 1
+                && first.chars().all(|c| !c.is_ascii() && !c.is_alphanumeric()) =>
+        {
+            rest.trim_start()
+        }
+        _ => title,
+    }
+}
+
 /// The titles a program set with OSC 0, 1 or 2 (ended by BEL or ST).
 fn window_titles(output: &str) -> impl Iterator<Item = &str> {
     output.split("\x1b]").skip(1).filter_map(|rest| {
@@ -338,6 +378,59 @@ mod tests {
             None
         );
         assert_eq!(detect_cli_agent_in_output("\x1b]0;zsh\x07ls"), None);
+    }
+
+    /// The titles below are the ones Claude Code 2.1, Codex 0.167, OpenCode 2.2 and
+    /// Antigravity 1.5 printed.
+    #[test]
+    fn reads_the_session_name_from_each_agents_window_title() {
+        let name = |agent, title| session_name(agent, title);
+        let some = |name: &str| Some(name.to_string());
+
+        assert_eq!(name("claude", "Claude Code"), None);
+        assert_eq!(name("claude", "\u{2733} Claude Code"), None);
+        assert_eq!(
+            name("claude", "\u{25d0} Login button color"),
+            some("Login button color")
+        );
+        assert_eq!(
+            name("claude", "\u{2733} Login button color"),
+            some("Login button color")
+        );
+        assert_eq!(name("claude", "[WIP] login"), some("[WIP] login"));
+
+        // Codex titles are `thread | project`, only `project` while the thread has no name.
+        assert_eq!(name("codex", "repo"), None);
+        assert_eq!(name("codex", "\u{2819} repo"), None);
+        assert_eq!(
+            name("codex", "\u{2827} Change login button color | repo"),
+            some("Change login button color")
+        );
+        assert_eq!(name("codex", "A | B | repo"), some("A | B"));
+        assert_eq!(
+            name("codex", "[ ! ] Action Required | Fix login | repo"),
+            some("Fix login")
+        );
+        assert_eq!(name("codex", "[ . ] Action Required | repo"), None);
+
+        assert_eq!(name("opencode", "OpenCode"), None);
+        assert_eq!(
+            name("opencode", "OC | Login button color change"),
+            some("Login button color change")
+        );
+
+        // Antigravity titles are whatever the user's `title` command prints.
+        assert_eq!(name("antigravity", ""), None);
+        assert_eq!(name("antigravity", "Antigravity CLI"), None);
+        assert_eq!(
+            name("antigravity", "Login button color"),
+            some("Login button color")
+        );
+
+        // Other agents' titles are not read, and a title cannot smuggle control characters.
+        assert_eq!(name("aider", "anything"), None);
+        assert_eq!(name("claude", "a\u{9b}b"), some("ab"));
+        assert_eq!(name("claude", &"x".repeat(500)).map(|n| n.len()), Some(80));
     }
 
     #[test]
