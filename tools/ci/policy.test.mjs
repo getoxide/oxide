@@ -97,6 +97,10 @@ describe("lanesFor", () => {
     assert.deepEqual(lanesFor([".github/actions/setup-rust/action.yml"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, bundlePlatforms: ALL_PLATFORMS, automation: true });
   });
 
+  test("a change to install-linux-deps turns on rust, Linux bundle platforms, and automation", () => {
+    assert.deepEqual(lanesFor([".github/actions/install-linux-deps/action.yml"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, bundlePlatforms: ["linux-x64", "linux-aarch64"], automation: true });
+  });
+
   test("a workflow change turns on automation, and all bundle platforms if it is the build workflow", () => {
     assert.deepEqual(lanesFor([".github/workflows/ci.yml"], "pull_request"), { ...ALL_OFF, automation: true });
     assert.deepEqual(lanesFor([".github/workflows/build.yml"], "pull_request"), { ...ALL_OFF, automation: true, bundle: true, bundlePlatforms: ALL_PLATFORMS });
@@ -1459,8 +1463,8 @@ describe("CI Rust and packaging caches", () => {
 describe("startup check policy", () => {
   const repoFile = (rel) => readFileSync(fileURLToPath(new URL(`../../${rel}`, import.meta.url)), "utf8");
 
-  test("setup-rust installs xvfb and mesa-vulkan-drivers on Linux for headless startup checks", () => {
-    const action = repoFile(".github/actions/setup-rust/action.yml");
+  test("install-linux-deps installs xvfb and mesa-vulkan-drivers on Linux for headless startup checks", () => {
+    const action = repoFile(".github/actions/install-linux-deps/action.yml");
     assert.match(action, /\bxvfb\b/);
     assert.match(action, /\bmesa-vulkan-drivers\b/);
   });

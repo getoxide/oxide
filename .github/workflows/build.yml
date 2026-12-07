@@ -92,6 +92,10 @@ jobs:
           save-cache: ${{ !inputs.release && github.ref == 'refs/heads/main' }}
           use-cache: ${{ !inputs.release }}
 
+      - uses: ./.github/actions/install-linux-deps
+        if: startsWith(inputs.platform, 'linux-')
+        timeout-minutes: 2
+
       - name: Apple signing and notarization
         id: apple
         if: inputs.platform == 'macos-aarch64'

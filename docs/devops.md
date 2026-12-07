@@ -96,7 +96,7 @@ disk usage" for cache maintenance and output locations. CI keeps its existing
 ### `rust (macos)`, `rust (windows)` and `rust (linux)`
 
 - **What:** Clippy (`--locked --workspace --all-targets -D warnings`), then `cargo nextest run --locked --workspace --profile ci`, followed by building the debug binary (`cargo build --locked -p oxide-app`) and running `node tools/ci/startup-check.mjs` (`OXIDE_STARTUP_CHECK=1`, wrapped with `xvfb-run` and software Vulkan on Linux) to verify the app reaches its ready signal and exits cleanly. Failures list flaky tests in the job summary and upload JUnit.
-- **Why:** all three are shipped platforms, and `cfg`-specific code (Metal and objc2 on macOS; Job Objects, the registry and the PowerShell PTY on Windows; the Unix PTY and `xdg-open` paths on Linux) only compiles on its own OS. The Linux job installs GPUI/X11/Wayland/Vulkan and native libraries through the shared `setup-rust` action. The Arm builds are not run through Clippy and the tests: the Rust code does not differ by architecture, and the release builds prove they compile.
+- **Why:** all three are shipped platforms, and `cfg`-specific code (Metal and objc2 on macOS; Job Objects, the registry and the PowerShell PTY on Windows; the Unix PTY and `xdg-open` paths on Linux) only compiles on its own OS. The Linux job installs GPUI/X11/Wayland/Vulkan and native libraries through the shared `install-linux-deps` action (kept separate from `setup-rust` so toolchain/cache restore and `apt-get` each have their own 2-minute step timeout). The Arm builds are not run through Clippy and the tests: the Rust code does not differ by architecture, and the release builds prove they compile.
 - **When / where:** `rust` lane, macOS, Windows and Linux.
 - **Local:** `node tools/check.mjs` runs Clippy and the tests on your OS. It needs `cargo install --locked cargo-nextest`. The local run uses nextest's default profile, with no retries and no timeouts.
 
@@ -148,8 +148,8 @@ disk usage" for cache maintenance and output locations. CI keeps its existing
 
 | Lane | Turns on when the PR changes… |
 | --- | --- |
-| `rust` | crates, Cargo manifests or lock, the toolchain file, Cargo config, the nextest config, `clippy.toml`, the shared Rust setup action, `docs/data.md` and `docs/contracts.md` (Rust tests read them) |
-| `bundle` | selective by platform on PRs: shared inputs (Cargo manifests and lockfiles, `rust-toolchain.toml`, `setup-rust`, `build.yml`, `crates/oxide-app/assets/` and `icons-dev/`) run all five platforms; macOS (`dmg/`, `icon.icns`, `tools/packaging/`), Windows (`windows/`, `icon.ico`, `build.rs`, `package-windows.mjs`), and Linux (`linux/`, PNG icons, `package-linux.mjs`, `linux-packaging.mjs`) inputs run only that OS (`docs/licenses/` runs macOS and Linux). All five platforms run on `main` and `release/**` |
+| `rust` | crates, Cargo manifests or lock, the toolchain file, Cargo config, the nextest config, `clippy.toml`, the shared `setup-rust` and `install-linux-deps` actions, `docs/data.md` and `docs/contracts.md` (Rust tests read them) |
+| `bundle` | selective by platform on PRs: shared inputs (Cargo manifests and lockfiles, `rust-toolchain.toml`, `setup-rust`, `build.yml`, `crates/oxide-app/assets/` and `icons-dev/`) run all five platforms; macOS (`dmg/`, `icon.icns`, `tools/packaging/`), Windows (`windows/`, `icon.ico`, `build.rs`, `package-windows.mjs`), and Linux (`linux/`, PNG icons, `package-linux.mjs`, `linux-packaging.mjs`, `install-linux-deps`) inputs run only that OS (`docs/licenses/` runs macOS and Linux). All five platforms run on `main` and `release/**` |
 | `supplyChain` | any Cargo manifest or lockfile, `deny.toml` |
 | `automation` | `.github/`, `tools/`, `docs/adr/` (the tooling tests include the ADR-number check), `docs/contracts.md` and `crates/oxide-app/src/updates.rs` (read by `tools/ci/contracts.test.mjs`) |
 
