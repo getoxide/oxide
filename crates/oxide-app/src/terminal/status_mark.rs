@@ -50,14 +50,14 @@ pub fn status_mark(status: TerminalStatus, owner: u32, palette: &OxidePalette) -
             .into_any_element();
     }
     let ring = |path: &'static str| svg().path(path).absolute().size(px(SIZE));
-    // Stepped, to repaint at a fixed 20 frames a second rather than at every frame.
+    // Stepped, to repaint at a fixed 10 frames a second rather than at every frame.
     let arc = ring("status-icons/arc.svg")
         .text_color(color)
         .with_animation(
             ElementId::from(("terminal-status-spin", owner)),
-            Animation::new(Duration::from_millis(900))
+            Animation::new(Duration::from_millis(1200))
                 .repeat_synced()
-                .with_steps(18),
+                .with_steps(12),
             |arc, delta| arc.with_transformation(Transformation::rotate(percentage(delta))),
         );
     mark.child(ring("status-icons/track.svg").text_color(color.opacity(0.25)))

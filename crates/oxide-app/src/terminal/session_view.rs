@@ -1284,6 +1284,8 @@ impl TerminalSessionView {
                     });
                     if !has_active_block {
                         self.feed_fullscreen_parser(text.as_bytes(), &palette, cx);
+                        // No command is running to report for: don't let reports pile up.
+                        self.fullscreen_parser.callbacks_mut().reports.clear();
                         continue;
                     }
 
@@ -3907,6 +3909,18 @@ mod tests {
         );
         // `/clear` starts a new session.
         assert_eq!(title("\x1b]0;\u{2733} Claude Code\x07"), None);
+    }
+
+    #[gpui_kit::test]
+    async fn an_agent_recognised_late_stops_counting_as_working(cx: &mut gpui_kit::TestAppContext) {
+        let (view, window, _) = view_reporting_running(cx);
+        let seen = recorded_statuses(&view, window);
+        start_and_wait(&view, window, "cx");
+        view.update(window, |v, cx| {
+            v.learn_foreground_programs("blk-cx", &["codex".into()], cx)
+        });
+        window.run_until_parked();
+        assert_eq!(*seen.lock_recover(), [Some(TerminalStatus::Working), None]);
     }
 
     /// `cx` for `codex` prints nothing that names Codex, so its process does.

@@ -89,6 +89,8 @@ pub struct WorkspaceModel {
     pub open_error: Option<String>,
     /// Whether Oxide's window is in front; in the background no Terminal is being looked at.
     window_active: bool,
+    /// The Terminal the centre last drew: Settings or the Code half may stand in its place.
+    drawn_terminal: Option<u32>,
     /// A native "Quit Oxide?" dialog is waiting for an answer, so another quit request waits.
     quit_prompt_open: bool,
     /// Tabs whose "Close terminal?" check or dialog is still open, so a repeated request waits.
@@ -176,6 +178,7 @@ impl WorkspaceModel {
             folder_last_half: BTreeMap::new(),
             open_error: None,
             window_active: true,
+            drawn_terminal: None,
             quit_prompt_open: false,
             closing_tabs: BTreeSet::new(),
             _layout_save_task: None,
@@ -254,7 +257,6 @@ impl WorkspaceModel {
         self.show_tools = !self.show_tools;
         if self.show_tools {
             self.show_settings = false;
-            self.acknowledge_watched();
         }
         cx.notify();
     }
@@ -263,13 +265,11 @@ impl WorkspaceModel {
         self.active_tool = tool;
         self.show_tools = true;
         self.show_settings = false;
-        self.acknowledge_watched();
         cx.notify();
     }
 
     pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
         self.show_settings = !self.show_settings;
-        self.acknowledge_watched();
         cx.notify();
     }
 
@@ -371,7 +371,6 @@ impl WorkspaceModel {
         if let Some(project_id) = self.selected_tab().and_then(|t| t.project_id) {
             self.folded_projects.remove(&project_id);
         }
-        self.acknowledge_watched();
         self.persist_session(&CoreGlobal::read(cx).storage);
         cx.notify();
     }
@@ -412,7 +411,6 @@ impl WorkspaceModel {
                 Some(self.tabs[next_ix].id)
             };
         }
-        self.acknowledge_watched();
         let storage = &CoreGlobal::read(cx).storage;
         storage.remove(&keys::terminal_session(&tab_id.to_string()));
         self.persist_session(storage);
@@ -620,9 +618,20 @@ impl WorkspaceModel {
         self.window_active
             && !self.show_settings
             && self.selected_tab_id == Some(tab_id)
-            && self
-                .active_code_target()
-                .is_none_or(|t| self.layout_for_target(&t).maximized != Some(Half::Code))
+            && self.drawn_terminal == Some(tab_id)
+    }
+
+    pub(super) fn drawn_terminal(&self) -> Option<u32> {
+        self.drawn_terminal
+    }
+
+    /// Told by the shell, which alone knows what the window's width leaves room for.
+    pub(super) fn set_drawn_terminal(&mut self, tab_id: Option<u32>, cx: &mut Context<Self>) {
+        if self.drawn_terminal != tab_id {
+            self.drawn_terminal = tab_id;
+            self.acknowledge_watched();
+            cx.notify();
+        }
     }
 
     /// Drops the alert of the Terminal now on screen, if any: the user has seen it.
@@ -813,7 +822,6 @@ impl WorkspaceModel {
                     Some(half)
                 };
                 self.last_half.insert(*pid, half);
-                self.acknowledge_watched();
                 self.persist_layouts(cx);
                 self.persist_session(&CoreGlobal::read(cx).storage);
             }
@@ -825,7 +833,6 @@ impl WorkspaceModel {
                     Some(half)
                 };
                 self.folder_last_half.insert(folder.clone(), half);
-                self.acknowledge_watched();
             }
         }
         cx.notify();

@@ -869,12 +869,15 @@ impl WorkspaceShell {
             .id(("sidebar-terminal", tab_id))
             .test_support()
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                if *hovered {
-                    this.hovered_terminal = Some(tab_id);
-                } else if this.hovered_terminal == Some(tab_id) {
-                    this.hovered_terminal = None;
+                let next = if *hovered {
+                    Some(tab_id)
+                } else {
+                    this.hovered_terminal.filter(|id| *id != tab_id)
+                };
+                if this.hovered_terminal != next {
+                    this.hovered_terminal = next;
+                    cx.notify();
                 }
-                cx.notify();
             }))
             .relative()
             .w_full()
@@ -1506,6 +1509,14 @@ impl WorkspaceShell {
             )
     }
 
+    /// Tells the model which Terminal is on screen, after this frame, so it can drop its alert.
+    fn report_drawn_terminal(&self, tab_id: Option<u32>, cx: &mut Context<Self>) {
+        if self.model.read(cx).drawn_terminal() != tab_id {
+            let model = self.model.clone();
+            cx.defer(move |cx| model.update(cx, |m, cx| m.set_drawn_terminal(tab_id, cx)));
+        }
+    }
+
     fn render_centre(
         &self,
         centre_width: f32,
@@ -1515,6 +1526,7 @@ impl WorkspaceShell {
         let m = self.model.read(cx);
 
         if m.show_settings {
+            self.report_drawn_terminal(None, cx);
             return v_flex()
                 .id("workspace-settings-centre")
                 .test_support()
@@ -1562,6 +1574,10 @@ impl WorkspaceShell {
 
         let show_terminal = matches!(effective_mode, SplitMode::Terminal | SplitMode::Split);
         let show_code = matches!(effective_mode, SplitMode::Code | SplitMode::Split);
+        self.report_drawn_terminal(
+            active_tab_id.filter(|_| show_terminal && terminals_open),
+            cx,
+        );
 
         v_flex()
             .id("workspace-centre")
