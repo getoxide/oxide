@@ -29,7 +29,9 @@ use gpui_kit::{
 };
 use oxide_core::{BranchChoice, TerminalBranch, TerminalPlace, diag};
 
-use super::agent_icons::{CliAgent, detect_cli_agent, detect_cli_agent_in_output, session_name};
+use super::agent_icons::{
+    CliAgent, detect_cli_agent, detect_cli_agent_in_output, detect_cli_agent_process, session_name,
+};
 use super::block_parser::{
     AltScreenFilter, BlockEvent, BlockParser, CommandHistory, history_matches,
     normalize_vt_sequences,
@@ -1212,13 +1214,12 @@ impl TerminalSessionView {
         }
         let found: Vec<CliAgent> = programs
             .iter()
-            .filter_map(|program| detect_cli_agent(Some(program)))
+            .filter_map(|program| detect_cli_agent_process(program))
             .collect();
         let before = self.running_program();
-        // Without a match for what is already known, two different agents decide nothing.
+        // Two different agents decide nothing.
         if let Some(&first) = found.first()
             && let Some(block) = self.blocks.iter_mut().find(|b| b.token == token)
-            && !block.agent.is_some_and(|agent| found.contains(&agent))
             && found.iter().all(|&agent| agent == first)
         {
             block.agent = Some(first);

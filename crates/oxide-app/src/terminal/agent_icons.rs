@@ -254,6 +254,13 @@ pub fn detect_cli_agent(command: Option<&str>) -> Option<CliAgent> {
     agent_for_token(&normalized)
 }
 
+/// The agent CLI a process is, from its whole name: a name is not a command line, so one with
+/// spaces (`Cursor Helper`) is not split, and the generic `agent` says nothing.
+pub fn detect_cli_agent_process(name: &str) -> Option<CliAgent> {
+    let name = normalize_token(name);
+    (name != "agent").then(|| agent_for_token(&name))?
+}
+
 /// Names an agent CLI may put in the window title, and the agent each one means.
 const TITLE_NAMES: &[(&str, &str)] = &[
     ("claude", "claude"),
@@ -311,7 +318,14 @@ fn is_invisible(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+            '\u{ad}'
+                | '\u{61c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{feff}'
+                | '\u{e0000}'..='\u{e007f}'
         )
 }
 
@@ -404,6 +418,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_process_is_an_agent_only_by_its_whole_name() {
+        let id = |name| detect_cli_agent_process(name).map(|agent| agent.id);
+
+        assert_eq!(id("codex"), Some("codex"));
+        assert_eq!(id("claude.exe"), Some("claude"));
+        assert_eq!(id("Cursor Helper (Plugin)"), None);
+        assert_eq!(id("agent"), None);
+    }
+
     /// The titles below are the ones Claude Code 2.1, Codex 0.167, OpenCode 2.2 and
     /// Antigravity 1.5 printed.
     #[test]
@@ -456,6 +480,7 @@ mod tests {
         assert_eq!(name("claude", "a\u{9b}b"), some("ab"));
         assert_eq!(name("claude", "a\u{202e}b\u{200b}"), some("ab"));
         assert_eq!(name("claude", "\u{200b}"), None);
+        assert_eq!(name("claude", "a\u{61c}b\u{2028}\u{e0041}"), some("ab"));
         assert_eq!(name("claude", &"x".repeat(500)).map(|n| n.len()), Some(80));
     }
 
