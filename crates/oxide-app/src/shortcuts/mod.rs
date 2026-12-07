@@ -1223,10 +1223,12 @@ pub fn install_menu_flash_observer(cx: &mut App) {
     if !cfg!(target_os = "macos") {
         return;
     }
-    cx.observe_keystrokes(|event, _window, _cx| {
+    cx.observe_keystrokes(|event, _window, cx| {
         let action_name = event.action.as_deref().map(|a| a.name());
         if let Some(title) = menu_title_for_keystroke(&event.keystroke, action_name) {
-            oxide_platform::system::flash_menu_bar_title(title);
+            cx.defer(move |_| {
+                oxide_platform::system::flash_menu_bar_title(title);
+            });
         }
     })
     .detach();
