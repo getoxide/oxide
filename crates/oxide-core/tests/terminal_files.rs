@@ -290,5 +290,44 @@ fn a_file_maps_to_the_innermost_project_holding_it() {
             .is_err(),
         "a folder the shell left is refused"
     );
+
+    // `terminal_file_target` falls back to the Terminal's folder outside every Project.
+    assert_eq!(
+        f.core
+            .terminal_file_target(terminal, &src, "main.rs")
+            .unwrap(),
+        oxide_core::TerminalFileTarget::Project {
+            project_id: project,
+            path: "src/main.rs".to_string(),
+        }
+    );
+    f.run(terminal, &output, &cd(&f.home), "home");
+    let home_again = f.folder(terminal);
+    assert_eq!(
+        f.core
+            .terminal_file_target(terminal, &home_again, "loose.txt")
+            .unwrap(),
+        oxide_core::TerminalFileTarget::Folder {
+            root: home_again.clone(),
+            path: "loose.txt".to_string(),
+        }
+    );
+    f.core
+        .write_folder_file(&home_again, "loose.txt", "", "hello home")
+        .unwrap();
+    assert_eq!(
+        f.core
+            .read_folder_file(&home_again, "loose.txt")
+            .unwrap()
+            .content,
+        "hello home"
+    );
+    assert!(
+        f.core
+            .read_folder_file(&home_again, "../escape.txt")
+            .is_err(),
+        "folder file reads may not escape root"
+    );
+
     f.core.close_terminal(terminal).unwrap();
 }

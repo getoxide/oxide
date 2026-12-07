@@ -192,7 +192,8 @@ fn filter_cached_files(files: &[(String, String)], query: &str, limit: usize) ->
 }
 
 struct QuickOpenModal {
-    project_id: u32,
+    project_id: Option<u32>,
+    root_path: String,
     active_path: Option<String>,
     input: Entity<InputState>,
     results: Vec<String>,
@@ -208,7 +209,8 @@ struct QuickOpenModal {
 
 impl QuickOpenModal {
     fn new(
-        project_id: u32,
+        project_id: Option<u32>,
+        root_path: String,
         active_path: Option<String>,
         on_pick: QuickOpenPickCallback,
         on_goto_line: Option<GoToLineCallback>,
@@ -249,6 +251,7 @@ impl QuickOpenModal {
         input.update(cx, |s, cx| s.focus(window, cx));
         let mut modal = Self {
             project_id,
+            root_path,
             active_path,
             input,
             results: Vec::new(),
@@ -267,14 +270,17 @@ impl QuickOpenModal {
 
     fn start_initial_index(&mut self, cx: &mut Context<Self>) {
         let project_id = self.project_id;
+        let root_path = self.root_path.clone();
         let core = std::sync::Arc::clone(&CoreGlobal::read(cx).core);
         self._index_task = Some(cx.spawn(async move |this, cx| {
             let indexed = cx
                 .background_executor()
                 .spawn(async move {
-                    let (paths, complete) = core
-                        .list_project_files(project_id, QUICK_OPEN_INDEX_LIMIT)
-                        .ok()?;
+                    let (paths, complete) = match project_id {
+                        Some(pid) => core.list_project_files(pid, QUICK_OPEN_INDEX_LIMIT),
+                        None => core.list_folder_files(&root_path, QUICK_OPEN_INDEX_LIMIT),
+                    }
+                    .ok()?;
                     if complete {
                         let pairs: Vec<(String, String)> = paths
                             .into_iter()
@@ -339,6 +345,7 @@ impl QuickOpenModal {
         }
 
         let project_id = self.project_id;
+        let root_path = self.root_path.clone();
         let core = std::sync::Arc::clone(&CoreGlobal::read(cx).core);
         self._search_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -346,7 +353,13 @@ impl QuickOpenModal {
                 .await;
             let found = cx
                 .background_executor()
-                .spawn(async move { core.find_files(project_id, &query).unwrap_or_default() })
+                .spawn(async move {
+                    match project_id {
+                        Some(pid) => core.find_files(pid, &query),
+                        None => core.find_folder_files(&root_path, &query),
+                    }
+                    .unwrap_or_default()
+                })
                 .await;
             let _updated = this.update(cx, |this, cx| {
                 if this.apply_search_results(generation, found) {
@@ -829,7 +842,7 @@ struct RenamePrompt {
 
 /// Retained per-Project multi-tab Code workbench.
 pub struct CodeWorkbenchView {
-    project_id: u32,
+    project_id: Option<u32>,
     root_path: String,
     trust_state: ProjectTrustState,
     trust_prompt_open: bool,
@@ -866,15 +879,35 @@ impl CodeWorkbenchView {
         on_toggle_maximize: MaximizeCallback,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::build(Some(project_id), root_path, on_toggle_maximize, cx)
+    }
+
+    pub fn new_folder(
+        root_path: String,
+        on_toggle_maximize: MaximizeCallback,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(None, root_path, on_toggle_maximize, cx)
+    }
+
+    fn build(
+        project_id: Option<u32>,
+        root_path: String,
+        on_toggle_maximize: MaximizeCallback,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let storage = CoreGlobal::read(cx).storage.clone();
-        let trust_state = CoreGlobal::read(cx)
-            .core
-            .project_trust_state(project_id)
-            .unwrap_or(ProjectTrustState::Undecided);
+        let trust_state = match project_id {
+            Some(pid) => CoreGlobal::read(cx)
+                .core
+                .project_trust_state(pid)
+                .unwrap_or(ProjectTrustState::Undecided),
+            None => ProjectTrustState::Restricted,
+        };
         let settings = CodeEditorSettings::load(&storage);
         let weak = cx.entity().downgrade();
         let lsp = LspManager::new(
-            project_id,
+            project_id.unwrap_or(0),
             root_path.clone(),
             // Every caller of `on_update` runs while this view is already being updated (inside
             // `did_open` or a `this.update` of an LSP task), so updating it again right away would
@@ -932,7 +965,7 @@ impl CodeWorkbenchView {
     }
 
     pub fn project_id(&self) -> u32 {
-        self.project_id
+        self.project_id.unwrap_or(0)
     }
 
     pub fn active_path(&self) -> Option<&str> {
@@ -1120,7 +1153,10 @@ impl CodeWorkbenchView {
     }
 
     fn dirty_key(&self, rel_path: &str) -> String {
-        format!("{}:{rel_path}", self.project_id)
+        match self.project_id {
+            Some(pid) => format!("{pid}:{rel_path}"),
+            None => format!("folder:{}:{rel_path}", self.root_path),
+        }
     }
 
     fn create_editor_state(
@@ -1185,10 +1221,13 @@ impl CodeWorkbenchView {
     }
 
     fn persist_open_tabs(&self, cx: &App) {
+        let Some(pid) = self.project_id else {
+            return;
+        };
         let paths: Vec<String> = self.tabs.iter().map(|t| t.path.clone()).collect();
         CoreGlobal::read(cx)
             .storage
-            .write(&keys::code_tabs(&self.project_id.to_string()), &paths);
+            .write(&keys::code_tabs(&pid.to_string()), &paths);
     }
 
     pub fn open_file(
@@ -1319,11 +1358,15 @@ impl CodeWorkbenchView {
         cx.notify();
 
         let project_id = self.project_id;
+        let root_path = self.root_path.clone();
         let path_for_work = rel_path.clone();
         let window_handle = window.window_handle();
         run_core(
             cx,
-            move |core| core.read_file(project_id, &path_for_work),
+            move |core| match project_id {
+                Some(pid) => core.read_file(pid, &path_for_work),
+                None => core.read_folder_file(&root_path, &path_for_work),
+            },
             move |this, result, cx| {
                 let Some(tab) = this.tabs.iter_mut().find(|t| t.path == rel_path) else {
                     return;
@@ -1364,10 +1407,13 @@ impl CodeWorkbenchView {
                         });
                         this.sync_tab_visuals(&rel_path, true, true, cx);
                         if !fc.binary {
-                            this.trust_state = CoreGlobal::read(cx)
-                                .core
-                                .project_trust_state(project_id)
-                                .unwrap_or(this.trust_state);
+                            this.trust_state = match project_id {
+                                Some(pid) => CoreGlobal::read(cx)
+                                    .core
+                                    .project_trust_state(pid)
+                                    .unwrap_or(this.trust_state),
+                                None => ProjectTrustState::Restricted,
+                            };
                             if srv.is_some() {
                                 match this.trust_state {
                                     ProjectTrustState::Trusted => {
@@ -1432,9 +1478,10 @@ impl CodeWorkbenchView {
     }
 
     pub fn trust_project(&mut self, cx: &mut Context<Self>) {
-        let res = CoreGlobal::read(cx)
-            .core
-            .set_project_trusted(self.project_id, true);
+        let Some(pid) = self.project_id else {
+            return;
+        };
+        let res = CoreGlobal::read(cx).core.set_project_trusted(pid, true);
         match res {
             Ok(state) => {
                 self.trust_state = state;
@@ -1449,9 +1496,10 @@ impl CodeWorkbenchView {
     }
 
     pub fn restrict_project(&mut self, cx: &mut Context<Self>) {
-        let res = CoreGlobal::read(cx)
-            .core
-            .set_project_trusted(self.project_id, false);
+        let Some(pid) = self.project_id else {
+            return;
+        };
+        let res = CoreGlobal::read(cx).core.set_project_trusted(pid, false);
         match res {
             Ok(state) => {
                 self.trust_state = state;
@@ -1466,9 +1514,10 @@ impl CodeWorkbenchView {
     }
 
     pub fn revoke_project_trust(&mut self, cx: &mut Context<Self>) {
-        let res = CoreGlobal::read(cx)
-            .core
-            .set_project_trusted(self.project_id, false);
+        let Some(pid) = self.project_id else {
+            return;
+        };
+        let res = CoreGlobal::read(cx).core.set_project_trusted(pid, false);
         match res {
             Ok(state) => {
                 self.trust_state = state;
@@ -2165,12 +2214,15 @@ impl CodeWorkbenchView {
 
             // Phase 3 (off UI thread): read all unopened files, compute edits, and write with rollback.
             if !unopened_entries.is_empty() {
+                let Some(pid) = project_id else {
+                    return Err("Multi-file edits require a registered Project".to_string());
+                };
                 let write_res = cx
                     .background_executor()
                     .spawn(async move {
                         workspace_edit::apply_unopened_file_edits_with_rollback(
                             &core,
-                            project_id,
+                            pid,
                             unopened_entries,
                         )
                     })
@@ -2295,13 +2347,19 @@ impl CodeWorkbenchView {
         cx: &mut Context<Self>,
     ) {
         let project_id = self.project_id;
+        let root_path = self.root_path.clone();
         let path_owned = rel_path.to_string();
         let path_for_work = path_owned.clone();
         let current_for_work = current.clone();
 
         run_core(
             cx,
-            move |core| core.write_file(project_id, &path_for_work, &expected, &current_for_work),
+            move |core| match project_id {
+                Some(pid) => core.write_file(pid, &path_for_work, &expected, &current_for_work),
+                None => {
+                    core.write_folder_file(&root_path, &path_for_work, &expected, &current_for_work)
+                }
+            },
             move |this, result, cx| match result {
                 Ok(()) => {
                     let key = this.dirty_key(&path_owned);
@@ -2464,6 +2522,7 @@ impl CodeWorkbenchView {
         let modal = cx.new(|cx| {
             QuickOpenModal::new(
                 self.project_id,
+                self.root_path.clone(),
                 active_path,
                 Rc::new(move |path, window, cx| {
                     let _updated = weak_pick.update(cx, |this, cx| {
@@ -3981,9 +4040,14 @@ impl Drop for CodeWorkbenchView {
 }
 
 impl Render for CodeWorkbenchView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let palette = OxideTheme::read(cx).palette;
+        let code_focused = self.focus_handle.is_focused(window)
+            || self
+                .tabs
+                .iter()
+                .any(|t| t.editor_state.read(cx).focus_handle(cx).is_focused(window));
         let active_tab = self.active_tab();
         let active_line_ending = active_tab.map(|t| t.line_ending);
         let active_lang = active_tab.map(EditorTab::effective_language);
@@ -4023,7 +4087,7 @@ impl Render for CodeWorkbenchView {
         let entity = cx.entity();
 
         v_flex()
-            .id(("code-workbench", self.project_id))
+            .id(("code-workbench", self.project_id.unwrap_or(0)))
             .test_support()
             .key_context(CODE_CONTEXT)
             .track_focus(&self.focus_handle)
@@ -4077,6 +4141,18 @@ impl Render for CodeWorkbenchView {
             .min_w_0()
             .min_h_0()
             .bg(theme.background)
+            // Focus indicator bar (2px top accent when Code is active)
+            .child(
+                div()
+                    .w_full()
+                    .h(px(2.0))
+                    .flex_shrink_0()
+                    .bg(if code_focused {
+                        palette.text_accent
+                    } else {
+                        theme.transparent
+                    }),
+            )
             // Tab bar (VS Code style, 36px)
             .child(
                 h_flex()
@@ -4120,7 +4196,11 @@ impl Render for CodeWorkbenchView {
                                     .when(is_active, |el| {
                                         el.bg(theme.tab_active)
                                             .border_t_1()
-                                            .border_color(palette.text_accent)
+                                            .border_color(if code_focused {
+                                                palette.text_accent
+                                            } else {
+                                                theme.border
+                                            })
                                     })
                                     .when(!is_active, |el| el.hover(|h| h.bg(theme.list_hover)))
                                     .active(|h| h.bg(palette.element_active))
@@ -5687,7 +5767,15 @@ mod tests {
         });
 
         let (modal, window) = cx.add_window_view(|window, cx| {
-            QuickOpenModal::new(project.id, None, Rc::new(|_, _, _| {}), None, window, cx)
+            QuickOpenModal::new(
+                Some(project.id),
+                project.path.clone(),
+                None,
+                Rc::new(|_, _, _| {}),
+                None,
+                window,
+                cx,
+            )
         });
         window.run_until_parked();
 
