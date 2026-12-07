@@ -3322,6 +3322,8 @@ impl IssuesSurface {
                             menu_disabled: self.submitting,
                             risky: false,
                             tooltip: None,
+                            menu_open: None,
+                            on_menu_open_change: None,
                             on_click: Rc::new(move |window, cx| {
                                 entity_close.update(cx, |this, cx| {
                                     this.close_or_reopen(number, false, current_reason, window, cx);

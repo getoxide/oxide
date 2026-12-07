@@ -573,6 +573,14 @@ pub fn apply_theme(appearance: Appearance, cx: &mut App) {
         c.progress_bar = palette.accent;
         c.switch = palette.element;
         c.switch_thumb = palette.text_bright;
+
+        let highlight_theme = std::sync::Arc::make_mut(&mut theme.highlight_theme);
+        highlight_theme.style.editor_background = Some(palette.editor_bg);
+        highlight_theme.style.editor_foreground = Some(palette.editor_fg);
+        highlight_theme.style.editor_gutter_background = Some(palette.editor_gutter);
+        highlight_theme.style.editor_active_line = Some(palette.editor_active_line_bg);
+        highlight_theme.style.editor_line_number = Some(palette.editor_line_number);
+        highlight_theme.style.editor_active_line_number = Some(palette.editor_active_line_number);
     });
 
     cx.set_global(state);

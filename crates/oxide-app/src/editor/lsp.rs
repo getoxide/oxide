@@ -53,13 +53,26 @@ pub struct LanguageServerState {
     pub message: Option<String>,
 }
 
-pub fn server_language_display_name(server_lang: &str) -> &'static str {
+pub fn server_language_display_name(server_lang: &str) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
     match server_lang {
-        "rust" => "Rust",
-        "python" => "Python",
-        "typescript" => "TypeScript",
-        "cpp" => "C/C++",
-        _ => "Language",
+        "rust" => Cow::Borrowed("Rust"),
+        "python" => Cow::Borrowed("Python"),
+        "typescript" => Cow::Borrowed("TypeScript"),
+        "cpp" => Cow::Borrowed("C/C++"),
+        "java" => Cow::Borrowed("Java"),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => {
+                    let mut out = String::new();
+                    out.extend(first.to_uppercase());
+                    out.push_str(chars.as_str());
+                    Cow::Owned(out)
+                }
+                None => Cow::Borrowed("Language"),
+            }
+        }
     }
 }
 
@@ -69,6 +82,7 @@ pub fn server_binary_display_name(server_lang: &str) -> &'static str {
         "python" => "Pyright",
         "typescript" => "typescript-language-server",
         "cpp" => "clangd",
+        "java" => "jdtls",
         _ => "LSP",
     }
 }

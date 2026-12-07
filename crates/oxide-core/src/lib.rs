@@ -697,6 +697,12 @@ impl Core {
         })
     }
 
+    /// Disables auto-merge on a pull request.
+    pub fn disable_pull_request_auto_merge(&self, project_id: u32, number: u32) -> Result<()> {
+        let cwd = self.main_checkout(project_id)?;
+        github::disable_auto_merge(&self.gh, &cwd, number)
+    }
+
     /// All Projects known to Oxide, hidden and missing ones included, most
     /// recently added first.
     pub fn list_projects(&self) -> Result<Vec<ProjectSummary>> {
@@ -1113,6 +1119,18 @@ impl Core {
 
     pub fn language_tools(&self) -> Vec<LanguageTool> {
         language_server::tools(&self.home)
+    }
+
+    pub fn configure_language_server(
+        &self,
+        language: &str,
+        config: LanguageServerConfig,
+    ) -> Result<()> {
+        language_server::configure(&self.home, language, config)
+    }
+
+    pub fn remove_language_server(&self, language: &str) -> Result<()> {
+        language_server::remove(&self.home, language)
     }
 
     pub fn install_language_support(

@@ -1051,10 +1051,6 @@ fn build_menus() -> Vec<Menu> {
                 MenuItem::action("Quick Open…", QuickOpen),
                 MenuItem::action("Save", SaveFile),
                 MenuItem::action("Save All", SaveAllFiles),
-                MenuItem::separator(),
-                MenuItem::action("New Terminal…", NewTerminalPicker),
-                MenuItem::action("New Terminal Here", NewTerminal),
-                MenuItem::action("Close Terminal", CloseTerminal),
             ],
             disabled: false,
         },
@@ -1164,6 +1160,80 @@ fn build_menus() -> Vec<Menu> {
     ]
 }
 
+fn menu_contains_action(items: &[MenuItem], action_name: &str) -> bool {
+    items.iter().any(|item| match item {
+        MenuItem::Action { action, .. } => action.name() == action_name,
+        MenuItem::Submenu(sub) => menu_contains_action(&sub.items, action_name),
+        MenuItem::Separator | MenuItem::SystemMenu(_) => false,
+    })
+}
+
+fn is_function_key(key: &str) -> bool {
+    key.len() > 1 && key.starts_with('f') && key[1..].bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Resolves which top-level macOS menu title should flash for a triggered keystroke/action.
+pub fn menu_title_for_keystroke(
+    keystroke: &gpui_kit::Keystroke,
+    action_name: Option<&str>,
+) -> Option<&'static str> {
+    let has_shortcut_modifier = keystroke.modifiers.platform
+        || keystroke.modifiers.control
+        || keystroke.modifiers.alt
+        || is_function_key(&keystroke.key);
+    if !has_shortcut_modifier {
+        return None;
+    }
+
+    if let Some(name) = action_name {
+        const TOP_MENUS: [&str; 6] = ["Oxide", "File", "Edit", "Code", "Terminal", "View"];
+        for menu in build_menus() {
+            if menu_contains_action(&menu.items, name) {
+                return TOP_MENUS
+                    .into_iter()
+                    .find(|&title| title == menu.name.as_ref());
+            }
+        }
+        let short = name.rsplit("::").next().unwrap_or(name);
+        if matches!(
+            short,
+            "Undo" | "Redo" | "Cut" | "Copy" | "Paste" | "SelectAll"
+        ) {
+            return Some("Edit");
+        }
+    }
+
+    if keystroke.modifiers.platform
+        && !keystroke.modifiers.control
+        && !keystroke.modifiers.alt
+        && matches!(keystroke.key.as_str(), "z" | "x" | "c" | "v" | "a")
+    {
+        return Some("Edit");
+    }
+
+    None
+}
+
+/// Flashes the matching top-level macOS menu bar title when a menu shortcut is used.
+pub fn install_menu_flash_observer(cx: &mut App) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    cx.observe_keystrokes(|event, _window, cx| {
+        let action_name = event.action.as_deref().map(|a| a.name());
+        if let Some(title) = menu_title_for_keystroke(&event.keystroke, action_name) {
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(1))
+                    .await;
+                oxide_platform::system::flash_menu_bar_title(title);
+            })
+            .detach();
+        }
+    })
+    .detach();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1198,7 +1268,49 @@ mod tests {
         assert_eq!(format_shortcut("Mod++", false), "Ctrl++");
         assert!(!zoom_in.is_terminal_conflict(true));
         assert!(!zoom_in.is_terminal_conflict(false));
+    }
 
+    #[test]
+    fn resolves_menu_title_for_mac_shortcuts_and_edit_actions() {
+        let cmd_c = gpui_kit::Keystroke::parse("cmd-c").expect("cmd-c");
+        assert_eq!(
+            menu_title_for_keystroke(&cmd_c, Some("input::Copy")),
+            Some("Edit")
+        );
+        assert_eq!(menu_title_for_keystroke(&cmd_c, None), Some("Edit"));
+
+        let cmd_s = gpui_kit::Keystroke::parse("cmd-s").expect("cmd-s");
+        assert_eq!(
+            menu_title_for_keystroke(&cmd_s, Some(SaveFile.name())),
+            Some("File")
+        );
+
+        let plain_a = gpui_kit::Keystroke::parse("a").expect("a");
+        assert_eq!(menu_title_for_keystroke(&plain_a, None), None);
+    }
+
+    #[test]
+    fn menus_do_not_duplicate_actions() {
+        fn collect(items: &[MenuItem], seen: &mut std::collections::HashSet<String>) {
+            for item in items {
+                match item {
+                    MenuItem::Action { action, .. } => {
+                        let name = action.name().to_string();
+                        assert!(seen.insert(name.clone()), "duplicate menu action: {name}");
+                    }
+                    MenuItem::Submenu(sub) => collect(&sub.items, seen),
+                    MenuItem::Separator | MenuItem::SystemMenu(_) => {}
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for menu in build_menus() {
+            collect(&menu.items, &mut seen);
+        }
+    }
+
+    #[test]
+    fn parses_and_formats_terminal_zoom_shortcuts_part2() {
         let zoom_out = ParsedShortcut::parse("Mod+-").expect("mod+-");
         assert_eq!(zoom_out.to_gpui_keystroke(), "secondary--");
         assert_eq!(format_shortcut("Mod+-", true), "⌘-");

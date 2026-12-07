@@ -608,3 +608,92 @@ fn handle_custom_drop(dragging_info: *mut objc2::runtime::AnyObject) -> bool {
 
     false
 }
+
+pub fn flash_menu_bar_title(title: &str) {
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, NSObject};
+    use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+    use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSMenuItem};
+    use objc2_foundation::{NSPoint, NSString};
+    use std::cell::OnceCell;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "OxideMenuFlashTarget"]
+        struct OxideMenuFlashTarget;
+
+        impl OxideMenuFlashTarget {
+            #[unsafe(method(oxideFlashMenuNoop:))]
+            fn noop(&self, _sender: Option<&AnyObject>) {}
+
+            #[unsafe(method(validateMenuItem:))]
+            fn validate_menu_item(&self, _item: &NSMenuItem) -> bool {
+                true
+            }
+        }
+    );
+
+    thread_local! {
+        static TARGET: OnceCell<Retained<OxideMenuFlashTarget>> = const { OnceCell::new() };
+    }
+
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(main_menu) = app.mainMenu() else {
+        return;
+    };
+    let Some(top_item) = main_menu.itemWithTitle(&NSString::from_str(title)) else {
+        return;
+    };
+    let Some(submenu) = top_item.submenu() else {
+        return;
+    };
+
+    let mask = NSEventModifierFlags::Command
+        | NSEventModifierFlags::Control
+        | NSEventModifierFlags::Option
+        | NSEventModifierFlags::Shift;
+    let key = NSString::from_str("f");
+
+    // SAFETY: `NSMenuItem::alloc(mtm)` is initialized with a valid title, selector, and key equivalent.
+    let dummy = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str(""),
+            Some(sel!(oxideFlashMenuNoop:)),
+            &key,
+        )
+    };
+    dummy.setKeyEquivalentModifierMask(mask);
+
+    TARGET.with(|cell| {
+        let target = cell.get_or_init(|| {
+            // SAFETY: `OxideMenuFlashTarget` inherits from `NSObject` with no extra ivars.
+            unsafe { msg_send![OxideMenuFlashTarget::alloc(mtm), init] }
+        });
+        // SAFETY: `OxideMenuFlashTarget` is a valid `NSObject` subclass on the main thread.
+        unsafe { dummy.setTarget(Some(target.as_ref())) };
+
+        submenu.addItem(&dummy);
+        let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown,
+            NSPoint::ZERO,
+            mask,
+            0.0,
+            0,
+            None,
+            &key,
+            &key,
+            false,
+            3,
+        );
+        if let Some(event) = event {
+            let _ = main_menu.performKeyEquivalent(&event);
+        }
+        submenu.removeItem(&dummy);
+    });
+}

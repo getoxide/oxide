@@ -1949,6 +1949,13 @@ pub fn merge_pull_request(
     Ok(())
 }
 
+/// Disables auto-merge on a pull request.
+pub fn disable_auto_merge(gh: &Gh, cwd: &Path, number: u32) -> Result<()> {
+    gh.require_ready(cwd)?;
+    gh.run(cwd, &["pr", "merge", &number.to_string(), "--disable-auto"])?;
+    Ok(())
+}
+
 /// Closes a pull request without merging it, leaving the base branch alone.
 pub fn close_pull_request(gh: &Gh, cwd: &Path, number: u32) -> Result<()> {
     gh.require_ready(cwd)?;

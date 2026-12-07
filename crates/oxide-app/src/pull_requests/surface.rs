@@ -30,9 +30,9 @@ use oxide_core::{
 };
 
 use super::logic::{
-    CheckCounts, MergeRequirement, MergeRequirementKind, Tone, count_checks, dedupe_checks,
-    default_merge_method, describe_checks, format_create_pr_error, merge_method_help,
-    merge_method_label, merge_requirements, readiness,
+    CheckCounts, MergeRequirement, MergeRequirementKind, Tone, count_checks, count_deciding_checks,
+    dedupe_checks, default_merge_method, describe_checks, format_create_pr_error,
+    merge_method_help, merge_method_label, merge_requirements, readiness,
 };
 use crate::assets::LucideIcon;
 use crate::bridge::run_core;
@@ -276,6 +276,8 @@ pub struct PullRequestsSurface {
     selected_merge_method: Option<MergeMethod>,
     delete_branch_on_merge: bool,
     auto_merge: bool,
+    manual_merge_chosen: bool,
+    merge_menu_open: bool,
     comment_input: Entity<TextareaState>,
     comment_preview: bool,
     editing_comment: Option<(String, Entity<TextareaState>)>,
@@ -478,6 +480,8 @@ impl PullRequestsSurface {
             selected_merge_method: None,
             delete_branch_on_merge: false,
             auto_merge: false,
+            manual_merge_chosen: false,
+            merge_menu_open: false,
             comment_input,
             comment_preview: false,
             editing_comment: None,
@@ -799,6 +803,8 @@ impl PullRequestsSurface {
         self.checks_completed_open = false;
         self.title_expanded = false;
         self.auto_merge = false;
+        self.manual_merge_chosen = false;
+        self.merge_menu_open = false;
         self.unknown_merge_polls = 0;
         self.fetch_detail(number, cx);
     }
@@ -816,6 +822,8 @@ impl PullRequestsSurface {
             self.description_open = false;
             self.checks_completed_open = false;
             self.auto_merge = false;
+            self.manual_merge_chosen = false;
+            self.merge_menu_open = false;
             self.unknown_merge_polls = 0;
             self.copied_link = false;
             self._copy_reset_task = None;
@@ -1169,6 +1177,31 @@ impl PullRequestsSurface {
                     this.mode = PrMode::List;
                     this.load_list(cx);
                     cx.notify();
+                }
+            },
+        )
+        .detach();
+    }
+
+    fn disable_auto_merge(&mut self, number: u32, cx: &mut Context<Self>) {
+        let Some(pid) = self.project_id else {
+            return;
+        };
+        self.submitting = true;
+        self.error = None;
+        cx.notify();
+
+        run_core(
+            cx,
+            move |core| core.disable_pull_request_auto_merge(pid, number),
+            move |this, result, cx| {
+                this.submitting = false;
+                if let Err(err) = result {
+                    this.error = Some(err.to_string());
+                    cx.notify();
+                } else {
+                    this.auto_merge = false;
+                    this.fetch_detail(number, cx);
                 }
             },
         )
@@ -2459,7 +2492,7 @@ impl PullRequestsSurface {
             }
             self.sync_detail_slots();
 
-            let (verdict_tone, verdict_label) = self
+            let (verdict_tone, _verdict_label) = self
                 .detail_cache
                 .as_ref()
                 .map(|c| c.verdict.clone())
@@ -2488,7 +2521,7 @@ impl PullRequestsSurface {
                 .child(Scrollbar::vertical(&list_state));
 
             // Sticky footer (.pr-merge)
-            let footer = self.render_merge_footer(number, &d, verdict_tone, verdict_label, cx);
+            let footer = self.render_merge_footer(number, &d, verdict_tone, cx);
 
             v_flex()
                 .id("pr-detail-loaded")
@@ -3272,13 +3305,8 @@ impl PullRequestsSurface {
                         Button::new("pr-comment-submit")
                             .outline()
                             .small()
-                            .loading(self.submitting)
                             .disabled(self.submitting || !has_comment_draft)
-                            .label(if self.submitting {
-                                "Commenting…"
-                            } else {
-                                "Comment"
-                            })
+                            .label("Comment")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.submit_comment(number, window, cx);
                             })),
@@ -3373,11 +3401,9 @@ impl PullRequestsSurface {
         number: u32,
         d: &PullRequestDetail,
         verdict_tone: Tone,
-        verdict_label: String,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = OxideTheme::read(cx).palette;
-        let head = d.pull_request.head.clone();
 
         if d.phase == PullRequestPhase::Merged || d.phase == PullRequestPhase::Closed {
             return v_flex()
@@ -3407,14 +3433,9 @@ impl PullRequestsSurface {
         let close_btn = Button::new("pr-close-btn")
             .outline()
             .h(px(32.0))
-            .loading(self.submitting)
             .disabled(self.submitting)
-            .icon(LucideIcon::GitPullRequestClosed)
-            .label(if self.submitting {
-                "Closing…"
-            } else {
-                "Close"
-            })
+            .icon(Icon::new(LucideIcon::GitPullRequestClosed).text_color(palette.error))
+            .label("Close")
             .tooltip("Close without merging")
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.close_pr(number, cx);
@@ -3489,13 +3510,6 @@ impl PullRequestsSurface {
                 .into_any_element();
         }
 
-        let verdict_color = match verdict_tone {
-            Tone::Ok => palette.success,
-            Tone::Warn => palette.warning,
-            Tone::Bad => palette.error,
-            Tone::Neutral => palette.text_muted,
-        };
-
         let Some(method) = self.selected_merge_method else {
             return v_flex()
                 .w_full()
@@ -3521,27 +3535,30 @@ impl PullRequestsSurface {
         );
         let can_merge = !self.submitting && !merge_blocked;
         let can_auto_merge = d.merge_state == MergeState::Blocked;
-        let auto = can_auto_merge || self.auto_merge;
-        let arms = !can_merge && can_auto_merge;
-        let risky = verdict_tone == Tone::Bad && !auto;
+        let auto = self.auto_merge || (can_auto_merge && !self.manual_merge_chosen);
+        let checks_running = count_deciding_checks(&d.checks).pending > 0;
+        let waiting_for_checks = !auto && checks_running;
+        let risky = verdict_tone == Tone::Bad && !auto && !waiting_for_checks;
 
-        let main_label: SharedString = if auto {
-            if self.auto_merge {
-                "Auto-merge on".into()
-            } else {
-                "Merge when ready".into()
-            }
+        let (main_label, main_icon): (SharedString, LucideIcon) = if self.auto_merge {
+            ("Disable auto-merge".into(), LucideIcon::GitMerge)
+        } else if auto {
+            ("Merge when ready".into(), LucideIcon::GitMerge)
+        } else if checks_running {
+            ("Waiting for checks".into(), LucideIcon::Clock)
         } else {
-            merge_method_label(method).into()
+            (merge_method_label(method).into(), LucideIcon::GitMerge)
         };
 
         let entity_merge = cx.entity();
         let entity_menu = cx.entity();
+        let entity_menu_open = cx.entity();
         let methods = d.merge_methods.clone();
         let delete_branch = self.delete_branch_on_merge;
-        let head_for_menu = head.clone();
+        let head_for_menu = d.pull_request.head.clone();
         let submitting = self.submitting;
         let auto_merge_on = self.auto_merge;
+        let manual_merge_chosen = self.manual_merge_chosen;
 
         v_flex()
             .w_full()
@@ -3551,19 +3568,6 @@ impl PullRequestsSurface {
             .bg(palette.surface)
             .border_t_1()
             .border_color(palette.border)
-            .child(
-                h_flex()
-                    .gap_1p5()
-                    .items_center()
-                    .child(render_tone_icon(verdict_tone, 14.0, cx))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(verdict_color)
-                            .child(verdict_label),
-                    ),
-            )
             .child(
                 h_flex()
                     .w_full()
@@ -3578,16 +3582,34 @@ impl PullRequestsSurface {
                                 SplitButtonProps {
                                     id_prefix: "pr-merge-split".into(),
                                     label: main_label,
-                                    icon: Some(LucideIcon::GitMerge),
-                                    disabled: auto_merge_on || (auto && submitting) || (!auto && !can_merge),
-                                    loading: submitting,
+                                    icon: Some(main_icon),
+                                    disabled: submitting || (!auto && (checks_running || !can_merge)),
+                                    loading: false,
                                     menu_disabled: submitting,
                                     risky,
-                                    tooltip: auto
-                                        .then(|| "Merge by itself once the required checks pass".into()),
+                                    menu_open: Some(self.merge_menu_open),
+                                    on_menu_open_change: Some(Rc::new(move |open, _, cx| {
+                                        entity_menu_open.update(cx, |this, cx| {
+                                            this.merge_menu_open = open;
+                                            cx.notify();
+                                        });
+                                    })),
+                                    tooltip: if auto_merge_on {
+                                        Some("Disable auto-merge for this pull request".into())
+                                    } else if waiting_for_checks {
+                                        Some("Waiting for checks to finish".into())
+                                    } else {
+                                        auto.then(|| {
+                                            "Merge by itself once the required checks pass".into()
+                                        })
+                                    },
                                     on_click: Rc::new(move |_, cx| {
                                         entity_merge.update(cx, |this, cx| {
-                                            this.merge_pr(number, method, auto, cx);
+                                            if auto_merge_on {
+                                                this.disable_auto_merge(number, cx);
+                                            } else {
+                                                this.merge_pr(number, method, auto, cx);
+                                            }
                                         });
                                     }),
                                     menu_content: Rc::new(move |_, cx| {
@@ -3602,28 +3624,19 @@ impl PullRequestsSurface {
 
                                         for (idx, &m) in methods.iter().enumerate() {
                                             let em = entity_menu.clone();
-                                            let help = if arms {
-                                                "Waits for the checks and reviews, then merges this way."
-                                            } else {
-                                                merge_method_help(m)
-                                            };
                                             col = col.child(render_split_menu_item(
                                                 SharedString::from(format!("pr-method-opt-{idx}")),
                                                 merge_method_label(m),
-                                                help,
-                                                m == method,
+                                                merge_method_help(m),
+                                                m == method && (manual_merge_chosen || !can_auto_merge),
                                                 auto_merge_on,
                                                 risky,
                                                 Rc::new(move |_, cx| {
                                                     em.update(cx, |this, cx| {
-                                                        if can_merge {
-                                                            this.merge_pr(number, m, false, cx);
-                                                        } else if arms {
-                                                            this.merge_pr(number, m, true, cx);
-                                                        } else {
-                                                            this.selected_merge_method = Some(m);
-                                                            cx.notify();
-                                                        }
+                                                        this.selected_merge_method = Some(m);
+                                                        this.manual_merge_chosen = true;
+                                                        this.merge_menu_open = false;
+                                                        cx.notify();
                                                     });
                                                 }),
                                                 cx,
@@ -3636,12 +3649,14 @@ impl PullRequestsSurface {
                                                 "pr-method-auto",
                                                 "Merge when ready",
                                                 "GitHub merges it by itself once the required checks pass.",
-                                                false,
+                                                !manual_merge_chosen,
                                                 false,
                                                 false,
                                                 Rc::new(move |_, cx| {
                                                     ea.update(cx, |this, cx| {
-                                                        this.merge_pr(number, method, true, cx);
+                                                        this.manual_merge_chosen = false;
+                                                        this.merge_menu_open = false;
+                                                        cx.notify();
                                                     });
                                                 }),
                                                 cx,
@@ -3701,18 +3716,6 @@ impl PullRequestsSurface {
                             )),
                     ),
             )
-            .when(self.auto_merge || self.delete_branch_on_merge, |col| {
-                col.child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.text_muted)
-                        .child(if self.auto_merge {
-                            "GitHub will merge it once the checks pass.".to_string()
-                        } else {
-                            format!("{head} will be deleted after merging.")
-                        }),
-                )
-            })
             .into_any_element()
     }
 }

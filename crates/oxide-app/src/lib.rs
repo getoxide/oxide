@@ -31,7 +31,7 @@ use crate::assets::{OxideAssets, register_bundled_fonts};
 use crate::bridge::CoreGlobal;
 use crate::shared::github_cache::GithubProjectCache;
 use crate::shared::images::GithubImageCache;
-use crate::shortcuts::{ShortcutsGlobal, apply_keybindings_and_menus};
+use crate::shortcuts::{ShortcutsGlobal, apply_keybindings_and_menus, install_menu_flash_observer};
 use crate::storage::UiStorage;
 use crate::system::HostSystem;
 use crate::theme::{Appearance, apply_theme};
@@ -160,6 +160,7 @@ pub fn init_app(core: &Arc<Core>, storage: UiStorage, cx: &mut App) {
 
     apply_theme(appearance, cx);
     apply_keybindings_and_menus(cx);
+    install_menu_flash_observer(cx);
     updates::init(core, cx);
 }
 

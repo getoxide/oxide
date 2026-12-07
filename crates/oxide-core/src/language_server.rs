@@ -20,7 +20,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_MESSAGE: usize = 8 * 1024 * 1024;
-const LANGUAGES: [(&str, &str, &str, &[&str]); 4] = [
+const LANGUAGES: [(&str, &str, &str, &[&str]); 5] = [
     (
         "python",
         "Python · Pyright",
@@ -35,6 +35,7 @@ const LANGUAGES: [(&str, &str, &str, &[&str]); 4] = [
         &["--stdio"],
     ),
     ("rust", "Rust · rust-analyzer", "rust-analyzer", &[]),
+    ("java", "Java · jdtls", "jdtls", &[]),
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -55,6 +56,7 @@ pub struct LanguageTool {
     pub resolved_path: Option<String>,
     pub install_command: String,
     pub documentation: String,
+    pub custom: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -106,13 +108,38 @@ fn resolve(program: &str, home: &Path) -> Option<PathBuf> {
     )
 }
 
+fn normalize_language_id(language: &str) -> Result<String> {
+    let normalized = language.trim().to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || c == '/' || c == '\\')
+    {
+        return Err(failure(
+            "Enter a valid language name (for example: go, java, ruby).",
+        ));
+    }
+    Ok(normalized)
+}
+
+fn custom_language_label(id: &str) -> String {
+    let mut chars = id.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut label = String::new();
+    label.extend(first.to_uppercase());
+    label.push_str(chars.as_str());
+    format!("{label} · Custom")
+}
+
 pub fn tools(home: &Path) -> Vec<LanguageTool> {
     let saved = configurations(home);
     let prefix = home
         .join("tools/language-servers")
         .to_string_lossy()
         .replace('"', "");
-    LANGUAGES
+    let mut list: Vec<LanguageTool> = LANGUAGES
         .iter()
         .map(|(id, name, command, args)| {
             let config = saved
@@ -132,6 +159,11 @@ pub fn tools(home: &Path) -> Vec<LanguageTool> {
                     "npm install --ignore-scripts --prefix \"{prefix}/typescript\" typescript@6.0.3 typescript-language-server@6.0.2"
                 ),
                 "rust" => "rustup component add rust-analyzer".into(),
+                "java" if cfg!(target_os = "macos") => "brew install jdtls".into(),
+                "java" if cfg!(windows) => {
+                    "winget install --id EclipseAdoptium.Temurin.21.JDK".into()
+                }
+                "java" => "Install jdtls from https://github.com/eclipse-jdtls/eclipse.jdt.ls".into(),
                 _ if cfg!(windows) => "winget install --id LLVM.LLVM --exact".into(),
                 _ if cfg!(target_os = "macos") => "brew install llvm".into(),
                 _ => "sudo apt install clangd".into(),
@@ -142,6 +174,7 @@ pub fn tools(home: &Path) -> Vec<LanguageTool> {
                     "https://github.com/typescript-language-server/typescript-language-server"
                 }
                 "rust" => "https://rust-analyzer.github.io/book/installation.html",
+                "java" => "https://github.com/eclipse-jdtls/eclipse.jdt.ls",
                 _ => "https://clangd.llvm.org/installation",
             };
             LanguageTool {
@@ -152,13 +185,37 @@ pub fn tools(home: &Path) -> Vec<LanguageTool> {
                 config,
                 install_command,
                 documentation: documentation.into(),
+                custom: false,
             }
         })
-        .collect()
+        .collect();
+
+    let mut custom_keys: Vec<String> = saved
+        .keys()
+        .filter(|key| !LANGUAGES.iter().any(|(id, ..)| *id == key.as_str()))
+        .cloned()
+        .collect();
+    custom_keys.sort();
+    for key in custom_keys {
+        if let Some(config) = saved.get(&key).cloned() {
+            let resolved = resolve(&config.command, home);
+            list.push(LanguageTool {
+                name: custom_language_label(&key),
+                language: key,
+                installed: resolved.is_some(),
+                resolved_path: resolved.map(|p| p.to_string_lossy().into_owned()),
+                config,
+                install_command: String::new(),
+                documentation: String::new(),
+                custom: true,
+            });
+        }
+    }
+    list
 }
 
 pub fn configure(home: &Path, language: &str, mut config: LanguageServerConfig) -> Result<()> {
-    definition(language)?;
+    let language = normalize_language_id(language)?;
     let command = config.command.trim();
     if command.is_empty()
         || command.chars().any(char::is_control)
@@ -187,9 +244,28 @@ pub fn configure(home: &Path, language: &str, mut config: LanguageServerConfig) 
     } else {
         HashMap::new()
     };
-    saved.insert(language.into(), config);
+    saved.insert(language, config);
+    write_configurations(home, &saved)
+}
+
+pub fn remove(home: &Path, language: &str) -> Result<()> {
+    let language = normalize_language_id(language)?;
+    let path = home.join("language-servers.json");
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut saved: HashMap<String, LanguageServerConfig> =
+        serde_json::from_slice(&std::fs::read(&path).map_err(failure)?)
+            .map_err(|e| failure(format!("Repair language-servers.json before saving: {e}")))?;
+    if saved.remove(&language).is_some() {
+        write_configurations(home, &saved)?;
+    }
+    Ok(())
+}
+
+fn write_configurations(home: &Path, saved: &HashMap<String, LanguageServerConfig>) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(home).map_err(failure)?;
-    file.write_all(&serde_json::to_vec_pretty(&saved).map_err(failure)?)
+    file.write_all(&serde_json::to_vec_pretty(saved).map_err(failure)?)
         .map_err(failure)?;
     file.persist(home.join("language-servers.json"))
         .map_err(failure)?;
@@ -249,7 +325,6 @@ impl LanguageServers {
         language: &str,
         registry: Arc<ProcessRegistry>,
     ) -> Result<(LanguageServerSummary, Receiver<String>)> {
-        definition(language)?;
         let tool = tools(home)
             .into_iter()
             .find(|t| t.language == language)
@@ -655,5 +730,33 @@ mod tests {
             msg.contains("Unknown binary 'rust-analyzer'"),
             "expected stderr in exit reason, got: {msg}"
         );
+    }
+
+    #[test]
+    fn includes_java_and_custom_language_servers() {
+        let home = tempfile::tempdir().unwrap();
+        let initial = tools(home.path());
+        assert!(initial.iter().any(|t| t.language == "java" && !t.custom));
+
+        let executable = std::env::current_exe().unwrap();
+        configure(
+            home.path(),
+            "  Go  ",
+            config(&executable.to_string_lossy(), &[]),
+        )
+        .unwrap();
+        assert!(configure(home.path(), "bad lang", config("echo", &[])).is_err());
+
+        let updated = tools(home.path());
+        let go_tool = updated
+            .iter()
+            .find(|t| t.language == "go")
+            .expect("custom go language tool");
+        assert!(go_tool.custom);
+        assert!(go_tool.installed);
+        assert_eq!(go_tool.name, "Go · Custom");
+
+        remove(home.path(), "go").unwrap();
+        assert!(!tools(home.path()).iter().any(|t| t.language == "go"));
     }
 }

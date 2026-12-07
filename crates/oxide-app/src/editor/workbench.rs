@@ -10,7 +10,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     DocumentColorProvider, DocumentRangeSemanticTokensProvider, Editor, EditorState, Enter,
     Escape as InputEscape, GoToDefinition as EditorGoToDefinition, GutterDecorationCollection,
-    IndentInline, Input, InputEditsEvent, InputEvent, InputState, OutdentInline,
+    GutterStyle, IndentInline, Input, InputEditsEvent, InputEvent, InputState, OutdentInline,
     OverviewRulerDecorationCollection, Position as EditorPosition, RangeDecoration,
     RangeDecorationCollection, RangeDecorationStyle, Rope, TabSize, TextDecoration,
     TextDecorationCollection, ToggleCodeActions,
@@ -54,7 +54,8 @@ use super::indentation::{
     soft_tab_backspace_range, surround_pair_for,
 };
 use super::languages::{
-    ALL_EDITOR_LANGUAGES, editor_language, language_display_label, server_language,
+    ALL_EDITOR_LANGUAGES, editor_language, effective_server_language, has_builtin_installer,
+    language_display_label,
 };
 use super::lsp::{
     FileDiagnostic, FormatOptions, LanguageServerState, LanguageServerStatus, LspManager,
@@ -863,6 +864,7 @@ pub struct CodeWorkbenchView {
     save_error: Option<String>,
     rename_prompt: Option<RenamePrompt>,
     settings: CodeEditorSettings,
+    custom_server_languages: Vec<String>,
     maximized_code: bool,
     focus_handle: FocusHandle,
     on_toggle_maximize: MaximizeCallback,
@@ -905,6 +907,7 @@ impl CodeWorkbenchView {
             None => ProjectTrustState::Restricted,
         };
         let settings = CodeEditorSettings::load(&storage);
+        let custom_server_languages = Self::load_custom_server_languages(cx);
         let weak = cx.entity().downgrade();
         let lsp = LspManager::new(
             project_id.unwrap_or(0),
@@ -950,6 +953,7 @@ impl CodeWorkbenchView {
             save_error: None,
             rename_prompt: None,
             settings,
+            custom_server_languages,
             maximized_code: false,
             focus_handle: cx.focus_handle(),
             on_toggle_maximize,
@@ -1110,9 +1114,24 @@ impl CodeWorkbenchView {
         }
     }
 
+    fn load_custom_server_languages(cx: &App) -> Vec<String> {
+        CoreGlobal::read(cx)
+            .core
+            .language_tools()
+            .into_iter()
+            .filter(|t| t.custom)
+            .map(|t| t.language)
+            .collect()
+    }
+
+    fn server_language_for(&self, language: &str) -> Option<String> {
+        effective_server_language(language, &self.custom_server_languages)
+    }
+
     pub fn reload_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let storage = CoreGlobal::read(cx).storage.clone();
         self.settings = CodeEditorSettings::load(&storage);
+        self.custom_server_languages = Self::load_custom_server_languages(cx);
         let soft_wrap = self.settings.word_wrap != WordWrapOption::Off;
         let line_numbers = self.settings.line_numbers != LineNumbersOption::Off;
         let tab_size = TabSize {
@@ -1195,6 +1214,7 @@ impl CodeWorkbenchView {
                 .indent_guides(indent_guides)
                 .show_whitespaces(show_whitespaces)
                 .scroll_beyond_last_line(scroll_beyond)
+                .gutter_decorations_width(px(2.))
                 .folding(true);
             state.lsp_mut().completion_menu.max_width = px(480.);
             state
@@ -1228,6 +1248,15 @@ impl CodeWorkbenchView {
         CoreGlobal::read(cx)
             .storage
             .write(&keys::code_tabs(&pid.to_string()), &paths);
+    }
+
+    /// Returns whether the code workbench or any of its editor tabs has focus.
+    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus_handle.is_focused(window)
+            || self
+                .tabs
+                .iter()
+                .any(|t| t.editor_state.read(cx).focus_handle(cx).is_focused(window))
     }
 
     pub fn open_file(
@@ -1345,8 +1374,8 @@ impl CodeWorkbenchView {
 
         if !pin && let Some(preview_idx) = self.tabs.iter().position(|t| t.preview && !t.dirty) {
             let removed = self.tabs.remove(preview_idx);
-            let srv = server_language(&removed.effective_language());
-            self.lsp.did_close(&removed.path, srv, cx);
+            let srv = self.server_language_for(&removed.effective_language());
+            self.lsp.did_close(&removed.path, srv.as_deref(), cx);
             self.tabs.insert(preview_idx, new_tab);
         } else {
             self.tabs.push(new_tab);
@@ -1384,7 +1413,7 @@ impl CodeWorkbenchView {
                         let editor_state = tab.editor_state.clone();
                         let content_for_editor = fc.content.clone();
                         let effective_lang = tab.effective_language();
-                        let srv = server_language(&effective_lang);
+                        let srv = this.server_language_for(&effective_lang);
                         let pending = if this
                             .pending_jump
                             .as_ref()
@@ -1420,7 +1449,7 @@ impl CodeWorkbenchView {
                                         this.lsp.did_open(
                                             &rel_path,
                                             &effective_lang,
-                                            srv,
+                                            srv.as_deref(),
                                             fc.content,
                                             cx,
                                             |v| &mut v.lsp,
@@ -1455,7 +1484,7 @@ impl CodeWorkbenchView {
         if self.trust_state != ProjectTrustState::Trusted {
             return;
         }
-        let open_docs: Vec<(String, String, &'static str, String)> = self
+        let open_docs: Vec<(String, String, String, String)> = self
             .tabs
             .iter()
             .filter_map(|tab| {
@@ -1463,14 +1492,14 @@ impl CodeWorkbenchView {
                     return None;
                 }
                 let effective_lang = tab.effective_language();
-                let srv = server_language(&effective_lang)?;
+                let srv = self.server_language_for(&effective_lang)?;
                 let content = tab.editor_state.read(cx).value().to_string();
                 Some((tab.path.clone(), effective_lang, srv, content))
             })
             .collect();
         for (path, effective_lang, srv, content) in open_docs {
             self.lsp
-                .did_open(&path, &effective_lang, Some(srv), content, cx, |v| {
+                .did_open(&path, &effective_lang, Some(&srv), content, cx, |v| {
                     &mut v.lsp
                 });
         }
@@ -1722,12 +1751,13 @@ impl CodeWorkbenchView {
         let dirty_changed = tab.dirty != dirty;
         tab.dirty = dirty;
         tab.symbols_dirty = true;
-        let srv = server_language(&tab.effective_language());
+        let effective_lang = tab.effective_language();
+        let srv = self.server_language_for(&effective_lang);
         if dirty_changed {
             CoreGlobal::read(cx).core.set_editor_dirty(key, dirty);
         }
         self.lsp
-            .did_change(rel_path, srv, current, cx, |v| &mut v.lsp);
+            .did_change(rel_path, srv.as_deref(), current, cx, |v| &mut v.lsp);
         self.sync_tab_visuals(rel_path, true, false, cx);
         self.refresh_tab_symbols_debounced(rel_path, cx);
         self.schedule_syntax_diagnostics(rel_path, cx);
@@ -1850,8 +1880,8 @@ impl CodeWorkbenchView {
         if self.trust_state != ProjectTrustState::Trusted {
             return false;
         }
-        if let Some(srv) = server_language(&tab.effective_language()) {
-            if self.lsp.state_for(srv).status == LanguageServerStatus::Ready {
+        if let Some(srv) = self.server_language_for(&tab.effective_language()) {
+            if self.lsp.state_for(&srv).status == LanguageServerStatus::Ready {
                 return true;
             }
             let uri = self.lsp.file_uri(&tab.path);
@@ -1981,9 +2011,9 @@ impl CodeWorkbenchView {
                 self.tabs[idx]._syntax_diag_task = None;
             }
             let effective_lang = self.tabs[idx].effective_language();
-            let srv = server_language(&effective_lang);
+            let srv = self.server_language_for(&effective_lang);
             let diags = self.effective_diagnostics_for_tab(&self.tabs[idx]);
-            let lsp_provider = srv.and_then(|s| {
+            let lsp_provider = srv.as_deref().and_then(|s| {
                 self.lsp
                     .provider_for(s, &self.tabs[idx].path, Some(applier.clone()))
             });
@@ -2039,8 +2069,9 @@ impl CodeWorkbenchView {
                         && !t.binary
                         && (t.symbols_dirty || t.symbols.is_empty())
                         && t.symbols_task.is_none()
-                        && server_language(&t.effective_language())
-                            .is_some_and(|s| self.lsp.supports_document_symbols(s))
+                        && self
+                            .server_language_for(&t.effective_language())
+                            .is_some_and(|s| self.lsp.supports_document_symbols(&s))
                 });
             if should_refresh {
                 self.refresh_tab_symbols(&active, cx);
@@ -2056,16 +2087,16 @@ impl CodeWorkbenchView {
             return;
         }
         let effective_lang = self.tabs[tab_idx].effective_language();
-        let Some(srv) = server_language(&effective_lang) else {
+        let Some(srv) = self.server_language_for(&effective_lang) else {
             return;
         };
-        if !self.lsp.supports_document_symbols(srv) {
+        if !self.lsp.supports_document_symbols(&srv) {
             return;
         }
         let current_text = self.tabs[tab_idx].editor_state.read(cx).value().to_string();
         let req = self
             .lsp
-            .request_document_symbols(srv, rel_path, Some(&current_text), cx);
+            .request_document_symbols(&srv, rel_path, Some(&current_text), cx);
         let path = rel_path.to_string();
         let task = cx.spawn(async move |this, cx| {
             let res = req.await;
@@ -2088,10 +2119,10 @@ impl CodeWorkbenchView {
             return;
         };
         let effective_lang = self.tabs[tab_idx].effective_language();
-        let Some(srv) = server_language(&effective_lang) else {
+        let Some(srv) = self.server_language_for(&effective_lang) else {
             return;
         };
-        if !self.lsp.supports_document_symbols(srv) {
+        if !self.lsp.supports_document_symbols(&srv) {
             return;
         }
         let path = rel_path.to_string();
@@ -2297,12 +2328,12 @@ impl CodeWorkbenchView {
         let expected = tab.saved_content.clone();
         let current = tab.editor_state.read(cx).value().to_string();
         let editor_state = tab.editor_state.clone();
-        let srv = server_language(&tab.effective_language());
+        let srv = self.server_language_for(&tab.effective_language());
 
         if self.settings.format_on_save
             && let Some(srv) = srv
             && let Some(task) = self.lsp.format_document(
-                srv,
+                &srv,
                 rel_path,
                 &current,
                 FormatOptions {
@@ -2368,8 +2399,9 @@ impl CodeWorkbenchView {
                         tab.saved_content = current.clone();
                         let now_value = tab.editor_state.read(cx).value().to_string();
                         tab.dirty = now_value != tab.saved_content;
-                        let srv = server_language(&tab.effective_language());
-                        this.lsp.did_save(&path_owned, srv, &current, cx);
+                        let effective_lang = tab.effective_language();
+                        let srv = this.server_language_for(&effective_lang);
+                        this.lsp.did_save(&path_owned, srv.as_deref(), &current, cx);
                     }
                     this.save_error = None;
                     if close_after_save {
@@ -2458,8 +2490,8 @@ impl CodeWorkbenchView {
         let removed = self.tabs.remove(idx);
         let key = self.dirty_key(rel_path);
         CoreGlobal::read(cx).core.set_editor_dirty(key, false);
-        let srv = server_language(&removed.effective_language());
-        self.lsp.did_close(rel_path, srv, cx);
+        let srv = self.server_language_for(&removed.effective_language());
+        self.lsp.did_close(rel_path, srv.as_deref(), cx);
 
         if self.active_path.as_deref() == Some(rel_path) {
             self.active_path = if self.tabs.is_empty() {
@@ -2613,10 +2645,10 @@ impl CodeWorkbenchView {
         let path = tab.path.clone();
         let effective_lang = tab.effective_language();
         let current_text = tab.editor_state.read(cx).value().to_string();
-        let fetch = match server_language(&effective_lang) {
+        let fetch = match self.server_language_for(&effective_lang) {
             Some(srv) => self
                 .lsp
-                .request_document_symbols(srv, &path, Some(&current_text), cx),
+                .request_document_symbols(&srv, &path, Some(&current_text), cx),
             None => Task::ready(Err(
                 "No language server available for this file type.".to_string()
             )),
@@ -2859,12 +2891,12 @@ impl CodeWorkbenchView {
             return;
         };
         let rel_path = tab.path.clone();
-        let Some(srv) = server_language(&tab.effective_language()) else {
+        let Some(srv) = self.server_language_for(&tab.effective_language()) else {
             self.save_error = Some("Rename symbol is not supported for this file".to_string());
             cx.notify();
             return;
         };
-        let Some((rename_ok, prepare_ok)) = self.lsp.rename_support(srv) else {
+        let Some((rename_ok, prepare_ok)) = self.lsp.rename_support(&srv) else {
             self.save_error = Some("Language server is not ready".to_string());
             cx.notify();
             return;
@@ -2882,9 +2914,9 @@ impl CodeWorkbenchView {
             word_range_at(&current_text, cursor).map(|r| current_text[r].to_string());
 
         if prepare_ok
-            && let Some(task) = self
-                .lsp
-                .prepare_rename(srv, &rel_path, &current_text, position, cx)
+            && let Some(task) =
+                self.lsp
+                    .prepare_rename(&srv, &rel_path, &current_text, position, cx)
         {
             cx.spawn_in(window, async move |this, cx| {
                 let res = task.await;
@@ -2993,14 +3025,14 @@ impl CodeWorkbenchView {
             cx.notify();
             return;
         };
-        let Some(srv) = server_language(&tab.effective_language()) else {
+        let Some(srv) = self.server_language_for(&tab.effective_language()) else {
             self.save_error = Some("Rename symbol is not supported for this file".to_string());
             cx.notify();
             return;
         };
         let current_text = tab.editor_state.read(cx).value().to_string();
         let Some(task) = self.lsp.rename(
-            srv,
+            &srv,
             &prompt.rel_path,
             &current_text,
             prompt.position,
@@ -3059,12 +3091,12 @@ impl CodeWorkbenchView {
             return;
         };
         let rel_path = tab.path.clone();
-        let Some(srv) = server_language(&tab.effective_language()) else {
+        let Some(srv) = self.server_language_for(&tab.effective_language()) else {
             return;
         };
         let current_text = editor_state.read(cx).value().to_string();
         let Some(task) = self.lsp.format_document(
-            srv,
+            &srv,
             &rel_path,
             &current_text,
             FormatOptions {
@@ -3147,8 +3179,11 @@ impl CodeWorkbenchView {
         if tab.loading || tab.binary || tab.truncated {
             return;
         }
-        let srv = server_language(&tab.effective_language());
-        let Some(provider) = srv.and_then(|s| self.lsp.provider_for(s, rel_path, None)) else {
+        let srv = self.server_language_for(&tab.effective_language());
+        let Some(provider) = srv
+            .as_deref()
+            .and_then(|s| self.lsp.provider_for(s, rel_path, None))
+        else {
             return;
         };
         let caps = provider.capabilities();
@@ -3207,10 +3242,10 @@ impl CodeWorkbenchView {
         let Some(tab) = self.tabs.iter().find(|t| t.path == rel_path) else {
             return;
         };
-        let Some(srv) = server_language(&tab.effective_language()) else {
+        let Some(srv) = self.server_language_for(&tab.effective_language()) else {
             return;
         };
-        let Some(provider) = self.lsp.provider_for(srv, rel_path, None) else {
+        let Some(provider) = self.lsp.provider_for(&srv, rel_path, None) else {
             return;
         };
         if !provider.capabilities().signature_help_provider {
@@ -4040,19 +4075,16 @@ impl Drop for CodeWorkbenchView {
 }
 
 impl Render for CodeWorkbenchView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let palette = OxideTheme::read(cx).palette;
-        let code_focused = self.focus_handle.is_focused(window)
-            || self
-                .tabs
-                .iter()
-                .any(|t| t.editor_state.read(cx).focus_handle(cx).is_focused(window));
         let active_tab = self.active_tab();
         let active_line_ending = active_tab.map(|t| t.line_ending);
         let active_lang = active_tab.map(EditorTab::effective_language);
-        let active_server_lang = active_lang.as_deref().and_then(server_language);
-        let server_state = active_server_lang.map(|s| self.lsp.state_for(s));
+        let active_server_lang = active_lang
+            .as_deref()
+            .and_then(|lang| self.server_language_for(lang));
+        let server_state = active_server_lang.as_deref().map(|s| self.lsp.state_for(s));
         let cursor_pos = active_tab.map(|t| t.editor_state.read(cx).cursor_position());
         let all_diags = self.all_problems_diagnostics();
         let error_count = all_diags
@@ -4072,8 +4104,9 @@ impl Render for CodeWorkbenchView {
         let diag_count = filtered_diags.len();
 
         let show_install_notice = self.trust_state == ProjectTrustState::Trusted
-            && active_server_lang.is_some_and(|srv| {
-                !self.dismissed_notices.contains(srv)
+            && active_server_lang.as_deref().is_some_and(|srv| {
+                has_builtin_installer(srv)
+                    && !self.dismissed_notices.contains(srv)
                     && !CoreGlobal::read(cx)
                         .storage
                         .read::<bool>(&keys::language_dismissed(srv))
@@ -4141,18 +4174,6 @@ impl Render for CodeWorkbenchView {
             .min_w_0()
             .min_h_0()
             .bg(theme.background)
-            // Focus indicator bar (2px top accent when Code is active)
-            .child(
-                div()
-                    .w_full()
-                    .h(px(2.0))
-                    .flex_shrink_0()
-                    .bg(if code_focused {
-                        palette.text_accent
-                    } else {
-                        theme.transparent
-                    }),
-            )
             // Tab bar (VS Code style, 36px)
             .child(
                 h_flex()
@@ -4193,15 +4214,7 @@ impl Render for CodeWorkbenchView {
                                     .border_r_1()
                                     .border_color(theme.border)
                                     .cursor_pointer()
-                                    .when(is_active, |el| {
-                                        el.bg(theme.tab_active)
-                                            .border_t_1()
-                                            .border_color(if code_focused {
-                                                palette.text_accent
-                                            } else {
-                                                theme.border
-                                            })
-                                    })
+                                    .when(is_active, |el| el.bg(theme.tab_active))
                                     .when(!is_active, |el| el.hover(|h| h.bg(theme.list_hover)))
                                     .active(|h| h.bg(palette.element_active))
                                     .on_click(cx.listener(
@@ -4331,18 +4344,6 @@ impl Render for CodeWorkbenchView {
                                 )
                             })
                             .child(
-                                div().id("code-find-file").test_support().child(
-                                    Button::new("code-find-file-inner")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Search)
-                                        .tooltip("Quick Open")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.toggle_quick_open(window, cx);
-                                        })),
-                                ),
-                            )
-                            .child(
                                 Button::new("code-maximize-toggle")
                                     .ghost()
                                     .xsmall()
@@ -4428,7 +4429,7 @@ impl Render for CodeWorkbenchView {
             })
             // Language support install notice
             .when(show_install_notice, |this| {
-                let srv = active_server_lang.unwrap_or_default().to_string();
+                let srv = active_server_lang.clone().unwrap_or_default();
                 let srv_install = srv.clone();
                 let srv_dismiss = srv.clone();
                 this.child(
@@ -4620,6 +4621,14 @@ impl Render for CodeWorkbenchView {
                                             .bordered(false)
                                             .appearance(false)
                                             .readonly(tab.truncated)
+                                            .gutter_style(
+                                                GutterStyle::default()
+                                                    .with_gap(px(2.))
+                                                    .with_line_number_color(palette.editor_line_number)
+                                                    .with_active_line_number_color(
+                                                        palette.editor_active_line_number,
+                                                    ),
+                                            )
                                             .when(line_height > 0.0, |this| {
                                                 this.line_height(relative(line_height))
                                             })
@@ -4936,7 +4945,7 @@ impl Render for CodeWorkbenchView {
                 let current_lang = active_lang
                     .clone()
                     .unwrap_or_else(|| "plaintext".to_string());
-                let srv_opt = active_server_lang.map(str::to_string);
+                let srv_opt = active_server_lang;
                 let lang_label = active_lang
                     .as_deref()
                     .map(language_display_label)
@@ -5254,6 +5263,7 @@ impl Render for CodeWorkbenchView {
                                                                         .on_click(move |_, window, cx| {
                                                                             v_set.update(cx, |this, cx| {
                                                                                 let mut opened_for_lsp = None;
+                                                                                let srv_for_lang = this.server_language_for(lang);
                                                                                 if let Some(active) = this.active_path.clone()
                                                                                     && let Some(tab) = this
                                                                                         .tabs
@@ -5273,7 +5283,7 @@ impl Render for CodeWorkbenchView {
                                                                                     );
                                                                                     if !tab.binary
                                                                                         && !tab.loading
-                                                                                        && let Some(srv) = server_language(lang)
+                                                                                        && let Some(srv) = srv_for_lang
                                                                                     {
                                                                                         let content = tab
                                                                                             .editor_state
@@ -5301,7 +5311,7 @@ impl Render for CodeWorkbenchView {
                                                                                             this.lsp.did_open(
                                                                                                 &path,
                                                                                                 lang,
-                                                                                                Some(srv),
+                                                                                                Some(&srv),
                                                                                                 content,
                                                                                                 cx,
                                                                                                 |v| &mut v.lsp,
@@ -5443,7 +5453,8 @@ impl Render for CodeWorkbenchView {
                                                                         .items_center()
                                                                         .flex_none()
                                                                         .when(
-                                                                            st.status == LanguageServerStatus::NotInstalled,
+                                                                            st.status == LanguageServerStatus::NotInstalled
+                                                                                && has_builtin_installer(&srv),
                                                                             |b| {
                                                                                 b.child(
                                                                                     Button::new("lsp-pop-install")
