@@ -1,4 +1,5 @@
-//! Cosmetic CLI agent detection and embedded icon lookup (ADR-0018).
+//! Cosmetic CLI agent detection, embedded icon lookup and the row name read from an agent's window
+//! title (ADR-0018, ADR-0028).
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CliAgent {
@@ -285,7 +286,7 @@ const SESSION_NAME_LIMIT: usize = 80;
 /// the title only names the product or the folder (a new or cleared session). Only the agents whose
 /// title format is known are read; the title is program output, so it is stripped and bounded.
 pub fn session_name(agent: &str, window_title: &str) -> Option<String> {
-    let title: String = window_title.chars().filter(|c| !c.is_control()).collect();
+    let title: String = window_title.chars().filter(|&c| !is_invisible(c)).collect();
     let title = without_status_glyph(title.trim());
     let name = match agent {
         "claude" => (title != "Claude Code").then_some(title)?,
@@ -303,6 +304,24 @@ pub fn session_name(agent: &str, window_title: &str) -> Option<String> {
     };
     let name: String = name.trim().chars().take(SESSION_NAME_LIMIT).collect();
     (!name.is_empty()).then_some(name)
+}
+
+/// Control, zero-width and bidirectional characters, which could blank or disguise a row name.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+        )
+}
+
+/// Whether `title` holds `name` as words of its own, not as part of a host, folder or file name.
+fn mentions(title: &str, name: &str) -> bool {
+    let joins = |c: char| c.is_alphanumeric() || "-_@./\\".contains(c);
+    title.match_indices(name).any(|(at, _)| {
+        !title[..at].chars().next_back().is_some_and(joins)
+            && !title[at + name.len()..].chars().next().is_some_and(joins)
+    })
 }
 
 /// `title` without the spinner or state symbol agents put before it (`✳`, `◐`, a braille frame).
@@ -337,7 +356,7 @@ fn window_titles(output: &str) -> impl Iterator<Item = &str> {
 pub fn detect_cli_agent_in_output(output: &str) -> Option<CliAgent> {
     for title in window_titles(output) {
         let title = title.to_ascii_lowercase();
-        if let Some((_, id)) = TITLE_NAMES.iter().find(|(name, _)| title.contains(name)) {
+        if let Some((_, id)) = TITLE_NAMES.iter().find(|(name, _)| mentions(&title, name)) {
             return agent_for_token(id);
         }
     }
@@ -378,6 +397,11 @@ mod tests {
             None
         );
         assert_eq!(detect_cli_agent_in_output("\x1b]0;zsh\x07ls"), None);
+        // A host, a folder or a file named after an agent is not that agent.
+        for title in ["me@claude-box: ~", "~/code/codex", "CLAUDE.md - vim"] {
+            let output = format!("\x1b]0;{title}\x07");
+            assert_eq!(detect_cli_agent_in_output(&output), None, "{title}");
+        }
     }
 
     /// The titles below are the ones Claude Code 2.1, Codex 0.167, OpenCode 2.2 and
@@ -430,6 +454,8 @@ mod tests {
         // Other agents' titles are not read, and a title cannot smuggle control characters.
         assert_eq!(name("aider", "anything"), None);
         assert_eq!(name("claude", "a\u{9b}b"), some("ab"));
+        assert_eq!(name("claude", "a\u{202e}b\u{200b}"), some("ab"));
+        assert_eq!(name("claude", "\u{200b}"), None);
         assert_eq!(name("claude", &"x".repeat(500)).map(|n| n.len()), Some(80));
     }
 

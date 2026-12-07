@@ -68,6 +68,8 @@ const REMOTE_CHECK_INTERVAL: Duration = Duration::from_secs(300);
 const RUNNING_INDICATOR_DELAY: Duration = Duration::from_millis(250);
 /// How much earlier output agent detection looks back over, for a title split across reads.
 const AGENT_LOOKBACK: usize = 4096;
+/// How much of a window title is kept: a program may print one of any length (ADR-0016).
+const WINDOW_TITLE_LIMIT: usize = 1024;
 /// When a command's processes are looked at again, for an agent a script takes a while to start.
 const AGENT_PROCESS_RECHECK: Duration = Duration::from_secs(2);
 
@@ -348,6 +350,7 @@ pub struct TerminalQueryHandler {
 
 impl vt100::Callbacks for TerminalQueryHandler {
     fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+        let title = &title[..title.len().min(WINDOW_TITLE_LIMIT)];
         self.window_title = Some(String::from_utf8_lossy(title).into_owned());
     }
 
@@ -399,8 +402,12 @@ impl vt100::Callbacks for TerminalQueryHandler {
         }
     }
 
-    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+    fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
         match params {
+            // A title holding `;` arrives split into parameters.
+            [b"0" | b"2", title @ ..] if title.len() > 1 => {
+                self.set_window_title(screen, &title.join(&b';'));
+            }
             [b"10", b"?"] => {
                 let (r, g, b) = self.fg_rgb;
                 self.replies.extend_from_slice(
@@ -1208,10 +1215,13 @@ impl TerminalSessionView {
             .filter_map(|program| detect_cli_agent(Some(program)))
             .collect();
         let before = self.running_program();
+        // Without a match for what is already known, two different agents decide nothing.
         if let Some(&first) = found.first()
             && let Some(block) = self.blocks.iter_mut().find(|b| b.token == token)
+            && !block.agent.is_some_and(|agent| found.contains(&agent))
+            && found.iter().all(|&agent| agent == first)
         {
-            block.agent = Some(block.agent.filter(|a| found.contains(a)).unwrap_or(first));
+            block.agent = Some(first);
         }
         self.report_running_change(before.as_ref(), cx);
     }
@@ -3673,6 +3683,16 @@ mod tests {
             title("\x1b[?1049h\x1b]0;\u{2733} Fix the footer\x07").as_deref(),
             Some("Fix the footer")
         );
+        // The parser splits a title at every `;`; the name keeps them.
+        assert_eq!(
+            title("\x1b]0;\u{2733} Fix a; then b\x07").as_deref(),
+            Some("Fix a; then b")
+        );
+        // A title is program output of any length: only its start is kept.
+        assert_eq!(
+            title(&format!("\x1b]2;{}\x07", "x".repeat(100_000))).map(|name| name.len()),
+            Some(80)
+        );
         // `/clear` starts a new session.
         assert_eq!(title("\x1b]0;\u{2733} Claude Code\x07"), None);
     }
@@ -3693,6 +3713,10 @@ mod tests {
 
         view.update(window, |v, cx| {
             v.learn_foreground_programs("blk-cx", &["codex".into(), "node".into()], cx)
+        });
+        // Two other agents at once say nothing about which one the command is.
+        view.update(window, |v, cx| {
+            v.learn_foreground_programs("blk-cx", &["aider".into(), "goose".into()], cx)
         });
 
         assert_eq!(reported_agent(&seen), Some("codex"));

@@ -17,7 +17,9 @@ ADR-0018 keeps a Terminal a plain shell, and the sidebar row of a running comman
 - Antigravity sets no window title unless the user configures its `title` command, so without one its row reads `Antigravity`. A command that prints `conversation_title` names the row.
 - The title formats belong to the agents and can change. An unknown format falls back to the agent's name (Claude Code and Antigravity titles are shown as they are). Codex names the row only with its default `thread | project` title.
 - A command still running after 250 ms whose command line names no agent has the process table read twice (at once and 2 s later), off the UI thread.
-- The title is program output: control characters are removed and the name is bounded (ADR-0016). It changes a label only.
+- A command that starts an agent in the foreground (a script running `claude -p`) is named after it. On Windows the process list holds every descendant of the shell, so an agent left running in the background can name a later command that names none.
+- "Session name" is the agent's own notion, read as a label. Oxide gains no session of its own: the concepts ADR-0018 removed stay removed.
+- The title is program output: control, zero-width and bidirectional characters are removed and the name is bounded (ADR-0016). It changes a label only.
 
 ## Considered options
 
