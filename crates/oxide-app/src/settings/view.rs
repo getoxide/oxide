@@ -521,7 +521,7 @@ impl SettingsView {
         let shortcut_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search shortcuts…"));
         let custom_lsp_language =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Language (e.g. go, java, ruby)"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Language (e.g. go)"));
         let custom_lsp_path =
             cx.new(|cx| InputState::new(window, cx).placeholder("LSP server path or command"));
         let language_tools = CoreGlobal::read(cx).core.language_tools();
@@ -1620,7 +1620,7 @@ impl SettingsView {
             })
             .collect();
 
-        lsp_rows.push(
+        lsp_rows.push(block(
             v_flex()
                 .w_full()
                 .gap(px(8.0))
@@ -1642,7 +1642,7 @@ impl SettingsView {
                             div()
                                 .id("settings-lsp-lang-input")
                                 .test_support()
-                                .w(px(160.0))
+                                .w(px(180.0))
                                 .flex_none()
                                 .child(Input::new(&self.custom_lsp_language).small()),
                         )
@@ -1675,9 +1675,8 @@ impl SettingsView {
                             .text_color(p.success)
                             .child(msg),
                     )
-                })
-                .into_any_element(),
-        );
+                }),
+        ));
 
         let language_servers = card(p, lsp_rows);
 
