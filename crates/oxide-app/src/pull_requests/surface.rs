@@ -30,9 +30,9 @@ use oxide_core::{
 };
 
 use super::logic::{
-    CheckCounts, MergeRequirement, MergeRequirementKind, Tone, count_checks, dedupe_checks,
-    default_merge_method, describe_checks, format_create_pr_error, merge_method_help,
-    merge_method_label, merge_requirements, readiness,
+    CheckCounts, MergeRequirement, MergeRequirementKind, Tone, count_checks, count_deciding_checks,
+    dedupe_checks, default_merge_method, describe_checks, format_create_pr_error,
+    merge_method_help, merge_method_label, merge_requirements, readiness,
 };
 use crate::assets::LucideIcon;
 use crate::bridge::run_core;
@@ -2459,7 +2459,7 @@ impl PullRequestsSurface {
             }
             self.sync_detail_slots();
 
-            let (verdict_tone, verdict_label) = self
+            let (verdict_tone, _verdict_label) = self
                 .detail_cache
                 .as_ref()
                 .map(|c| c.verdict.clone())
@@ -2488,7 +2488,7 @@ impl PullRequestsSurface {
                 .child(Scrollbar::vertical(&list_state));
 
             // Sticky footer (.pr-merge)
-            let footer = self.render_merge_footer(number, &d, verdict_tone, verdict_label, cx);
+            let footer = self.render_merge_footer(number, &d, verdict_tone, cx);
 
             v_flex()
                 .id("pr-detail-loaded")
@@ -3373,11 +3373,9 @@ impl PullRequestsSurface {
         number: u32,
         d: &PullRequestDetail,
         verdict_tone: Tone,
-        verdict_label: String,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = OxideTheme::read(cx).palette;
-        let head = d.pull_request.head.clone();
 
         if d.phase == PullRequestPhase::Merged || d.phase == PullRequestPhase::Closed {
             return v_flex()
@@ -3407,14 +3405,9 @@ impl PullRequestsSurface {
         let close_btn = Button::new("pr-close-btn")
             .outline()
             .h(px(32.0))
-            .loading(self.submitting)
             .disabled(self.submitting)
-            .icon(LucideIcon::GitPullRequestClosed)
-            .label(if self.submitting {
-                "Closing…"
-            } else {
-                "Close"
-            })
+            .icon(Icon::new(LucideIcon::GitPullRequestClosed).text_color(palette.error))
+            .label("Close")
             .tooltip("Close without merging")
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.close_pr(number, cx);
@@ -3489,13 +3482,6 @@ impl PullRequestsSurface {
                 .into_any_element();
         }
 
-        let verdict_color = match verdict_tone {
-            Tone::Ok => palette.success,
-            Tone::Warn => palette.warning,
-            Tone::Bad => palette.error,
-            Tone::Neutral => palette.text_muted,
-        };
-
         let Some(method) = self.selected_merge_method else {
             return v_flex()
                 .w_full()
@@ -3523,23 +3509,24 @@ impl PullRequestsSurface {
         let can_auto_merge = d.merge_state == MergeState::Blocked;
         let auto = can_auto_merge || self.auto_merge;
         let arms = !can_merge && can_auto_merge;
+        let checks_running = count_deciding_checks(&d.checks).pending > 0;
         let risky = verdict_tone == Tone::Bad && !auto;
 
-        let main_label: SharedString = if auto {
-            if self.auto_merge {
-                "Auto-merge on".into()
-            } else {
-                "Merge when ready".into()
-            }
+        let (main_label, main_icon): (SharedString, LucideIcon) = if self.auto_merge {
+            ("Auto-merge on".into(), LucideIcon::GitMerge)
+        } else if checks_running {
+            ("Waiting for checks".into(), LucideIcon::Clock)
+        } else if auto {
+            ("Merge when ready".into(), LucideIcon::GitMerge)
         } else {
-            merge_method_label(method).into()
+            (merge_method_label(method).into(), LucideIcon::GitMerge)
         };
 
         let entity_merge = cx.entity();
         let entity_menu = cx.entity();
         let methods = d.merge_methods.clone();
         let delete_branch = self.delete_branch_on_merge;
-        let head_for_menu = head.clone();
+        let head_for_menu = d.pull_request.head.clone();
         let submitting = self.submitting;
         let auto_merge_on = self.auto_merge;
 
@@ -3551,19 +3538,6 @@ impl PullRequestsSurface {
             .bg(palette.surface)
             .border_t_1()
             .border_color(palette.border)
-            .child(
-                h_flex()
-                    .gap_1p5()
-                    .items_center()
-                    .child(render_tone_icon(verdict_tone, 14.0, cx))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(verdict_color)
-                            .child(verdict_label),
-                    ),
-            )
             .child(
                 h_flex()
                     .w_full()
@@ -3578,13 +3552,21 @@ impl PullRequestsSurface {
                                 SplitButtonProps {
                                     id_prefix: "pr-merge-split".into(),
                                     label: main_label,
-                                    icon: Some(LucideIcon::GitMerge),
-                                    disabled: auto_merge_on || (auto && submitting) || (!auto && !can_merge),
-                                    loading: submitting,
+                                    icon: Some(main_icon),
+                                    disabled: checks_running
+                                        || auto_merge_on
+                                        || (auto && submitting)
+                                        || (!auto && !can_merge),
+                                    loading: false,
                                     menu_disabled: submitting,
                                     risky,
-                                    tooltip: auto
-                                        .then(|| "Merge by itself once the required checks pass".into()),
+                                    tooltip: if checks_running {
+                                        Some("Waiting for checks to finish".into())
+                                    } else {
+                                        auto.then(|| {
+                                            "Merge by itself once the required checks pass".into()
+                                        })
+                                    },
                                     on_click: Rc::new(move |_, cx| {
                                         entity_merge.update(cx, |this, cx| {
                                             this.merge_pr(number, method, auto, cx);
@@ -3701,16 +3683,12 @@ impl PullRequestsSurface {
                             )),
                     ),
             )
-            .when(self.auto_merge || self.delete_branch_on_merge, |col| {
+            .when(self.auto_merge, |col| {
                 col.child(
                     div()
                         .text_xs()
                         .text_color(palette.text_muted)
-                        .child(if self.auto_merge {
-                            "GitHub will merge it once the checks pass.".to_string()
-                        } else {
-                            format!("{head} will be deleted after merging.")
-                        }),
+                        .child("GitHub will merge it once the checks pass."),
                 )
             })
             .into_any_element()
