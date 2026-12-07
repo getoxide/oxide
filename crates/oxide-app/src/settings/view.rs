@@ -1620,7 +1620,7 @@ impl SettingsView {
             })
             .collect();
 
-        lsp_rows.push(
+        lsp_rows.push(block(
             v_flex()
                 .w_full()
                 .gap(px(8.0))
@@ -1675,9 +1675,8 @@ impl SettingsView {
                             .text_color(p.success)
                             .child(msg),
                     )
-                })
-                .into_any_element(),
-        );
+                }),
+        ));
 
         let language_servers = card(p, lsp_rows);
 
