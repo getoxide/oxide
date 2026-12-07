@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dialog::DialogEntrance;
+use gpui_kit::component::dialog::{DialogEntrance, DialogId};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _,
     WindowExt as _, h_flex, v_flex,
@@ -596,6 +596,7 @@ struct ImageLightboxView {
     canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
     focus_handle: FocusHandle,
     needs_initial_focus: Cell<bool>,
+    dialog_id: Rc<Cell<Option<DialogId>>>,
 }
 
 impl ImageLightboxView {
@@ -693,6 +694,7 @@ impl Render for ImageLightboxView {
         let url = self.url.clone();
         let wm = self.workspace_model.clone();
         let bounds_cell = Rc::clone(&self.canvas_bounds);
+        let dialog_id = Rc::clone(&self.dialog_id);
 
         v_flex()
             .id("github-image-lightbox")
@@ -863,8 +865,12 @@ impl Render for ImageLightboxView {
                                     .ghost()
                                     .icon(IconName::Close)
                                     .tooltip("Close (Esc)")
-                                    .on_click(|_, window, cx| {
-                                        window.close_dialog(cx);
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(id) = dialog_id.get() {
+                                            window.close_dialog_by_id(id, cx);
+                                        } else {
+                                            window.close_dialog(cx);
+                                        }
                                     }),
                             ),
                     ),
@@ -1050,6 +1056,7 @@ pub fn open_image_lightbox(
     } else {
         alt.into()
     };
+    let dialog_id = Rc::new(Cell::new(None));
     let view = cx.new(|cx| ImageLightboxView {
         image,
         natural_size,
@@ -1062,10 +1069,12 @@ pub fn open_image_lightbox(
         canvas_bounds: Rc::new(Cell::new(Bounds::default())),
         focus_handle: cx.focus_handle(),
         needs_initial_focus: Cell::new(true),
+        dialog_id: Rc::clone(&dialog_id),
     });
 
-    window.open_dialog(cx, move |dialog, _, _| {
-        let view_for_content = view.clone();
+    let view_for_dialog = view;
+    let opened_id = window.open_dialog(cx, move |dialog, _, _| {
+        let view_for_content = view_for_dialog.clone();
         dialog
             .p_0()
             .gap_0()
@@ -1080,6 +1089,7 @@ pub fn open_image_lightbox(
             .on_ok(|_, _, _| false)
             .content(move |content, _, _| content.p_0().gap_0().child(view_for_content.clone()))
     });
+    dialog_id.set(Some(opened_id));
 }
 
 #[cfg(test)]

@@ -26,33 +26,47 @@ use oxide_app_lib::workspace::shell::WorkspaceShell;
 use oxide_app_lib::{init_app, schedule_startup_check};
 use oxide_core::Core;
 
+fn open_test_window<V: Render + 'static>(
+    cx: &mut TestAppContext,
+    width: f32,
+    height: f32,
+    build: impl FnOnce(&mut Window, &mut gpui_kit::App) -> Entity<V> + 'static,
+) -> (gpui_kit::AnyWindowHandle, Entity<V>) {
+    use std::future::Future as _;
+    let task = cx.update(|cx| {
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Default::default(),
+                    size(px(width), px(height)),
+                ))),
+                ..Default::default()
+            },
+            cx,
+            build,
+        )
+    });
+    cx.run_until_parked();
+    let mut task = std::pin::pin!(task);
+    match task
+        .as_mut()
+        .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+    {
+        std::task::Poll::Ready(res) => res.expect("open test window"),
+        std::task::Poll::Pending => panic!("open_window task did not finish"),
+    }
+}
+
 #[gpui_kit::test]
 fn workspace_shell_vertical_slice_flows(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().expect("tempdir");
     let core = Arc::new(Core::open(temp.path()).expect("open core"));
     let storage = UiStorage::in_memory();
 
-    let mut shell_slot: Option<Entity<WorkspaceShell>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1280.), px(800.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| {
-                let shell = cx.new(|cx| WorkspaceShell::new_without_pty(window, cx));
-                shell_slot = Some(shell.clone());
-                shell
-            },
-        )
-        .expect("open test window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
     });
-    let shell = shell_slot.expect("shell created");
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -174,29 +188,11 @@ fn code_workbench_open_edit_and_save_file(cx: &mut TestAppContext) {
         .expect("add project");
 
     let storage = UiStorage::in_memory();
-    let mut workbench_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                workbench_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (wb_pid, wb_path) = (project.id, project.path);
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = workbench_slot.expect("workbench created");
 
     cx.update_window(handle, |_, window, cx| {
         wb.update(cx, |view, cx| {
@@ -271,29 +267,11 @@ fn opening_lsp_file_in_untrusted_project_prompts_once_and_respects_restricted_mo
     );
 
     let storage = UiStorage::in_memory();
-    let mut workbench_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                workbench_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (wb_pid, wb_path) = (project.id, project.path.clone());
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = workbench_slot.expect("workbench created");
 
     cx.update_window(handle, |_, window, cx| {
         wb.update(cx, |view, cx| {
@@ -362,40 +340,27 @@ fn context_menu_item_renders_and_dispatches_click(cx: &mut TestAppContext) {
     let clicked = Rc::new(Cell::new(0usize));
     let clicked_cb = Rc::clone(&clicked);
 
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(400.), px(300.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| {
-                let menu = PopupMenu::build(window, cx, |menu, _, _| {
-                    menu.item(context_menu_item(
-                        "ctx-test-rename",
-                        "Rename",
-                        None,
-                        true,
-                        move |_, _, _| {
-                            clicked_cb.set(clicked_cb.get() + 1);
-                        },
-                    ))
-                    .item(context_menu_item(
-                        "ctx-test-new",
-                        "New terminal here",
-                        Some(IconName::Plus),
-                        true,
-                        |_, _, _| {},
-                    ))
-                });
-                cx.new(|_| MenuHost { menu })
-            },
-        )
-        .expect("open menu host window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, _) = open_test_window(cx, 400., 300., |window, cx| {
+        let menu = PopupMenu::build(window, cx, |menu, _, _| {
+            menu.item(context_menu_item(
+                "ctx-test-rename",
+                "Rename",
+                None,
+                true,
+                move |_, _, _| {
+                    clicked_cb.set(clicked_cb.get() + 1);
+                },
+            ))
+            .item(context_menu_item(
+                "ctx-test-new",
+                "New terminal here",
+                Some(IconName::Plus),
+                true,
+                |_, _, _| {},
+            ))
+        });
+        cx.new(|_| MenuHost { menu })
     });
 
     cx.update_window(handle, |_, window, cx| {
@@ -609,27 +574,10 @@ sys.exit(0)
         .expect("add project");
     let storage = UiStorage::in_memory();
 
-    let mut shell_slot: Option<Entity<WorkspaceShell>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1280.), px(640.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| {
-                let shell = cx.new(|cx| WorkspaceShell::new_without_pty(window, cx));
-                shell_slot = Some(shell.clone());
-                shell
-            },
-        )
-        .expect("open test window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 640., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
     });
-    let shell = shell_slot.expect("shell created");
 
     cx.update_window(handle, |_, window, cx| {
         let model = shell.read(cx).model().clone();
@@ -1006,29 +954,11 @@ fn opening_rs_and_tsx_files_in_trusted_project_does_not_crash(cx: &mut TestAppCo
     .expect("write language-servers.json");
 
     let storage = UiStorage::in_memory();
-    let mut workbench_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                workbench_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (wb_pid, wb_path) = (project.id, project.path);
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = workbench_slot.expect("workbench created");
 
     for path in ["main.rs", "app.tsx", "tool.py"] {
         cx.update_window(handle, |_, window, cx| {
@@ -1140,29 +1070,11 @@ fn code_workbench_soft_tab_backspace_aligned_tab_and_partial_outdent(cx: &mut Te
         .add_project(repo_dir.to_str().expect("utf8 path"))
         .expect("add project");
     let storage = UiStorage::in_memory();
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (wb_pid, wb_path) = (project.id, project.path);
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = wb_slot.expect("workbench created");
     let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
     let window = &mut window;
     window.update(|win, cx| {
@@ -1331,29 +1243,11 @@ fn code_workbench_multiline_indent_outdent_undo_atomicity(cx: &mut TestAppContex
         .add_project(repo_dir.to_str().expect("utf8 path"))
         .expect("add project");
     let storage = UiStorage::in_memory();
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (wb_pid, wb_path) = (project.id, project.path);
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = wb_slot.expect("workbench created");
     let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
     let window = &mut window;
     window.update(|win, cx| {
@@ -1427,29 +1321,12 @@ fn code_workbench_status_bar_indentation_popover_encoding_and_line_ending(cx: &m
         .add_project(repo_dir.to_str().expect("utf8 path"))
         .expect("add project");
     let storage = UiStorage::in_memory();
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage.clone(), cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage.clone(), cx));
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
     });
-    let wb = wb_slot.expect("workbench created");
     let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
     let window = &mut window;
 
@@ -1532,27 +1409,10 @@ fn terminal_priority_unaffected_by_code_indentation_bindings(cx: &mut TestAppCon
         .expect("add project");
 
     let storage = UiStorage::in_memory();
-    let mut shell_slot: Option<Entity<WorkspaceShell>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage.clone(), cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1200.), px(800.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |win, cx| {
-                let shell = cx.new(|cx| WorkspaceShell::new_without_pty(win, cx));
-                shell_slot = Some(shell.clone());
-                shell
-            },
-        )
-        .expect("open shell window")
+    cx.update(|cx| init_app(&core, storage.clone(), cx));
+    let (handle, shell) = open_test_window(cx, 1200., 800., |win, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(win, cx))
     });
-    let shell = shell_slot.expect("shell created");
     let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
     let window = &mut window;
 
@@ -1614,29 +1474,11 @@ fn code_workbench_comments_and_line_manipulation_undo_atomicity(cx: &mut TestApp
         .add_project(repo_dir.to_str().expect("utf8 path"))
         .expect("add project");
     let storage = UiStorage::in_memory();
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (wb_pid, wb_path) = (project.id, project.path);
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = wb_slot.expect("workbench created");
     let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
     let window = &mut window;
     window.update(|win, cx| {
@@ -1787,29 +1629,11 @@ fn code_workbench_multicursor_find_replace_and_folding(cx: &mut TestAppContext) 
         .add_project(repo_dir.to_str().expect("utf8 path"))
         .expect("add project");
     let storage = UiStorage::in_memory();
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (wb_pid, wb_path) = (project.id, project.path);
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = wb_slot.expect("workbench created");
     let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
     let window = &mut window;
     window.update(|win, cx| {
@@ -1838,7 +1662,7 @@ fn code_workbench_multicursor_find_replace_and_folding(cx: &mut TestAppContext) 
     });
     window.run_until_parked();
 
-    // 1. Mod+D selects "foo", second Mod+D adds next "foo", typing replaces both!
+    // 1. Mod+D selects "foo", second and third Mod+D add the next two "foo"s, typing replaces all three!
     window.simulate_keystrokes(&format!("{mod_key}-d"));
     window.run_until_parked();
     window.read_entity(&editor_state, |s, _| {
@@ -1846,12 +1670,17 @@ fn code_workbench_multicursor_find_replace_and_folding(cx: &mut TestAppContext) 
     });
     window.simulate_keystrokes(&format!("{mod_key}-d"));
     window.run_until_parked();
+    window.simulate_keystrokes(&format!("{mod_key}-d"));
+    window.run_until_parked();
+    window.read_entity(&editor_state, |s, _| {
+        assert_eq!(s.selections().len(), 3);
+    });
     window.simulate_keystrokes("bar");
     window.run_until_parked();
     window.read_entity(&editor_state, |s, _| {
         assert_eq!(
             s.value(),
-            "fn demo() {\n    let bar = 1;\n    let x = bar + foo;\n}\n"
+            "fn demo() {\n    let bar = 1;\n    let x = bar + bar;\n}\n"
         );
     });
 
@@ -1868,7 +1697,7 @@ fn code_workbench_multicursor_find_replace_and_folding(cx: &mut TestAppContext) 
     window.read_entity(&editor_state, |s, _| {
         assert_eq!(
             s.value(),
-            "fn demo() {\n    let baz = 1;\n    let x = baz + foo;\n}\n"
+            "fn demo() {\n    let baz = 1;\n    let x = baz + baz;\n}\n"
         );
     });
 
@@ -1986,27 +1815,10 @@ fn terminal_priority_and_shortcut_rebind_for_code_editing_actions(cx: &mut TestA
         .expect("add project");
 
     let storage = UiStorage::in_memory();
-    let mut shell_slot: Option<Entity<WorkspaceShell>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage.clone(), cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1200.), px(800.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |win, cx| {
-                let shell = cx.new(|cx| WorkspaceShell::new_without_pty(win, cx));
-                shell_slot = Some(shell.clone());
-                shell
-            },
-        )
-        .expect("open shell window")
+    cx.update(|cx| init_app(&core, storage.clone(), cx));
+    let (handle, shell) = open_test_window(cx, 1200., 800., |win, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(win, cx))
     });
-    let shell = shell_slot.expect("shell created");
     let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
     let window = &mut window;
 
@@ -2270,29 +2082,11 @@ fn code_workbench_lsp_sync_did_change_before_identifier_and_trigger_completion(
         .expect("trust project");
 
     let storage = UiStorage::in_memory();
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (wb_pid, wb_path) = (project.id, project.path);
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = wb_slot.expect("workbench created");
 
     cx.update_window(handle, |_, window, cx| {
         wb.update(cx, |view, cx| {
@@ -2400,29 +2194,11 @@ fn code_workbench_completion_confirm_tab_enter_and_escape(cx: &mut TestAppContex
         .expect("trust project");
 
     let storage = UiStorage::in_memory();
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (wb_pid, wb_path) = (project.id, project.path);
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = wb_slot.expect("workbench created");
 
     cx.update_window(handle, |_, window, cx| {
         wb.update(cx, |view, cx| {
@@ -2582,29 +2358,11 @@ fn untrusted_project_with_configured_lsp_never_spawns_server(cx: &mut TestAppCon
         .expect("add project");
     // Leave project Undecided, then also test Restricted.
     let storage = UiStorage::in_memory();
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (wb_pid, wb_path) = (project.id, project.path);
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = wb_slot.expect("workbench created");
 
     cx.update_window(handle, |_, window, cx| {
         wb.update(cx, |view, cx| {
@@ -2635,29 +2393,11 @@ fn open_code_workbench_window(
     repo_dir: &std::path::Path,
     cx: &mut TestAppContext,
 ) -> (Entity<CodeWorkbenchView>, gpui_kit::VisualTestContext) {
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
     let root = repo_dir.to_string_lossy().into_owned();
-    let (handle, _) = cx.update(|cx| {
-        init_app(core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb =
-                    cx.new(|cx| CodeWorkbenchView::new(project_id, root, Rc::new(|_, _| {}), cx));
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open window")
+    cx.update(|cx| init_app(core, storage, cx));
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(project_id, root, Rc::new(|_, _| {}), cx))
     });
-    let wb = wb_slot.expect("workbench created");
     let window = gpui_kit::VisualTestContext::from_window(handle, cx);
     (wb, window)
 }
@@ -3172,29 +2912,11 @@ fn code_workbench_snippet_expansion_tabstop_navigation_and_single_undo(cx: &mut 
         .expect("trust project");
 
     let storage = UiStorage::in_memory();
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (wb_pid, wb_path) = (project.id, project.path);
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = wb_slot.expect("workbench created");
 
     cx.update_window(handle, |_, window, cx| {
         wb.update(cx, |view, cx| {
@@ -3406,29 +3128,11 @@ fn code_workbench_local_fallback_completions_non_lsp_and_restricted_mode(cx: &mu
         .expect("restrict project");
 
     let storage = UiStorage::in_memory();
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (wb_pid, wb_path) = (project.id, project.path);
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = wb_slot.expect("workbench created");
 
     // 1. Non-LSP language (.go): buffer words + keywords while typing and via Ctrl+Space.
     cx.update_window(handle, |_, window, cx| {
@@ -3758,29 +3462,11 @@ fn code_workbench_quick_fix_single_file_resolve_multifile_and_security(cx: &mut 
         .expect("trust project");
 
     let storage = UiStorage::in_memory();
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (wb_pid, wb_path) = (project.id, project.path);
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = wb_slot.expect("workbench created");
 
     cx.update_window(handle, |_, window, cx| {
         wb.update(cx, |view, cx| {
@@ -4424,29 +4110,11 @@ fn code_workbench_cross_file_go_to_definition_unfolds_and_rejects_outside_root(
         .expect("trust project");
 
     let storage = UiStorage::in_memory();
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (wb_pid, wb_path) = (project.id, project.path);
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = wb_slot.expect("workbench created");
 
     // Open lib.py first and fold `def wrapper():` at line 0 so line 2 is hidden.
     cx.update_window(handle, |_, window, cx| {
@@ -4573,29 +4241,11 @@ fn code_workbench_navigation_history_back_and_forward_across_files(cx: &mut Test
         .expect("trust project");
 
     let storage = UiStorage::in_memory();
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (wb_pid, wb_path) = (project.id, project.path);
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = wb_slot.expect("workbench created");
 
     cx.update_window(handle, |_, window, cx| {
         wb.update(cx, |view, cx| {
@@ -4765,29 +4415,11 @@ fn code_workbench_keyboard_show_hover_flushes_did_change(cx: &mut TestAppContext
         .expect("trust project");
 
     let storage = UiStorage::in_memory();
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (wb_pid, wb_path) = (project.id, project.path);
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = wb_slot.expect("workbench created");
 
     cx.update_window(handle, |_, window, cx| {
         wb.update(cx, |view, cx| {
@@ -5101,29 +4733,11 @@ fn code_workbench_signature_help_trigger_parameter_highlight_and_dismissal(
         .expect("trust project");
 
     let storage = UiStorage::in_memory();
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (wb_pid, wb_path) = (project.id, project.path);
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = wb_slot.expect("workbench created");
 
     cx.update_window(handle, |_, window, cx| {
         wb.update(cx, |view, cx| {
@@ -5234,29 +4848,11 @@ fn code_workbench_semantic_tokens_and_document_colors_with_theme_switch(cx: &mut
         .expect("trust project");
 
     let storage = UiStorage::in_memory();
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (wb_pid, wb_path) = (project.id, project.path);
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = wb_slot.expect("workbench created");
 
     cx.update_window(handle, |_, window, cx| {
         wb.update(cx, |view, cx| {
@@ -5336,29 +4932,11 @@ fn code_workbench_unsupported_lsp_capabilities_degrade_silently(cx: &mut TestApp
         .expect("trust project");
 
     let storage = UiStorage::in_memory();
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (wb_pid, wb_path) = (project.id, project.path);
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = wb_slot.expect("workbench created");
 
     cx.update_window(handle, |_, window, cx| {
         wb.update(cx, |view, cx| {
@@ -5555,29 +5133,11 @@ fn lsp_diagnostics_populate_markers_hover_f8_unfold_and_problems_filters(cx: &mu
         .expect("trust project");
 
     let storage = UiStorage::in_memory();
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (wb_pid, wb_path) = (project.id, project.path);
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = wb_slot.expect("workbench created");
 
     cx.update_window(handle, |_, window, cx| {
         wb.update(cx, |view, cx| {
@@ -5764,29 +5324,11 @@ fn treesitter_syntax_diagnostics_fallback_appears_clears_on_fix_and_suppresses_o
         .expect("restrict project");
 
     let storage = UiStorage::in_memory();
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (wb_pid, wb_path) = (project.id, project.path);
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = wb_slot.expect("workbench created");
 
     // 1. Malformed JSON (no LSP) surfaces tree-sitter diagnostics after debounce.
     cx.update_window(handle, |_, window, cx| {
@@ -6162,29 +5704,11 @@ fn code_workbench_rename_symbol_multi_file_and_single_undo(cx: &mut TestAppConte
         .expect("trust project");
 
     let storage = UiStorage::in_memory();
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (wb_pid, wb_path) = (project.id, project.path);
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = wb_slot.expect("workbench captured");
 
     cx.update_window(handle, |_, win, cx| {
         wb.update(cx, |view, cx| {
@@ -6336,29 +5860,11 @@ fn code_workbench_rename_rejects_outside_project_root(cx: &mut TestAppContext) {
         .expect("trust project");
 
     let storage = UiStorage::in_memory();
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (wb_pid, wb_path) = (project.id, project.path);
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = wb_slot.expect("workbench captured");
 
     cx.update_window(handle, |_, win, cx| {
         wb.update(cx, |view, cx| {
@@ -6443,30 +5949,12 @@ fn code_workbench_format_document_and_format_on_save(cx: &mut TestAppContext) {
         .expect("trust project");
 
     let storage = UiStorage::in_memory();
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
     let storage_init = storage.clone();
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage_init, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage_init, cx));
+    let (wb_pid, wb_path) = (project.id, project.path);
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = wb_slot.expect("workbench captured");
 
     cx.update_window(handle, |_, win, cx| {
         wb.update(cx, |view, cx| {
@@ -6626,29 +6114,11 @@ fn code_workbench_format_on_save_unsupported_server_falls_back_cleanly(cx: &mut 
     };
     settings.save(&storage);
 
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1000.), px(700.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (wb_pid, wb_path) = (project.id, project.path);
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = wb_slot.expect("workbench captured");
 
     cx.update_window(handle, |_, win, cx| {
         wb.update(cx, |view, cx| {
@@ -7285,29 +6755,11 @@ fn code_workbench_apply_workspace_edit_rolls_back_on_write_failure(cx: &mut Test
         .expect("add project");
     let storage = UiStorage::in_memory();
 
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(900.), px(600.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb = cx.new(|cx| {
-                    CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
-                });
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open workbench window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (wb_pid, wb_path) = (project.id, project.path);
+    let (handle, wb) = open_test_window(cx, 900., 600., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(wb_pid, wb_path, Rc::new(|_, _| {}), cx))
     });
-    let wb = wb_slot.expect("workbench captured");
 
     cx.update_window(handle, |_, win, cx| {
         wb.update(cx, |view, cx| {
@@ -7746,29 +7198,11 @@ fn code_workbench_language_install_controls_visible_in_narrow_split(cx: &mut Tes
     core.set_project_trusted(project.id, true)
         .expect("trust project");
 
-    let mut wb_slot: Option<Entity<CodeWorkbenchView>> = None;
     let root = repo_dir.to_string_lossy().into_owned();
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, UiStorage::in_memory(), cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(380.), px(600.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |_, cx| {
-                let wb =
-                    cx.new(|cx| CodeWorkbenchView::new(project.id, root, Rc::new(|_, _| {}), cx));
-                wb_slot = Some(wb.clone());
-                wb
-            },
-        )
-        .expect("open narrow workbench window")
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 380., 600., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(project.id, root, Rc::new(|_, _| {}), cx))
     });
-    let wb = wb_slot.expect("workbench created");
     let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
 
     window.update(|window, cx| {
@@ -7824,20 +7258,9 @@ fn titlebar_menu_bar_renders_expanded_menus_on_non_macos(cx: &mut TestAppContext
     let core = Arc::new(Core::open(temp.path()).expect("open core"));
     let storage = UiStorage::in_memory();
 
-    let (handle, _) = cx.update(|cx| {
-        init_app(&core, storage, cx);
-        gpui_kit::open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    Default::default(),
-                    size(px(1280.), px(800.)),
-                ))),
-                ..Default::default()
-            },
-            cx,
-            |window, cx| cx.new(|cx| WorkspaceShell::new_without_pty(window, cx)),
-        )
-        .expect("open test window")
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, _) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
     });
 
     cx.update_window(handle, |_, window, cx| {

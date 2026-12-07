@@ -502,7 +502,10 @@ pub fn client_capabilities() -> Value {
                 ],
                 "formats": ["relative"]
             },
-            "publishDiagnostics": { "relatedInformation": true }
+            "publishDiagnostics": {
+                "relatedInformation": true,
+                "tagSupport": { "valueSet": [1, 2] }
+            }
         }
     })
 }
@@ -632,6 +635,7 @@ pub struct LspManager {
     generations: HashMap<String, u64>,
     states: BTreeMap<String, LanguageServerState>,
     diagnostics: BTreeMap<String, Vec<Diagnostic>>,
+    diagnostic_paths: HashMap<String, String>,
     shared_diagnostics: Arc<Mutex<BTreeMap<String, Vec<Diagnostic>>>>,
     opened_uris: HashMap<String, String>,
     pending_opens: HashMap<String, Vec<(String, String, String)>>,
@@ -653,6 +657,7 @@ impl LspManager {
             generations: HashMap::new(),
             states: BTreeMap::new(),
             diagnostics: BTreeMap::new(),
+            diagnostic_paths: HashMap::new(),
             shared_diagnostics: Arc::new(Mutex::new(BTreeMap::new())),
             opened_uris: HashMap::new(),
             pending_opens: HashMap::new(),
@@ -684,29 +689,39 @@ impl LspManager {
         self.diagnostics.get(uri).map(Vec::as_slice).unwrap_or(&[])
     }
 
+    fn resolve_diagnostic_path(&self, uri: &str) -> String {
+        uri.parse::<lsp_types::Uri>()
+            .ok()
+            .and_then(|parsed| Self::resolve_project_file_uri(&self.root_path, &parsed).ok())
+            .unwrap_or_else(|| {
+                let canonical_root = std::fs::canonicalize(&self.root_path);
+                Url::parse(uri)
+                    .ok()
+                    .and_then(|u| u.to_file_path().ok())
+                    .map(|p| {
+                        let rel = canonical_root
+                            .as_ref()
+                            .ok()
+                            .and_then(|root| p.strip_prefix(root).ok())
+                            .or_else(|| p.strip_prefix(&self.root_path).ok())
+                            .unwrap_or(&p);
+                        rel.to_string_lossy().replace('\\', "/")
+                    })
+                    .unwrap_or_else(|| uri.to_string())
+            })
+    }
+
     pub fn all_diagnostics(&self) -> Vec<FileDiagnostic> {
         let mut out = Vec::new();
-        let canonical_root = std::fs::canonicalize(&self.root_path);
         for (uri, list) in &self.diagnostics {
-            let path = uri
-                .parse::<lsp_types::Uri>()
-                .ok()
-                .and_then(|parsed| Self::resolve_project_file_uri(&self.root_path, &parsed).ok())
-                .unwrap_or_else(|| {
-                    Url::parse(uri)
-                        .ok()
-                        .and_then(|u| u.to_file_path().ok())
-                        .map(|p| {
-                            let rel = canonical_root
-                                .as_ref()
-                                .ok()
-                                .and_then(|root| p.strip_prefix(root).ok())
-                                .or_else(|| p.strip_prefix(&self.root_path).ok())
-                                .unwrap_or(&p);
-                            rel.to_string_lossy().replace('\\', "/")
-                        })
-                        .unwrap_or_else(|| uri.clone())
-                });
+            if list.is_empty() {
+                continue;
+            }
+            let path = self
+                .diagnostic_paths
+                .get(uri)
+                .cloned()
+                .unwrap_or_else(|| self.resolve_diagnostic_path(uri));
             for diag in list {
                 out.push(FileDiagnostic {
                     path: path.clone(),
@@ -897,6 +912,7 @@ impl LspManager {
         self.doc_sync.lock_recover().remove(&uri);
         self.opened_uris.remove(&uri);
         self.diagnostics.remove(&uri);
+        self.diagnostic_paths.remove(&uri);
         self.shared_diagnostics.lock_recover().remove(&uri);
         let Some(server_lang) = server_lang else {
             return;
@@ -950,6 +966,7 @@ impl LspManager {
         self.states.clear();
         self.capabilities.clear();
         self.diagnostics.clear();
+        self.diagnostic_paths.clear();
         self.shared_diagnostics.lock_recover().clear();
         self.opened_uris.clear();
         self.pending_opens.clear();
@@ -1204,6 +1221,10 @@ impl LspManager {
             && let Some(diags_val) = params.get("diagnostics")
             && let Ok(diags) = serde_json::from_value::<Vec<Diagnostic>>(diags_val.clone())
         {
+            if !self.diagnostic_paths.contains_key(uri) {
+                let resolved = self.resolve_diagnostic_path(uri);
+                self.diagnostic_paths.insert(uri.to_string(), resolved);
+            }
             self.diagnostics.insert(uri.to_string(), diags.clone());
             self.shared_diagnostics
                 .lock_recover()

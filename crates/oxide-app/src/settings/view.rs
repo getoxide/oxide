@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::spinner::Spinner;
@@ -1058,13 +1059,14 @@ fn select_box(select: &SelectEntity, width: f32) -> AnyElement {
 }
 
 fn kbd(p: OxidePalette, text: impl Into<SharedString>) -> AnyElement {
-    div()
+    Kbd::label(text)
         .flex()
         .items_center()
         .justify_center()
         .min_w(px(22.0))
         .h(px(22.0))
         .px(px(6.0))
+        .py_0()
         .rounded(px(5.0))
         .border_1()
         .border_color(p.element_border)
@@ -1072,7 +1074,6 @@ fn kbd(p: OxidePalette, text: impl Into<SharedString>) -> AnyElement {
         .text_size(px(11.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(p.text_bright)
-        .child(text.into())
         .into_any_element()
 }
 

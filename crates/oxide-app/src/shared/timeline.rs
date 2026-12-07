@@ -933,7 +933,7 @@ pub fn render_timeline(props: &TimelineRenderProps<'_>, cx: &mut App) -> AnyElem
         viewer: props.viewer,
         signed_images: props.signed_images,
         workspace_model: props.workspace_model,
-        text_views: None,
+        text_views: props.text_views.clone(),
         editing_comment: props.editing_comment,
         submitting: props.submitting,
         callbacks: props.callbacks,

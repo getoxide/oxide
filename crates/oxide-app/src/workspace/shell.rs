@@ -625,12 +625,14 @@ impl WorkspaceShell {
         };
         let picker =
             cx.new(|cx| NewTerminalPicker::new(projects, current_project, callbacks, window, cx));
-        window.open_dialog(cx, move |dialog, _, _| {
+        let picker_for_dialog = picker.clone();
+        let dialog_id = window.open_dialog(cx, move |dialog, _, _| {
             dialog
                 .title("New Terminal")
                 .w(px(520.0))
-                .child(picker.clone())
+                .child(picker_for_dialog.clone())
         });
+        picker.read(cx).set_dialog_id(dialog_id);
     }
 
     fn start_rename_tab(&mut self, tab_id: u32, window: &mut Window, cx: &mut Context<Self>) {
@@ -995,6 +997,7 @@ impl WorkspaceShell {
                     },
                 ))
             })
+            .occlude(true)
             .when(is_selected && !indented && project_id.is_some(), |row| {
                 row.child(
                     div()
@@ -1274,6 +1277,7 @@ impl WorkspaceShell {
                                             ),
                                         )
                                     })
+                                    .occlude(true)
                                     .when(is_active_project, |el| {
                                         el.child(
                                             div()

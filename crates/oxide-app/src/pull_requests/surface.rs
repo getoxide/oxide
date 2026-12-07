@@ -3821,8 +3821,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let core = Arc::new(Core::open(temp.path()).expect("open core"));
         let storage = crate::storage::UiStorage::in_memory();
-        let mut surface_slot: Option<Entity<PullRequestsSurface>> = None;
-        let (handle, _) = cx.update(|cx| {
+        let task = cx.update(|cx| {
             crate::init_app(&core, storage, cx);
             gpui_kit::open_window(
                 WindowOptions {
@@ -3835,14 +3834,20 @@ mod tests {
                 cx,
                 |window, cx| {
                     let model = cx.new(WorkspaceModel::new);
-                    let surface = cx.new(|cx| PullRequestsSurface::new(model, window, cx));
-                    surface_slot = Some(surface.clone());
-                    surface
+                    cx.new(|cx| PullRequestsSurface::new(model, window, cx))
                 },
             )
-            .expect("open window")
         });
-        (temp, handle, surface_slot.expect("surface created"))
+        cx.run_until_parked();
+        let mut task = std::pin::pin!(task);
+        let (handle, surface) = match Future::poll(
+            task.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop()),
+        ) {
+            std::task::Poll::Ready(res) => res.expect("open window"),
+            std::task::Poll::Pending => panic!("open_window task did not finish"),
+        };
+        (temp, handle, surface)
     }
 
     #[gpui_kit::test]

@@ -22,17 +22,16 @@ pub struct CommentDelimiters {
 /// Return the comment delimiters for an editor language ID.
 pub fn comment_delimiters(language: &str) -> CommentDelimiters {
     match language {
-        "rust" | "c" | "cpp" | "typescript" | "javascript" | "go" | "java" | "scss" => {
-            CommentDelimiters {
-                line: Some("//"),
-                block: Some(("/*", "*/")),
-            }
-        }
+        "rust" | "c" | "cpp" | "typescript" | "tsx" | "javascript" | "go" | "java" | "scss"
+        | "swift" | "csharp" | "proto" => CommentDelimiters {
+            line: Some("//"),
+            block: Some(("/*", "*/")),
+        },
         "css" => CommentDelimiters {
             line: None,
             block: Some(("/*", "*/")),
         },
-        "python" | "yaml" | "toml" | "bash" | "powershell" => CommentDelimiters {
+        "python" | "yaml" | "toml" | "bash" | "powershell" | "cmake" => CommentDelimiters {
             line: Some("#"),
             block: None,
         },

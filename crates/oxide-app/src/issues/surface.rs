@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
+use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{
@@ -227,6 +228,7 @@ pub struct IssuesSurface {
     form_answers: FormAnswers,
     form_inputs: HashMap<String, Entity<InputState>>,
     form_textareas: HashMap<String, Entity<TextareaState>>,
+    form_subscriptions: Vec<Subscription>,
 
     on_open_pr: Option<OpenPrCallback>,
     _poll_task: Option<Task<()>>,
@@ -379,6 +381,7 @@ impl IssuesSurface {
             form_answers: FormAnswers::new(),
             form_inputs: HashMap::new(),
             form_textareas: HashMap::new(),
+            form_subscriptions: Vec::new(),
             on_open_pr: None,
             _poll_task: Some(poll_task),
             _subscriptions: subs,
@@ -850,6 +853,7 @@ impl IssuesSurface {
         self.form_answers.clear();
         self.form_inputs.clear();
         self.form_textareas.clear();
+        self.form_subscriptions.clear();
         self.create_title_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.create_body_input
@@ -912,6 +916,7 @@ impl IssuesSurface {
         self.form_answers.clear();
         self.form_inputs.clear();
         self.form_textareas.clear();
+        self.form_subscriptions.clear();
         self.create_body_preview = false;
 
         if let Some(ref t) = tpl {
@@ -950,7 +955,7 @@ impl IssuesSurface {
                                     cx.notify();
                                 }
                             });
-                            self._subscriptions.push(sub);
+                            self.form_subscriptions.push(sub);
                             self.form_inputs.insert(id.clone(), input);
                         }
                         FormElement::Textarea {
@@ -978,7 +983,7 @@ impl IssuesSurface {
                                     cx.notify();
                                 }
                             });
-                            self._subscriptions.push(sub);
+                            self.form_subscriptions.push(sub);
                             self.form_textareas.insert(id.clone(), ta);
                         }
                         _ => {}
@@ -1558,7 +1563,8 @@ impl IssuesSurface {
         let palette = OxideTheme::read(cx).palette;
         let pid = self.project_id;
 
-        v_flex()
+        Collapsible::new()
+            .open(open && !items.is_empty())
             .w_full()
             .rounded(radius_lg)
             .border_1()
@@ -1643,9 +1649,10 @@ impl IssuesSurface {
                         )
                     }),
             )
-            .when(open && !items.is_empty(), |box_col| {
-                box_col.child(v_flex().w_full().children(items.iter().enumerate().map(
-                    |(idx, item)| {
+            .content(
+                v_flex()
+                    .w_full()
+                    .children(items.iter().enumerate().map(|(idx, item)| {
                         let linked = item.clone();
                         let phase = issue_phase(&item.state, &item.state_reason);
                         let closed = phase != IssuePhase::Open;
@@ -1711,9 +1718,8 @@ impl IssuesSurface {
                                     .text_color(palette.text_disabled)
                                     .child(format!("#{}", item.number)),
                             )
-                    },
-                )))
-            })
+                    })),
+            )
             .into_any_element()
     }
 }
@@ -4198,8 +4204,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let core = Arc::new(Core::open(temp.path()).expect("open core"));
         let storage = crate::storage::UiStorage::in_memory();
-        let mut surface_slot: Option<Entity<IssuesSurface>> = None;
-        let (handle, _) = cx.update(|cx| {
+        let task = cx.update(|cx| {
             crate::init_app(&core, storage, cx);
             gpui_kit::open_window(
                 WindowOptions {
@@ -4212,14 +4217,20 @@ mod tests {
                 cx,
                 |window, cx| {
                     let model = cx.new(WorkspaceModel::new);
-                    let surface = cx.new(|cx| IssuesSurface::new(model, window, cx));
-                    surface_slot = Some(surface.clone());
-                    surface
+                    cx.new(|cx| IssuesSurface::new(model, window, cx))
                 },
             )
-            .expect("open window")
         });
-        (temp, handle, surface_slot.expect("surface created"))
+        cx.run_until_parked();
+        let mut task = std::pin::pin!(task);
+        let (handle, surface) = match Future::poll(
+            task.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop()),
+        ) {
+            std::task::Poll::Ready(res) => res.expect("open window"),
+            std::task::Poll::Pending => panic!("open_window task did not finish"),
+        };
+        (temp, handle, surface)
     }
 
     #[gpui_kit::test]

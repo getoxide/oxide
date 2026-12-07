@@ -284,7 +284,7 @@ pub fn syntax_diagnostics_for_text(language: &str, text: &str) -> Vec<Diagnostic
             // Push children in reverse order so the stack pops them in source order.
             let count = node.child_count();
             for i in (0..count).rev() {
-                if let Some(child) = node.child(i as u32)
+                if let Some(child) = node.child(i)
                     && child.has_error()
                 {
                     stack.push(child);

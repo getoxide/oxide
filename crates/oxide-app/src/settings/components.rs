@@ -1,5 +1,6 @@
 //! Presentational pieces of the Settings page: cards, rows, switches, buttons and status pills.
 
+use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -249,19 +250,15 @@ pub fn pill(
             with_alpha(p.warning, 0.35),
         ),
     };
-    h_flex()
+    Tag::custom(bg, fg, border)
+        .rounded_full()
         .flex_none()
         .h(px(22.0))
         .px(px(8.0))
+        .py_0()
         .gap(px(5.0))
-        .items_center()
-        .rounded_full()
-        .border_1()
-        .border_color(border)
-        .bg(bg)
         .text_size(px(11.5))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(fg)
         .when_some(icon, |el, icon| {
             el.child(icon.size(px(13.0)).text_color(fg))
         })

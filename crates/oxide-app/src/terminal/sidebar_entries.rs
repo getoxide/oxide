@@ -96,9 +96,10 @@ pub fn terminal_display_title(tab: &TerminalTab) -> String {
 
 /// Shortens `/home/<user>/...` to `~/...` for projectless Terminal rows.
 pub fn readable_path(path: &str) -> String {
-    if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-        && let Some(rest) = path.strip_prefix(&home)
+    static HOME_DIR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let home = HOME_DIR.get_or_init(|| std::env::var("HOME").ok().filter(|h| !h.is_empty()));
+    if let Some(home) = home.as_deref()
+        && let Some(rest) = path.strip_prefix(home)
     {
         if rest.is_empty() {
             return "~".to_string();

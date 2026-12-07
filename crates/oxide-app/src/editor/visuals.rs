@@ -56,17 +56,24 @@ fn has_slash_comments(language: &str) -> bool {
             | "cpp"
             | "java"
             | "typescript"
+            | "tsx"
             | "javascript"
             | "go"
             | "css"
             | "scss"
             | "json"
             | "powershell"
+            | "swift"
+            | "csharp"
+            | "proto"
     )
 }
 
 fn has_hash_comments(language: &str) -> bool {
-    matches!(language, "python" | "yaml" | "toml" | "bash" | "powershell")
+    matches!(
+        language,
+        "python" | "yaml" | "toml" | "bash" | "powershell" | "cmake"
+    )
 }
 
 fn has_sql_comments(language: &str) -> bool {
@@ -76,7 +83,7 @@ fn has_sql_comments(language: &str) -> bool {
 fn has_backtick_strings(language: &str) -> bool {
     matches!(
         language,
-        "typescript" | "javascript" | "go" | "bash" | "markdown"
+        "typescript" | "tsx" | "javascript" | "go" | "bash" | "markdown"
     )
 }
 
