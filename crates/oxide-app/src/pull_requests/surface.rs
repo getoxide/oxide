@@ -277,6 +277,7 @@ pub struct PullRequestsSurface {
     delete_branch_on_merge: bool,
     auto_merge: bool,
     manual_merge_chosen: bool,
+    merge_menu_open: bool,
     comment_input: Entity<TextareaState>,
     comment_preview: bool,
     editing_comment: Option<(String, Entity<TextareaState>)>,
@@ -480,6 +481,7 @@ impl PullRequestsSurface {
             delete_branch_on_merge: false,
             auto_merge: false,
             manual_merge_chosen: false,
+            merge_menu_open: false,
             comment_input,
             comment_preview: false,
             editing_comment: None,
@@ -802,6 +804,7 @@ impl PullRequestsSurface {
         self.title_expanded = false;
         self.auto_merge = false;
         self.manual_merge_chosen = false;
+        self.merge_menu_open = false;
         self.unknown_merge_polls = 0;
         self.fetch_detail(number, cx);
     }
@@ -820,6 +823,7 @@ impl PullRequestsSurface {
             self.checks_completed_open = false;
             self.auto_merge = false;
             self.manual_merge_chosen = false;
+            self.merge_menu_open = false;
             self.unknown_merge_polls = 0;
             self.copied_link = false;
             self._copy_reset_task = None;
@@ -3553,6 +3557,7 @@ impl PullRequestsSurface {
 
         let entity_merge = cx.entity();
         let entity_menu = cx.entity();
+        let entity_menu_open = cx.entity();
         let methods = d.merge_methods.clone();
         let delete_branch = self.delete_branch_on_merge;
         let head_for_menu = d.pull_request.head.clone();
@@ -3587,6 +3592,13 @@ impl PullRequestsSurface {
                                     loading: false,
                                     menu_disabled: submitting,
                                     risky,
+                                    menu_open: Some(self.merge_menu_open),
+                                    on_menu_open_change: Some(Rc::new(move |open, _, cx| {
+                                        entity_menu_open.update(cx, |this, cx| {
+                                            this.merge_menu_open = open;
+                                            cx.notify();
+                                        });
+                                    })),
                                     tooltip: if auto_merge_on {
                                         Some("Disable auto-merge for this pull request".into())
                                     } else if waiting_for_checks {
@@ -3628,6 +3640,7 @@ impl PullRequestsSurface {
                                                     em.update(cx, |this, cx| {
                                                         this.selected_merge_method = Some(m);
                                                         this.manual_merge_chosen = true;
+                                                        this.merge_menu_open = false;
                                                         cx.notify();
                                                     });
                                                 }),
@@ -3647,7 +3660,8 @@ impl PullRequestsSurface {
                                                 Rc::new(move |_, cx| {
                                                     ea.update(cx, |this, cx| {
                                                         this.manual_merge_chosen = false;
-                                                        this.merge_pr(number, method, true, cx);
+                                                        this.merge_menu_open = false;
+                                                        cx.notify();
                                                     });
                                                 }),
                                                 cx,
