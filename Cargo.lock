@@ -5254,7 +5254,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-app"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "base64 0.23.1",
  "crossbeam-channel",
@@ -5279,7 +5279,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-core"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "base64 0.23.1",
  "crossbeam-channel",
@@ -5305,7 +5305,7 @@ dependencies = [
 
 [[package]]
 name = "oxide-platform"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "base64 0.23.1",
  "block2 0.6.2",
