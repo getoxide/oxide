@@ -164,17 +164,11 @@ const AGENT_ICONS: &[(&str, &[u8])] = &[
     ),
 ];
 
-/// The two layers of the working spinner of a Terminal's row.
-const STATUS_ICONS: &[(&str, &[u8])] = &[
-    (
-        "status-icons/arc.svg",
-        include_bytes!("../assets/status-icons/arc.svg"),
-    ),
-    (
-        "status-icons/track.svg",
-        include_bytes!("../assets/status-icons/track.svg"),
-    ),
-];
+/// The rotating arc of the working spinner of a Terminal's row.
+const STATUS_ICONS: &[(&str, &[u8])] = &[(
+    "status-icons/arc.svg",
+    include_bytes!("../assets/status-icons/arc.svg"),
+)];
 
 /// GPUI [`AssetSource`] serving Oxide's embedded icons and delegating standard UI icons to `gpui-kit`.
 #[derive(Default, Clone, Copy)]

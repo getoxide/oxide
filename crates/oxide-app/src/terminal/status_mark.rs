@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, ElementId, Hsla, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, Styled as _, TestSupportExt as _, Transformation, div,
-    percentage, px, svg,
+    AnyElement, Bounds, Hsla, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    PathBuilder, Pixels, Styled as _, TestSupportExt as _, TimedTransformation, Transformation,
+    Window, canvas, div, point, px, svg,
 };
 
 use super::status::TerminalStatus;
@@ -15,6 +15,9 @@ use crate::assets::LucideIcon;
 use crate::theme::OxidePalette;
 
 const SIZE: f32 = 14.0;
+const STROKE_WIDTH: f32 = 1.75;
+const RADIUS: f32 = 4.75;
+const SPIN_PERIOD: Duration = Duration::from_millis(900);
 
 /// The colour of the mark, and of the tint of a row that carries an alert.
 pub fn status_color(status: TerminalStatus, palette: &OxidePalette) -> Hsla {
@@ -49,18 +52,38 @@ pub fn status_mark(status: TerminalStatus, owner: u32, palette: &OxidePalette) -
             .child(Icon::new(glyph).with_size(px(SIZE)).text_color(color))
             .into_any_element();
     }
-    let ring = |path: &'static str| svg().path(path).absolute().size(px(SIZE));
-    // Stepped, to repaint at a fixed 10 frames a second rather than at every frame.
-    let arc = ring("status-icons/arc.svg")
+    // Draw the static track as a vector path and rotate the 1:1 arc via `TimedTransformation`, so
+    // GPUI updates only the sprite transform on the GPU without re-rendering the view.
+    let track = canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| paint_track(bounds, color, window),
+    )
+    .absolute()
+    .size(px(SIZE));
+    let arc = svg()
+        .path("status-icons/arc.svg")
+        .absolute()
+        .size(px(SIZE))
         .text_color(color)
-        .with_animation(
-            ElementId::from(("terminal-status-spin", owner)),
-            Animation::new(Duration::from_millis(1200))
-                .repeat_synced()
-                .with_steps(12),
-            |arc, delta| arc.with_transformation(Transformation::rotate(percentage(delta))),
-        );
-    mark.child(ring("status-icons/track.svg").text_color(color.opacity(0.25)))
-        .child(arc)
-        .into_any_element()
+        .with_timed_transformation(TimedTransformation::rotation(
+            SPIN_PERIOD,
+            Transformation::default(),
+        ));
+    mark.child(track).child(arc).into_any_element()
+}
+
+fn paint_track(bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
+    let center = bounds.center();
+    let radius = px(RADIUS);
+
+    let mut track = PathBuilder::stroke(px(STROKE_WIDTH));
+    let top = point(center.x, center.y - radius);
+    let bottom = point(center.x, center.y + radius);
+    track.move_to(top);
+    track.arc_to(point(radius, radius), px(0.0), false, true, bottom);
+    track.arc_to(point(radius, radius), px(0.0), false, true, top);
+    track.close();
+    if let Ok(path) = track.build() {
+        window.paint_path(path, color.opacity(0.25));
+    }
 }
