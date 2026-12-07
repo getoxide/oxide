@@ -1115,6 +1115,18 @@ impl Core {
         language_server::tools(&self.home)
     }
 
+    pub fn configure_language_server(
+        &self,
+        language: &str,
+        config: LanguageServerConfig,
+    ) -> Result<()> {
+        language_server::configure(&self.home, language, config)
+    }
+
+    pub fn remove_language_server(&self, language: &str) -> Result<()> {
+        language_server::remove(&self.home, language)
+    }
+
     pub fn install_language_support(
         &self,
         language: &str,

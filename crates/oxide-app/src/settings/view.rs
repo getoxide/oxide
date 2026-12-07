@@ -18,8 +18,8 @@ use gpui_kit::{
     TestSupportExt as _, Window, div, px, relative,
 };
 use oxide_core::{
-    AvailableShell, GithubAccountStatus, InstallChannel, InstallLocation, TerminalSettings,
-    UpdateOperation,
+    AvailableShell, GithubAccountStatus, InstallChannel, InstallLocation, LanguageServerConfig,
+    LanguageTool, TerminalSettings, UpdateOperation,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -238,6 +238,11 @@ pub struct SettingsView {
 
     code_settings: CodeEditorSettings,
     code_selects: CodeSelects,
+    language_tools: Vec<LanguageTool>,
+    custom_lsp_language: Entity<InputState>,
+    custom_lsp_path: Entity<InputState>,
+    lsp_error: Option<String>,
+    lsp_status: Option<String>,
 
     shortcut_search: Entity<InputState>,
     recording_shortcut: Option<ShortcutActionId>,
@@ -515,6 +520,11 @@ impl SettingsView {
 
         let shortcut_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search shortcuts…"));
+        let custom_lsp_language =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Language (e.g. go, java, ruby)"));
+        let custom_lsp_path =
+            cx.new(|cx| InputState::new(window, cx).placeholder("LSP server path or command"));
+        let language_tools = CoreGlobal::read(cx).core.language_tools();
 
         let mut subscriptions = vec![
             cx.observe(&update_model, |_, _, cx| cx.notify()),
@@ -661,6 +671,11 @@ impl SettingsView {
             shell_select,
             code_settings,
             code_selects,
+            language_tools,
+            custom_lsp_language,
+            custom_lsp_path,
+            lsp_error: None,
+            lsp_status: None,
             shortcut_search,
             recording_shortcut: None,
             shortcut_error: None,
@@ -711,6 +726,7 @@ impl SettingsView {
         self.shortcut_error = None;
         match section {
             SettingsSectionId::Terminal => self.load_terminal_settings(window, cx),
+            SettingsSectionId::Code => self.load_language_tools(cx),
             SettingsSectionId::Github => self.load_github(cx),
             _ => {}
         }
@@ -1552,6 +1568,119 @@ impl SettingsView {
             ],
         );
         let is_default = s == CodeEditorSettings::default();
+        let mut lsp_rows: Vec<AnyElement> = self
+            .language_tools
+            .iter()
+            .enumerate()
+            .map(|(idx, tool)| {
+                let status_note: String = if let Some(path) = &tool.resolved_path {
+                    path.clone()
+                } else {
+                    format!("Not installed ({})", tool.config.command)
+                };
+                let pill_kind = if tool.installed {
+                    PillKind::Ok
+                } else {
+                    PillKind::Muted
+                };
+                let pill_label = if tool.installed {
+                    "Ready"
+                } else {
+                    "Not installed"
+                };
+                let lang_remove = tool.language.clone();
+                let is_custom = tool.custom;
+                let right = h_flex()
+                    .gap(px(6.0))
+                    .items_center()
+                    .flex_none()
+                    .child(pill(p, pill_kind, pill_label, None))
+                    .when(is_custom, |el| {
+                        let id = SharedString::from(format!("settings-lsp-remove-{idx}"));
+                        el.child(button(
+                            p,
+                            id,
+                            "Remove",
+                            ButtonKind::Normal,
+                            false,
+                            Self::click(cx, move |this, window, cx| {
+                                this.remove_language_server(&lang_remove, window, cx);
+                            }),
+                        ))
+                    });
+                row(
+                    label(
+                        p,
+                        tool.name.clone(),
+                        Some(status_note.into()),
+                        TOGGLE_NOTE_WIDTH,
+                    ),
+                    right,
+                )
+            })
+            .collect();
+
+        lsp_rows.push(
+            v_flex()
+                .w_full()
+                .gap(px(8.0))
+                .child(label(
+                    p,
+                    "Add or override language server",
+                    Some(
+                        "Enter a language name (for example go, java, ruby) and the path or command of its LSP server."
+                            .into(),
+                    ),
+                    TOGGLE_NOTE_WIDTH,
+                ))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .gap(px(8.0))
+                        .items_center()
+                        .child(
+                            div()
+                                .id("settings-lsp-lang-input")
+                                .test_support()
+                                .w(px(160.0))
+                                .flex_none()
+                                .child(Input::new(&self.custom_lsp_language).small()),
+                        )
+                        .child(
+                            div()
+                                .id("settings-lsp-path-input")
+                                .test_support()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.custom_lsp_path).small()),
+                        )
+                        .child(button(
+                            p,
+                            "settings-lsp-save",
+                            "Save",
+                            ButtonKind::Primary,
+                            false,
+                            Self::click(cx, |this, window, cx| {
+                                this.save_custom_language_server(window, cx);
+                            }),
+                        )),
+                )
+                .when_some(self.lsp_error.clone(), |col, msg| {
+                    col.child(error_text(p, msg))
+                })
+                .when_some(self.lsp_status.clone(), |col, msg| {
+                    col.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(p.success)
+                            .child(msg),
+                    )
+                })
+                .into_any_element(),
+        );
+
+        let language_servers = card(p, lsp_rows);
+
         v_flex()
             .w_full()
             .gap(px(6.0))
@@ -1561,6 +1690,8 @@ impl SettingsView {
             .child(display)
             .child(group_title(p, "Editing & scrolling"))
             .child(editing)
+            .child(group_title(p, "Language servers (LSP)"))
+            .child(language_servers)
             .child(
                 div()
                     .mt(px(6.0))
@@ -1581,6 +1712,64 @@ impl SettingsView {
                     ))),
             )
             .into_any_element()
+    }
+
+    fn load_language_tools(&mut self, cx: &mut Context<Self>) {
+        self.language_tools = CoreGlobal::read(cx).core.language_tools();
+        cx.notify();
+    }
+
+    fn save_custom_language_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let language = self.custom_lsp_language.read(cx).value().trim().to_string();
+        let command = self.custom_lsp_path.read(cx).value().trim().to_string();
+        let core = CoreGlobal::read(cx).core.clone();
+        match core.configure_language_server(
+            &language,
+            LanguageServerConfig {
+                command,
+                args: Vec::new(),
+                interpreter: None,
+            },
+        ) {
+            Ok(()) => {
+                let normalized = language.to_ascii_lowercase();
+                self.custom_lsp_language
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.custom_lsp_path
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.lsp_error = None;
+                self.lsp_status = Some(format!("Saved LSP server for {normalized}."));
+                self.language_tools = core.language_tools();
+                (self.on_code_settings_changed)(window, cx);
+            }
+            Err(err) => {
+                self.lsp_status = None;
+                self.lsp_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    fn remove_language_server(
+        &mut self,
+        language: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let core = CoreGlobal::read(cx).core.clone();
+        match core.remove_language_server(language) {
+            Ok(()) => {
+                self.lsp_error = None;
+                self.lsp_status = Some(format!("Removed custom LSP server for {language}."));
+                self.language_tools = core.language_tools();
+                (self.on_code_settings_changed)(window, cx);
+            }
+            Err(err) => {
+                self.lsp_status = None;
+                self.lsp_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
     }
 
     fn render_session(&mut self, p: OxidePalette, cx: &mut Context<Self>) -> AnyElement {

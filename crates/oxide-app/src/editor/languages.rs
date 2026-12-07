@@ -34,8 +34,27 @@ pub fn server_language(language: &str) -> Option<&'static str> {
         "javascript" | "typescript" => Some("typescript"),
         "python" => Some("python"),
         "rust" => Some("rust"),
+        "java" => Some("java"),
         _ => None,
     }
+}
+
+/// Returns whether Oxide has a built-in one-click installer for `server_lang`.
+pub fn has_builtin_installer(server_lang: &str) -> bool {
+    matches!(server_lang, "python" | "typescript" | "cpp" | "rust")
+}
+
+/// Resolves the LSP server language key for `language`, checking built-ins and
+/// user-configured custom language servers.
+pub fn effective_server_language(language: &str, custom_languages: &[String]) -> Option<String> {
+    if let Some(builtin) = server_language(language) {
+        return Some(builtin.to_string());
+    }
+    let normalized = language.trim().to_ascii_lowercase();
+    custom_languages
+        .iter()
+        .find(|custom| custom.eq_ignore_ascii_case(&normalized))
+        .cloned()
 }
 
 pub fn language_display_label(language: &str) -> &'static str {

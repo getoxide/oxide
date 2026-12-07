@@ -1517,7 +1517,9 @@ impl WorkspaceShell {
         let terminal_focused = terminal_view
             .as_ref()
             .is_some_and(|tv| tv.read(cx).has_input_focus(window, cx));
-        let palette = OxideTheme::read(cx).palette;
+        let code_focused = code_view
+            .as_ref()
+            .is_some_and(|cv| cv.read(cx).has_focus(window, cx));
 
         let show_terminal = matches!(effective_mode, SplitMode::Terminal | SplitMode::Split);
         let show_code = matches!(effective_mode, SplitMode::Code | SplitMode::Split);
@@ -1598,12 +1600,7 @@ impl WorkspaceShell {
                                     .min_w(px(split_bounds.min))
                                     .h_full()
                                     .min_h_0()
-                                    .border_t_2()
-                                    .border_color(if terminal_focused {
-                                        palette.text_accent
-                                    } else {
-                                        cx.theme().transparent
-                                    })
+                                    .when(code_focused && !terminal_focused, |el| el.opacity(0.72))
                                     .child(term_el),
                             )
                         } else {
@@ -1620,6 +1617,10 @@ impl WorkspaceShell {
                                     .min_w_0()
                                     .h_full()
                                     .min_h_0()
+                                    .when(
+                                        show_terminal && terminal_focused && !code_focused,
+                                        |el| el.opacity(0.72),
+                                    )
                                     .child(cv.cached(StyleRefinement::default().size_full()))
                                     .when(show_terminal, |pane| {
                                         pane.child(
