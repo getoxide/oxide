@@ -110,3 +110,6 @@ pub fn subscribe_dropped_files() -> crossbeam_channel::Receiver<Vec<std::path::P
     let (_tx, rx) = crossbeam_channel::bounded(0);
     rx
 }
+
+/// Linux does not flash a global macOS-style menu bar.
+pub fn flash_menu_bar_title(_title: &str) {}

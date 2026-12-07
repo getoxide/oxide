@@ -91,6 +91,15 @@ pub fn subscribe_dropped_files() -> crossbeam_channel::Receiver<Vec<std::path::P
     imp::subscribe_dropped_files()
 }
 
+/// Briefly highlights (flashes) the top-level native menu bar item named `title`
+/// (such as `"Edit"` or `"File"`) when a matching keyboard shortcut is triggered.
+///
+/// - macOS: triggers AppKit's native menu bar highlight for the matching menu.
+/// - Linux & Windows: no-op.
+pub fn flash_menu_bar_title(title: &str) {
+    imp::flash_menu_bar_title(title);
+}
+
 #[cfg(test)]
 mod tests {
     use super::windows_update_args;
