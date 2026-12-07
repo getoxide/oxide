@@ -1226,9 +1226,13 @@ pub fn install_menu_flash_observer(cx: &mut App) {
     cx.observe_keystrokes(|event, _window, cx| {
         let action_name = event.action.as_deref().map(|a| a.name());
         if let Some(title) = menu_title_for_keystroke(&event.keystroke, action_name) {
-            cx.defer(move |_| {
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(1))
+                    .await;
                 oxide_platform::system::flash_menu_bar_title(title);
-            });
+            })
+            .detach();
         }
     })
     .detach();
