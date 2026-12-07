@@ -1,4 +1,5 @@
-//! Cosmetic CLI agent detection and embedded icon lookup (ADR-0018).
+//! Cosmetic CLI agent detection, embedded icon lookup and the row name read from an agent's window
+//! title (ADR-0018, ADR-0028).
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CliAgent {
@@ -37,7 +38,7 @@ fn agent_for_token(token: &str) -> Option<CliAgent> {
         }),
         "codex" | "codex-cli" | "@openai/codex" => Some(CliAgent {
             id: "codex",
-            name: "OpenAI Codex",
+            name: "Codex",
             asset_path: "agent-icons/codex.svg",
         }),
         "gemini" | "gemini-cli" | "@google/gemini-cli" => Some(CliAgent {
@@ -253,6 +254,13 @@ pub fn detect_cli_agent(command: Option<&str>) -> Option<CliAgent> {
     agent_for_token(&normalized)
 }
 
+/// The agent CLI a process is, from its whole name: a name is not a command line, so one with
+/// spaces (`Cursor Helper`) is not split, and the generic `agent` says nothing.
+pub fn detect_cli_agent_process(name: &str) -> Option<CliAgent> {
+    let name = normalize_token(name);
+    (name != "agent").then(|| agent_for_token(&name))?
+}
+
 /// Names an agent CLI may put in the window title, and the agent each one means.
 const TITLE_NAMES: &[(&str, &str)] = &[
     ("claude", "claude"),
@@ -278,6 +286,71 @@ const SCREEN_MARKS: &[(&str, &str)] = &[
     ("Gemini CLI", "gemini"),
 ];
 
+/// The longest session name kept from a window title, in characters.
+const SESSION_NAME_LIMIT: usize = 80;
+
+/// The name of the session an agent CLI is in, read from the window title it set, or `None` when
+/// the title only names the product or the folder (a new or cleared session). Only the agents whose
+/// title format is known are read; the title is program output, so it is stripped and bounded.
+pub fn session_name(agent: &str, window_title: &str) -> Option<String> {
+    let title: String = window_title.chars().filter(|&c| !is_invisible(c)).collect();
+    let title = without_status_glyph(title.trim());
+    let name = match agent {
+        "claude" => (title != "Claude Code").then_some(title)?,
+        "codex" => {
+            let title = ["[ ! ] Action Required", "[ . ] Action Required"]
+                .iter()
+                .find_map(|prefix| title.strip_prefix(prefix))
+                .map_or(title, |rest| rest.trim_start_matches([' ', '|']));
+            // `thread | project`: a lone item is the project folder, not a thread name.
+            title.rsplit_once(" | ")?.0
+        }
+        "opencode" => title.strip_prefix("OC | ")?,
+        "antigravity" => (!matches!(title, "Antigravity" | "Antigravity CLI")).then_some(title)?,
+        _ => return None,
+    };
+    let name: String = name.trim().chars().take(SESSION_NAME_LIMIT).collect();
+    (!name.is_empty()).then_some(name)
+}
+
+/// Control, zero-width and bidirectional characters, which could blank or disguise a row name.
+fn is_invisible(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}'
+                | '\u{61c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{feff}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
+}
+
+/// Whether `title` holds `name` as words of its own, not as part of a host, folder or file name.
+fn mentions(title: &str, name: &str) -> bool {
+    let joins = |c: char| c.is_alphanumeric() || "-_@./\\".contains(c);
+    title.match_indices(name).any(|(at, _)| {
+        !title[..at].chars().next_back().is_some_and(joins)
+            && !title[at + name.len()..].chars().next().is_some_and(joins)
+    })
+}
+
+/// `title` without the spinner or state symbol agents put before it (`✳`, `◐`, a braille frame).
+fn without_status_glyph(title: &str) -> &str {
+    match title.split_once(' ') {
+        Some((first, rest))
+            if first.chars().count() == 1
+                && first.chars().all(|c| !c.is_ascii() && !c.is_alphanumeric()) =>
+        {
+            rest.trim_start()
+        }
+        _ => title,
+    }
+}
+
 /// The titles a program set with OSC 0, 1 or 2 (ended by BEL or ST).
 fn window_titles(output: &str) -> impl Iterator<Item = &str> {
     output.split("\x1b]").skip(1).filter_map(|rest| {
@@ -297,7 +370,7 @@ fn window_titles(output: &str) -> impl Iterator<Item = &str> {
 pub fn detect_cli_agent_in_output(output: &str) -> Option<CliAgent> {
     for title in window_titles(output) {
         let title = title.to_ascii_lowercase();
-        if let Some((_, id)) = TITLE_NAMES.iter().find(|(name, _)| title.contains(name)) {
+        if let Some((_, id)) = TITLE_NAMES.iter().find(|(name, _)| mentions(&title, name)) {
             return agent_for_token(id);
         }
     }
@@ -338,6 +411,77 @@ mod tests {
             None
         );
         assert_eq!(detect_cli_agent_in_output("\x1b]0;zsh\x07ls"), None);
+        // A host, a folder or a file named after an agent is not that agent.
+        for title in ["me@claude-box: ~", "~/code/codex", "CLAUDE.md - vim"] {
+            let output = format!("\x1b]0;{title}\x07");
+            assert_eq!(detect_cli_agent_in_output(&output), None, "{title}");
+        }
+    }
+
+    #[test]
+    fn a_process_is_an_agent_only_by_its_whole_name() {
+        let id = |name| detect_cli_agent_process(name).map(|agent| agent.id);
+
+        assert_eq!(id("codex"), Some("codex"));
+        assert_eq!(id("claude.exe"), Some("claude"));
+        assert_eq!(id("Cursor Helper (Plugin)"), None);
+        assert_eq!(id("agent"), None);
+    }
+
+    /// The titles below are the ones Claude Code 2.1, Codex 0.167, OpenCode 2.2 and
+    /// Antigravity 1.5 printed.
+    #[test]
+    fn reads_the_session_name_from_each_agents_window_title() {
+        let name = |agent, title| session_name(agent, title);
+        let some = |name: &str| Some(name.to_string());
+
+        assert_eq!(name("claude", "Claude Code"), None);
+        assert_eq!(name("claude", "\u{2733} Claude Code"), None);
+        assert_eq!(
+            name("claude", "\u{25d0} Login button color"),
+            some("Login button color")
+        );
+        assert_eq!(
+            name("claude", "\u{2733} Login button color"),
+            some("Login button color")
+        );
+        assert_eq!(name("claude", "[WIP] login"), some("[WIP] login"));
+
+        // Codex titles are `thread | project`, only `project` while the thread has no name.
+        assert_eq!(name("codex", "repo"), None);
+        assert_eq!(name("codex", "\u{2819} repo"), None);
+        assert_eq!(
+            name("codex", "\u{2827} Change login button color | repo"),
+            some("Change login button color")
+        );
+        assert_eq!(name("codex", "A | B | repo"), some("A | B"));
+        assert_eq!(
+            name("codex", "[ ! ] Action Required | Fix login | repo"),
+            some("Fix login")
+        );
+        assert_eq!(name("codex", "[ . ] Action Required | repo"), None);
+
+        assert_eq!(name("opencode", "OpenCode"), None);
+        assert_eq!(
+            name("opencode", "OC | Login button color change"),
+            some("Login button color change")
+        );
+
+        // Antigravity titles are whatever the user's `title` command prints.
+        assert_eq!(name("antigravity", ""), None);
+        assert_eq!(name("antigravity", "Antigravity CLI"), None);
+        assert_eq!(
+            name("antigravity", "Login button color"),
+            some("Login button color")
+        );
+
+        // Other agents' titles are not read, and a title cannot smuggle control characters.
+        assert_eq!(name("aider", "anything"), None);
+        assert_eq!(name("claude", "a\u{9b}b"), some("ab"));
+        assert_eq!(name("claude", "a\u{202e}b\u{200b}"), some("ab"));
+        assert_eq!(name("claude", "\u{200b}"), None);
+        assert_eq!(name("claude", "a\u{61c}b\u{2028}\u{e0041}"), some("ab"));
+        assert_eq!(name("claude", &"x".repeat(500)).map(|n| n.len()), Some(80));
     }
 
     #[test]

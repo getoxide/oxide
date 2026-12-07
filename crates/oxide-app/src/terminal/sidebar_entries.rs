@@ -75,13 +75,21 @@ pub fn sidebar_order(entries: &[SidebarEntry]) -> Vec<TerminalTab> {
     out
 }
 
-/// Readable display title for a Terminal row (`running` program until custom-renamed).
+/// Readable display title for a Terminal row: until custom-renamed, a running agent CLI's session
+/// name (else the agent's name), or the program any other command runs.
 pub fn terminal_display_title(tab: &TerminalTab) -> String {
     if !tab.custom_name
         && let Some(running) = &tab.running
-        && !running.command.trim().is_empty()
     {
-        return running.command.clone();
+        if let Some(agent) = running.agent {
+            return running
+                .session
+                .clone()
+                .unwrap_or_else(|| agent.name.to_string());
+        }
+        if !running.command.trim().is_empty() {
+            return running.command.clone();
+        }
     }
     tab.name.clone()
 }
@@ -105,6 +113,8 @@ pub fn readable_path(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terminal::agent_icons::detect_cli_agent;
+    use crate::workspace::model::RunningProgram;
 
     fn tab(id: u32, project_id: Option<u32>) -> TerminalTab {
         TerminalTab {
@@ -128,6 +138,31 @@ mod tests {
             missing: false,
             last_used: None,
         }
+    }
+
+    #[test]
+    fn a_running_agent_names_the_row_until_the_user_renames_it() {
+        let mut row = tab(1, None);
+        let running = |command: &str, session: Option<&str>| {
+            Some(RunningProgram {
+                command: command.into(),
+                agent: detect_cli_agent(Some(command)),
+                session: session.map(str::to_string),
+            })
+        };
+
+        row.running = running("claude --dangerously-skip-permissions", None);
+        assert_eq!(terminal_display_title(&row), "Claude Code");
+        row.running = running("agy", None);
+        assert_eq!(terminal_display_title(&row), "Antigravity");
+        row.running = running("codex", Some("Change login button color"));
+        assert_eq!(terminal_display_title(&row), "Change login button color");
+        row.running = running("dnf", None);
+        assert_eq!(terminal_display_title(&row), "dnf");
+
+        row.custom_name = true;
+        row.running = running("claude", Some("Fix the footer"));
+        assert_eq!(terminal_display_title(&row), "Terminal 1");
     }
 
     #[test]
