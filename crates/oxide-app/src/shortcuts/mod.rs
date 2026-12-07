@@ -1051,10 +1051,6 @@ fn build_menus() -> Vec<Menu> {
                 MenuItem::action("Quick Open…", QuickOpen),
                 MenuItem::action("Save", SaveFile),
                 MenuItem::action("Save All", SaveAllFiles),
-                MenuItem::separator(),
-                MenuItem::action("New Terminal…", NewTerminalPicker),
-                MenuItem::action("New Terminal Here", NewTerminal),
-                MenuItem::action("Close Terminal", CloseTerminal),
             ],
             disabled: false,
         },
@@ -1291,6 +1287,26 @@ mod tests {
 
         let plain_a = gpui_kit::Keystroke::parse("a").expect("a");
         assert_eq!(menu_title_for_keystroke(&plain_a, None), None);
+    }
+
+    #[test]
+    fn menus_do_not_duplicate_actions() {
+        fn collect(items: &[MenuItem], seen: &mut std::collections::HashSet<String>) {
+            for item in items {
+                match item {
+                    MenuItem::Action { action, .. } => {
+                        let name = action.name().to_string();
+                        assert!(seen.insert(name.clone()), "duplicate menu action: {name}");
+                    }
+                    MenuItem::Submenu(sub) => collect(&sub.items, seen),
+                    MenuItem::Separator | MenuItem::SystemMenu(_) => {}
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for menu in build_menus() {
+            collect(&menu.items, &mut seen);
+        }
     }
 
     #[test]
