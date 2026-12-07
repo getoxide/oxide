@@ -15,7 +15,7 @@ tar = "0.4"
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 crossbeam-channel = { workspace = true }
 ignore = "0.4.33"
-notify = "8.2"
+notify = "9.0"
 oxide-platform = { path = "../oxide-platform" }
 portable-pty = "0.9.0"
 rayon = "1.12.0"
