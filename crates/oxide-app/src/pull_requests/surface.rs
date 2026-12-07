@@ -3305,13 +3305,8 @@ impl PullRequestsSurface {
                         Button::new("pr-comment-submit")
                             .outline()
                             .small()
-                            .loading(self.submitting)
                             .disabled(self.submitting || !has_comment_draft)
-                            .label(if self.submitting {
-                                "Commenting…"
-                            } else {
-                                "Comment"
-                            })
+                            .label("Comment")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.submit_comment(number, window, cx);
                             })),
@@ -3721,14 +3716,6 @@ impl PullRequestsSurface {
                             )),
                     ),
             )
-            .when(self.auto_merge, |col| {
-                col.child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.text_muted)
-                        .child("GitHub will merge it once the checks pass."),
-                )
-            })
             .into_any_element()
     }
 }
