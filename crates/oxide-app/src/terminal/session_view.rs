@@ -21,8 +21,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp, ClipboardEntry, ClipboardItem,
-    Context, Div, Entity, ExternalPaths, FocusHandle, Focusable as _, Hsla, Image, ImageFormat,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    Context, Div, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable as _, Hsla, Image,
+    ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     ParentElement as _, Render, Rgba, ScrollHandle, Stateful, StatefulInteractiveElement as _,
     Styled as _, Subscription, Task, TestSupportExt as _, Window, div, img,
     prelude::FluentBuilder as _, px,
@@ -47,6 +47,7 @@ use super::grid_element::{
 };
 use super::history_modal::{TerminalHistoryModal, deduplicate_history};
 use super::sidebar_entries::readable_path;
+use super::status::{self, Report, Reports, TerminalStatus};
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, bridge_byte_channel_until_end, bridge_channel, run_core};
 use crate::editor::files_view::DraggedFilePath;
@@ -348,6 +349,8 @@ pub struct TerminalQueryHandler {
     fg_rgb: (u8, u8, u8),
     bg_rgb: (u8, u8, u8),
     window_title: Option<String>,
+    /// OSC 7501 reports not yet taken by the view.
+    reports: Vec<Report>,
 }
 
 impl vt100::Callbacks for TerminalQueryHandler {
@@ -434,10 +437,17 @@ impl vt100::Callbacks for TerminalQueryHandler {
                     .as_bytes(),
                 );
             }
+            [b"7501", b"?"] => self.replies.extend_from_slice(status::QUERY_REPLY),
+            [b"7501", body] => self.reports.extend(Report::parse(body)),
             _ => {}
         }
     }
 }
+
+/// The view's [`TerminalStatus`] changed.
+pub struct TerminalStatusChanged(pub Option<TerminalStatus>);
+
+impl EventEmitter<TerminalStatusChanged> for TerminalSessionView {}
 
 /// Retained terminal view for one sidebar Terminal tab.
 pub struct TerminalSessionView {
@@ -460,6 +470,12 @@ pub struct TerminalSessionView {
     /// A command just ended while the view held focus for it: the command line takes it back.
     refocus_composer: bool,
     running_command: String,
+    /// What the running command reported about itself.
+    reports: Reports,
+    /// What the last command left behind.
+    outcome: Option<TerminalStatus>,
+    /// The status last emitted, so one the user has seen is not told again.
+    status: Option<TerminalStatus>,
     closed: bool,
     error: Option<String>,
     branch: Option<TerminalBranch>,
@@ -755,6 +771,9 @@ impl TerminalSessionView {
             show_running: false,
             refocus_composer: false,
             running_command: String::new(),
+            reports: Reports::default(),
+            outcome: None,
+            status: None,
             closed: false,
             error: None,
             branch: None,
@@ -1180,10 +1199,12 @@ impl TerminalSessionView {
 
     /// Tells the sidebar row what changed since `before`: the agent CLI, recognised only once a
     /// command started through an alias prints something, or the session it is in.
-    fn report_running_change(&self, before: Option<&RunningProgram>, cx: &mut Context<Self>) {
+    fn report_running_change(&mut self, before: Option<&RunningProgram>, cx: &mut Context<Self>) {
         let now = self.running_program();
         if self.show_running && now.is_some() && now.as_ref() != before {
             (self.on_running_change)(now, cx);
+            // Once recognised as an agent, running alone no longer means working.
+            self.publish_status(cx);
         }
     }
 
@@ -1263,6 +1284,8 @@ impl TerminalSessionView {
                     });
                     if !has_active_block {
                         self.feed_fullscreen_parser(text.as_bytes(), &palette, cx);
+                        // No command is running to report for: don't let reports pile up.
+                        self.fullscreen_parser.callbacks_mut().reports.clear();
                         continue;
                     }
 
@@ -1344,6 +1367,7 @@ impl TerminalSessionView {
                     if !pending_replies.is_empty() {
                         self.write_bytes(pending_replies, cx);
                     }
+                    self.apply_reports(cx);
                 }
                 BlockEvent::Start { token } => {
                     self.alt_screen_filter.reset();
@@ -1390,6 +1414,7 @@ impl TerminalSessionView {
                         self.sync_output = false;
                         self._sync_flush_task = None;
                         self.leave_fullscreen();
+                        self.outcome = TerminalStatus::of_exit(exit_code);
                         self.set_running(false, String::new(), cx);
                         self.persist_terminal_state(cx);
                     }
@@ -1436,6 +1461,37 @@ impl TerminalSessionView {
         }
     }
 
+    /// Takes the status reports the running block's output carried, in either screen.
+    fn apply_reports(&mut self, cx: &mut Context<Self>) {
+        let mut reports = std::mem::take(&mut self.fullscreen_parser.callbacks_mut().reports);
+        if let Some(parser) = self.active_block_parser() {
+            let mut parser = oxide_core::LockExt::lock_recover(&**parser);
+            reports.append(&mut parser.callbacks_mut().reports);
+        }
+        for report in reports {
+            self.reports.apply(report);
+            // One at a time: a turn may start and end within one read.
+            self.publish_status(cx);
+        }
+    }
+
+    /// Emits the Terminal's status when it changed. A program that reports is believed; an agent
+    /// CLI that reports nothing is not "working" just because it is open.
+    fn publish_status(&mut self, cx: &mut Context<Self>) {
+        let status = if !self.running {
+            self.outcome
+        } else if self.reports.heard() {
+            self.reports.status()
+        } else {
+            let agent = self.running_program().and_then(|program| program.agent);
+            (self.show_running && agent.is_none()).then_some(TerminalStatus::Working)
+        };
+        if status != self.status {
+            self.status = status;
+            cx.emit(TerminalStatusChanged(status));
+        }
+    }
+
     fn set_running(&mut self, running: bool, command: String, cx: &mut Context<Self>) {
         self.running = running;
         self.running_command = command;
@@ -1444,8 +1500,12 @@ impl TerminalSessionView {
             self.show_running = false;
             self.refocus_composer = true;
             (self.on_running_change)(None, cx);
+            self.publish_status(cx);
             return;
         }
+        self.reports = Reports::default();
+        self.outcome = None;
+        self.publish_status(cx);
         self.history_modal = None;
         // A command line that names the agent needs no look at its processes.
         let probe = detect_cli_agent(Some(&self.running_command)).is_none();
@@ -1457,6 +1517,7 @@ impl TerminalSessionView {
                 if this.running {
                     this.show_running = true;
                     (this.on_running_change)(this.running_program(), cx);
+                    this.publish_status(cx);
                     if probe {
                         this.probe_foreground_programs(cx);
                     }
@@ -3647,6 +3708,158 @@ mod tests {
         v.set_running(true, command.into(), cx);
     }
 
+    /// Every status the view emits, in order.
+    fn recorded_statuses(
+        view: &Entity<TerminalSessionView>,
+        window: &mut gpui_kit::VisualTestContext,
+    ) -> Arc<std::sync::Mutex<Vec<Option<TerminalStatus>>>> {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        window.update(|_, cx| {
+            cx.subscribe(view, move |_, event: &TerminalStatusChanged, _| {
+                record.lock_recover().push(event.0);
+            })
+            .detach();
+        });
+        seen
+    }
+
+    fn feed(
+        view: &Entity<TerminalSessionView>,
+        window: &mut gpui_kit::VisualTestContext,
+        bytes: &str,
+    ) {
+        view.update(window, |v, cx| v.process_pty_bytes(bytes.as_bytes(), cx));
+        window.run_until_parked();
+    }
+
+    fn report(state: &str) -> String {
+        format!("\x1b]7501;state={state}:app=claude-code\x1b\\")
+    }
+
+    fn start_and_wait(
+        view: &Entity<TerminalSessionView>,
+        window: &mut gpui_kit::VisualTestContext,
+        command: &str,
+    ) {
+        view.update(window, |v, cx| start_block(v, command, cx));
+        window.executor().advance_clock(RUNNING_INDICATOR_DELAY * 2);
+        window.run_until_parked();
+    }
+
+    fn end_block(
+        view: &Entity<TerminalSessionView>,
+        window: &mut gpui_kit::VisualTestContext,
+        command: &str,
+        exit_code: i32,
+    ) {
+        feed(
+            view,
+            window,
+            &format!("\x1b]633;Oxide;blk-{command};end;{exit_code};\x07"),
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn an_idle_agent_has_no_status_until_it_starts_working(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let seen = recorded_statuses(&view, window);
+        start_and_wait(&view, window, "claude");
+        feed(&view, window, &report("idle"));
+        assert!(seen.lock_recover().is_empty());
+
+        feed(&view, window, &report("working"));
+        feed(&view, window, &report("done"));
+        feed(&view, window, &report("idle"));
+        feed(&view, window, &report("working"));
+        feed(&view, window, &report("error"));
+        assert_eq!(
+            *seen.lock_recover(),
+            [
+                Some(TerminalStatus::Working),
+                Some(TerminalStatus::Done),
+                Some(TerminalStatus::Working),
+                Some(TerminalStatus::Failed),
+            ]
+        );
+    }
+
+    /// OpenCode never says `done`: it withdraws the session's record and goes back to `idle`.
+    #[gpui_kit::test]
+    async fn a_turn_that_ends_in_idle_is_done(cx: &mut gpui_kit::TestAppContext) {
+        let (view, window, _) = view_reporting_running(cx);
+        let seen = recorded_statuses(&view, window);
+        start_and_wait(&view, window, "opencode");
+        feed(&view, window, "\x1b]7501;state=idle:app=opencode\x07");
+        feed(&view, window, "\x1b]7501;state=working:app=opencode\x07");
+        feed(
+            &view,
+            window,
+            "\x1b]7501;state=working:id=ses_1:app=opencode\x07",
+        );
+        feed(&view, window, "\x1b]7501;state=clear:id=ses_1\x07");
+        feed(&view, window, "\x1b]7501;state=idle:app=opencode\x07");
+        assert_eq!(
+            *seen.lock_recover(),
+            [Some(TerminalStatus::Working), Some(TerminalStatus::Done)]
+        );
+    }
+
+    /// Antigravity reports `blocked` for a moment while it signs in, before any work.
+    #[gpui_kit::test]
+    async fn a_blocked_agent_needs_input_and_idle_before_any_work_is_not_done(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let seen = recorded_statuses(&view, window);
+        start_and_wait(&view, window, "agy");
+        feed(&view, window, &report("blocked"));
+        feed(&view, window, &report("idle"));
+        assert_eq!(
+            *seen.lock_recover(),
+            [Some(TerminalStatus::NeedsInput), None]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn a_plain_command_works_then_ends_done_or_failed(cx: &mut gpui_kit::TestAppContext) {
+        let (view, window, _) = view_reporting_running(cx);
+        let seen = recorded_statuses(&view, window);
+        for (command, exit_code) in [("make", 0), ("false", 1), ("sleep", 130)] {
+            start_and_wait(&view, window, command);
+            end_block(&view, window, command, exit_code);
+        }
+        assert_eq!(
+            *seen.lock_recover(),
+            [
+                Some(TerminalStatus::Working),
+                Some(TerminalStatus::Done),
+                None,
+                Some(TerminalStatus::Working),
+                Some(TerminalStatus::Failed),
+                None,
+                Some(TerminalStatus::Working),
+                // 130: the user interrupted it, so there is nothing to tell them.
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_status_query_is_answered_so_agents_report() {
+        let mut parser =
+            vt100::Parser::new_with_callbacks(nz(24), nz(80), 0, TerminalQueryHandler::default());
+        parser.process(b"\x1b]7501;?\x1b\\");
+        assert!(
+            parser
+                .callbacks()
+                .replies
+                .starts_with(b"\x1b]7501;?:states=")
+        );
+    }
+
     const CLAUDE_TITLE: &[u8] = "\x1b]0;\u{2733} Claude Code\x07\x1b[?25l".as_bytes();
 
     fn reported_agent(seen: &std::sync::Mutex<Option<RunningProgram>>) -> Option<&'static str> {
@@ -3696,6 +3909,18 @@ mod tests {
         );
         // `/clear` starts a new session.
         assert_eq!(title("\x1b]0;\u{2733} Claude Code\x07"), None);
+    }
+
+    #[gpui_kit::test]
+    async fn an_agent_recognised_late_stops_counting_as_working(cx: &mut gpui_kit::TestAppContext) {
+        let (view, window, _) = view_reporting_running(cx);
+        let seen = recorded_statuses(&view, window);
+        start_and_wait(&view, window, "cx");
+        view.update(window, |v, cx| {
+            v.learn_foreground_programs("blk-cx", &["codex".into()], cx)
+        });
+        window.run_until_parked();
+        assert_eq!(*seen.lock_recover(), [Some(TerminalStatus::Working), None]);
     }
 
     /// `cx` for `codex` prints nothing that names Codex, so its process does.

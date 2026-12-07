@@ -19,6 +19,7 @@ use oxide_app_lib::editor::workbench::CodeWorkbenchView;
 use oxide_app_lib::shared::menu::context_menu_item;
 use oxide_app_lib::shortcuts::{ShortcutActionId, ShortcutsGlobal};
 use oxide_app_lib::storage::UiStorage;
+use oxide_app_lib::terminal::status::TerminalStatus;
 use oxide_app_lib::theme::{OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
 use oxide_app_lib::workspace::model::RightTool;
 use oxide_app_lib::workspace::shell::WorkspaceShell;
@@ -151,6 +152,8 @@ fn workspace_shell_vertical_slice_flows(cx: &mut TestAppContext) {
         assert!(window.try_find("new-terminal-picker").is_some());
         window.click("picker-row-home", cx);
         assert_eq!(shell.read(cx).model().read(cx).tabs.len(), 2);
+        // The close button has no width until the pointer is over its row.
+        window.hover(("sidebar-terminal", 2u32), cx);
         window.click(("sidebar-close-terminal", 2u32), cx);
         assert_eq!(shell.read(cx).model().read(cx).tabs.len(), 1);
     })
@@ -911,6 +914,64 @@ fn opening_terminal_and_activating_window_focuses_terminal_composer(cx: &mut Tes
             "activating the window should restore focus to the active terminal"
         );
     });
+}
+
+#[gpui_kit::test]
+fn a_terminal_status_stays_in_the_sidebar_until_the_terminal_is_seen(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (shell, window) = cx.add_window_view(WorkspaceShell::new_without_pty);
+    let model = window.read_entity(&shell, |s, _| s.model().clone());
+    let (first, second) = model.update(window, |m, cx| {
+        let first = m.selected_tab_id.expect("first terminal");
+        m.open_terminal(None, cx);
+        (first, m.selected_tab_id.expect("second terminal"))
+    });
+    let shows = |window: &mut gpui_kit::VisualTestContext, id: &'static str, tab: u32| {
+        window.run_until_parked();
+        window.update(|window, cx| {
+            window.render_frame(cx);
+            window.try_find((id, tab)).is_some()
+        })
+    };
+
+    // Work in progress shows wherever the user is.
+    model.update(window, |m, cx| {
+        m.set_terminal_status(first, Some(TerminalStatus::Working), cx);
+        m.set_terminal_status(second, Some(TerminalStatus::Working), cx);
+    });
+    assert!(shows(window, "terminal-status-working", first));
+    assert!(shows(window, "terminal-status-working", second));
+
+    // The selected Terminal is being looked at: its end is not news. The other one's is.
+    model.update(window, |m, cx| {
+        m.set_terminal_status(first, Some(TerminalStatus::Done), cx);
+        m.set_terminal_status(second, Some(TerminalStatus::Failed), cx);
+    });
+    assert!(shows(window, "terminal-status-done", first));
+    assert!(!shows(window, "terminal-status-failed", second));
+
+    model.update(window, |m, cx| m.select_terminal(first, cx));
+    assert!(!shows(window, "terminal-status-done", first));
+
+    // With Oxide in the background nothing is seen until the user comes back.
+    model.update(window, |m, cx| {
+        m.set_window_active(false, cx);
+        m.set_terminal_status(first, Some(TerminalStatus::Failed), cx);
+    });
+    assert!(shows(window, "terminal-status-failed", first));
+    model.update(window, |m, cx| m.set_window_active(true, cx));
+    assert!(!shows(window, "terminal-status-failed", first));
+
+    // Behind Settings the Terminal is not on screen either.
+    model.update(window, |m, cx| {
+        m.toggle_settings(cx);
+        m.set_terminal_status(first, Some(TerminalStatus::NeedsInput), cx);
+    });
+    assert!(shows(window, "terminal-status-needs-input", first));
+    model.update(window, |m, cx| m.toggle_settings(cx));
+    assert!(!shows(window, "terminal-status-needs-input", first));
 }
 
 #[gpui_kit::test]

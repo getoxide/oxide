@@ -5,6 +5,8 @@
 > Partly superseded by [ADR-0023](0023-terminals-follow-their-folder-into-projects.md): a Terminal lives in a folder and belongs to the Project containing it, or to none; the sidebar lists Terminals, not Open Projects; there is no Close project.
 >
 > Amended by [ADR-0028](0028-agent-clis-name-their-terminal-row.md) (a running agent CLI names its Terminal row).
+>
+> Amended by [ADR-0029](0029-terminal-status-from-program-reports.md) (a Terminal's sidebar row has a status mark, from OSC 7501 reports or the command's exit status).
 
 Oxide is stripped down to its base: Projects and plain terminals. The sidebar lists the Open Projects and, under each, its Terminals; the centre of the window is one large Terminal; the right dock keeps Files, Issues and Pull request. Oxide no longer knows about agents. If the user wants one, they type `claude`, `codex` or anything else in a Terminal like any other command. This reverses most of ADR-0017 and supersedes or amends ADR-0004, ADR-0005, ADR-0009, ADR-0010, ADR-0011 and ADR-0012.
 

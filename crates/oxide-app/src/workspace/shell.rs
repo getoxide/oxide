@@ -42,10 +42,12 @@ use crate::shortcuts::{
     TerminalZoomOut, TerminalZoomReset, ToggleMaximizeHalf, ToggleSidebar, ToggleTools,
     WORKSPACE_CONTEXT,
 };
-use crate::terminal::session_view::TerminalSessionView;
+use crate::terminal::session_view::{TerminalSessionView, TerminalStatusChanged};
 use crate::terminal::sidebar_entries::{
     SidebarEntry, readable_path, sidebar_entries, sidebar_order, terminal_display_title,
 };
+use crate::terminal::status::TerminalStatus;
+use crate::terminal::status_mark::{status_color, status_mark};
 use crate::theme::OxideTheme;
 use crate::updates::{self, UpdatesGlobal};
 
@@ -115,6 +117,8 @@ pub struct WorkspaceShell {
     settings_view: Entity<SettingsView>,
     menu_bar: Entity<AppMenuBar>,
     renaming_tab: Option<(u32, Entity<InputState>, Subscription)>,
+    /// The Terminal whose sidebar row is under the pointer.
+    hovered_terminal: Option<u32>,
     last_synced: Option<LastSyncedChildren>,
     auto_start_terminals: bool,
     focus_handle: FocusHandle,
@@ -221,7 +225,10 @@ impl WorkspaceShell {
                 }
             }),
             cx.observe_window_activation(window, |this, window, cx| {
-                if window.is_window_active() {
+                let active = window.is_window_active();
+                this.model
+                    .update(cx, |m, cx| m.set_window_active(active, cx));
+                if active {
                     this.restore_terminal_focus_if_unfocused(window, cx);
                 }
             }),
@@ -275,6 +282,7 @@ impl WorkspaceShell {
             settings_view,
             menu_bar,
             renaming_tab: None,
+            hovered_terminal: None,
             last_synced: None,
             auto_start_terminals,
             focus_handle,
@@ -485,6 +493,14 @@ impl WorkspaceShell {
                 cx,
             )
         });
+        cx.subscribe(
+            &entity,
+            move |this, _, event: &TerminalStatusChanged, cx| {
+                this.model
+                    .update(cx, |m, cx| m.set_terminal_status(tab_id, event.0, cx));
+            },
+        )
+        .detach();
         self.terminal_views.insert(tab_id, entity.clone());
         entity
     }
@@ -832,11 +848,14 @@ impl WorkspaceShell {
             .as_ref()
             .is_some_and(|(id, _, _)| *id == tab_id);
         let title = terminal_display_title(tab);
-        let folder_for_copy = tab.folder.clone();
         let can_add_project = project_id.is_none() && tab.shell_id.is_some();
         let agent = tab.running.as_ref().and_then(|running| running.agent);
-        let is_running = tab.running.is_some();
-        let row_group: gpui_kit::SharedString = format!("sidebar-row-{tab_id}").into();
+        let status = tab.status;
+        // An alert tints the whole row; the selected row keeps the selection colour.
+        let tint = status
+            .filter(|s| s.is_alert())
+            .map(|s| status_color(s, &palette));
+        let is_hovered = self.hovered_terminal == Some(tab_id);
 
         let model_select = self.model.clone();
         let model_close = self.model.clone();
@@ -848,7 +867,18 @@ impl WorkspaceShell {
 
         h_flex()
             .id(("sidebar-terminal", tab_id))
-            .group(row_group.clone())
+            .test_support()
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                let next = if *hovered {
+                    Some(tab_id)
+                } else {
+                    this.hovered_terminal.filter(|id| *id != tab_id)
+                };
+                if this.hovered_terminal != next {
+                    this.hovered_terminal = next;
+                    cx.notify();
+                }
+            }))
             .relative()
             .w_full()
             .min_h(px(30.0))
@@ -862,7 +892,12 @@ impl WorkspaceShell {
             .when(is_selected, |row| {
                 row.bg(palette.element).text_color(palette.text_bright)
             })
-            .when(!is_selected, |row| row.hover(|s| s.bg(palette.elevated)))
+            .when(!is_selected, |row| match tint {
+                Some(color) => row
+                    .bg(color.opacity(0.10))
+                    .hover(move |s| s.bg(color.opacity(0.16))),
+                None => row.hover(|s| s.bg(palette.elevated)),
+            })
             .active(|s| s.bg(palette.element_active))
             .on_click(
                 cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {
@@ -1059,31 +1094,29 @@ impl WorkspaceShell {
                     .into_any_element()
             })
             .child(
+                // The close button takes room only under the pointer, so the status mark sits at
+                // the row's edge. A hover style can't do this: it repaints but doesn't lay out.
                 h_flex()
                     .gap_1()
                     .items_center()
-                    .when(is_running, |el| {
-                        el.child(div().size(px(6.0)).rounded_full().bg(palette.text_accent))
+                    .when_some(status, |el, status| {
+                        el.child(status_mark(status, tab_id, &palette))
                     })
-                    .child(
-                        div()
-                            .opacity(0.0)
-                            .group_hover(row_group, |s| s.opacity(1.0))
-                            .child(
-                                Button::new(("sidebar-close-terminal", tab_id))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Close)
-                                    .tooltip("Close terminal")
-                                    .on_click(move |_, window, cx| {
-                                        cx.stop_propagation();
-                                        let _ = &folder_for_copy;
-                                        model_close.update(cx, |m, cx| {
-                                            m.request_close_terminal(tab_id, window, cx)
-                                        });
-                                    }),
-                            ),
-                    ),
+                    .when(is_hovered, |el| {
+                        el.child(
+                            Button::new(("sidebar-close-terminal", tab_id))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Close)
+                                .tooltip("Close terminal")
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    model_close.update(cx, |m, cx| {
+                                        m.request_close_terminal(tab_id, window, cx)
+                                    });
+                                }),
+                        )
+                    }),
             )
     }
 
@@ -1124,6 +1157,12 @@ impl WorkspaceShell {
                         let folded = folded_projects.contains(&pid);
                         let is_active_project = active_project_id == Some(pid);
                         let count = tabs.len();
+                        // Folded, the group speaks for the rows it hides.
+                        let group_status = folded
+                            .then(|| {
+                                TerminalStatus::most_urgent(tabs.iter().filter_map(|t| t.status))
+                            })
+                            .flatten();
                         let group_name: gpui_kit::SharedString =
                             format!("sidebar-group-{pid}").into();
                         let model_fold = self.model.clone();
@@ -1293,6 +1332,9 @@ impl WorkspaceShell {
                                         h_flex()
                                             .gap_1()
                                             .items_center()
+                                            .when_some(group_status, |row, status| {
+                                                row.child(status_mark(status, pid, &palette))
+                                            })
                                             .when(folded, |row| {
                                                 row.child(
                                                     div()
@@ -1467,6 +1509,14 @@ impl WorkspaceShell {
             )
     }
 
+    /// Tells the model which Terminal is on screen, after this frame, so it can drop its alert.
+    fn report_drawn_terminal(&self, tab_id: Option<u32>, cx: &mut Context<Self>) {
+        if self.model.read(cx).drawn_terminal() != tab_id {
+            let model = self.model.clone();
+            cx.defer(move |cx| model.update(cx, |m, cx| m.set_drawn_terminal(tab_id, cx)));
+        }
+    }
+
     fn render_centre(
         &self,
         centre_width: f32,
@@ -1476,6 +1526,7 @@ impl WorkspaceShell {
         let m = self.model.read(cx);
 
         if m.show_settings {
+            self.report_drawn_terminal(None, cx);
             return v_flex()
                 .id("workspace-settings-centre")
                 .test_support()
@@ -1523,6 +1574,10 @@ impl WorkspaceShell {
 
         let show_terminal = matches!(effective_mode, SplitMode::Terminal | SplitMode::Split);
         let show_code = matches!(effective_mode, SplitMode::Code | SplitMode::Split);
+        self.report_drawn_terminal(
+            active_tab_id.filter(|_| show_terminal && terminals_open),
+            cx,
+        );
 
         v_flex()
             .id("workspace-centre")
