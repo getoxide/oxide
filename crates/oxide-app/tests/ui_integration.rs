@@ -13,12 +13,14 @@ use gpui_kit::component::IconName;
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AppContext as _, Bounds, Context, Entity, Focusable as _, IntoElement, MouseButton,
-    ParentElement as _, Render, Styled as _, TestAppContext, Window, WindowBounds, WindowOptions,
-    div, px, size,
+    AppContext as _, Bounds, Context, Entity, Focusable as _, Image as GpuiImage,
+    ImageFormat as GpuiImageFormat, IntoElement, MouseButton, ParentElement as _, Render,
+    ScrollDelta, Styled as _, TestAppContext, Window, WindowBounds, WindowOptions, div, point, px,
+    size,
 };
 use oxide_app_lib::editor::preview::FileViewMode;
 use oxide_app_lib::editor::workbench::CodeWorkbenchView;
+use oxide_app_lib::shared::images::open_image_lightbox;
 use oxide_app_lib::shared::menu::context_menu_item;
 use oxide_app_lib::shortcuts::{
     SHORTCUT_SPECS, ShortcutActionId, ShortcutCategory, ShortcutsGlobal,
@@ -26,11 +28,84 @@ use oxide_app_lib::shortcuts::{
 use oxide_app_lib::storage::UiStorage;
 use oxide_app_lib::terminal::status::TerminalStatus;
 use oxide_app_lib::theme::{OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
-use oxide_app_lib::workspace::model::RightTool;
+use oxide_app_lib::workspace::model::{RightTool, WorkspaceModel};
 use oxide_app_lib::workspace::shell::WorkspaceShell;
 use oxide_app_lib::workspace::split_layout::Half;
 use oxide_app_lib::{init_app, schedule_startup_check};
 use oxide_core::Core;
+
+fn synthetic_raster_bytes(format: image::ImageFormat) -> Vec<u8> {
+    let mut pixels = image::RgbImage::new(2, 3);
+    for (x, y, pixel) in pixels.enumerate_pixels_mut() {
+        *pixel = image::Rgb([40 + x as u8, 80 + y as u8, 120]);
+    }
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(pixels)
+        .write_to(&mut bytes, format)
+        .expect("encode synthetic raster fixture");
+    bytes.into_inner()
+}
+
+fn synthetic_ico_bytes() -> Vec<u8> {
+    let pixels = image::RgbaImage::from_pixel(2, 3, image::Rgba([40, 80, 120, 200]));
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(pixels)
+        .write_to(&mut bytes, image::ImageFormat::Ico)
+        .expect("encode synthetic ICO fixture");
+    bytes.into_inner()
+}
+
+fn synthetic_animated_gif() -> Vec<u8> {
+    let frames = [image::Rgba([255, 0, 0, 255]), image::Rgba([0, 0, 255, 255])]
+        .into_iter()
+        .map(|color| {
+            image::Frame::from_parts(
+                image::RgbaImage::from_pixel(2, 3, color),
+                0,
+                0,
+                image::Delay::from_numer_denom_ms(40, 1),
+            )
+        });
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::codecs::gif::GifEncoder::new(&mut bytes)
+        .encode_frames(frames)
+        .expect("encode animated GIF fixture");
+    bytes.into_inner()
+}
+
+fn webp_chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut chunk = Vec::new();
+    chunk.extend_from_slice(tag);
+    chunk.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    chunk.extend_from_slice(payload);
+    if payload.len() % 2 == 1 {
+        chunk.push(0);
+    }
+    chunk
+}
+
+fn synthetic_animated_webp() -> Vec<u8> {
+    let still = synthetic_raster_bytes(image::ImageFormat::WebP);
+    let mut vp8x = vec![0x02, 0, 0, 0];
+    vp8x.extend_from_slice(&1u32.to_le_bytes()[0..3]);
+    vp8x.extend_from_slice(&2u32.to_le_bytes()[0..3]);
+    let mut body = webp_chunk(b"VP8X", &vp8x);
+    body.extend_from_slice(&webp_chunk(b"ANIM", &[0, 0, 0, 0, 0, 0]));
+    for _ in 0..2 {
+        let mut frame = vec![0; 12];
+        frame[6..9].copy_from_slice(&1u32.to_le_bytes()[0..3]);
+        frame[9..12].copy_from_slice(&2u32.to_le_bytes()[0..3]);
+        frame.extend_from_slice(&40u32.to_le_bytes()[0..3]);
+        frame.push(0);
+        frame.extend_from_slice(&still[12..]);
+        body.extend_from_slice(&webp_chunk(b"ANMF", &frame));
+    }
+    let mut bytes = Vec::from(&b"RIFF\0\0\0\0WEBP"[..]);
+    bytes.extend_from_slice(&body);
+    let riff_size = (bytes.len() - 8) as u32;
+    bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    bytes
+}
 
 fn open_test_window<V: Render + 'static>(
     cx: &mut TestAppContext,
@@ -252,6 +327,357 @@ fn code_workbench_open_edit_and_save_file(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn code_workbench_raster_preview_supports_native_inspection_controls(cx: &mut TestAppContext) {
+    use base64::Engine as _;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("raster-inspection");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let png = base64::engine::general_purpose::STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+        .expect("decode synthetic PNG fixture");
+    std::fs::write(repo_dir.join("pixel.png"), &png).expect("write PNG");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("pixel.png".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("raster-image-preview").is_some());
+        assert!(window.try_find("code-editor-view").is_none());
+        assert!(window.try_find("file-view-mode-toggle").is_none());
+        assert!(window.try_find("code-save-btn").is_none());
+        assert!(window.try_find("code-indentation-btn").is_none());
+        assert!(window.try_find("code-language-btn").is_none());
+        assert_eq!(
+            wb.read(cx)
+                .active_editor_state()
+                .expect("inert editor state")
+                .read(cx)
+                .value()
+                .to_string(),
+            ""
+        );
+        let actual_size = window.find("image-inspection-content").bounds().size;
+        assert_eq!(actual_size.width, px(1.));
+        assert_eq!(actual_size.height, px(1.));
+        let expected_size = png.len();
+        assert_eq!(
+            window.find("raster-image-status").label(),
+            Some(format!("PNG · 1 × 1 px · {expected_size} B · 100%").as_str())
+        );
+
+        window.click("image-zoom-in", cx);
+        assert_eq!(
+            window.find("raster-image-status").label(),
+            Some(format!("PNG · 1 × 1 px · {expected_size} B · 125%").as_str())
+        );
+        window.click("image-zoom-100", cx);
+        assert_eq!(
+            window.find("raster-image-status").label(),
+            Some(format!("PNG · 1 × 1 px · {expected_size} B · 100%").as_str())
+        );
+        window.click("image-zoom-in", cx);
+
+        let before = window.find("image-inspection-content").bounds().center();
+        let viewport_center = window.find("image-inspection-viewport").bounds().center();
+        window.drag(
+            viewport_center,
+            viewport_center + point(px(30.), px(20.)),
+            cx,
+        );
+        let after = window.find("image-inspection-content").bounds().center();
+        assert!((f32::from(after.x - before.x) - 30.).abs() < 1.);
+        assert!((f32::from(after.y - before.y) - 20.).abs() < 1.);
+
+        window.click("image-fit", cx);
+        assert_eq!(
+            window.find("raster-image-status").label(),
+            Some(format!("PNG · 1 × 1 px · {expected_size} B · 100%").as_str())
+        );
+        window.click("image-backdrop-light", cx);
+        assert_eq!(
+            window.find("image-inspection-viewport").label(),
+            Some("Image viewport · Light backdrop")
+        );
+        window.click("image-backdrop-dark", cx);
+        assert_eq!(
+            window.find("image-inspection-viewport").label(),
+            Some("Image viewport · Dark backdrop")
+        );
+        window.click("image-backdrop-checkerboard", cx);
+        assert_eq!(
+            window.find("image-inspection-viewport").label(),
+            Some("Image viewport · Checkerboard backdrop")
+        );
+
+        window.scroll(
+            "image-inspection-viewport",
+            ScrollDelta::Pixels(point(px(0.), px(40.))),
+            cx,
+        );
+        assert_ne!(
+            window.find("raster-image-status").label(),
+            Some(format!("PNG · 1 × 1 px · {expected_size} B · 100%").as_str())
+        );
+        window.click("image-zoom-out", cx);
+        window.click("image-zoom-100", cx);
+        assert_eq!(
+            window.find("raster-image-status").label(),
+            Some(format!("PNG · 1 × 1 px · {expected_size} B · 100%").as_str())
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn image_lightbox_reuses_the_native_inspection_surface(cx: &mut TestAppContext) {
+    struct LightboxHost;
+    impl Render for LightboxHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full()
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let bytes = synthetic_raster_bytes(image::ImageFormat::Png);
+    let (handle, _) = open_test_window(cx, 1000., 700., |_, cx| cx.new(|_| LightboxHost));
+    cx.update_window(handle, |_, window, cx| {
+        let workspace_model = cx.new(WorkspaceModel::new);
+        open_image_lightbox(
+            Arc::new(GpuiImage::from_bytes(GpuiImageFormat::Png, bytes)),
+            Some((2, 3)),
+            "Pixel".to_string(),
+            "https://example.com/pixel.png".to_string(),
+            workspace_model,
+            window,
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("github-image-lightbox").is_some());
+        window.click("lightbox-zoom-in", cx);
+        assert_eq!(window.find("lightbox-zoom-readout").label(), Some("125%"));
+        window.click("lightbox-zoom-100", cx);
+        assert_eq!(window.find("lightbox-zoom-readout").label(), Some("100%"));
+        window.click("lightbox-backdrop-dark", cx);
+        assert_eq!(
+            window.find("lightbox-inspection-viewport").label(),
+            Some("Image viewport · Dark backdrop")
+        );
+        window.click("lightbox-close", cx);
+        assert!(window.try_find("github-image-lightbox").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn code_workbench_previews_every_raster_format_including_animated_sources(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("raster-formats");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let fixtures = [
+        (
+            "pixel.png",
+            synthetic_raster_bytes(image::ImageFormat::Png),
+            "PNG",
+        ),
+        (
+            "photo.jpg",
+            synthetic_raster_bytes(image::ImageFormat::Jpeg),
+            "JPEG",
+        ),
+        (
+            "photo.jpeg",
+            synthetic_raster_bytes(image::ImageFormat::Jpeg),
+            "JPEG",
+        ),
+        ("animated.gif", synthetic_animated_gif(), "GIF"),
+        ("animated.webp", synthetic_animated_webp(), "WebP"),
+        (
+            "bitmap.bmp",
+            synthetic_raster_bytes(image::ImageFormat::Bmp),
+            "BMP",
+        ),
+        ("icon.ico", synthetic_ico_bytes(), "ICO"),
+        (
+            "scan.tiff",
+            synthetic_raster_bytes(image::ImageFormat::Tiff),
+            "TIFF",
+        ),
+        (
+            "scan.tif",
+            synthetic_raster_bytes(image::ImageFormat::Tiff),
+            "TIFF",
+        ),
+    ];
+    for (path, bytes, _) in &fixtures {
+        std::fs::write(repo_dir.join(path), bytes).expect("write raster fixture");
+    }
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+
+    for (path, _, format) in fixtures {
+        cx.update_window(handle, |_, window, cx| {
+            wb.update(cx, |view, cx| {
+                view.open_file(path.to_string(), true, window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find("raster-image-preview").is_some(),
+                "{path}: {:?}",
+                window
+                    .try_find("raster-image-error")
+                    .and_then(|target| target.label().map(str::to_string))
+            );
+            assert!(window.try_find("binary-file-card").is_none(), "{path}");
+            assert!(window.try_find("raster-image-error").is_none(), "{path}");
+            let status_target = window.find("raster-image-status");
+            let status = status_target.label().unwrap_or("");
+            assert!(
+                status.starts_with(&format!("{format} · 2 × 3 px · ")),
+                "{path}: {status}"
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn code_workbench_folder_raster_preview_uses_the_bounded_folder_reader(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path().join("oxide-home")).expect("open core"));
+    let root = temp.path().join("projectless-folder");
+    std::fs::create_dir_all(&root).expect("create folder");
+    std::fs::write(
+        root.join("pixel.png"),
+        synthetic_raster_bytes(image::ImageFormat::Png),
+    )
+    .expect("write PNG");
+    let root_string = root.to_string_lossy().into_owned();
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new_folder(root_string, Rc::new(|_, _| {}), cx))
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("pixel.png".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("raster-image-preview").is_some());
+        let target = window.find("raster-image-status");
+        assert!(
+            target
+                .label()
+                .unwrap_or("")
+                .starts_with("PNG · 2 × 3 px · ")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn code_workbench_raster_errors_and_non_previewable_binary_cards(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("raster-errors");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("too-big.png"), vec![0u8; 16 * 1_048_576 + 1])
+        .expect("write oversized image");
+    std::fs::write(repo_dir.join("corrupt.png"), b"not a PNG").expect("write corrupt image");
+    std::fs::write(repo_dir.join("archive.bin"), [0, 1, 2, 3]).expect("write binary file");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    for path in ["too-big.png", "corrupt.png", "archive.bin"] {
+        cx.update_window(handle, |_, window, cx| {
+            wb.update(cx, |view, cx| {
+                view.open_file(path.to_string(), true, window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            match path {
+                "too-big.png" => {
+                    let target = window.find("raster-image-oversized");
+                    let message = target.label().unwrap_or("");
+                    assert!(
+                        message.contains("Image is too large to preview"),
+                        "{message}"
+                    );
+                    assert!(message.contains("16.0 MiB preview limit"), "{message}");
+                    assert!(window.try_find("raster-image-preview").is_none());
+                }
+                "corrupt.png" => {
+                    let target = window.find("raster-image-error");
+                    let message = target.label().unwrap_or("");
+                    assert!(message.contains("Couldn’t decode this image"), "{message}");
+                    assert!(window.try_find("raster-image-preview").is_none());
+                }
+                _ => {
+                    assert_eq!(
+                        window.find("binary-file-card").label(),
+                        Some("Binary file (4 bytes)")
+                    );
+                    assert!(window.try_find("raster-image-preview").is_none());
+                }
+            }
+            assert!(window.try_find("code-editor-view").is_none());
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn code_workbench_markdown_defaults_to_preview_and_preserves_mode_per_tab(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().expect("tempdir");
     let core = Arc::new(Core::open(temp.path()).expect("open core"));
@@ -386,13 +812,9 @@ fn workspace_shell_markdown_split_resizes_and_collapses_on_restore(cx: &mut Test
         assert!((code_bounds.size.width - preview_bounds.size.width).abs() < px(2.));
         let start = code_bounds.right();
         let y = code_bounds.center().y;
-        window.pointer_down(gpui_kit::point(start, y), MouseButton::Left, cx);
-        window.pointer_move(
-            gpui_kit::point(start + px(80.), y),
-            Some(MouseButton::Left),
-            cx,
-        );
-        window.pointer_up(gpui_kit::point(start + px(80.), y), MouseButton::Left, cx);
+        window.pointer_down(point(start, y), MouseButton::Left, cx);
+        window.pointer_move(point(start + px(80.), y), Some(MouseButton::Left), cx);
+        window.pointer_up(point(start + px(80.), y), MouseButton::Left, cx);
         let resized_code = window.find("markdown-code-pane").bounds();
         assert!(resized_code.size.width > code_bounds.size.width + px(40.));
 
@@ -563,7 +985,7 @@ fn code_workbench_markdown_links_open_files_external_flow_and_reject_escapes(
             .iter()
             .find(|text| text.text() == "Architecture")
             .expect("painted relative link");
-        let center = gpui_kit::point(link.bounds().left() + px(4.), link.bounds().center().y);
+        let center = point(link.bounds().left() + px(4.), link.bounds().center().y);
         window.pointer_down(center, MouseButton::Left, cx);
         window.pointer_up(center, MouseButton::Left, cx);
     })
@@ -589,7 +1011,7 @@ fn code_workbench_markdown_links_open_files_external_flow_and_reject_escapes(
             .iter()
             .find(|text| text.text() == "External")
             .expect("painted external link");
-        let center = gpui_kit::point(link.bounds().left() + px(4.), link.bounds().center().y);
+        let center = point(link.bounds().left() + px(4.), link.bounds().center().y);
         window.pointer_down(center, MouseButton::Left, cx);
         window.pointer_up(center, MouseButton::Left, cx);
     })
@@ -607,7 +1029,7 @@ fn code_workbench_markdown_links_open_files_external_flow_and_reject_escapes(
             .iter()
             .find(|text| text.text() == "Escape")
             .expect("painted escaping link");
-        let center = gpui_kit::point(link.bounds().left() + px(4.), link.bounds().center().y);
+        let center = point(link.bounds().left() + px(4.), link.bounds().center().y);
         window.pointer_down(center, MouseButton::Left, cx);
         window.pointer_up(center, MouseButton::Left, cx);
     })
@@ -720,7 +1142,7 @@ fn code_workbench_folder_markdown_relative_link_opens_inside_folder(cx: &mut Tes
             .iter()
             .find(|text| text.text() == "Target")
             .expect("painted projectless link");
-        let point = gpui_kit::point(link.bounds().left() + px(4.), link.bounds().center().y);
+        let point = point(link.bounds().left() + px(4.), link.bounds().center().y);
         window.pointer_down(point, MouseButton::Left, cx);
         window.pointer_up(point, MouseButton::Left, cx);
     })
@@ -840,7 +1262,7 @@ fn workspace_shell_markdown_external_link_uses_confirmation_flow(cx: &mut TestAp
             .iter()
             .find(|text| text.text() == "External")
             .expect("painted WorkspaceShell external link");
-        let point = gpui_kit::point(link.bounds().left() + px(4.), link.bounds().center().y);
+        let point = point(link.bounds().left() + px(4.), link.bounds().center().y);
         window.pointer_down(point, MouseButton::Left, cx);
         window.pointer_up(point, MouseButton::Left, cx);
     })

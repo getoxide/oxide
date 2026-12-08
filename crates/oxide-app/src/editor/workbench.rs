@@ -1,5 +1,5 @@
 //! Multi-tab Code workbench with `gpui-kit` `Editor`, Markdown Code/Preview/Split modes,
-//! optimistic saves, Quick Open, Problems drawer, Language popover, and native LSP integration.
+//! preview-only raster inspection, optimistic saves, Quick Open, Problems, and native LSP integration.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque};
@@ -29,15 +29,15 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EntityInputHandler as _,
-    FocusHandle, Focusable as _, FontWeight, HighlightStyle, Hsla, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
-    WeakEntity, Window, deferred, div, px, relative,
+    FocusHandle, Focusable as _, FontWeight, HighlightStyle, Hsla, ImageFormat,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    TestSupportExt as _, WeakEntity, Window, deferred, div, px, relative,
 };
 use lsp_types::{
     DiagnosticSeverity as LspSeverity, Documentation, SignatureHelp, SignatureHelpTriggerKind,
 };
-use oxide_core::{ProjectTrustState, diag};
+use oxide_core::{BinaryFileRead, ProjectTrustState, diag};
 
 use super::completions::{
     OxideCompositeCompletionProvider, SnippetRegistry, highlight_completion_match,
@@ -86,6 +86,8 @@ use super::visuals::{
 use super::workspace_edit;
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core, run_core_in};
+use crate::shared::image_inspection::ImageInspectionState;
+use crate::shared::images::decode_raster_image;
 use crate::shared::markdown::{MarkdownViewCache, markdown_text_view_style};
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
@@ -99,6 +101,25 @@ use crate::shortcuts::{
 };
 use crate::storage::keys;
 use crate::theme::OxideTheme;
+
+#[derive(Clone, Debug)]
+enum RasterPreviewError {
+    TooLarge { size: u64, limit: u64 },
+    Decode(String),
+    Read(String),
+}
+
+enum RasterLoad {
+    Loaded {
+        image: std::sync::Arc<gpui_kit::Image>,
+        natural_size: Option<(u32, u32)>,
+        size: u64,
+    },
+    TooLarge {
+        size: u64,
+        limit: u64,
+    },
+}
 
 struct EditorTab {
     path: String,
@@ -117,6 +138,8 @@ struct EditorTab {
     preview_content: String,
     preview_generation: u64,
     _preview_task: Option<Task<()>>,
+    raster_error: Option<RasterPreviewError>,
+    image_inspection: Option<Entity<ImageInspectionState>>,
     editor_state: Entity<EditorState>,
     gutter_decorations: GutterDecorationCollection,
     overview_decorations: OverviewRulerDecorationCollection,
@@ -192,6 +215,32 @@ const QUICK_OPEN_MAX_RESULTS: usize = 40;
 const QUICK_OPEN_DEBOUNCE_MS: u64 = 50;
 const SYNTAX_DIAG_DEBOUNCE_MS: u64 = 400;
 const MARKDOWN_PREVIEW_DEBOUNCE_MS: u64 = 200;
+
+fn raster_format_label(format: ImageFormat) -> &'static str {
+    match format {
+        ImageFormat::Png => "PNG",
+        ImageFormat::Jpeg => "JPEG",
+        ImageFormat::Gif => "GIF",
+        ImageFormat::Webp => "WebP",
+        ImageFormat::Bmp => "BMP",
+        ImageFormat::Ico => "ICO",
+        ImageFormat::Tiff => "TIFF",
+        ImageFormat::Svg => "SVG",
+        ImageFormat::Pnm => "PNM",
+    }
+}
+
+fn human_readable_size(size: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    if size < 1024 {
+        format!("{size} B")
+    } else if (size as f64) < MIB {
+        format!("{:.1} KiB", size as f64 / KIB)
+    } else {
+        format!("{:.1} MiB", size as f64 / MIB)
+    }
+}
 
 fn filter_cached_files(files: &[(String, String)], query: &str, limit: usize) -> Vec<String> {
     let needle = query.to_lowercase();
@@ -1446,7 +1495,7 @@ impl CodeWorkbenchView {
 
         let lang = editor_language(&rel_path).to_string();
         let capability = preview_capability(&rel_path, None);
-        let view_mode = if capability.is_dual_mode() {
+        let view_mode = if capability.is_dual_mode() || capability.is_preview_only() {
             FileViewMode::Preview
         } else {
             FileViewMode::Code
@@ -1526,6 +1575,8 @@ impl CodeWorkbenchView {
             preview_content: String::new(),
             preview_generation: 0,
             _preview_task: None,
+            raster_error: None,
+            image_inspection: None,
             editor_state,
             gutter_decorations,
             overview_decorations,
@@ -1562,6 +1613,11 @@ impl CodeWorkbenchView {
         self.save_error = None;
         self.persist_open_tabs(cx);
         cx.notify();
+
+        if let Some(format) = capability.image_format() {
+            self.load_raster_file(rel_path, format, cx);
+            return;
+        }
 
         let project_id = self.project_id;
         let root_path = self.root_path.clone();
@@ -1650,6 +1706,67 @@ impl CodeWorkbenchView {
                     }
                     Err(err) => {
                         this.save_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+    }
+
+    fn load_raster_file(&mut self, rel_path: String, format: ImageFormat, cx: &mut Context<Self>) {
+        let project_id = self.project_id;
+        let root_path = self.root_path.clone();
+        let path_for_work = rel_path.clone();
+        run_core(
+            cx,
+            move |core| {
+                let read = match project_id {
+                    Some(pid) => core.read_binary_file(pid, &path_for_work),
+                    None => core.read_folder_binary_file(&root_path, &path_for_work),
+                };
+                match read {
+                    Ok(BinaryFileRead::Loaded(content)) => {
+                        decode_raster_image(format, content.bytes)
+                            .map(|(image, natural_size)| RasterLoad::Loaded {
+                                image,
+                                natural_size,
+                                size: content.size,
+                            })
+                            .map_err(RasterPreviewError::Decode)
+                    }
+                    Ok(BinaryFileRead::TooLarge { size, limit }) => {
+                        Ok(RasterLoad::TooLarge { size, limit })
+                    }
+                    Err(error) => Err(RasterPreviewError::Read(error.to_string())),
+                }
+            },
+            move |this, result, cx| {
+                let Some(tab) = this.tabs.iter_mut().find(|tab| tab.path == rel_path) else {
+                    return;
+                };
+                tab.loading = false;
+                tab.binary = true;
+                tab.raster_error = None;
+                tab.image_inspection = None;
+                match result {
+                    Ok(RasterLoad::Loaded {
+                        image,
+                        natural_size,
+                        size,
+                    }) => {
+                        tab.size = size;
+                        tab.image_inspection =
+                            Some(cx.new(|cx| {
+                                ImageInspectionState::new("image", image, natural_size, cx)
+                            }));
+                    }
+                    Ok(RasterLoad::TooLarge { size, limit }) => {
+                        tab.size = size;
+                        tab.raster_error = Some(RasterPreviewError::TooLarge { size, limit });
+                    }
+                    Err(error) => {
+                        tab.raster_error = Some(error);
                     }
                 }
                 cx.notify();
@@ -2927,6 +3044,103 @@ impl CodeWorkbenchView {
                 )
                 .into_any_element(),
         )
+    }
+
+    fn render_raster_preview(tab: &EditorTab, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        if tab.loading {
+            return v_flex()
+                .id("raster-image-loading")
+                .test_support()
+                .aria_label("Loading image…")
+                .size_full()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("Loading image…"),
+                )
+                .into_any_element();
+        }
+        if let Some(error) = &tab.raster_error {
+            let (id, title, detail) = match error {
+                RasterPreviewError::TooLarge { size, limit } => (
+                    "raster-image-oversized",
+                    "Image is too large to preview".to_string(),
+                    format!(
+                        "{} exceeds the {} preview limit.",
+                        human_readable_size(*size),
+                        human_readable_size(*limit)
+                    ),
+                ),
+                RasterPreviewError::Decode(details) => (
+                    "raster-image-error",
+                    "Couldn’t decode this image".to_string(),
+                    format!("The file is corrupted or uses an unsupported encoding. {details}"),
+                ),
+                RasterPreviewError::Read(details) => (
+                    "raster-image-error",
+                    "Couldn’t open this image".to_string(),
+                    details.clone(),
+                ),
+            };
+            return v_flex()
+                .id(id)
+                .test_support()
+                .aria_label(format!("{title}. {detail}"))
+                .size_full()
+                .items_center()
+                .justify_center()
+                .child(
+                    v_flex()
+                        .max_w(px(420.))
+                        .p_4()
+                        .gap_2()
+                        .items_center()
+                        .child(Icon::new(IconName::TriangleAlert).text_color(theme.warning))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(theme.foreground)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_center()
+                                .text_color(theme.muted_foreground)
+                                .child(detail),
+                        ),
+                )
+                .into_any_element();
+        }
+        if let Some(inspection) = &tab.image_inspection {
+            return div()
+                .id("raster-image-preview")
+                .test_support()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .child(inspection.clone())
+                .into_any_element();
+        }
+        v_flex()
+            .id("raster-image-error")
+            .test_support()
+            .aria_label("Image preview unavailable.")
+            .size_full()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("Image preview unavailable."),
+            )
+            .into_any_element()
     }
 
     fn take_or_toggle_modal(
@@ -4591,15 +4805,41 @@ impl Render for CodeWorkbenchView {
         let theme = cx.theme();
         let palette = OxideTheme::read(cx).palette;
         let active_tab = self.active_tab();
-        let active_line_ending = active_tab.map(|t| t.line_ending);
+        let active_is_raster =
+            active_tab.is_some_and(|tab| tab.preview_capability.is_preview_only());
+        let active_line_ending = active_tab
+            .filter(|_| !active_is_raster)
+            .map(|tab| tab.line_ending);
         let active_preview_capability = active_tab.map(|tab| tab.preview_capability);
         let active_view_mode = active_tab.map(|tab| tab.view_mode);
+        let active_raster_status = active_tab.and_then(|tab| {
+            let format = tab.preview_capability.image_format()?;
+            let mut status = format!("{} · ", raster_format_label(format));
+            if let Some((width, height)) = tab
+                .image_inspection
+                .as_ref()
+                .and_then(|inspection| inspection.read(cx).natural_size())
+            {
+                status.push_str(&format!("{width} × {height} px · "));
+            }
+            status.push_str(&human_readable_size(tab.size));
+            if let Some(inspection) = &tab.image_inspection {
+                status.push_str(&format!(" · {}%", inspection.read(cx).zoom_percentage()));
+            }
+            Some(status)
+        });
         let active_lang = active_tab.map(EditorTab::effective_language);
-        let active_server_lang = active_lang
-            .as_deref()
-            .and_then(|lang| self.server_language_for(lang));
+        let active_server_lang = if active_is_raster {
+            None
+        } else {
+            active_lang
+                .as_deref()
+                .and_then(|lang| self.server_language_for(lang))
+        };
         let server_state = active_server_lang.as_deref().map(|s| self.lsp.state_for(s));
-        let cursor_pos = active_tab.map(|t| t.editor_state.read(cx).cursor_position());
+        let cursor_pos = active_tab
+            .filter(|_| !active_is_raster)
+            .map(|tab| tab.editor_state.read(cx).cursor_position());
         let all_diags = self.all_problems_diagnostics();
         let error_count = all_diags
             .iter()
@@ -5152,8 +5392,13 @@ impl Render for CodeWorkbenchView {
                         )
                     })
                     .child(if let Some(tab) = self.active_tab() {
-                        if tab.binary {
+                        if tab.preview_capability.is_preview_only() {
+                            Self::render_raster_preview(tab, cx)
+                        } else if tab.binary {
                             v_flex()
+                                .id("binary-file-card")
+                                .test_support()
+                                .aria_label(format!("Binary file ({} bytes)", tab.size))
                                 .size_full()
                                 .items_center()
                                 .justify_center()
@@ -5579,6 +5824,18 @@ impl Render for CodeWorkbenchView {
                                         .child(msg),
                                 )
                             })
+                            .when_some(active_raster_status, |el, status| {
+                                el.child(
+                                    div()
+                                        .id("raster-image-status")
+                                        .test_support()
+                                        .aria_label(status.clone())
+                                        .whitespace_nowrap()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(status),
+                                )
+                            })
                             .when_some(cursor_pos, |el, pos| {
                                 el.child(
                                     div()
@@ -5588,7 +5845,8 @@ impl Render for CodeWorkbenchView {
                                         .child(format!("Ln {}, Col {}", pos.line + 1, pos.character + 1)),
                                 )
                             })
-                            .child(
+                            .when(!active_is_raster, |el| {
+                                el.child(
                                 div().flex_none().child(
                                     Popover::new("code-indentation-popover")
                                         .open(self.indentation_popover_open)
@@ -5689,7 +5947,8 @@ impl Render for CodeWorkbenchView {
                                                 )
                                         }),
                                 ),
-                            )
+                                )
+                            })
                             .when_some(active_line_ending, |el, ending| {
                                 el.child(
                                     div()
@@ -5712,7 +5971,7 @@ impl Render for CodeWorkbenchView {
                             }),
                     )
                     .right(
-                        h_flex().flex_none().items_center().child({
+                        h_flex().flex_none().items_center().when(!active_is_raster, |row| row.child({
                             let installing = self.installing_language.is_some();
                             Popover::new("code-language-popover")
                                     .open(self.language_popover_open)
@@ -6135,7 +6394,7 @@ impl Render for CodeWorkbenchView {
                                             )
                                             .into_any_element()
                                     })
-                        }),
+                        })),
                     )
             })
             .when_some(

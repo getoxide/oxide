@@ -1,4 +1,6 @@
-//! File preview capabilities and Markdown preview source/link processing.
+//! File preview capabilities, raster classification, and Markdown preview source/link processing.
+
+use gpui_kit::ImageFormat;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileViewMode {
@@ -13,11 +15,37 @@ pub enum FileViewMode {
 pub(crate) enum PreviewCapability {
     None,
     DualMode,
+    PreviewOnly(ImageFormat),
 }
 
 impl PreviewCapability {
     pub(crate) fn is_dual_mode(self) -> bool {
         self == Self::DualMode
+    }
+
+    pub(crate) fn is_preview_only(self) -> bool {
+        matches!(self, Self::PreviewOnly(_))
+    }
+
+    pub(crate) fn image_format(self) -> Option<ImageFormat> {
+        match self {
+            Self::PreviewOnly(format) => Some(format),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn raster_image_format(path: &str) -> Option<ImageFormat> {
+    let (_, extension) = path.rsplit_once('.')?;
+    match extension.to_ascii_lowercase().as_str() {
+        "png" => Some(ImageFormat::Png),
+        "jpg" | "jpeg" => Some(ImageFormat::Jpeg),
+        "gif" => Some(ImageFormat::Gif),
+        "webp" => Some(ImageFormat::Webp),
+        "bmp" => Some(ImageFormat::Bmp),
+        "ico" => Some(ImageFormat::Ico),
+        "tiff" | "tif" => Some(ImageFormat::Tiff),
+        _ => None,
     }
 }
 
@@ -33,6 +61,8 @@ pub(crate) fn preview_capability(path: &str, language_override: Option<&str>) ->
     };
     if is_markdown {
         PreviewCapability::DualMode
+    } else if language_override.is_none() {
+        raster_image_format(path).map_or(PreviewCapability::None, PreviewCapability::PreviewOnly)
     } else {
         PreviewCapability::None
     }
@@ -165,6 +195,7 @@ pub(crate) fn normalize_markdown_link(markdown_path: &str, href: &str) -> Option
 #[cfg(test)]
 mod tests {
     use super::{MarkdownLink, extract_frontmatter, normalize_markdown_link, preview_capability};
+    use gpui_kit::ImageFormat;
 
     #[test]
     fn classifies_only_markdown_as_dual_mode_for_this_slice() {
@@ -176,6 +207,28 @@ mod tests {
         }
         assert!(preview_capability("notes.txt", Some("markdown")).is_dual_mode());
         assert!(!preview_capability("README.md", Some("plaintext")).is_dual_mode());
+    }
+
+    #[test]
+    fn classifies_every_supported_raster_extension_as_preview_only() {
+        for (path, format) in [
+            ("pixel.png", ImageFormat::Png),
+            ("photo.jpg", ImageFormat::Jpeg),
+            ("photo.jpeg", ImageFormat::Jpeg),
+            ("animated.gif", ImageFormat::Gif),
+            ("animated.webp", ImageFormat::Webp),
+            ("bitmap.bmp", ImageFormat::Bmp),
+            ("icon.ico", ImageFormat::Ico),
+            ("scan.tiff", ImageFormat::Tiff),
+            ("scan.tif", ImageFormat::Tiff),
+        ] {
+            let capability = preview_capability(path, None);
+            assert!(capability.is_preview_only(), "{path}");
+            assert_eq!(capability.image_format(), Some(format), "{path}");
+            assert!(!capability.is_dual_mode(), "{path}");
+        }
+        assert!(!preview_capability("archive.zip", None).is_preview_only());
+        assert!(!preview_capability("pixel.png", Some("plaintext")).is_preview_only());
     }
 
     #[test]

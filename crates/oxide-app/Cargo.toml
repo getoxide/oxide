@@ -16,6 +16,15 @@ x11 = ["gpui-kit/x11"]
 base64 = { workspace = true }
 crossbeam-channel = { workspace = true }
 flate2 = "1"
+image = { version = "0.25.10", default-features = false, features = [
+    "png",
+    "jpeg",
+    "gif",
+    "webp",
+    "bmp",
+    "ico",
+    "tiff",
+] }
 gpui-kit = { version = "0.13.0", default-features = false, features = [
     "gpui-pre",
     "component",

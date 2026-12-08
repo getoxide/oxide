@@ -11,6 +11,8 @@ use oxide_platform::diag::{self, SenderExt as _};
 
 /// Largest slice of a file Core hands to the editor; the rest is cut off.
 pub const MAX_FILE_BYTES: u64 = 1_048_576;
+/// Largest complete binary file Core hands to a native media preview.
+pub const MAX_MEDIA_BYTES: u64 = 16 * 1_048_576;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,6 +43,30 @@ pub struct FileContent {
     pub size: u64,
     pub truncated: bool,
     pub binary: bool,
+}
+
+/// A complete binary file and its on-disk size, loaded within [`MAX_MEDIA_BYTES`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryFileContent {
+    pub bytes: Vec<u8>,
+    pub size: u64,
+}
+
+/// The bounded result of a media read. Oversized files return metadata without their bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BinaryFileRead {
+    Loaded(BinaryFileContent),
+    TooLarge { size: u64, limit: u64 },
+}
+
+impl BinaryFileRead {
+    /// Consumes the result and returns the bytes only when the file was within the media cap.
+    pub fn loaded(self) -> Option<BinaryFileContent> {
+        match self {
+            Self::Loaded(content) => Some(content),
+            Self::TooLarge { .. } => None,
+        }
+    }
 }
 
 /// Resolves `relative` inside `root`, refusing anything that leaves it
@@ -279,6 +305,39 @@ pub fn list_dir(root: &Path, relative: &str) -> Result<Vec<FileEntry>> {
     }
     entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
     Ok(entries)
+}
+
+/// A complete regular file capped at [`MAX_MEDIA_BYTES`], with no text decoding.
+pub fn read_binary_file(root: &Path, relative: &str) -> Result<BinaryFileRead> {
+    let path = resolve(root, relative)?;
+    let io = |source| Error::Io {
+        path: path.clone(),
+        source,
+    };
+    let file = open_without_blocking(&path).map_err(io)?;
+    let metadata = file.metadata().map_err(io)?;
+    if !metadata.is_file() {
+        return Err(not_a_regular_file());
+    }
+    let size = metadata.len();
+    if size > MAX_MEDIA_BYTES {
+        return Ok(BinaryFileRead::TooLarge {
+            size,
+            limit: MAX_MEDIA_BYTES,
+        });
+    }
+
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(MAX_MEDIA_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io)?;
+    if bytes.len() as u64 > MAX_MEDIA_BYTES {
+        return Ok(BinaryFileRead::TooLarge {
+            size: size.max(bytes.len() as u64),
+            limit: MAX_MEDIA_BYTES,
+        });
+    }
+    Ok(BinaryFileRead::Loaded(BinaryFileContent { bytes, size }))
 }
 
 /// Up to [`MAX_FILE_BYTES`] of a file, as text. Binary files return no content.
