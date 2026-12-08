@@ -993,7 +993,7 @@ pub fn cached_markdown_blocks(body: &str) -> Arc<[MarkdownBlock]> {
     blocks
 }
 
-fn markdown_text_view_style() -> TextViewStyle {
+pub(crate) fn markdown_text_view_style() -> TextViewStyle {
     let base_font = px(14.0);
     let mut md_style = TextViewStyle::default()
         .paragraph_gap(rems(0.45))

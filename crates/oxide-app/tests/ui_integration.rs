@@ -5,6 +5,7 @@
     reason = "integration tests: a failed unwrap or panic is a test failure"
 )]
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -12,17 +13,22 @@ use gpui_kit::component::IconName;
 use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AppContext as _, Bounds, Context, Entity, IntoElement, MouseButton, ParentElement as _, Render,
-    Styled as _, TestAppContext, Window, WindowBounds, WindowOptions, div, px, size,
+    AppContext as _, Bounds, Context, Entity, Focusable as _, IntoElement, MouseButton,
+    ParentElement as _, Render, Styled as _, TestAppContext, Window, WindowBounds, WindowOptions,
+    div, px, size,
 };
+use oxide_app_lib::editor::preview::FileViewMode;
 use oxide_app_lib::editor::workbench::CodeWorkbenchView;
 use oxide_app_lib::shared::menu::context_menu_item;
-use oxide_app_lib::shortcuts::{ShortcutActionId, ShortcutsGlobal};
+use oxide_app_lib::shortcuts::{
+    SHORTCUT_SPECS, ShortcutActionId, ShortcutCategory, ShortcutsGlobal,
+};
 use oxide_app_lib::storage::UiStorage;
 use oxide_app_lib::terminal::status::TerminalStatus;
 use oxide_app_lib::theme::{OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
 use oxide_app_lib::workspace::model::RightTool;
 use oxide_app_lib::workspace::shell::WorkspaceShell;
+use oxide_app_lib::workspace::split_layout::Half;
 use oxide_app_lib::{init_app, schedule_startup_check};
 use oxide_core::Core;
 
@@ -243,6 +249,663 @@ fn code_workbench_open_edit_and_save_file(cx: &mut TestAppContext) {
 
     let on_disk = std::fs::read_to_string(&file_path).expect("read saved file");
     assert_eq!(on_disk, "updated content\n");
+}
+
+#[gpui_kit::test]
+fn code_workbench_markdown_defaults_to_preview_and_preserves_mode_per_tab(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-modes");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(
+        repo_dir.join("README.md"),
+        "---\ntitle: Architecture\n---\n# Overview\n",
+    )
+    .expect("write README");
+    std::fs::write(repo_dir.join("notes.markdown"), "# Notes\n").expect("write notes");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write Rust file");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("README.md".to_string(), false, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Preview));
+        assert!(window.try_find("markdown-preview").is_some());
+        assert!(window.try_find("code-editor-view").is_none());
+        assert!(window.try_find("code-view-mode").is_some());
+        assert!(window.try_find("preview-view-mode").is_some());
+        assert!(window.try_find("split-view-mode").is_none());
+        assert_eq!(
+            window.find("markdown-frontmatter").label(),
+            Some("title: Architecture")
+        );
+
+        window.click("code-view-mode", cx);
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Code));
+        assert!(window.try_find("code-editor-view").is_some());
+        assert!(window.try_find("markdown-preview").is_none());
+
+        wb.update(cx, |view, cx| {
+            view.open_file("notes.markdown".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Preview));
+        wb.update(cx, |view, cx| {
+            view.open_file("README.md".to_string(), true, window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Code));
+
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Code));
+        assert!(window.try_find("code-view-mode").is_none());
+        assert!(window.try_find("preview-view-mode").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn workspace_shell_markdown_split_resizes_and_collapses_on_restore(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-split");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("README.md"), "# Resizable preview\n").expect("write README");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (shell, window) = cx.add_window_view(WorkspaceShell::new_without_pty);
+    shell.update(window, |shell, cx| {
+        shell.model().update(cx, |model, cx| {
+            model.open_terminal(Some(project.id), cx);
+        });
+    });
+    window.run_until_parked();
+    let (code, model) = window.read_entity(&shell, |shell, _| {
+        (
+            shell
+                .code_view_for_project(project.id)
+                .expect("code view")
+                .clone(),
+            shell.model().clone(),
+        )
+    });
+    window.update(|window, cx| {
+        code.update(cx, |view, cx| {
+            view.open_file("README.md".to_string(), true, window, cx);
+        });
+    });
+    window.run_until_parked();
+
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("split-view-mode").is_none());
+        model.update(cx, |model, cx| {
+            model.toggle_maximize_half(Half::Code, cx);
+        });
+    });
+    window.run_until_parked();
+
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("split-view-mode").is_some());
+        window.click("split-view-mode", cx);
+        assert_eq!(code.read(cx).active_view_mode(), Some(FileViewMode::Split));
+        assert!(window.try_find("markdown-split").is_some());
+        assert!(window.try_find("code-editor-view").is_some());
+        assert!(window.try_find("markdown-preview").is_some());
+
+        let code_bounds = window.find("markdown-code-pane").bounds();
+        let preview_bounds = window.find("markdown-preview-pane").bounds();
+        assert!((code_bounds.size.width - preview_bounds.size.width).abs() < px(2.));
+        let start = code_bounds.right();
+        let y = code_bounds.center().y;
+        window.pointer_down(gpui_kit::point(start, y), MouseButton::Left, cx);
+        window.pointer_move(
+            gpui_kit::point(start + px(80.), y),
+            Some(MouseButton::Left),
+            cx,
+        );
+        window.pointer_up(gpui_kit::point(start + px(80.), y), MouseButton::Left, cx);
+        let resized_code = window.find("markdown-code-pane").bounds();
+        assert!(resized_code.size.width > code_bounds.size.width + px(40.));
+
+        model.update(cx, |model, cx| {
+            model.toggle_maximize_half(Half::Code, cx);
+        });
+    });
+    window.run_until_parked();
+
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            code.read(cx).active_view_mode(),
+            Some(FileViewMode::Preview)
+        );
+        assert!(window.try_find("markdown-split").is_none());
+        assert!(window.try_find("code-editor-view").is_none());
+
+        model.update(cx, |model, cx| {
+            model.toggle_maximize_half(Half::Code, cx);
+        });
+    });
+    window.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(code.read(cx).active_view_mode(), Some(FileViewMode::Split));
+    });
+}
+
+#[gpui_kit::test]
+fn code_workbench_markdown_live_edit_save_and_navigation(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-live");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let file_path = repo_dir.join("README.md");
+    std::fs::write(&file_path, "# Before\n").expect("write README");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 1100., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("README.md".to_string(), false, window, cx);
+            view.set_maximized_code(true, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("split-view-mode", cx);
+        assert!(!wb.read(cx).active_tab_is_pinned());
+        let editor = wb.read(cx).active_editor_state().expect("editor").clone();
+        editor.update(cx, |state, cx| {
+            state.replace_all("# After\n", window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(wb.read(cx).is_active_dirty());
+        assert!(wb.read(cx).active_tab_is_pinned());
+        assert!(window.try_find("code-save-btn").is_some());
+        assert_eq!(wb.read(cx).active_preview_source(), Some("# Before\n"));
+    })
+    .unwrap();
+
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(wb.read(cx).active_preview_source(), Some("# After\n"));
+        window.click("code-save-btn", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        std::fs::read_to_string(&file_path).expect("read saved Markdown"),
+        "# After\n"
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!wb.read(cx).is_active_dirty());
+        window.click("split-view-mode", cx);
+        let editor = wb.read(cx).active_editor_state().expect("editor").clone();
+        editor.update(cx, |state, cx| {
+            state.replace_all("# Immediate\n", window, cx);
+        });
+        window.click("preview-view-mode", cx);
+        assert_eq!(wb.read(cx).active_preview_source(), Some("# Immediate\n"));
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Preview));
+
+        wb.update(cx, |view, cx| {
+            view.go_to_line_1based(1, None, window, cx);
+        });
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Code));
+        window.render_frame(cx);
+        assert!(window.try_find("code-editor-view").is_some());
+        let editor = wb.read(cx).active_editor_state().expect("editor").clone();
+        assert!(editor.read(cx).focus_handle(cx).is_focused(window));
+        window.click("preview-view-mode", cx);
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "secondary-f");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Code));
+        assert!(window.try_find("code-editor-view").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn code_workbench_markdown_links_open_files_external_flow_and_reject_escapes(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-links");
+    std::fs::create_dir_all(repo_dir.join("docs")).expect("create docs");
+    std::fs::write(repo_dir.join("docs/architecture.md"), "# Architecture\n")
+        .expect("write target");
+    std::fs::write(repo_dir.join("secret.md"), "secret\n").expect("write secret");
+    std::fs::write(
+        repo_dir.join("README.md"),
+        "[Architecture](docs/architecture.md)\n\n[External](https://example.com/docs)\n\n[Escape](../secret.md)\n",
+    )
+    .expect("write README");
+    std::fs::write(repo_dir.join("../secret.md"), "outside\n").expect("write outside file");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let external_urls = Rc::new(RefCell::new(Vec::<String>::new()));
+    let external_callback = Rc::clone(&external_urls);
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                .with_external_link_handler(Rc::new(move |url, _, _| {
+                    external_callback.borrow_mut().push(url);
+                }))
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("README.md".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let texts = gpui_kit::base::test_support::texts(window);
+        let link = texts
+            .iter()
+            .find(|text| text.text() == "Architecture")
+            .expect("painted relative link");
+        let center = gpui_kit::point(link.bounds().left() + px(4.), link.bounds().center().y);
+        window.pointer_down(center, MouseButton::Left, cx);
+        window.pointer_up(center, MouseButton::Left, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(
+            wb.read(cx).active_path(),
+            Some("docs/architecture.md"),
+            "link error: {:?}; painted: {:?}",
+            wb.read(cx).error_notice(),
+            gpui_kit::base::test_support::texts(window)
+                .iter()
+                .map(|text| (text.text(), text.bounds()))
+                .collect::<Vec<_>>()
+        );
+        wb.update(cx, |view, cx| {
+            view.open_file("README.md".to_string(), true, window, cx);
+        });
+        window.render_frame(cx);
+        let texts = gpui_kit::base::test_support::texts(window);
+        let link = texts
+            .iter()
+            .find(|text| text.text() == "External")
+            .expect("painted external link");
+        let center = gpui_kit::point(link.bounds().left() + px(4.), link.bounds().center().y);
+        window.pointer_down(center, MouseButton::Left, cx);
+        window.pointer_up(center, MouseButton::Left, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        external_urls.borrow().as_slice(),
+        ["https://example.com/docs".to_string()]
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let texts = gpui_kit::base::test_support::texts(window);
+        let link = texts
+            .iter()
+            .find(|text| text.text() == "Escape")
+            .expect("painted escaping link");
+        let center = gpui_kit::point(link.bounds().left() + px(4.), link.bounds().center().y);
+        window.pointer_down(center, MouseButton::Left, cx);
+        window.pointer_up(center, MouseButton::Left, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(wb.read(cx).active_path(), Some("README.md"));
+        assert!(wb.read(cx).error_notice().is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn code_workbench_markdown_gfm_frontmatter_and_live_theme_changes(cx: &mut TestAppContext) {
+    use oxide_app_lib::theme::{Appearance, THEME_SYSTEM, apply_theme};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-gfm");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(
+        repo_dir.join("README.md"),
+        "---\ntitle: GFM guide\n---\n# Heading\n\n| Name | Value |\n| --- | --- |\n| Cell A | Cell B |\n\n```rust\nfn main() {}\n```\n\n- [x] Completed task\n\n> Quoted text\n\nFootnote.[^1]\n\n[^1]: Footnote text\n",
+    )
+    .expect("write GFM README");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 1000., 750., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("README.md".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    for theme in [THEME_OXIDE_LIGHT, THEME_SYSTEM, THEME_OXIDE_DARK] {
+        cx.update_window(handle, |_, window, cx| {
+            apply_theme(
+                Appearance {
+                    theme_name: theme.to_string(),
+                    ..Default::default()
+                },
+                cx,
+            );
+            window.render_frame(cx);
+            assert_eq!(wb.read(cx).active_path(), Some("README.md"));
+            assert!(window.try_find("markdown-preview").is_some());
+            assert_eq!(
+                window.find("markdown-frontmatter").label(),
+                Some("title: GFM guide")
+            );
+            let painted = gpui_kit::base::test_support::texts(window)
+                .iter()
+                .map(|text| text.text())
+                .collect::<Vec<_>>()
+                .join("\n");
+            for expected in [
+                "Heading",
+                "Cell A",
+                "Cell B",
+                "fn main() {}",
+                "Completed task",
+                "Quoted text",
+                "Footnote text",
+            ] {
+                assert!(
+                    painted.contains(expected),
+                    "missing {expected:?} in {painted}"
+                );
+            }
+            assert!(!painted.contains("title: GFM guide\n---"));
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn code_workbench_folder_markdown_relative_link_opens_inside_folder(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let folder = temp.path().join("projectless");
+    std::fs::create_dir_all(folder.join("docs")).expect("create docs");
+    std::fs::write(folder.join("docs/target.mkd"), "# Target\n").expect("write target");
+    std::fs::write(folder.join("README.mdown"), "[Target](docs/target.mkd)\n")
+        .expect("write README");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let root = folder.to_string_lossy().into_owned();
+    let (handle, wb) = open_test_window(cx, 900., 650., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new_folder(root, Rc::new(|_, _| {}), cx))
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("README.mdown".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let texts = gpui_kit::base::test_support::texts(window);
+        let link = texts
+            .iter()
+            .find(|text| text.text() == "Target")
+            .expect("painted projectless link");
+        let point = gpui_kit::point(link.bounds().left() + px(4.), link.bounds().center().y);
+        window.pointer_down(point, MouseButton::Left, cx);
+        window.pointer_up(point, MouseButton::Left, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, _, cx| {
+        assert_eq!(wb.read(cx).active_path(), Some("docs/target.mkd"));
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Preview));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn code_workbench_markdown_preview_shortcuts(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-shortcuts");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("README.md"), "# Shortcuts\n").expect("write README");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("README.md".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("preview-view-mode", cx);
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "shift-secondary-v");
+    cx.update_window(handle, |_, _, cx| {
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Code));
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "shift-secondary-v");
+    cx.update_window(handle, |_, _, cx| {
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Preview));
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "alt-secondary-v");
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Preview));
+        wb.update(cx, |view, cx| view.set_maximized_code(true, cx));
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "alt-secondary-v");
+    cx.update_window(handle, |_, _, cx| {
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Split));
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "alt-secondary-v");
+    cx.update_window(handle, |_, _, cx| {
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Preview));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn workspace_shell_markdown_external_link_uses_confirmation_flow(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-external-shell");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(
+        repo_dir.join("README.md"),
+        "[External](https://example.com/docs)\n",
+    )
+    .expect("write README");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+    cx.update(|cx| {
+        shell.update(cx, |shell, cx| {
+            shell.model().update(cx, |model, cx| {
+                model.open_terminal(Some(project.id), cx);
+            });
+        });
+    });
+    cx.run_until_parked();
+    let code = cx.update(|cx| {
+        shell
+            .read(cx)
+            .code_view_for_project(project.id)
+            .expect("code view")
+            .clone()
+    });
+    cx.update_window(handle, |_, window, cx| {
+        code.update(cx, |view, cx| {
+            view.open_file("README.md".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let texts = gpui_kit::base::test_support::texts(window);
+        let link = texts
+            .iter()
+            .find(|text| text.text() == "External")
+            .expect("painted WorkspaceShell external link");
+        let point = gpui_kit::point(link.bounds().left() + px(4.), link.bounds().center().y);
+        window.pointer_down(point, MouseButton::Left, cx);
+        window.pointer_up(point, MouseButton::Left, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        assert!(window.has_active_dialog(cx));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn markdown_preview_shortcuts_respect_terminal_priority(cx: &mut TestAppContext) {
+    for (id, label) in [
+        (ShortcutActionId::TogglePreview, "Toggle Preview"),
+        (ShortcutActionId::ToggleSplitPreview, "Toggle Split Preview"),
+    ] {
+        let spec = SHORTCUT_SPECS
+            .iter()
+            .find(|spec| spec.id == id)
+            .expect("preview shortcut spec");
+        assert_eq!(spec.category, ShortcutCategory::Code);
+        assert_eq!(spec.label, label);
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-terminal-priority");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("README.md"), "# Terminal priority\n").expect("write README");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (shell, window) = cx.add_window_view(WorkspaceShell::new_without_pty);
+    let tab_id = shell.update(window, |shell, cx| {
+        shell.model().update(cx, |model, cx| {
+            model.open_terminal(Some(project.id), cx);
+            model.selected_tab_id.expect("selected Terminal")
+        })
+    });
+    window.run_until_parked();
+    let code = window.read_entity(&shell, |shell, _| {
+        shell
+            .code_view_for_project(project.id)
+            .expect("code view")
+            .clone()
+    });
+    window.update(|window, cx| {
+        code.update(cx, |view, cx| {
+            view.open_file("README.md".to_string(), true, window, cx);
+        });
+    });
+    window.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        window.click(("terminal-session", tab_id), cx);
+    });
+    window.run_until_parked();
+    window.simulate_keystrokes("shift-secondary-v");
+    window.simulate_keystrokes("alt-secondary-v");
+    window.run_until_parked();
+    window.read_entity(&code, |view, _| {
+        assert_eq!(view.active_view_mode(), Some(FileViewMode::Preview));
+    });
 }
 
 #[gpui_kit::test]
