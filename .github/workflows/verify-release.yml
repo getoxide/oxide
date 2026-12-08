@@ -257,6 +257,22 @@ jobs:
             fi
           fi
 
+      - id: website-token
+        name: Mint a short-lived App token for getoxide/website
+        if: "!contains(github.event.release.tag_name, '-')"
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.WEBSITE_SYNC_APP_ID }}
+          private-key: ${{ secrets.WEBSITE_SYNC_APP_PRIVATE_KEY }}
+          repositories: website
+          permission-actions: write
+
+      - name: Trigger website content sync
+        if: "!contains(github.event.release.tag_name, '-')"
+        env:
+          GH_TOKEN: ${{ steps.website-token.outputs.token }}
+        run: gh workflow run content-sync.yml --repo getoxide/website --ref main -f ref="$TAG"
+
       - name: Open an issue
         if: failure()
         env:
