@@ -4,10 +4,9 @@ use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::AppMenuBar;
-use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-    StyledExt as _, TitleBar, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, TitleBar,
+    h_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -153,54 +152,21 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                     })
                     .when_some(props.update_available_version, |row, version| {
                         let on_update = on_click_update.clone();
-                        let version_owned = version.to_string();
                         row.child(
-                            Popover::new("titlebar-update-popover")
-                                .trigger(
-                                    Button::new("titlebar-update")
-                                        .primary()
-                                        .xsmall()
-                                        .occlude()
-                                        .label(format!("Update {version}")),
-                                )
-                                .content(move |_, _, cx| {
-                                    let on_install = on_update.clone();
-                                    v_flex()
-                                        .w(px(260.))
-                                        .gap_2()
-                                        .p_2()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_semibold()
-                                                .child(format!("Oxide {version_owned} available")),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child(
-                                                    "Download, verify, and install this update.",
-                                                ),
-                                        )
-                                        .child(
-                                            h_flex().justify_end().child(
-                                                Button::new("titlebar-update-install")
-                                                    .primary()
-                                                    .small()
-                                                    .loading(props.update_installing)
-                                                    .disabled(props.update_installing)
-                                                    .label(if props.update_installing {
-                                                        "Installing…"
-                                                    } else {
-                                                        "Install update"
-                                                    })
-                                                    .on_click(move |_, window, cx| {
-                                                        on_install(window, cx);
-                                                    }),
-                                            ),
-                                        )
-                                        .into_any_element()
+                            Button::new("titlebar-update")
+                                .primary()
+                                .xsmall()
+                                .occlude()
+                                .loading(props.update_installing)
+                                .disabled(props.update_installing)
+                                .label(if props.update_installing {
+                                    "Installing…".to_string()
+                                } else {
+                                    format!("Update {version}")
+                                })
+                                .tooltip("Download, verify, and install this update")
+                                .on_click(move |_, window, cx| {
+                                    on_update(window, cx);
                                 }),
                         )
                     })

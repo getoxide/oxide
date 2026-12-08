@@ -2471,6 +2471,8 @@ impl Render for SettingsView {
         };
 
         let content = v_flex()
+            .id(("settings-active-section", section as usize))
+            .test_support()
             .w_full()
             .gap(px(6.0))
             .pb(px(40.0))

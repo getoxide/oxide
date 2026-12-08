@@ -7253,6 +7253,100 @@ fn code_workbench_language_install_controls_visible_in_narrow_split(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+fn titlebar_update_button_starts_install_on_first_click(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+
+    use oxide_app_lib::platform_ui::{TitlebarAction, TitlebarProps, render_titlebar};
+
+    struct Harness {
+        install_clicks: Rc<Cell<usize>>,
+    }
+
+    impl Render for Harness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let install_clicks = Rc::clone(&self.install_clicks);
+            div().size_full().child(render_titlebar(
+                TitlebarProps {
+                    sidebar_visible: true,
+                    settings_open: false,
+                    dock_visible: true,
+                    error_text: None,
+                    update_available_version: Some("9.9.9"),
+                    update_installing: false,
+                    menu_bar: None,
+                    on_toggle_sidebar: Box::new(|_, _| {}),
+                    on_toggle_settings: Box::new(|_, _| {}),
+                    on_toggle_dock: Box::new(|_, _| {}),
+                    on_click_update: Box::new(move |_: &mut Window, _: &mut gpui_kit::App| {
+                        install_clicks.set(install_clicks.get() + 1);
+                    }) as TitlebarAction,
+                    on_dismiss_error: Box::new(|_, _| {}),
+                    on_close_window: Box::new(|_, _| {}),
+                },
+                cx,
+            ))
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let install_clicks = Rc::new(Cell::new(0));
+    let clicks_for_view = Rc::clone(&install_clicks);
+    let (handle, _) = open_test_window(cx, 1280., 800., move |_, cx| {
+        cx.new(|_| Harness {
+            install_clicks: clicks_for_view,
+        })
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("titlebar-update", cx);
+        assert_eq!(
+            install_clicks.get(),
+            1,
+            "the titlebar Update button must start installation directly"
+        );
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn menu_update_check_opens_visible_update_status(cx: &mut TestAppContext) {
+    use oxide_app_lib::settings::view::SettingsSectionId;
+    use oxide_app_lib::shortcuts::CheckForUpdates;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, _) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(CheckForUpdates), cx);
+    })
+    .expect("dispatch menu action");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-settings-centre").is_some());
+        assert!(
+            window
+                .try_find((
+                    "settings-active-section",
+                    SettingsSectionId::Updates as usize,
+                ))
+                .is_some(),
+            "the menu action must reveal the Updates section and its visible status"
+        );
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
 fn titlebar_menu_bar_renders_expanded_menus_on_non_macos(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().expect("tempdir");
     let core = Arc::new(Core::open(temp.path()).expect("open core"));
