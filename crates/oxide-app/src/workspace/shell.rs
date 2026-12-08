@@ -615,6 +615,16 @@ impl WorkspaceShell {
         let current_project = model.selected_project().map(|p| p.id);
         let model_home = self.model.clone();
         let model_proj = self.model.clone();
+        let shell_weak = cx.entity().downgrade();
+        let restore_terminal_focus = Arc::new(move |window: &mut Window, cx: &mut App| {
+            if let Some(shell) = shell_weak.upgrade() {
+                shell.update(cx, |shell, cx| {
+                    if !shell.focus_active_terminal(window, cx) && window.focused(cx).is_none() {
+                        shell.focus_handle.focus(window, cx);
+                    }
+                });
+            }
+        });
         let callbacks = PickerCallbacks {
             on_open_home: Arc::new(move |_, cx| {
                 model_home.update(cx, |m, cx| m.open_terminal(None, cx));
@@ -622,17 +632,24 @@ impl WorkspaceShell {
             on_open_project: Arc::new(move |project, _, cx| {
                 model_proj.update(cx, |m, cx| m.open_terminal_for_project(project.id, cx));
             }),
+            on_cancel: restore_terminal_focus.clone(),
         };
         let picker =
             cx.new(|cx| NewTerminalPicker::new(projects, current_project, callbacks, window, cx));
         let picker_for_dialog = picker.clone();
         let dialog_id = window.open_dialog(cx, move |dialog, _, _| {
+            let on_close_restore = Arc::clone(&restore_terminal_focus);
             dialog
                 .title("New Terminal")
                 .w(px(520.0))
+                .on_close(move |_, window, cx| {
+                    let restore = Arc::clone(&on_close_restore);
+                    window.defer(cx, move |window, cx| restore(window, cx));
+                })
                 .child(picker_for_dialog.clone())
         });
         picker.read(cx).set_dialog_id(dialog_id);
+        picker.update(cx, |p, cx| p.focus_search(window, cx));
     }
 
     fn start_rename_tab(&mut self, tab_id: u32, window: &mut Window, cx: &mut Context<Self>) {

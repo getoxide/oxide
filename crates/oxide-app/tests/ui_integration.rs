@@ -7383,3 +7383,111 @@ fn titlebar_menu_bar_renders_expanded_menus_on_non_macos(cx: &mut TestAppContext
     })
     .expect("update window");
 }
+
+#[gpui_kit::test]
+fn new_terminal_picker_escape_restores_terminal_focus(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("initial terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "terminal must start focused"
+        );
+    })
+    .expect("update window");
+
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    if cfg!(target_os = "macos") {
+        cx.simulate_keystrokes(handle, "cmd-n");
+    } else {
+        // On non-macOS, Ctrl+N is yielded to the terminal when it holds focus;
+        // opening via the action covers menu / sidebar triggers from a focused terminal.
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_action(Box::new(oxide_app_lib::shortcuts::NewTerminalPicker), cx);
+        })
+        .expect("update window");
+        cx.run_until_parked();
+    }
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("initial terminal view");
+        assert!(
+            window.try_find("new-terminal-picker").is_some(),
+            "Mod+N must open the NewTerminalPicker dialog"
+        );
+        assert!(
+            !tv.read(cx).has_input_focus(window, cx),
+            "picker must take focus while open"
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "escape");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("initial terminal view");
+        assert!(
+            window.try_find("new-terminal-picker").is_none(),
+            "Escape must close NewTerminalPicker"
+        );
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "terminal must be active again after dismissing NewTerminalPicker with Escape"
+        );
+
+        // Also verify when focus was on WorkspaceShell (not the terminal) before opening.
+        let shell_focus = shell.read(cx).focus_handle().clone();
+        shell_focus.focus(window, cx);
+        window.render_frame(cx);
+        assert!(!tv.read(cx).has_input_focus(window, cx));
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-n"));
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("new-terminal-picker").is_some());
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "escape");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("initial terminal view");
+        assert!(window.try_find("new-terminal-picker").is_none());
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "terminal must be active after Mod+N then Escape even when shell held focus"
+        );
+    })
+    .expect("update window");
+}
