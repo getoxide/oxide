@@ -33,7 +33,7 @@ use crate::issues::surface::IssuesSurface;
 use crate::platform_ui::{TitlebarProps, render_titlebar};
 use crate::projects::picker_dialog::{NewTerminalPicker, PickerCallbacks};
 use crate::pull_requests::surface::PullRequestsSurface;
-use crate::settings::view::SettingsView;
+use crate::settings::view::{SettingsSectionId, SettingsView};
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
     CheckForUpdates, CloseTerminal, NewTerminal, NewTerminalPicker as NewTerminalPickerAction,
@@ -683,9 +683,17 @@ impl WorkspaceShell {
     fn on_check_for_updates(
         &mut self,
         _: &CheckForUpdates,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.settings_view.update(cx, |settings, cx| {
+            settings.select_section(SettingsSectionId::Updates, window, cx);
+        });
+        self.model.update(cx, |model, cx| {
+            if !model.show_settings {
+                model.toggle_settings(cx);
+            }
+        });
         updates::check_now(cx);
     }
 
