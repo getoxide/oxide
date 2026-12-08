@@ -59,6 +59,47 @@ fn reads_file_content() {
 }
 
 #[test]
+fn reads_complete_binary_files_in_projects_and_terminal_folders() {
+    let (dir, core, project) = setup();
+    let root = dir.path().join("proj");
+    let payload = [0u8, 159, 146, 150, 0, 42];
+    fs::write(root.join("blob.bin"), payload).unwrap();
+
+    let project_read = core.read_binary_file(project, "blob.bin").unwrap();
+    let loaded = project_read.loaded().expect("the small file is loaded");
+    assert_eq!(loaded.bytes, payload);
+    assert_eq!(loaded.size, payload.len() as u64);
+
+    let folder = root.to_string_lossy().into_owned();
+    let folder_read = core.read_folder_binary_file(&folder, "blob.bin").unwrap();
+    let loaded = folder_read.loaded().expect("the small file is loaded");
+    assert_eq!(loaded.bytes, payload);
+    assert_eq!(loaded.size, payload.len() as u64);
+}
+
+#[test]
+fn binary_reads_enforce_the_sixteen_mib_cap_without_returning_oversized_bytes() {
+    let (dir, core, project) = setup();
+    let root = dir.path().join("proj");
+    fs::write(root.join("at-cap.bin"), vec![7u8; 16 * 1_048_576]).unwrap();
+    fs::write(root.join("too-big.bin"), vec![8u8; 16 * 1_048_576 + 1]).unwrap();
+
+    let at_cap = core.read_binary_file(project, "at-cap.bin").unwrap();
+    let loaded = at_cap.loaded().expect("a file at the cap is loaded");
+    assert_eq!(loaded.bytes.len(), 16 * 1_048_576);
+    assert_eq!(loaded.size, 16 * 1_048_576);
+
+    let too_big = core.read_binary_file(project, "too-big.bin").unwrap();
+    assert!(matches!(
+        too_big,
+        oxide_core::BinaryFileRead::TooLarge {
+            size: 16_777_217,
+            limit: 16_777_216,
+        }
+    ));
+}
+
+#[test]
 fn truncates_large_files_and_flags_binary() {
     let (dir, core, project) = setup();
     let root = dir.path().join("proj");
@@ -78,14 +119,27 @@ fn rejects_paths_escaping_the_checkout() {
     let (dir, core, project) = setup();
     fs::write(dir.path().join("secret.txt"), "s").unwrap();
     assert!(core.read_file(project, "../secret.txt").is_err());
+    assert!(core.read_binary_file(project, "../secret.txt").is_err());
     assert!(core.list_dir(project, "..").is_err());
     assert!(core.read_file(project, "/etc/passwd").is_err());
+    assert!(core.read_binary_file(project, "/etc/passwd").is_err());
+    let folder = dir.path().join("proj").to_string_lossy().into_owned();
+    assert!(
+        core.read_folder_binary_file(&folder, "../secret.txt")
+            .is_err()
+    );
+    assert!(
+        core.read_folder_binary_file(&folder, "/etc/passwd")
+            .is_err()
+    );
     if cfg!(unix) {
         support::symlink(
             &dir.path().join("secret.txt"),
             &dir.path().join("proj/link"),
         );
         assert!(core.read_file(project, "link").is_err());
+        assert!(core.read_binary_file(project, "link").is_err());
+        assert!(core.read_folder_binary_file(&folder, "link").is_err());
     }
 }
 
@@ -141,6 +195,13 @@ fn reading_or_writing_a_fifo_in_the_checkout_is_an_error_instead_of_blocking() {
     let core = std::sync::Arc::new(core);
     let reader = std::sync::Arc::clone(&core);
     assert!(within_a_second(move || reader.read_file(project, "pipe")).is_err());
+    let binary_reader = std::sync::Arc::clone(&core);
+    assert!(within_a_second(move || binary_reader.read_binary_file(project, "pipe")).is_err());
+    let folder_reader = std::sync::Arc::clone(&core);
+    let folder = dir.path().join("proj").to_string_lossy().into_owned();
+    assert!(
+        within_a_second(move || folder_reader.read_folder_binary_file(&folder, "pipe")).is_err()
+    );
     let writer = std::sync::Arc::clone(&core);
     assert!(within_a_second(move || writer.write_file(project, "pipe", "", "x")).is_err());
 }

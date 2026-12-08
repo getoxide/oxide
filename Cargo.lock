@@ -5261,6 +5261,7 @@ dependencies = [
  "embed-resource",
  "flate2",
  "gpui-kit",
+ "image",
  "lsp-types",
  "minisign-verify",
  "oxide-core",
