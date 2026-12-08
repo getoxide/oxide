@@ -215,6 +215,9 @@ impl TerminalGridElement {
 pub struct GridLayoutState {
     cell_width: Pixels,
     line_height: Pixels,
+    /// `(ascent - descent) * 0.5` of the primary terminal font, used to align fallback-font spans
+    /// to the same baseline as ASCII text.
+    baseline_delta: Pixels,
     font_family: SharedString,
     font_size: Pixels,
     font_weight: FontWeight,
@@ -486,6 +489,42 @@ fn paint_cursor_overlay(
     window.paint_quad(fill(bounds, color));
 }
 
+fn baseline_y_shift(baseline_delta: Pixels, span_ascent: Pixels, span_descent: Pixels) -> Pixels {
+    // GPUI's `ShapedLine::paint` centers `(ascent + descent)` within `row_h`, placing the baseline
+    // at `row_h / 2 + (ascent - descent) / 2`. Single-cell spans that fall back to another font
+    // have different ascent/descent metrics, which shifts their baseline unless compensated here.
+    let span_delta = (f32::from(span_ascent) - f32::from(span_descent)) * 0.5;
+    px(f32::from(baseline_delta) - span_delta)
+}
+
+fn paint_text_span(
+    span: &ShapedSpan,
+    origin_x: Pixels,
+    y0: Pixels,
+    row_h: Pixels,
+    layout: &GridLayoutState,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let x = col_x(origin_x, layout.cell_width, span.start_col);
+    let y_shift = baseline_y_shift(
+        layout.baseline_delta,
+        span.shaped.ascent,
+        span.shaped.descent,
+    );
+    diag::best_effort(
+        "paint terminal line",
+        span.shaped.paint(
+            point(x, y0 + y_shift),
+            row_h,
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        ),
+    );
+}
+
 fn push_text_span(
     line_text: &mut String,
     runs: &mut Vec<TextRun>,
@@ -549,19 +588,28 @@ impl Element for TerminalGridElement {
         let even_lh = if raw_lh % 2 == 1 { raw_lh + 1 } else { raw_lh };
         let line_height = px(even_lh as f32);
 
+        #[derive(Clone, Copy)]
+        struct CellMetrics {
+            width: Pixels,
+            baseline_delta: Pixels,
+        }
+        type CellMetricsKey = (SharedString, u32, FontWeight);
         thread_local! {
-            static CELL_WIDTH_CACHE: RefCell<HashMap<(SharedString, u32, FontWeight), Pixels>> =
+            static CELL_METRICS_CACHE: RefCell<HashMap<CellMetricsKey, CellMetrics>> =
                 RefCell::new(HashMap::new());
         }
         let size_bits = f32::from(font_size).to_bits();
-        let cached_width = CELL_WIDTH_CACHE.with(|cache| {
+        let cached_metrics = CELL_METRICS_CACHE.with(|cache| {
             cache
                 .borrow()
                 .get(&(font_family.clone(), size_bits, font_weight))
                 .copied()
         });
-        let cell_width = if let Some(width) = cached_width {
-            width
+        let CellMetrics {
+            width: cell_width,
+            baseline_delta,
+        } = if let Some(metrics) = cached_metrics {
+            metrics
         } else {
             let measure_run = TextRun {
                 len: 1,
@@ -586,14 +634,19 @@ impl Element for TerminalGridElement {
             } else {
                 px(f32::from(style_spec.size) * 0.6)
             };
-            CELL_WIDTH_CACHE.with(|cache| {
+            let baseline_delta = px((f32::from(shaped.ascent) - f32::from(shaped.descent)) * 0.5);
+            let metrics = CellMetrics {
+                width,
+                baseline_delta,
+            };
+            CELL_METRICS_CACHE.with(|cache| {
                 let mut map = cache.borrow_mut();
                 if map.len() > 32 {
                     map.clear();
                 }
-                map.insert((font_family.clone(), size_bits, font_weight), width);
+                map.insert((font_family.clone(), size_bits, font_weight), metrics);
             });
-            width
+            metrics
         };
 
         let start_row = if self.fill_height { 0 } else { self.start_row };
@@ -630,6 +683,7 @@ impl Element for TerminalGridElement {
             GridLayoutState {
                 cell_width,
                 line_height,
+                baseline_delta,
                 font_family,
                 font_size,
                 font_weight,
@@ -782,12 +836,7 @@ impl Element for TerminalGridElement {
                     }
                 }
                 for span in &cached.text_spans {
-                    let x = col_x(bounds.origin.x, layout.cell_width, span.start_col);
-                    diag::best_effort(
-                        "paint terminal line",
-                        span.shaped
-                            .paint(point(x, y0), row_h, TextAlign::Left, None, window, cx),
-                    );
+                    paint_text_span(span, bounds.origin.x, y0, row_h, layout, window, cx);
                 }
                 if let Some((col, style)) = cached.cursor_overlay {
                     paint_cursor_overlay(
@@ -1048,12 +1097,7 @@ impl Element for TerminalGridElement {
                 }
             }
             for span in &text_spans {
-                let x = col_x(bounds.origin.x, layout.cell_width, span.start_col);
-                diag::best_effort(
-                    "paint terminal line",
-                    span.shaped
-                        .paint(point(x, y0), row_h, TextAlign::Left, None, window, cx),
-                );
+                paint_text_span(span, bounds.origin.x, y0, row_h, layout, window, cx);
             }
             if let Some((col, style)) = cursor_overlay {
                 paint_cursor_overlay(
@@ -1733,5 +1777,27 @@ mod tests {
                 .collect()
         };
         assert_eq!(cols_frame2, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    }
+
+    #[test]
+    fn baseline_y_shift_aligns_fallback_span_baseline_to_primary_font() {
+        let row_h = 16.0_f32;
+        let primary_ascent = px(13.0);
+        let primary_descent = px(3.0);
+        let baseline_delta = px((f32::from(primary_ascent) - f32::from(primary_descent)) * 0.5);
+
+        // Matching metrics need no shift.
+        assert_eq!(
+            baseline_y_shift(baseline_delta, primary_ascent, primary_descent),
+            px(0.0)
+        );
+
+        // Fallback font with smaller ascent/larger descent would otherwise paint higher.
+        let fallback_ascent = px(10.0);
+        let fallback_descent = px(4.0);
+        let shift = baseline_y_shift(baseline_delta, fallback_ascent, fallback_descent);
+        let primary_baseline = row_h * 0.5 + (13.0 - 3.0) * 0.5;
+        let shifted_fallback_baseline = f32::from(shift) + row_h * 0.5 + (10.0 - 4.0) * 0.5;
+        assert!((shifted_fallback_baseline - primary_baseline).abs() < 1e-5);
     }
 }

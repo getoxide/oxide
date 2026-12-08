@@ -2167,7 +2167,11 @@ impl TerminalSessionView {
         }
 
         if (self.running || alt_screen)
-            && let Some(bytes) = translate_pty_key(event, self.active_application_cursor())
+            && let Some(bytes) = translate_pty_key(
+                event,
+                self.active_application_cursor(),
+                window.capslock().on,
+            )
         {
             self.write_bytes(bytes, cx);
             self.scroll_handle.scroll_to_bottom();
@@ -2594,7 +2598,7 @@ fn xterm_modifier_code(m: &gpui_kit::Modifiers) -> Option<u8> {
     (code > 1).then_some(code)
 }
 
-fn translate_pty_key(event: &KeyDownEvent, app_cursor: bool) -> Option<Vec<u8>> {
+fn translate_pty_key(event: &KeyDownEvent, app_cursor: bool, capslock: bool) -> Option<Vec<u8>> {
     let m = &event.keystroke.modifiers;
     let key = event.keystroke.key.as_str();
     if m.control && !m.platform && !m.alt {
@@ -2685,11 +2689,13 @@ fn translate_pty_key(event: &KeyDownEvent, app_cursor: bool) -> Option<Vec<u8>> 
         "f10" => Some(b"\x1b[21~".to_vec()),
         "f11" => Some(b"\x1b[23~".to_vec()),
         "f12" => Some(b"\x1b[24~".to_vec()),
-        _ => event
-            .keystroke
-            .key_char
-            .as_ref()
-            .map(|s| s.as_bytes().to_vec()),
+        _ => event.keystroke.key_char.as_ref().map(|s| {
+            if capslock && !m.shift && !m.control && !m.platform && !m.alt {
+                s.to_uppercase().into_bytes()
+            } else {
+                s.as_bytes().to_vec()
+            }
+        }),
     }
 }
 
@@ -4156,33 +4162,34 @@ mod tests {
         };
 
         assert_eq!(
-            translate_pty_key(&make_event("c", true, false, false), false),
+            translate_pty_key(&make_event("c", true, false, false), false, false),
             Some(vec![0x03])
         );
         assert_eq!(
-            translate_pty_key(&make_event("r", true, false, false), false),
+            translate_pty_key(&make_event("r", true, false, false), false, false),
             Some(vec![0x12])
         );
         assert_eq!(
-            translate_pty_key(&make_event("up", false, false, false), false),
+            translate_pty_key(&make_event("up", false, false, false), false, false),
             Some(b"\x1b[A".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("up", false, false, false), true),
+            translate_pty_key(&make_event("up", false, false, false), true, false),
             Some(b"\x1bOA".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("up", true, false, false), false),
+            translate_pty_key(&make_event("up", true, false, false), false, false),
             Some(b"\x1b[1;5A".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("enter", false, false, true), false),
+            translate_pty_key(&make_event("enter", false, false, true), false, false),
             Some(b"\x1b\r".to_vec())
         );
         // Italian macOS Option++ produces ']', Option+Shift++ produces '}'.
         assert_eq!(
             translate_pty_key(
                 &make_event_with_char("+", Some("]"), false, true, false),
+                false,
                 false
             ),
             Some(b"]".to_vec())
@@ -4190,6 +4197,7 @@ mod tests {
         assert_eq!(
             translate_pty_key(
                 &make_event_with_char("+", Some("}"), false, true, true),
+                false,
                 false
             ),
             Some(b"}".to_vec())
@@ -4198,13 +4206,51 @@ mod tests {
         assert_eq!(
             translate_pty_key(
                 &make_event_with_char("b", Some("∫"), false, true, false),
+                false,
                 false
             ),
             Some(b"\x1bb".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("b", false, true, false), false),
+            translate_pty_key(&make_event("b", false, true, false), false, false),
             Some(b"\x1bb".to_vec())
+        );
+        // Caps Lock uppercases letters when Shift/Ctrl/Alt are not held (macOS key_char stays lowercase).
+        assert_eq!(
+            translate_pty_key(
+                &make_event_with_char("a", Some("a"), false, false, false),
+                false,
+                true
+            ),
+            Some(b"A".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(
+                &make_event_with_char("è", Some("è"), false, false, false),
+                false,
+                true
+            ),
+            Some("È".as_bytes().to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(
+                &make_event_with_char("1", Some("1"), false, false, false),
+                false,
+                true
+            ),
+            Some(b"1".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(
+                &make_event_with_char("a", Some("a"), false, false, true),
+                false,
+                true
+            ),
+            Some(b"a".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("c", true, false, false), false, true),
+            Some(vec![0x03])
         );
     }
 
