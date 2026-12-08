@@ -7413,7 +7413,17 @@ fn new_terminal_picker_escape_restores_terminal_focus(cx: &mut TestAppContext) {
     } else {
         "ctrl"
     };
-    cx.simulate_keystrokes(handle, &format!("{mod_key}-n"));
+    if cfg!(target_os = "macos") {
+        cx.simulate_keystrokes(handle, "cmd-n");
+    } else {
+        // On non-macOS, Ctrl+N is yielded to the terminal when it holds focus;
+        // opening via the action covers menu / sidebar triggers from a focused terminal.
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_action(Box::new(oxide_app_lib::shortcuts::NewTerminalPicker), cx);
+        })
+        .expect("update window");
+        cx.run_until_parked();
+    }
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
