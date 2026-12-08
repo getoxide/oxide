@@ -1,7 +1,7 @@
-//! Multi-tab Code workbench with `gpui-kit` `Editor`, optimistic saves, Quick Open,
-//! Problems drawer, Language popover, and native LSP integration.
+//! Multi-tab Code workbench with `gpui-kit` `Editor`, Markdown Code/Preview/Split modes,
+//! optimistic saves, Quick Open, Problems drawer, Language popover, and native LSP integration.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
@@ -19,17 +19,20 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
+use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::status_bar::StatusBar;
+use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
     StyledExt as _, WindowExt as _, h_flex, scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, EntityInputHandler as _, FocusHandle,
-    Focusable as _, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, TestSupportExt as _, Window, deferred, div, px, relative,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EntityInputHandler as _,
+    FocusHandle, Focusable as _, FontWeight, HighlightStyle, Hsla, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
+    WeakEntity, Window, deferred, div, px, relative,
 };
 use lsp_types::{
     DiagnosticSeverity as LspSeverity, Documentation, SignatureHelp, SignatureHelpTriggerKind,
@@ -68,6 +71,10 @@ use super::navigation::{
     DocumentSymbolItem, clamp_line_col, enclosing_symbol_chain, filter_document_symbols,
     parse_line_col_input, path_segments, symbol_kind_label,
 };
+use super::preview::{
+    FileViewMode, MarkdownLink, PreviewCapability, extract_frontmatter, normalize_markdown_link,
+    preview_capability,
+};
 use super::settings::{
     AutoIndentOption, CodeEditorSettings, LineNumbersOption, RenderWhitespaceOption,
     TAB_SIZE_OPTIONS, WordWrapOption,
@@ -79,6 +86,7 @@ use super::visuals::{
 use super::workspace_edit;
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core, run_core_in};
+use crate::shared::markdown::{MarkdownViewCache, markdown_text_view_style};
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
     CODE_CONTEXT, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine, DuplicateLineDown,
@@ -86,8 +94,8 @@ use crate::shortcuts::{
     GoToLine, GoToSymbol, InsertLineBelow, JumpToMatchingBracket, MoveLineDown, MoveLineUp,
     NavigateBack, NavigateForward, NextProblem, PreviousProblem, QuickFix, QuickOpen, RenameSymbol,
     SaveAllFiles, SaveFile, SelectAllOccurrences, SelectNextOccurrence, ShowHover,
-    ToggleBlockComment, ToggleLineComment, TriggerCompletions, TriggerSignatureHelp, Unfold,
-    UnfoldAll,
+    ToggleBlockComment, ToggleLineComment, TogglePreview, ToggleSplitPreview, TriggerCompletions,
+    TriggerSignatureHelp, Unfold, UnfoldAll,
 };
 use crate::storage::keys;
 use crate::theme::OxideTheme;
@@ -103,6 +111,12 @@ struct EditorTab {
     size: u64,
     line_ending: LineEnding,
     language_override: Option<String>,
+    preview_capability: PreviewCapability,
+    view_mode: FileViewMode,
+    split_requested: bool,
+    preview_content: String,
+    preview_generation: u64,
+    _preview_task: Option<Task<()>>,
     editor_state: Entity<EditorState>,
     gutter_decorations: GutterDecorationCollection,
     overview_decorations: OverviewRulerDecorationCollection,
@@ -177,6 +191,7 @@ const QUICK_OPEN_INDEX_LIMIT: usize = 50_000;
 const QUICK_OPEN_MAX_RESULTS: usize = 40;
 const QUICK_OPEN_DEBOUNCE_MS: u64 = 50;
 const SYNTAX_DIAG_DEBOUNCE_MS: u64 = 400;
+const MARKDOWN_PREVIEW_DEBOUNCE_MS: u64 = 200;
 
 fn filter_cached_files(files: &[(String, String)], query: &str, limit: usize) -> Vec<String> {
     let needle = query.to_lowercase();
@@ -845,6 +860,7 @@ impl Render for GoToSymbolModal {
 }
 
 type MaximizeCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+type ExternalLinkCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 pub type BreadcrumbParts = (Vec<String>, Vec<(String, &'static str)>);
 
 const NAV_HISTORY_CAP: usize = 64;
@@ -894,8 +910,10 @@ pub struct CodeWorkbenchView {
     settings: CodeEditorSettings,
     custom_server_languages: Vec<String>,
     maximized_code: bool,
+    markdown_views: Rc<RefCell<MarkdownViewCache>>,
     focus_handle: FocusHandle,
     on_toggle_maximize: MaximizeCallback,
+    on_open_external_link: ExternalLinkCallback,
     _theme_sub: Subscription,
     signature_help: Option<SignatureHelpState>,
     _signature_help_task: Task<()>,
@@ -984,14 +1002,21 @@ impl CodeWorkbenchView {
             settings,
             custom_server_languages,
             maximized_code: false,
+            markdown_views: Rc::new(RefCell::new(MarkdownViewCache::new())),
             focus_handle: cx.focus_handle(),
             on_toggle_maximize,
+            on_open_external_link: Rc::new(|_, _, _| {}),
             _theme_sub: theme_sub,
             signature_help: None,
             _signature_help_task: Task::ready(()),
             signature_help_seq: 0,
             active_modal_dialog: None,
         }
+    }
+
+    pub fn with_external_link_handler(mut self, handler: ExternalLinkCallback) -> Self {
+        self.on_open_external_link = handler;
+        self
     }
 
     pub fn signature_help(&self) -> Option<&SignatureHelpState> {
@@ -1012,6 +1037,61 @@ impl CodeWorkbenchView {
 
     pub fn active_editor_state(&self) -> Option<&Entity<EditorState>> {
         self.active_tab().map(|t| &t.editor_state)
+    }
+
+    pub fn active_view_mode(&self) -> Option<FileViewMode> {
+        self.active_tab().map(|tab| tab.view_mode)
+    }
+
+    pub fn active_preview_source(&self) -> Option<&str> {
+        self.active_tab()
+            .filter(|tab| tab.preview_capability.is_dual_mode())
+            .map(|tab| tab.preview_content.as_str())
+    }
+
+    pub fn active_tab_is_pinned(&self) -> bool {
+        self.active_tab().is_some_and(|tab| !tab.preview)
+    }
+
+    pub fn set_active_view_mode(
+        &mut self,
+        mode: FileViewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus_handle = self.focus_handle.clone();
+        let maximized_code = self.maximized_code;
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        if !tab.preview_capability.is_dual_mode()
+            || (mode == FileViewMode::Split && !maximized_code)
+        {
+            return;
+        }
+        tab.split_requested = mode == FileViewMode::Split;
+        if mode == FileViewMode::Preview {
+            tab.preview_content = tab.editor_state.read(cx).value().to_string();
+            focus_handle.focus(window, cx);
+        } else {
+            let editor = tab.editor_state.clone();
+            editor.update(cx, |state, cx| state.focus(window, cx));
+        }
+        tab.view_mode = mode;
+        cx.notify();
+    }
+
+    fn reveal_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        if tab.view_mode == FileViewMode::Preview {
+            tab.view_mode = FileViewMode::Code;
+            tab.split_requested = false;
+        }
+        let editor = tab.editor_state.clone();
+        editor.update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
     }
 
     pub fn active_bracket_match_ranges(&self, cx: &App) -> Vec<Range<usize>> {
@@ -1140,6 +1220,13 @@ impl CodeWorkbenchView {
     pub fn set_maximized_code(&mut self, maximized: bool, cx: &mut Context<Self>) {
         if self.maximized_code != maximized {
             self.maximized_code = maximized;
+            for tab in &mut self.tabs {
+                if !maximized && tab.view_mode == FileViewMode::Split {
+                    tab.view_mode = FileViewMode::Preview;
+                } else if maximized && tab.split_requested {
+                    tab.view_mode = FileViewMode::Split;
+                }
+            }
             cx.notify();
         }
     }
@@ -1199,6 +1286,11 @@ impl CodeWorkbenchView {
     fn active_tab(&self) -> Option<&EditorTab> {
         let active = self.active_path.as_deref()?;
         self.tabs.iter().find(|t| t.path == active)
+    }
+
+    fn active_tab_mut(&mut self) -> Option<&mut EditorTab> {
+        let active = self.active_path.as_deref()?;
+        self.tabs.iter_mut().find(|t| t.path == active)
     }
 
     fn dirty_key(&self, rel_path: &str) -> String {
@@ -1289,6 +1381,48 @@ impl CodeWorkbenchView {
                 .any(|t| t.editor_state.read(cx).focus_handle(cx).is_focused(window))
     }
 
+    pub fn open_markdown_link(&mut self, href: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(markdown_path) = self.active_path.clone() else {
+            return;
+        };
+        match normalize_markdown_link(&markdown_path, href) {
+            Some(MarkdownLink::External(url)) => {
+                let callback = Rc::clone(&self.on_open_external_link);
+                callback(url, window, cx);
+            }
+            Some(MarkdownLink::File(path)) => {
+                let project_id = self.project_id;
+                let root_path = self.root_path.clone();
+                let path_for_read = path.clone();
+                run_core_in(
+                    window,
+                    cx,
+                    move |core| match project_id {
+                        Some(pid) => core.read_file(pid, &path_for_read),
+                        None => core.read_folder_file(&root_path, &path_for_read),
+                    },
+                    move |this, result, window, cx| match result {
+                        Ok(_) => this.open_file(path, true, window, cx),
+                        Err(err) => {
+                            this.save_error =
+                                Some(format!("Couldn’t open the Markdown link safely: {err}"));
+                            cx.notify();
+                        }
+                    },
+                )
+                .detach();
+            }
+            Some(MarkdownLink::Anchor) => {}
+            None => {
+                self.save_error = Some(
+                    "This Markdown link leaves the current folder or uses an unsupported scheme."
+                        .to_string(),
+                );
+                cx.notify();
+            }
+        }
+    }
+
     pub fn open_file(
         &mut self,
         rel_path: String,
@@ -1311,6 +1445,12 @@ impl CodeWorkbenchView {
         }
 
         let lang = editor_language(&rel_path).to_string();
+        let capability = preview_capability(&rel_path, None);
+        let view_mode = if capability.is_dual_mode() {
+            FileViewMode::Preview
+        } else {
+            FileViewMode::Code
+        };
         let editor_state = self.create_editor_state(&lang, window, cx);
         let (
             bracket_match_decorations,
@@ -1380,6 +1520,12 @@ impl CodeWorkbenchView {
             size: 0,
             line_ending: LineEnding::Lf,
             language_override: None,
+            preview_capability: capability,
+            view_mode,
+            split_requested: false,
+            preview_content: String::new(),
+            preview_generation: 0,
+            _preview_task: None,
             editor_state,
             gutter_decorations,
             overview_decorations,
@@ -1440,6 +1586,7 @@ impl CodeWorkbenchView {
                         tab.line_ending = LineEnding::detect(&fc.content);
                         tab.saved_content = fc.content.clone();
                         tab.last_text = fc.content.clone();
+                        tab.preview_content = fc.content.clone();
                         tab.dirty = false;
                         let editor_state = tab.editor_state.clone();
                         let content_for_editor = fc.content.clone();
@@ -1725,6 +1872,12 @@ impl CodeWorkbenchView {
         cx: &mut Context<Self>,
     ) {
         self.open_file(rel_path.to_string(), true, window, cx);
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path)
+            && tab.view_mode == FileViewMode::Preview
+        {
+            tab.view_mode = FileViewMode::Code;
+            tab.split_requested = false;
+        }
         if let Some(tab) = self.tabs.iter().find(|t| t.path == rel_path) {
             if tab.loading {
                 self.pending_jump = Some(PendingJump {
@@ -1741,6 +1894,37 @@ impl CodeWorkbenchView {
                 });
             }
             cx.notify();
+        }
+    }
+
+    fn schedule_markdown_preview(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) else {
+            return;
+        };
+        if tab.view_mode != FileViewMode::Split {
+            return;
+        }
+        tab.preview_generation = tab.preview_generation.wrapping_add(1);
+        let generation = tab.preview_generation;
+        let content = tab.editor_state.read(cx).value().to_string();
+        tab._preview_task = None;
+        let path = rel_path.to_string();
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(MARKDOWN_PREVIEW_DEBOUNCE_MS))
+                .await;
+            let _updated = this.update(cx, |this, cx| {
+                let Some(tab) = this.tabs.iter_mut().find(|tab| tab.path == path) else {
+                    return;
+                };
+                if tab.preview_generation == generation && tab.view_mode == FileViewMode::Split {
+                    tab.preview_content = content;
+                    cx.notify();
+                }
+            });
+        });
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) {
+            tab._preview_task = Some(task);
         }
     }
 
@@ -1792,6 +1976,7 @@ impl CodeWorkbenchView {
         self.sync_tab_visuals(rel_path, true, false, cx);
         self.refresh_tab_symbols_debounced(rel_path, cx);
         self.schedule_syntax_diagnostics(rel_path, cx);
+        self.schedule_markdown_preview(rel_path, cx);
         if dirty_changed || (dirty && was_preview) {
             cx.notify();
         }
@@ -2574,6 +2759,176 @@ impl CodeWorkbenchView {
         Some((segments, symbol_chain))
     }
 
+    fn render_editor(tab: &EditorTab, settings: &CodeEditorSettings, cx: &App) -> AnyElement {
+        let palette = OxideTheme::read(cx).palette;
+        let paste_state = tab.editor_state.clone();
+        let format_on_paste = settings.format_on_paste;
+        let tab_truncated = tab.truncated;
+        let line_height = settings.line_height;
+        div()
+            .id("code-editor-view")
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(
+                Editor::new(&tab.editor_state)
+                    .bordered(false)
+                    .appearance(false)
+                    .readonly(tab.truncated)
+                    .gutter_style(
+                        GutterStyle::default()
+                            .with_gap(px(2.))
+                            .with_line_number_color(palette.editor_line_number)
+                            .with_active_line_number_color(palette.editor_active_line_number),
+                    )
+                    .when(line_height > 0.0, |this| {
+                        this.line_height(relative(line_height))
+                    })
+                    .on_paste(move |clipboard, window, cx| {
+                        if !format_on_paste || tab_truncated {
+                            return false;
+                        }
+                        let Some(pasted) = clipboard.text() else {
+                            return false;
+                        };
+                        if !pasted.contains('\n') {
+                            return false;
+                        }
+                        paste_state.update(cx, |state, cx| {
+                            let text = state.value().to_string();
+                            let sel = state.selected_range();
+                            let Some(formatted) = reindent_pasted_text(&text, sel.clone(), &pasted)
+                            else {
+                                return false;
+                            };
+                            state.set_selected_range(sel.clone(), cx);
+                            let utf16 = byte_range_to_utf16(&text, sel);
+                            state.replace_text_in_range(Some(utf16), &formatted, window, cx);
+                            true
+                        })
+                    })
+                    .h_full()
+                    .w_full(),
+            )
+            .into_any_element()
+    }
+
+    fn render_active_markdown_split(
+        &self,
+        view: WeakEntity<Self>,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let preview = self.render_active_markdown_preview(view, cx)?;
+        let tab = self.active_tab()?;
+        let editor = Self::render_editor(tab, &self.settings, cx);
+        Some(
+            div()
+                .id("markdown-split")
+                .test_support()
+                .size_full()
+                .child(
+                    h_resizable("markdown-split-resizable")
+                        .child(
+                            resizable_panel().size_range(px(240.)..Pixels::MAX).child(
+                                div()
+                                    .id("markdown-code-pane")
+                                    .test_support()
+                                    .size_full()
+                                    .child(editor),
+                            ),
+                        )
+                        .child(
+                            resizable_panel().size_range(px(240.)..Pixels::MAX).child(
+                                div()
+                                    .id("markdown-preview-pane")
+                                    .test_support()
+                                    .size_full()
+                                    .child(preview),
+                            ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_active_markdown_preview(
+        &self,
+        view: WeakEntity<Self>,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let tab = self.active_tab()?;
+        if !tab.preview_capability.is_dual_mode() {
+            return None;
+        }
+        let document = extract_frontmatter(&tab.preview_content);
+        let markdown = SharedString::from(document.markdown);
+        let key = SharedString::from(format!("code-markdown-preview:{}", tab.path));
+        let state = self
+            .markdown_views
+            .borrow_mut()
+            .get_or_create(key, &markdown, cx);
+        let theme = cx.theme();
+        let metadata = (!document.metadata.is_empty()).then(|| {
+            let label = document
+                .metadata
+                .iter()
+                .map(|(key, value)| format!("{key}: {value}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            v_flex()
+                .id("markdown-frontmatter")
+                .test_support()
+                .aria_label(label)
+                .w_full()
+                .px_3()
+                .py_2()
+                .gap_0p5()
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(theme.muted)
+                .children(document.metadata.into_iter().map(|(key, value)| {
+                    h_flex()
+                        .gap_2()
+                        .text_xs()
+                        .child(
+                            div()
+                                .font_semibold()
+                                .text_color(theme.foreground)
+                                .child(key),
+                        )
+                        .child(div().text_color(theme.muted_foreground).child(value))
+                }))
+                .into_any_element()
+        });
+        Some(
+            v_flex()
+                .id("markdown-preview")
+                .test_support()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .bg(theme.background)
+                .text_color(theme.foreground)
+                .when_some(metadata, |this, metadata| this.child(metadata))
+                .child(
+                    div().flex_1().min_h_0().w_full().p_4().child(
+                        TextView::new(&state)
+                            .style(markdown_text_view_style())
+                            .selectable(true)
+                            .scrollable(true)
+                            .size_full()
+                            .on_link_click(move |url, _, window, cx| {
+                                let _updated = view.update(cx, |this, cx| {
+                                    this.open_markdown_link(url.as_ref(), window, cx);
+                                });
+                            }),
+                    ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn take_or_toggle_modal(
         &mut self,
         kind: EditorModalKind,
@@ -2661,6 +3016,7 @@ impl CodeWorkbenchView {
         if self.take_or_toggle_modal(EditorModalKind::GoToLine, window, cx) {
             return;
         }
+        self.reveal_active_editor(window, cx);
         let Some(tab) = self.active_tab() else {
             return;
         };
@@ -2715,6 +3071,7 @@ impl CodeWorkbenchView {
         if self.take_or_toggle_modal(EditorModalKind::GoToSymbol, window, cx) {
             return;
         }
+        self.reveal_active_editor(window, cx);
         let Some(tab) = self.active_tab() else {
             return;
         };
@@ -2806,11 +3163,51 @@ impl CodeWorkbenchView {
         self.save_all(window, cx);
     }
 
+    fn on_toggle_preview_action(
+        &mut self,
+        _: &TogglePreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mode) = self.active_view_mode() else {
+            return;
+        };
+        let next = if mode == FileViewMode::Code {
+            FileViewMode::Preview
+        } else {
+            FileViewMode::Code
+        };
+        self.set_active_view_mode(next, window, cx);
+    }
+
+    fn on_toggle_split_preview_action(
+        &mut self,
+        _: &ToggleSplitPreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.maximized_code {
+            return;
+        }
+        let next = if self.active_view_mode() == Some(FileViewMode::Split) {
+            FileViewMode::Preview
+        } else {
+            FileViewMode::Split
+        };
+        self.set_active_view_mode(next, window, cx);
+    }
+
     fn on_quick_open_action(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_quick_open(window, cx);
     }
 
-    fn on_find_in_file_action(&mut self, _: &FindInFile, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_find_in_file_action(
+        &mut self,
+        _: &FindInFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reveal_active_editor(window, cx);
         if let Some(tab) = self.active_tab() {
             tab.editor_state
                 .update(cx, |s, cx| s.open_search(false, cx));
@@ -2820,9 +3217,10 @@ impl CodeWorkbenchView {
     fn on_find_and_replace_action(
         &mut self,
         _: &FindAndReplace,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reveal_active_editor(window, cx);
         if let Some(tab) = self.active_tab() {
             tab.editor_state.update(cx, |s, cx| s.open_search(true, cx));
         }
@@ -2841,6 +3239,7 @@ impl CodeWorkbenchView {
     }
 
     fn navigate_problem(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.reveal_active_editor(window, cx);
         let Some(tab) = self.active_tab() else {
             return;
         };
@@ -2906,6 +3305,7 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reveal_active_editor(window, cx);
         let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
             cx.propagate();
             return;
@@ -4181,10 +4581,19 @@ impl Drop for CodeWorkbenchView {
 
 impl Render for CodeWorkbenchView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        let (markdown_preview, markdown_split) =
+            if self.active_view_mode() == Some(FileViewMode::Split) {
+                (None, self.render_active_markdown_split(view, cx))
+            } else {
+                (self.render_active_markdown_preview(view, cx), None)
+            };
         let theme = cx.theme();
         let palette = OxideTheme::read(cx).palette;
         let active_tab = self.active_tab();
         let active_line_ending = active_tab.map(|t| t.line_ending);
+        let active_preview_capability = active_tab.map(|tab| tab.preview_capability);
+        let active_view_mode = active_tab.map(|tab| tab.view_mode);
         let active_lang = active_tab.map(EditorTab::effective_language);
         let active_server_lang = active_lang
             .as_deref()
@@ -4232,6 +4641,8 @@ impl Render for CodeWorkbenchView {
             .capture_key_down(cx.listener(Self::on_editor_capture_key_down))
             .on_action(cx.listener(Self::on_save_file_action))
             .on_action(cx.listener(Self::on_save_all_action))
+            .on_action(cx.listener(Self::on_toggle_preview_action))
+            .on_action(cx.listener(Self::on_toggle_split_preview_action))
             .on_action(cx.listener(Self::on_quick_open_action))
             .on_action(cx.listener(Self::on_find_in_file_action))
             .on_action(cx.listener(Self::on_find_and_replace_action))
@@ -4436,6 +4847,70 @@ impl Render for CodeWorkbenchView {
                             .px_1p5()
                             .gap_1()
                             .items_center()
+                            .when(
+                                active_preview_capability.is_some_and(PreviewCapability::is_dual_mode),
+                                |el| {
+                                    el.child(
+                                        h_flex()
+                                            .id("file-view-mode-toggle")
+                                            .test_support()
+                                            .p_0p5()
+                                            .gap_0p5()
+                                            .rounded(theme.radius)
+                                            .bg(theme.muted)
+                                            .child(
+                                                div().id("code-view-mode").test_support().child(
+                                                    Button::new("code-view-mode-inner")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .selected(active_view_mode == Some(FileViewMode::Code))
+                                                        .label("Code")
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.set_active_view_mode(
+                                                                FileViewMode::Code,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        })),
+                                                ),
+                                            )
+                                            .child(
+                                                div().id("preview-view-mode").test_support().child(
+                                                    Button::new("preview-view-mode-inner")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .selected(active_view_mode == Some(FileViewMode::Preview))
+                                                        .label("Preview")
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.set_active_view_mode(
+                                                                FileViewMode::Preview,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        })),
+                                                ),
+                                            )
+                                            .when(self.maximized_code, |modes| {
+                                                modes.child(
+                                                    div().id("split-view-mode").test_support().child(
+                                                        Button::new("split-view-mode-inner")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .selected(active_view_mode == Some(FileViewMode::Split))
+                                                            .label("Split")
+                                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                                this.set_active_view_mode(
+                                                                    FileViewMode::Split,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            })),
+                                                    ),
+                                                )
+                                            }),
+                                    )
+                                },
+                            )
                             .when(self.is_active_dirty(), |el| {
                                 el.child(
                                     div().id("code-save-btn").test_support().child(
@@ -4702,6 +5177,22 @@ impl Render for CodeWorkbenchView {
                                         .child("Loading file…"),
                                 )
                                 .into_any_element()
+                        } else if tab.view_mode == FileViewMode::Preview {
+                            markdown_preview.unwrap_or_else(|| {
+                                v_flex()
+                                    .size_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .child("Markdown preview unavailable")
+                                    .into_any_element()
+                            })
+                        } else if tab.view_mode == FileViewMode::Split {
+                            markdown_split.unwrap_or_else(|| {
+                                div()
+                                    .size_full()
+                                    .child("Split preview unavailable")
+                                    .into_any_element()
+                            })
                         } else {
                             v_flex()
                                 .size_full()
@@ -4717,62 +5208,7 @@ impl Render for CodeWorkbenchView {
                                             .child("File truncated at 1 MiB (read-only)."),
                                     )
                                 })
-                                .child(
-                                    div().flex_1().min_h_0().w_full().child({
-                                        let paste_state = tab.editor_state.clone();
-                                        let format_on_paste = self.settings.format_on_paste;
-                                        let tab_truncated = tab.truncated;
-                                        let line_height = self.settings.line_height;
-                                        Editor::new(&tab.editor_state)
-                                            .bordered(false)
-                                            .appearance(false)
-                                            .readonly(tab.truncated)
-                                            .gutter_style(
-                                                GutterStyle::default()
-                                                    .with_gap(px(2.))
-                                                    .with_line_number_color(palette.editor_line_number)
-                                                    .with_active_line_number_color(
-                                                        palette.editor_active_line_number,
-                                                    ),
-                                            )
-                                            .when(line_height > 0.0, |this| {
-                                                this.line_height(relative(line_height))
-                                            })
-                                            .on_paste(move |clipboard, window, cx| {
-                                                if !format_on_paste || tab_truncated {
-                                                    return false;
-                                                }
-                                                let Some(pasted) = clipboard.text() else {
-                                                    return false;
-                                                };
-                                                if !pasted.contains('\n') {
-                                                    return false;
-                                                }
-                                                paste_state.update(cx, |state, cx| {
-                                                    let text = state.value().to_string();
-                                                    let sel = state.selected_range();
-                                                    let Some(formatted) = reindent_pasted_text(
-                                                        &text,
-                                                        sel.clone(),
-                                                        &pasted,
-                                                    ) else {
-                                                        return false;
-                                                    };
-                                                    state.set_selected_range(sel.clone(), cx);
-                                                    let utf16 = byte_range_to_utf16(&text, sel);
-                                                    state.replace_text_in_range(
-                                                        Some(utf16),
-                                                        &formatted,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                    true
-                                                })
-                                            })
-                                            .h_full()
-                                            .w_full()
-                                    }),
-                                )
+                                .child(Self::render_editor(tab, &self.settings, cx))
                                 .into_any_element()
                         }
                     } else {
@@ -5378,6 +5814,19 @@ impl Render for CodeWorkbenchView {
                                                                                 {
                                                                                     tab.language_override =
                                                                                         Some(lang.to_string());
+                                                                                    tab.preview_capability =
+                                                                                        preview_capability(
+                                                                                            &tab.path,
+                                                                                            Some(lang),
+                                                                                        );
+                                                                                    if !tab
+                                                                                        .preview_capability
+                                                                                        .is_dual_mode()
+                                                                                    {
+                                                                                        tab.view_mode =
+                                                                                            FileViewMode::Code;
+                                                                                        tab.split_requested = false;
+                                                                                    }
                                                                                     tab.editor_state.update(
                                                                                         cx,
                                                                                         |s, cx| {

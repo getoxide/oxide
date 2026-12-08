@@ -407,6 +407,7 @@ impl WorkspaceShell {
             return existing.clone();
         }
         let model = self.model.clone();
+        let external_link_model = self.model.clone();
         let entity = cx.new(|cx| {
             CodeWorkbenchView::new(
                 project_id,
@@ -416,6 +417,11 @@ impl WorkspaceShell {
                 }),
                 cx,
             )
+            .with_external_link_handler(Rc::new(move |url, window, cx| {
+                external_link_model.update(cx, |model, cx| {
+                    model.open_external_link(&url, window, cx);
+                });
+            }))
         });
         self._subscriptions
             .push(cx.observe(&entity, |_, _, cx| cx.notify()));
@@ -433,6 +439,7 @@ impl WorkspaceShell {
             return existing.clone();
         }
         let model = self.model.clone();
+        let external_link_model = self.model.clone();
         let entity = cx.new(|cx| {
             CodeWorkbenchView::new_folder(
                 root_path,
@@ -441,6 +448,11 @@ impl WorkspaceShell {
                 }),
                 cx,
             )
+            .with_external_link_handler(Rc::new(move |url, window, cx| {
+                external_link_model.update(cx, |model, cx| {
+                    model.open_external_link(&url, window, cx);
+                });
+            }))
         });
         self._subscriptions
             .push(cx.observe(&entity, |_, _, cx| cx.notify()));

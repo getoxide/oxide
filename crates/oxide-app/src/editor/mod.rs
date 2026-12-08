@@ -10,6 +10,7 @@ pub mod language_rules;
 pub mod languages;
 pub mod lsp;
 pub mod navigation;
+pub mod preview;
 pub mod settings;
 pub mod snippets;
 pub mod visuals;
