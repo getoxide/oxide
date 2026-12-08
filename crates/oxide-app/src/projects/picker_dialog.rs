@@ -37,11 +37,13 @@ enum PickerStep {
 
 type HomeCallback = Arc<dyn Fn(&mut Window, &mut App)>;
 type ProjectCallback = Arc<dyn Fn(ProjectSummary, &mut Window, &mut App)>;
+type CancelCallback = Arc<dyn Fn(&mut Window, &mut App)>;
 
 #[derive(Clone)]
 pub struct PickerCallbacks {
     pub on_open_home: HomeCallback,
     pub on_open_project: ProjectCallback,
+    pub on_cancel: CancelCallback,
 }
 
 /// Modal picker opened by New terminal (`Mod+N`).
@@ -92,8 +94,6 @@ impl NewTerminalPicker {
             .new(|cx| InputState::new(window, cx).placeholder("https://github.com/owner/repo.git"));
         let github_query_input = cx
             .new(|cx| InputState::new(window, cx).placeholder("Search your GitHub repositories…"));
-
-        search_input.read(cx).focus_handle(cx).focus(window, cx);
 
         let default_parent = std::env::var("HOME")
             .or_else(|_| std::env::var("USERPROFILE"))
@@ -186,8 +186,20 @@ impl NewTerminalPicker {
         self.dialog_id.set(Some(id));
     }
 
+    pub fn focus_search(&self, window: &mut Window, cx: &mut App) {
+        self.search_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+    }
+
     fn close_self(&self, window: &mut Window, cx: &mut App) {
         close_dialog_slot(&self.dialog_id, window, cx);
+    }
+
+    fn cancel(&self, window: &mut Window, cx: &mut App) {
+        self.close_self(window, cx);
+        (self.callbacks.on_cancel)(window, cx);
     }
 
     fn current_rows(&self, cx: &App) -> Vec<PickerRow> {
@@ -478,7 +490,7 @@ impl NewTerminalPicker {
                 cx.stop_propagation();
             }
             "escape" => {
-                self.close_self(window, cx);
+                self.cancel(window, cx);
                 cx.stop_propagation();
             }
             _ => {}
