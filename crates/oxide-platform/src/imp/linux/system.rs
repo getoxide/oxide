@@ -59,8 +59,7 @@ pub fn relaunch_current_app() -> std::io::Result<()> {
         Some(path) => path,
         None => std::env::current_exe()?,
     };
-    let _child = crate::command::resolved_command(target).spawn()?;
-    Ok(())
+    crate::posix::process::spawn_after_exit(std::process::id(), &target, &[])
 }
 
 /// `xdg-open`.

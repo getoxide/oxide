@@ -78,21 +78,28 @@ pub fn install_update_package(payload: &[u8], relaunch: bool) -> std::io::Result
         return Err(err);
     }
     if relaunch {
-        let _child = crate::command::os_command("open")
-            .arg("-n")
-            .arg(&app_bundle)
-            .spawn()?;
+        relaunch_after_exit(&app_bundle, std::process::id())?;
     }
     Ok(())
 }
 
+/// Opens `bundle` once process `pid` has exited.
+///
+/// It must not use `open -n`, and must not open the bundle while `pid` still runs: LaunchServices
+/// would then see a second instance next to the running one, and when the old one quits the Dock
+/// keeps the pinned tile closed and shows the new instance as an extra, unpinned icon.
+fn relaunch_after_exit(bundle: &Path, pid: u32) -> std::io::Result<()> {
+    crate::posix::process::spawn_after_exit(
+        pid,
+        &crate::command::os_tool("open"),
+        &[bundle.as_os_str()],
+    )
+}
+
+/// Reopens the app once this process has exited, so the Dock keeps showing one icon.
 pub fn relaunch_current_app() -> std::io::Result<()> {
     if let Some(bundle) = current_app_bundle() {
-        let _child = crate::command::os_command("open")
-            .arg("-n")
-            .arg(bundle)
-            .spawn()?;
-        return Ok(());
+        return relaunch_after_exit(&bundle, std::process::id());
     }
     let exe = std::env::current_exe()?;
     let _child = crate::command::resolved_command(exe).spawn()?;

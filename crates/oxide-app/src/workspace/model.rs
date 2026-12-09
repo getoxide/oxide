@@ -869,6 +869,7 @@ impl WorkspaceModel {
         self.flush_pending_layout(cx);
         let shells = self.shell_ids(|_| true);
         let core = Arc::clone(&CoreGlobal::read(cx).core);
+        let core_after_prompt = Arc::clone(&core);
         self.quit_prompt_open = true;
         cx.spawn_in(window, async move |this, cx: &mut AsyncWindowContext| {
             let (dirty_count, programs) = cx
@@ -901,6 +902,9 @@ impl WorkspaceModel {
                 m.quit_prompt_open = false;
                 if confirmed {
                     cx.quit();
+                } else {
+                    // A cancelled quit also cancels the update restart that asked for it.
+                    core_after_prompt.cancel_update_restart_request();
                 }
             });
         })
