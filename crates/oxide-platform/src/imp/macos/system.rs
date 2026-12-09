@@ -104,6 +104,11 @@ pub fn open_url(url: &str) {
     diag::best_effort("open", crate::command::os_command("open").arg(url).spawn());
 }
 
+/// Finder.
+pub fn file_manager_name() -> &'static str {
+    "Finder"
+}
+
 /// Shows `path` selected in Finder.
 pub fn reveal_in_file_manager(path: &Path) {
     diag::best_effort(

@@ -150,8 +150,6 @@ fn resolve_non_root(root: &Path, relative: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// The children of one directory of the checkout, skipping `.git` and
-/// anything ignored by `.gitignore`; directories first, then by name.
 pub fn create_file(root: &Path, relative: &str) -> Result<()> {
     let path = resolve_new_target(root, relative)?;
     std::fs::OpenOptions::new()
@@ -254,18 +252,20 @@ pub fn list_files_bounded(root: &Path, limit: usize) -> (Vec<String>, bool) {
     (paths, complete)
 }
 
+/// The children of one directory of the checkout, skipping only `.git`; directories first, then
+/// by name. Entries that `.gitignore` excludes are listed too.
 pub fn list_dir(root: &Path, relative: &str) -> Result<Vec<FileEntry>> {
     let dir = resolve(root, relative)?;
     let prefix = relative.trim_matches('/');
     let mut entries = Vec::new();
-    let walk = WalkBuilder::new(&dir)
-        .max_depth(Some(1))
-        .hidden(false)
-        .require_git(false)
-        .filter_entry(|e| e.file_name() != ".git")
-        .build();
-    for entry in walk.flatten() {
-        if entry.depth() == 0 {
+    // Plain directory read, not a gitignore-aware walk: the Files view shows what Finder shows
+    // (a lecture recording or a build folder the repository ignores is still a file on disk).
+    let read = std::fs::read_dir(&dir).map_err(|source| Error::Io {
+        path: dir.clone(),
+        source,
+    })?;
+    for entry in read.flatten() {
+        if entry.file_name() == ".git" {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -274,7 +274,7 @@ pub fn list_dir(root: &Path, relative: &str) -> Result<Vec<FileEntry>> {
         } else {
             format!("{prefix}/{name}")
         };
-        let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
         entries.push(FileEntry { name, path, is_dir });
     }
     entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));

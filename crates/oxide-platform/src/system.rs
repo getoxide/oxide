@@ -51,9 +51,15 @@ pub fn open_url(url: &str) {
     imp::open_url(url);
 }
 
-/// Shows `path` in the file manager (selected in Finder and Explorer; its folder elsewhere).
+/// Shows `path` in the file manager (selected in Finder and Explorer; a file's folder elsewhere,
+/// a folder itself opened).
 pub fn reveal_in_file_manager(path: &Path) {
     imp::reveal_in_file_manager(path);
+}
+
+/// The file manager's name for menu labels: "Finder", "File Explorer", or "File Manager".
+pub fn file_manager_name() -> &'static str {
+    imp::file_manager_name()
 }
 
 /// Shows the "Oxide Dev" icon in the Dock when running a bare development binary with no bundle,
