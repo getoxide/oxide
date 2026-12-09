@@ -2,7 +2,7 @@
 //! preview-only raster inspection, optimistic saves, Quick Open, Problems, and native LSP integration.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
@@ -23,6 +23,7 @@ use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::text::TextView;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
     StyledExt as _, WindowExt as _, h_flex, scroll::ScrollableElement as _, v_flex,
@@ -30,10 +31,11 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EntityInputHandler as _,
-    FocusHandle, Focusable as _, FontWeight, HighlightStyle, Hsla, ImageFormat,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    TestSupportExt as _, WeakEntity, Window, deferred, div, px, relative, rems,
+    FocusHandle, Focusable as _, FontWeight, HighlightStyle, Hsla, ImageFormat, ImageSource,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ObjectFit, ParentElement as _, Pixels,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
+    Subscription, Task, TestSupportExt as _, WeakEntity, Window, deferred, div, img, px, relative,
+    rems,
 };
 use lsp_types::{
     DiagnosticSeverity as LspSeverity, Documentation, SignatureHelp, SignatureHelpTriggerKind,
@@ -74,8 +76,8 @@ use super::navigation::{
 };
 use super::preview::{
     DELIMITED_PREVIEW_COLUMN_LIMIT, DELIMITED_PREVIEW_ROW_LIMIT, DelimitedBounds, DelimitedTable,
-    FileViewMode, MarkdownLink, PreviewCapability, extract_frontmatter, normalize_markdown_link,
-    parse_delimited, preview_capability,
+    FileViewMode, MarkdownLink, PreviewCapability, extract_frontmatter, markdown_image_format,
+    normalize_markdown_image, normalize_markdown_link, parse_delimited, preview_capability,
 };
 use super::settings::{
     AutoIndentOption, CodeEditorSettings, LineNumbersOption, RenderWhitespaceOption,
@@ -89,8 +91,10 @@ use super::workspace_edit;
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core, run_core_in};
 use crate::shared::image_inspection::ImageInspectionState;
-use crate::shared::images::decode_raster_image;
-use crate::shared::markdown::{MarkdownViewCache, markdown_text_view_style};
+use crate::shared::images::{DecodedRasterImage, decode_raster_image, open_local_image_lightbox};
+use crate::shared::markdown::{
+    MarkdownSegment, MarkdownViewCache, cached_local_markdown_segments, markdown_text_view_style,
+};
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
     CODE_CONTEXT, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine, DuplicateLineDown,
@@ -123,6 +127,15 @@ enum RasterLoad {
     },
 }
 
+enum LocalMarkdownImage {
+    Loading(u64),
+    Loaded {
+        image: std::sync::Arc<gpui_kit::Image>,
+        natural_size: Option<(u32, u32)>,
+    },
+    Failed(RasterPreviewError),
+}
+
 struct EditorTab {
     path: String,
     preview: bool,
@@ -139,6 +152,8 @@ struct EditorTab {
     split_requested: bool,
     preview_content: String,
     delimited_table: Option<DelimitedTable>,
+    markdown_images: HashMap<String, LocalMarkdownImage>,
+    markdown_image_generation: u64,
     preview_generation: u64,
     _preview_task: Option<Task<()>>,
     raster_error: Option<RasterPreviewError>,
@@ -241,6 +256,24 @@ fn raster_format_label(format: ImageFormat) -> &'static str {
         ImageFormat::Svg => "SVG",
         ImageFormat::Pnm => "PNM",
     }
+}
+
+fn decode_local_markdown_image(
+    format: ImageFormat,
+    bytes: Vec<u8>,
+) -> Result<DecodedRasterImage, String> {
+    if format != ImageFormat::Svg {
+        return decode_raster_image(format, bytes);
+    }
+    let source = std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
+    let document = roxmltree::Document::parse(source).map_err(|error| error.to_string())?;
+    if document.root_element().tag_name().name() != "svg" {
+        return Err("The XML root element is not SVG.".to_string());
+    }
+    Ok((
+        std::sync::Arc::new(gpui_kit::Image::from_bytes(ImageFormat::Svg, bytes)),
+        None,
+    ))
 }
 
 fn human_readable_size(size: u64) -> String {
@@ -1143,6 +1176,10 @@ impl CodeWorkbenchView {
             editor.update(cx, |state, cx| state.focus(window, cx));
         }
         tab.view_mode = mode;
+        let rel_path = tab.path.clone();
+        if matches!(mode, FileViewMode::Preview | FileViewMode::Split) {
+            self.reconcile_markdown_images(&rel_path, cx);
+        }
         cx.notify();
     }
 
@@ -1590,6 +1627,8 @@ impl CodeWorkbenchView {
             split_requested: false,
             preview_content: String::new(),
             delimited_table: None,
+            markdown_images: HashMap::new(),
+            markdown_image_generation: 0,
             preview_generation: 0,
             _preview_task: None,
             raster_error: None,
@@ -1726,6 +1765,7 @@ impl CodeWorkbenchView {
                         this.save_error = Some(err.to_string());
                     }
                 }
+                this.reconcile_markdown_images(&rel_path, cx);
                 cx.notify();
             },
         )
@@ -1787,6 +1827,103 @@ impl CodeWorkbenchView {
                         tab.raster_error = Some(error);
                     }
                 }
+                cx.notify();
+            },
+        )
+        .detach();
+    }
+
+    fn reconcile_markdown_images(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        let mut loads = Vec::new();
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) else {
+            return;
+        };
+        if !tab.preview_capability.is_markdown() {
+            tab.markdown_images.clear();
+            return;
+        }
+        let document = extract_frontmatter(&tab.preview_content);
+        let segments = cached_local_markdown_segments(&document.markdown);
+        let mut referenced = BTreeSet::new();
+        for segment in segments.iter() {
+            let MarkdownSegment::Image { url, .. } = segment else {
+                continue;
+            };
+            let Some(path) = normalize_markdown_image(rel_path, url) else {
+                continue;
+            };
+            if markdown_image_format(&path).is_some() {
+                referenced.insert(path);
+            }
+        }
+        tab.markdown_images
+            .retain(|path, _| referenced.contains(path));
+        for path in referenced {
+            if tab.markdown_images.contains_key(&path) {
+                continue;
+            }
+            tab.markdown_image_generation = tab.markdown_image_generation.wrapping_add(1);
+            let generation = tab.markdown_image_generation;
+            let format = markdown_image_format(&path);
+            tab.markdown_images
+                .insert(path.clone(), LocalMarkdownImage::Loading(generation));
+            if let Some(format) = format {
+                loads.push((path, format, generation));
+            }
+        }
+        for (path, format, generation) in loads {
+            self.load_markdown_image(rel_path, path, format, generation, cx);
+        }
+    }
+
+    fn load_markdown_image(
+        &mut self,
+        markdown_path: &str,
+        path: String,
+        format: ImageFormat,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let markdown_path = markdown_path.to_string();
+        let project_id = self.project_id;
+        let root_path = self.root_path.clone();
+        let path_for_work = path.clone();
+        run_core(
+            cx,
+            move |core| {
+                let read = match project_id {
+                    Some(pid) => core.read_binary_file(pid, &path_for_work),
+                    None => core.read_folder_binary_file(&root_path, &path_for_work),
+                };
+                match read {
+                    Ok(BinaryFileRead::Loaded(content)) => {
+                        decode_local_markdown_image(format, content.bytes)
+                            .map_err(RasterPreviewError::Decode)
+                    }
+                    Ok(BinaryFileRead::TooLarge { size, limit }) => {
+                        Err(RasterPreviewError::TooLarge { size, limit })
+                    }
+                    Err(error) => Err(RasterPreviewError::Read(error.to_string())),
+                }
+            },
+            move |this, result, cx| {
+                let Some(tab) = this.tabs.iter_mut().find(|tab| tab.path == markdown_path) else {
+                    return;
+                };
+                if !matches!(
+                    tab.markdown_images.get(&path),
+                    Some(LocalMarkdownImage::Loading(current)) if *current == generation
+                ) {
+                    return;
+                }
+                let state = match result {
+                    Ok((image, natural_size)) => LocalMarkdownImage::Loaded {
+                        image,
+                        natural_size,
+                    },
+                    Err(error) => LocalMarkdownImage::Failed(error),
+                };
+                tab.markdown_images.insert(path, state);
                 cx.notify();
             },
         )
@@ -2055,6 +2192,7 @@ impl CodeWorkbenchView {
                 if tab.preview_generation == generation && tab.view_mode == FileViewMode::Split {
                     tab.preview_content = content;
                     tab.refresh_delimited_table();
+                    this.reconcile_markdown_images(&path, cx);
                     cx.notify();
                 }
             });
@@ -2952,7 +3090,7 @@ impl CodeWorkbenchView {
 
     fn render_active_dual_mode_split(
         &self,
-        view: WeakEntity<Self>,
+        view: &WeakEntity<Self>,
         cx: &mut App,
     ) -> Option<AnyElement> {
         let tab = self.active_tab()?;
@@ -3006,7 +3144,7 @@ impl CodeWorkbenchView {
 
     fn render_active_dual_mode_preview(
         &self,
-        view: WeakEntity<Self>,
+        view: &WeakEntity<Self>,
         cx: &mut App,
     ) -> Option<AnyElement> {
         let tab = self.active_tab()?;
@@ -3019,22 +3157,51 @@ impl CodeWorkbenchView {
 
     fn render_active_markdown_preview(
         &self,
-        view: WeakEntity<Self>,
+        view: &WeakEntity<Self>,
         cx: &mut App,
     ) -> Option<AnyElement> {
         let tab = self.active_tab()?;
-        if !tab.preview_capability.is_dual_mode()
-            || tab.preview_capability.delimited_kind().is_some()
-        {
+        if !tab.preview_capability.is_markdown() {
             return None;
         }
         let document = extract_frontmatter(&tab.preview_content);
-        let markdown = SharedString::from(document.markdown);
-        let key = SharedString::from(format!("code-markdown-preview:{}", tab.path));
-        let state = self
-            .markdown_views
-            .borrow_mut()
-            .get_or_create(key, &markdown, cx);
+        let segments = cached_local_markdown_segments(&document.markdown);
+        let content =
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_2()
+                .children(
+                    segments
+                        .iter()
+                        .enumerate()
+                        .map(|(segment_ix, segment)| match segment {
+                            MarkdownSegment::Text(markdown) => {
+                                let key = SharedString::from(format!(
+                                    "code-markdown-preview:{}:text:{segment_ix}",
+                                    tab.path
+                                ));
+                                let state = self
+                                    .markdown_views
+                                    .borrow_mut()
+                                    .get_or_create(key, markdown, cx);
+                                let view = view.clone();
+                                TextView::new(&state)
+                                    .style(markdown_text_view_style())
+                                    .selectable(true)
+                                    .w_full()
+                                    .on_link_click(move |url, _, window, cx| {
+                                        let _updated = view.update(cx, |this, cx| {
+                                            this.open_markdown_link(url.as_ref(), window, cx);
+                                        });
+                                    })
+                                    .into_any_element()
+                            }
+                            MarkdownSegment::Image { alt, url } => {
+                                self.render_local_markdown_image(tab, segment_ix, alt, url, cx)
+                            }
+                        }),
+                );
         let theme = cx.theme();
         let metadata = (!document.metadata.is_empty()).then(|| {
             let label = document
@@ -3079,21 +3246,192 @@ impl CodeWorkbenchView {
                 .text_color(theme.foreground)
                 .when_some(metadata, |this, metadata| this.child(metadata))
                 .child(
-                    div().flex_1().min_h_0().w_full().p_4().child(
-                        TextView::new(&state)
-                            .style(markdown_text_view_style())
-                            .selectable(true)
-                            .scrollable(true)
-                            .size_full()
-                            .on_link_click(move |url, _, window, cx| {
-                                let _updated = view.update(cx, |this, cx| {
-                                    this.open_markdown_link(url.as_ref(), window, cx);
-                                });
-                            }),
-                    ),
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scrollbar()
+                        .p_4()
+                        .child(content),
                 )
                 .into_any_element(),
         )
+    }
+
+    fn render_markdown_image_status(
+        id: String,
+        label: String,
+        status: String,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        h_flex()
+            .id(SharedString::from(id))
+            .test_support()
+            .aria_label(format!("{label}. {status}"))
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.muted)
+            .child(
+                Icon::new(LucideIcon::EyeOff)
+                    .xsmall()
+                    .text_color(theme.muted_foreground),
+            )
+            .child(div().text_sm().text_color(theme.foreground).child(label))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(status),
+            )
+            .into_any_element()
+    }
+
+    fn render_local_markdown_image(
+        &self,
+        tab: &EditorTab,
+        segment_ix: usize,
+        alt: &str,
+        url: &str,
+        cx: &mut App,
+    ) -> AnyElement {
+        let label = if alt.trim().is_empty() {
+            url.to_string()
+        } else {
+            alt.to_string()
+        };
+        if url::Url::parse(url).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https")) {
+            let open_url = url.to_string();
+            let on_open_external_link = Rc::clone(&self.on_open_external_link);
+            let theme = cx.theme();
+            return h_flex()
+                .id(SharedString::from(format!(
+                    "markdown-remote-image:{url}:{segment_ix}"
+                )))
+                .test_support()
+                .aria_label(format!("Remote image: {label}"))
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.muted)
+                .child(div().text_sm().text_color(theme.foreground).child(label))
+                .child(
+                    Button::new(SharedString::from(format!(
+                        "markdown-remote-image-open:{url}:{segment_ix}"
+                    )))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ExternalLink)
+                    .label("Open image")
+                    .on_click(move |_, window, cx| {
+                        on_open_external_link(open_url.clone(), window, cx);
+                    }),
+                )
+                .into_any_element();
+        }
+
+        let path = normalize_markdown_image(&tab.path, url);
+        let entry = path.as_ref().and_then(|path| tab.markdown_images.get(path));
+        match entry {
+            Some(LocalMarkdownImage::Loaded {
+                image,
+                natural_size,
+            }) => {
+                let image = std::sync::Arc::clone(image);
+                let natural_size = *natural_size;
+                let image_for_click = std::sync::Arc::clone(&image);
+                let title = label.clone();
+                let source = path.clone().unwrap_or_else(|| url.to_string());
+                let theme = cx.theme();
+                let palette = OxideTheme::read(cx).palette;
+                div()
+                    .id(SharedString::from(format!(
+                        "markdown-local-image:{url}:{segment_ix}"
+                    )))
+                    .test_support()
+                    .aria_label(format!("Local image: {label}"))
+                    .relative()
+                    .w_full()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .hover(|style| style.border_color(palette.border_focused))
+                    .active(|style| style.opacity(0.88).border_color(palette.accent))
+                    .tooltip(|window, cx| Tooltip::new("Click to view full size").build(window, cx))
+                    .on_click(move |_, window, cx| {
+                        open_local_image_lightbox(
+                            std::sync::Arc::clone(&image_for_click),
+                            natural_size,
+                            title.clone(),
+                            source.clone(),
+                            window,
+                            cx,
+                        );
+                    })
+                    .child(
+                        img(ImageSource::Image(image))
+                            .w_full()
+                            .max_h(px(260.0))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .into_any_element()
+            }
+            Some(LocalMarkdownImage::Loading(_)) => Self::render_markdown_image_status(
+                format!("markdown-local-image-loading:{url}:{segment_ix}"),
+                label,
+                "Loading image…".to_string(),
+                cx,
+            ),
+            Some(LocalMarkdownImage::Failed(error)) => {
+                let status = match error {
+                    RasterPreviewError::TooLarge { size, limit } => format!(
+                        "Image is too large to preview ({}; limit {}).",
+                        human_readable_size(*size),
+                        human_readable_size(*limit)
+                    ),
+                    RasterPreviewError::Decode(_) => {
+                        "The image is corrupted or cannot be decoded.".to_string()
+                    }
+                    RasterPreviewError::Read(_) => {
+                        "The image is missing or cannot be read safely.".to_string()
+                    }
+                };
+                Self::render_markdown_image_status(
+                    format!("markdown-local-image-fallback:{url}:{segment_ix}"),
+                    label,
+                    status,
+                    cx,
+                )
+            }
+            None => {
+                let status = if path.is_none() {
+                    "This image path is outside the current folder or uses an unsupported scheme."
+                        .to_string()
+                } else {
+                    "This image format is not supported.".to_string()
+                };
+                Self::render_markdown_image_status(
+                    format!("markdown-local-image-fallback:{url}:{segment_ix}"),
+                    label,
+                    status,
+                    cx,
+                )
+            }
+        }
     }
 
     fn render_delimited_row(
@@ -4989,8 +5327,8 @@ impl Render for CodeWorkbenchView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity().downgrade();
         let (dual_mode_preview, dual_mode_split) = match self.active_view_mode() {
-            Some(FileViewMode::Split) => (None, self.render_active_dual_mode_split(view, cx)),
-            Some(FileViewMode::Preview) => (self.render_active_dual_mode_preview(view, cx), None),
+            Some(FileViewMode::Split) => (None, self.render_active_dual_mode_split(&view, cx)),
+            Some(FileViewMode::Preview) => (self.render_active_dual_mode_preview(&view, cx), None),
             _ => (None, None),
         };
         let theme = cx.theme();

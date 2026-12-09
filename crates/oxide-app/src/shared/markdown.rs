@@ -238,7 +238,14 @@ fn replace_relative_times(src: &str) -> String {
     out
 }
 
-fn replace_img_tags_with_markdown(src: &str) -> String {
+fn is_local_image_candidate(url: &str) -> bool {
+    !url.is_empty()
+        && !url
+            .chars()
+            .any(|character| character.is_whitespace() || character.is_control())
+}
+
+fn replace_img_tags_with_markdown(src: &str, allow_local_images: bool) -> String {
     let lower = src.to_ascii_lowercase();
     let mut out = String::with_capacity(src.len());
     let mut pos = 0;
@@ -258,7 +265,7 @@ fn replace_img_tags_with_markdown(src: &str) -> String {
         };
         let attrs = &after[..end];
         let url = extract_attr(attrs, "src");
-        if is_https_url(&url) {
+        if is_https_url(&url) || (allow_local_images && is_local_image_candidate(&url)) {
             let alt = extract_attr(attrs, "alt").replace(['[', ']', '\n'], "");
             let safe_url = url.replace('(', "%28").replace(')', "%29");
             out.push_str(&format!("![{alt}]({safe_url})"));
@@ -269,12 +276,12 @@ fn replace_img_tags_with_markdown(src: &str) -> String {
     out
 }
 
-fn clean_markdown_source(src: &str) -> String {
+fn clean_markdown_source(src: &str, allow_local_images: bool) -> String {
     let normalized = src.replace("\r\n", "\n").replace('\r', "\n");
     let no_comments = strip_html_comments(&normalized);
     let no_dependabot = strip_dependabot_trailer(&no_comments);
     let with_times = replace_relative_times(&no_dependabot);
-    let with_imgs = replace_img_tags_with_markdown(&with_times);
+    let with_imgs = replace_img_tags_with_markdown(&with_times, allow_local_images);
 
     // Strip link reference definitions (`[vc]: https://...`) and `<br>` tags.
     let mut lines = Vec::new();
@@ -367,7 +374,10 @@ fn linkify_mentions_in_line(line: &str) -> String {
     out
 }
 
-fn parse_markdown_image_at(text: &str) -> Option<(String, String, usize)> {
+fn parse_markdown_image_at(
+    text: &str,
+    allow_local_images: bool,
+) -> Option<(String, String, usize)> {
     // Matches `[![alt](img_url)](href)` or `![alt](img_url)`
     let (after_bang, linked) = if let Some(rest) = text.strip_prefix("[![") {
         (rest, true)
@@ -384,7 +394,7 @@ fn parse_markdown_image_at(text: &str) -> Option<(String, String, usize)> {
     let close_paren = after_open_paren.find(')')?;
     let inside = after_open_paren[..close_paren].trim();
     let url = inside.split_whitespace().next().unwrap_or_default();
-    if !is_https_url(url) {
+    if !is_https_url(url) && !(allow_local_images && is_local_image_candidate(url)) {
         return None;
     }
     let mut consumed = (if linked { 3 } else { 2 }) + close_alt + 2 + close_paren + 1;
@@ -401,10 +411,11 @@ fn parse_markdown_image_at(text: &str) -> Option<(String, String, usize)> {
     Some((alt, url.to_string(), consumed))
 }
 
-/// Cleans GitHub Markdown and splits out embedded HTTPS images as separate segments so they
-/// can be fetched through Core and clicked to open in the Image Lightbox.
-pub fn split_markdown_segments(src: &str) -> Vec<MarkdownSegment> {
-    let cleaned = clean_markdown_source(src);
+fn split_markdown_segments_with_policy(
+    src: &str,
+    allow_local_images: bool,
+) -> Vec<MarkdownSegment> {
+    let cleaned = clean_markdown_source(src, allow_local_images);
     let mut segments: Vec<MarkdownSegment> = Vec::new();
     let mut text_buf = String::new();
     let mut in_fence = false;
@@ -439,7 +450,7 @@ pub fn split_markdown_segments(src: &str) -> Vec<MarkdownSegment> {
         while idx < bytes.len() {
             if (bytes[idx] == b'!' || line_with_mentions[idx..].starts_with("[!["))
                 && let Some((alt, url, consumed)) =
-                    parse_markdown_image_at(&line_with_mentions[idx..])
+                    parse_markdown_image_at(&line_with_mentions[idx..], allow_local_images)
             {
                 flush_text(&mut text_buf, &mut segments);
                 segments.push(MarkdownSegment::Image { alt, url });
@@ -454,6 +465,18 @@ pub fn split_markdown_segments(src: &str) -> Vec<MarkdownSegment> {
     }
     flush_text(&mut text_buf, &mut segments);
     segments
+}
+
+/// Cleans GitHub Markdown and splits out embedded HTTPS images as separate segments so they
+/// can be fetched through Core and clicked to open in the Image Lightbox.
+pub fn split_markdown_segments(src: &str) -> Vec<MarkdownSegment> {
+    split_markdown_segments_with_policy(src, false)
+}
+
+/// Splits Code workspace Markdown into prose and image segments, including local references.
+/// Callers must resolve local paths through Core before reading them.
+pub fn split_local_markdown_segments(src: &str) -> Vec<MarkdownSegment> {
+    split_markdown_segments_with_policy(src, true)
 }
 
 const MAX_MARKDOWN_CACHE_ENTRIES: usize = 1024;
@@ -511,6 +534,24 @@ fn cached_markdown_segments(trimmed: &str) -> Arc<[MarkdownSegment]> {
         return hit;
     }
     let segments: Arc<[MarkdownSegment]> = Arc::from(split_markdown_segments(trimmed));
+    cache
+        .lock_recover()
+        .insert(trimmed.to_string(), Arc::clone(&segments));
+    segments
+}
+
+/// Returns cached Code workspace segments; local paths remain unresolved until Core reads them.
+pub fn cached_local_markdown_segments(source: &str) -> Arc<[MarkdownSegment]> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Arc::from([]);
+    }
+    static CACHE: OnceLock<Mutex<MarkdownSegmentCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(MarkdownSegmentCache::new()));
+    if let Some(hit) = cache.lock_recover().get(trimmed) {
+        return hit;
+    }
+    let segments: Arc<[MarkdownSegment]> = Arc::from(split_local_markdown_segments(trimmed));
     cache
         .lock_recover()
         .insert(trimmed.to_string(), Arc::clone(&segments));
@@ -1427,6 +1468,28 @@ updated-dependencies:
         assert!(!joined_text.contains("updated-dependencies"));
         assert!(joined_text.contains("[@alice](https://github.com/alice)"));
         assert!(joined_text.contains("`code @bob`"));
+    }
+
+    #[test]
+    fn local_markdown_splits_relative_images_without_changing_github_parsing() {
+        let source = "Before\n\n![Diagram](./docs/My%20Diagram.png?raw=1#preview)\n\n<img src=\"../assets/logo.svg\" alt=\"Logo\">\n";
+        let local = split_local_markdown_segments(source);
+        assert!(local.iter().any(|segment| matches!(
+            segment,
+            MarkdownSegment::Image { alt, url }
+                if alt == "Diagram" && url == "./docs/My%20Diagram.png?raw=1#preview"
+        )));
+        assert!(local.iter().any(|segment| matches!(
+            segment,
+            MarkdownSegment::Image { alt, url }
+                if alt == "Logo" && url == "../assets/logo.svg"
+        )));
+
+        let github = split_markdown_segments(source);
+        assert!(!github.iter().any(|segment| matches!(
+            segment,
+            MarkdownSegment::Image { url, .. } if !is_https_url(url)
+        )));
     }
 
     #[test]
