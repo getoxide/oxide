@@ -183,12 +183,10 @@ fn revealing_an_entry_shows_that_file_not_just_the_folder() {
     f.core
         .reveal_terminal_entry(terminal, &folder, "assets/icons")
         .unwrap();
+    let home = f.home.canonicalize().unwrap();
     assert_eq!(
         system.revealed.lock_recover().as_slice(),
-        [
-            f.home.join("assets/icons/app.svg"),
-            f.home.join("assets/icons")
-        ]
+        [home.join("assets/icons/app.svg"), home.join("assets/icons")]
     );
 
     assert!(matches!(

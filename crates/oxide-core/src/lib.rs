@@ -1082,7 +1082,8 @@ impl Core {
     ) -> Result<()> {
         let folder = self.terminal_folder(terminal_id, expected_folder)?;
         let full = files::resolve(Path::new(&folder), path)?;
-        self.system().reveal_in_finder(&full);
+        // `resolve` canonicalizes; on Windows that is a `\\?\` path Explorer's `/select` ignores.
+        self.system().reveal_in_finder(dunce::simplified(&full));
         Ok(())
     }
 
