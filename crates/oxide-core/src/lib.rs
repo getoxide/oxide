@@ -54,11 +54,11 @@ pub use github::{
     CheckState, GithubAccountStatus, GithubAvailability, GithubRepository, IssueCloseReason,
     IssueDetail, IssueEdit, IssueSummary, IssueTemplateFile, IssuesState, LinkedIssue, MergeMethod,
     MergeState, PullRequest, PullRequestCandidates, PullRequestCheck, PullRequestDetail,
-    PullRequestDraft, PullRequestEdit, PullRequestInput, PullRequestLabel, PullRequestPhase,
-    PullRequestReviewer, ReactionContent, ReactionGroup, ReviewDecision, ReviewState, SignedImage,
-    TimelineAction, TimelineClosed, TimelineComment, TimelineCommit, TimelineForcePush,
-    TimelineItem, TimelineLabel, TimelineMerge, TimelinePerson, TimelineReference, TimelineRename,
-    TimelineReview,
+    PullRequestDraft, PullRequestEdit, PullRequestInput, PullRequestLabel, PullRequestListStatus,
+    PullRequestPhase, PullRequestReviewer, ReactionContent, ReactionGroup, ReviewDecision,
+    ReviewState, SignedImage, TimelineAction, TimelineClosed, TimelineComment, TimelineCommit,
+    TimelineForcePush, TimelineItem, TimelineLabel, TimelineMerge, TimelinePerson,
+    TimelineReference, TimelineRename, TimelineReview,
 };
 pub use language_server::{LanguageServerConfig, LanguageServerSummary, LanguageTool};
 pub use oxide_platform::{AvailableShell, ShellKind};

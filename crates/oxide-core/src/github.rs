@@ -70,6 +70,19 @@ pub struct PullRequest {
     pub cross_repository: bool,
     pub author: String,
     pub created_at: String,
+    /// CI, conflicts and review as the list reads them; `None` when the row came without them.
+    pub status: Option<PullRequestListStatus>,
+}
+
+/// What a pull request row needs to show its merge readiness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PullRequestListStatus {
+    pub checks: Vec<PullRequestCheck>,
+    pub merge_state: MergeState,
+    pub review_decision: Option<ReviewDecision>,
+    /// The signed-in user administers the repository, so a pending review does not stop them.
+    pub viewer_is_admin: bool,
 }
 
 /// Where a pull request stands, as a pull request row shows it.
@@ -242,6 +255,8 @@ pub struct PullRequestDetail {
     pub delete_branch_on_merge: bool,
     /// Whether the signed-in user has write/maintain/admin permission to merge in this repo.
     pub viewer_can_merge: bool,
+    /// The viewer has admin permission on the repository.
+    pub viewer_is_admin: bool,
     /// The number of changed files.
     pub changed_files: u32,
     /// GitHub's GraphQL node id of the pull request; empty when the timeline could not be read.
@@ -329,6 +344,7 @@ struct RepoMergeSettings {
     methods: Vec<MergeMethod>,
     delete_branch_on_merge: bool,
     viewer_can_merge: bool,
+    viewer_is_admin: bool,
 }
 
 /// How `gh` is found: the process PATH plus Homebrew's, unless a search path
@@ -721,6 +737,9 @@ impl Gh {
 
 const PR_FIELDS: &str = "number,title,url,state,isDraft,baseRefName,headRefName,isCrossRepository,author,createdAt,mergedAt";
 
+/// Added to [`PR_FIELDS`] for the pull request list, so a row can show CI, conflicts and review.
+const PR_LIST_EXTRA_FIELDS: &str = "mergeable,mergeStateStatus,reviewDecision,statusCheckRollup";
+
 /// Added to [`PR_FIELDS`] when one pull request is opened. Every `--json` field set is listed in
 /// docs/contracts.md, and a test fails until it names them.
 const PR_DETAIL_EXTRA_FIELDS: &str = "body,headRefOid,comments,reviews,latestReviews,reviewRequests,assignees,labels,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup";
@@ -756,6 +775,24 @@ fn pull_request_from(v: &serde_json::Value) -> PullRequest {
         cross_repository: v["isCrossRepository"].as_bool().unwrap_or(false),
         author: text(&v["author"]["login"]),
         created_at: text(&v["createdAt"]),
+        status: v.get("mergeStateStatus").map(|_| PullRequestListStatus {
+            checks: v["statusCheckRollup"]
+                .as_array()
+                .map(|a| a.iter().map(check_from).collect())
+                .unwrap_or_default(),
+            merge_state: merge_state_from(v),
+            review_decision: review_decision_from(v),
+            viewer_is_admin: false,
+        }),
+    }
+}
+
+fn review_decision_from(v: &serde_json::Value) -> Option<ReviewDecision> {
+    match v["reviewDecision"].as_str() {
+        Some("APPROVED") => Some(ReviewDecision::Approved),
+        Some("CHANGES_REQUESTED") => Some(ReviewDecision::ChangesRequested),
+        Some("REVIEW_REQUIRED") => Some(ReviewDecision::ReviewRequired),
+        _ => None,
     }
 }
 
@@ -1121,8 +1158,9 @@ pub fn list_pull_requests(
     search: &str,
 ) -> Result<Vec<PullRequest>> {
     gh.require_ready(cwd)?;
+    let fields = format!("{PR_FIELDS},{PR_LIST_EXTRA_FIELDS}");
     let mut args = vec![
-        "pr", "list", "--state", "open", "--limit", MAX_LISTED, "--json", PR_FIELDS,
+        "pr", "list", "--state", "open", "--limit", MAX_LISTED, "--json", &fields,
     ];
     if mine {
         args.extend(["--author", "@me"]);
@@ -1131,10 +1169,33 @@ pub fn list_pull_requests(
     if !search.is_empty() {
         args.extend(["--search", search]);
     }
-    let list = parse(&gh.run(cwd, &args)?)?;
+    // On a large repository GitHub can time out computing CI and conflicts for 100 pull
+    // requests; the list then comes without them rather than not at all.
+    let list = match gh.run(cwd, &args) {
+        Ok(out) => parse(&out)?,
+        Err(_) => {
+            let args = args
+                .iter()
+                .map(|a| if *a == fields { PR_FIELDS } else { a })
+                .collect::<Vec<_>>();
+            parse(&gh.run(cwd, &args)?)?
+        }
+    };
+    // The settings are cached per checkout; when they cannot be read the viewer counts as a non-admin.
+    let viewer_is_admin = merge_settings(gh, cwd).is_ok_and(|s| s.viewer_is_admin);
     Ok(list
         .as_array()
-        .map(|prs| prs.iter().map(pull_request_from).collect())
+        .map(|prs| {
+            prs.iter()
+                .map(|v| {
+                    let mut pr = pull_request_from(v);
+                    if let Some(status) = pr.status.as_mut() {
+                        status.viewer_is_admin = viewer_is_admin;
+                    }
+                    pr
+                })
+                .collect()
+        })
         .unwrap_or_default())
 }
 
@@ -1181,9 +1242,12 @@ pub fn pull_request_detail(
         methods: merge_methods,
         delete_branch_on_merge,
         viewer_can_merge,
+        viewer_is_admin,
     } = settings?;
 
-    let pull_request = pull_request_from(&v);
+    let mut pull_request = pull_request_from(&v);
+    // The detail carries its own checks and admin flag; the list status is for list rows only.
+    pull_request.status = None;
     let list = |key: &str| v[key].as_array().map(Vec::as_slice).unwrap_or_default();
     let Timeline {
         node_id,
@@ -1227,6 +1291,7 @@ pub fn pull_request_detail(
         merge_methods,
         delete_branch_on_merge,
         viewer_can_merge,
+        viewer_is_admin,
         changed_files: v["changedFiles"].as_u64().unwrap_or(0) as u32,
         pull_request,
         node_id,
@@ -1903,6 +1968,7 @@ fn read_merge_settings(gh: &Gh, cwd: &Path) -> Result<RepoMergeSettings> {
         methods,
         delete_branch_on_merge: allowed("deleteBranchOnMerge"),
         viewer_can_merge,
+        viewer_is_admin: repo["viewerPermission"].as_str() == Some("ADMIN"),
     })
 }
 
