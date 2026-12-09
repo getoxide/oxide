@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use gpui_kit::{
-    Action, App, Global, KeyBinding, KeyBindingContextPredicate, Menu, MenuItem, OsAction, actions,
+    Action, App, Global, KeyBinding, KeyBindingContextPredicate, Keystroke, Menu, MenuItem,
+    OsAction, actions,
 };
 use serde::{Deserialize, Serialize};
 
@@ -595,6 +596,26 @@ impl ParsedShortcut {
         })
     }
 
+    fn gpui_key_name(&self) -> String {
+        match self.key.as_str() {
+            "Enter" => "enter".to_string(),
+            "Escape" => "escape".to_string(),
+            "Backspace" => "backspace".to_string(),
+            "Delete" => "delete".to_string(),
+            "Tab" => "tab".to_string(),
+            " " => "space".to_string(),
+            "PageUp" => "pageup".to_string(),
+            "PageDown" => "pagedown".to_string(),
+            "Home" => "home".to_string(),
+            "End" => "end".to_string(),
+            "ArrowUp" => "up".to_string(),
+            "ArrowDown" => "down".to_string(),
+            "ArrowLeft" => "left".to_string(),
+            "ArrowRight" => "right".to_string(),
+            other => other.to_ascii_lowercase(),
+        }
+    }
+
     /// Converts to a GPUI [`KeyBinding`] keystroke string (using `secondary-` for `Mod`).
     pub fn to_gpui_keystroke(&self) -> String {
         let mut tokens = Vec::new();
@@ -613,25 +634,23 @@ impl ParsedShortcut {
         if self.mod_key {
             tokens.push("secondary".to_string());
         }
-        let key = match self.key.as_str() {
-            "Enter" => "enter".to_string(),
-            "Escape" => "escape".to_string(),
-            "Backspace" => "backspace".to_string(),
-            "Delete" => "delete".to_string(),
-            "Tab" => "tab".to_string(),
-            " " => "space".to_string(),
-            "PageUp" => "pageup".to_string(),
-            "PageDown" => "pagedown".to_string(),
-            "Home" => "home".to_string(),
-            "End" => "end".to_string(),
-            "ArrowUp" => "up".to_string(),
-            "ArrowDown" => "down".to_string(),
-            "ArrowLeft" => "left".to_string(),
-            "ArrowRight" => "right".to_string(),
-            other => other.to_ascii_lowercase(),
-        };
-        tokens.push(key);
+        tokens.push(self.gpui_key_name());
         tokens.join("-")
+    }
+
+    /// Returns `true` if `keystroke` matches this shortcut on the given OS family.
+    pub fn matches_keystroke(&self, keystroke: &Keystroke, is_mac: bool) -> bool {
+        let want_ctrl = self.ctrl || (!is_mac && self.mod_key);
+        let want_platform = self.meta || (is_mac && self.mod_key);
+        let m = &keystroke.modifiers;
+        if m.control != want_ctrl
+            || m.platform != want_platform
+            || m.alt != self.alt
+            || m.shift != self.shift
+        {
+            return false;
+        }
+        keystroke.key.eq_ignore_ascii_case(&self.gpui_key_name())
     }
 
     /// Returns `true` if `binding` collides with bare `Ctrl+<letter>` or `Escape` in a Terminal.
@@ -931,7 +950,10 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         let is_mac = cfg!(target_os = "macos");
         let context_expr: String = match spec.scope {
             ShortcutScope::Global => {
-                if parsed.is_terminal_conflict(is_mac) && !shortcuts.is_explicit_override(spec.id) {
+                if parsed.is_terminal_conflict(is_mac)
+                    && !shortcuts.is_explicit_override(spec.id)
+                    && spec.id != ShortcutActionId::NewTerminalPicker
+                {
                     format!("{WORKSPACE_CONTEXT} && !{TERMINAL_CONTEXT}")
                 } else {
                     WORKSPACE_CONTEXT.to_string()
@@ -1174,7 +1196,7 @@ fn is_function_key(key: &str) -> bool {
 
 /// Resolves which top-level macOS menu title should flash for a triggered keystroke/action.
 pub fn menu_title_for_keystroke(
-    keystroke: &gpui_kit::Keystroke,
+    keystroke: &Keystroke,
     action_name: Option<&str>,
 ) -> Option<&'static str> {
     let has_shortcut_modifier = keystroke.modifiers.platform
@@ -1272,20 +1294,20 @@ mod tests {
 
     #[test]
     fn resolves_menu_title_for_mac_shortcuts_and_edit_actions() {
-        let cmd_c = gpui_kit::Keystroke::parse("cmd-c").expect("cmd-c");
+        let cmd_c = Keystroke::parse("cmd-c").expect("cmd-c");
         assert_eq!(
             menu_title_for_keystroke(&cmd_c, Some("input::Copy")),
             Some("Edit")
         );
         assert_eq!(menu_title_for_keystroke(&cmd_c, None), Some("Edit"));
 
-        let cmd_s = gpui_kit::Keystroke::parse("cmd-s").expect("cmd-s");
+        let cmd_s = Keystroke::parse("cmd-s").expect("cmd-s");
         assert_eq!(
             menu_title_for_keystroke(&cmd_s, Some(SaveFile.name())),
             Some("File")
         );
 
-        let plain_a = gpui_kit::Keystroke::parse("a").expect("a");
+        let plain_a = Keystroke::parse("a").expect("a");
         assert_eq!(menu_title_for_keystroke(&plain_a, None), None);
     }
 
@@ -1478,5 +1500,37 @@ mod tests {
         assert_eq!(spec.default_binding, "Mod+Shift+Space");
         let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid Mod+Shift+Space");
         assert_eq!(parsed.to_gpui_keystroke(), "shift-secondary-space");
+    }
+
+    #[test]
+    fn mod_n_matches_ctrl_n_on_non_macos_and_cmd_n_on_macos() {
+        let parsed = ParsedShortcut::parse("Mod+N").expect("valid Mod+N");
+        let ctrl_n = Keystroke::parse("ctrl-n").expect("ctrl-n");
+        let cmd_n = Keystroke::parse("cmd-n").expect("cmd-n");
+
+        assert!(parsed.matches_keystroke(&ctrl_n, false));
+        assert!(!parsed.matches_keystroke(&cmd_n, false));
+        assert!(!parsed.matches_keystroke(&ctrl_n, true));
+        assert!(parsed.matches_keystroke(&cmd_n, true));
+    }
+
+    #[gpui_kit::test]
+    fn new_terminal_picker_is_bound_inside_terminal_context(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(ShortcutsGlobal::from_overrides(BTreeMap::new()));
+            apply_keybindings_and_menus(cx);
+
+            let key_bindings_ref = cx.key_bindings();
+            let key_bindings = key_bindings_ref.borrow();
+            let new_terminal_binding = key_bindings
+                .bindings()
+                .find(|b| b.action().name() == NewTerminalPicker.name())
+                .expect("NewTerminalPicker keybinding registered");
+            let predicate = new_terminal_binding
+                .predicate()
+                .expect("workspace predicate");
+            assert_eq!(predicate.to_string(), WORKSPACE_CONTEXT);
+        });
     }
 }
