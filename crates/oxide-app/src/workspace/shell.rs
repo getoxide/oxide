@@ -912,6 +912,39 @@ impl WorkspaceShell {
         let folder_ctx = tab.folder.clone();
         let shell_weak = cx.entity().downgrade();
 
+        let rename_input_el = is_renaming
+            .then(|| self.renaming_tab.as_ref().map(|(_, input, _)| input))
+            .flatten()
+            .map(|input| {
+                div()
+                    .id("terminal-rename-input")
+                    .test_support()
+                    .w_full()
+                    .min_w_0()
+                    .border_b_1()
+                    .border_color(palette.text_accent.opacity(0.65))
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                        if ev.keystroke.key == "escape" {
+                            this.renaming_tab = None;
+                            this.focus_active_terminal(window, cx);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(
+                        Input::new(input)
+                            .appearance(false)
+                            .bordered(false)
+                            .p_0()
+                            .h(px(20.0))
+                            .text_size(px(14.0))
+                            .line_height(px(20.0))
+                            .font_medium()
+                            .text_color(palette.text_bright),
+                    )
+                    .into_any_element()
+            });
+
         h_flex()
             .id(("sidebar-terminal", tab_id))
             .test_support()
@@ -1071,33 +1104,7 @@ impl WorkspaceShell {
                     })
                     .into_any_element()
             })
-            .child(if is_renaming {
-                if let Some((_, input, _)) = &self.renaming_tab {
-                    div()
-                        .id("terminal-rename-input")
-                        .test_support()
-                        .flex_1()
-                        .min_w_0()
-                        .px(px(6.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .bg(palette.background)
-                        .border_1()
-                        .border_color(palette.accent.opacity(0.75))
-                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                            if ev.keystroke.key == "escape" {
-                                this.renaming_tab = None;
-                                this.focus_active_terminal(window, cx);
-                                cx.notify();
-                                cx.stop_propagation();
-                            }
-                        }))
-                        .child(Input::new(input).xsmall().appearance(false))
-                        .into_any_element()
-                } else {
-                    div().into_any_element()
-                }
-            } else if !indented {
+            .child(if !indented {
                 v_flex()
                     .flex_1()
                     .min_w_0()
@@ -1120,7 +1127,7 @@ impl WorkspaceShell {
                                 .child(sub),
                         )
                     })
-                    .child(
+                    .child(rename_input_el.unwrap_or_else(|| {
                         div()
                             .text_size(px(14.0))
                             .line_height(px(20.0))
@@ -1131,9 +1138,12 @@ impl WorkspaceShell {
                             } else {
                                 palette.text_muted
                             })
-                            .child(title),
-                    )
+                            .child(title)
+                            .into_any_element()
+                    }))
                     .into_any_element()
+            } else if let Some(input_el) = rename_input_el {
+                div().flex_1().min_w_0().child(input_el).into_any_element()
             } else {
                 div()
                     .flex_1()
