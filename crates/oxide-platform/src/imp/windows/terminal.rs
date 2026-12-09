@@ -16,7 +16,7 @@ use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 /// block the prompt writes a `prompt` marker with the folder; its first one tells Core the
 /// profile has run and the REPL reads input. The marker contract is in the module docs of
 /// `crates/oxide-platform/src/terminal.rs`.
-const BLOCK_PROMPT_COMMAND: &str = r#"function global:oxideEnd($oxideCode) { $oxideMarker=([char]27)+']633;Oxide;'+$global:oxideCommandToken+';end;'+$oxideCode+';'+$pwd.ProviderPath+[char]7; $global:oxideCommandToken=$null; $oxideMarker }; function global:prompt { if ($null -ne $global:oxideCommandToken) { $oxideCode=if($null -ne $global:oxideExitCode){$global:oxideExitCode}else{if($global:LASTEXITCODE){$global:LASTEXITCODE}else{1}}; [Console]::Write((oxideEnd $oxideCode)) } else { [Console]::Write(([char]27)+']633;Oxide;prompt;'+$pwd.ProviderPath+[char]7) }; ' ' }"#;
+const BLOCK_PROMPT_COMMAND: &str = r#"function global:oxideEnd($oxideCode) { $oxideTok=(Get-Variable -Scope Global -Name oxideCommandToken -ValueOnly -ErrorAction SilentlyContinue); $oxideMarker=([char]27)+']633;Oxide;'+$oxideTok+';end;'+$oxideCode+';'+$pwd.ProviderPath+[char]7; $global:oxideCommandToken=$null; $oxideMarker }; function global:prompt { $oxideTok=(Get-Variable -Scope Global -Name oxideCommandToken -ValueOnly -ErrorAction SilentlyContinue); if ($null -ne $oxideTok) { $oxideExit=(Get-Variable -Scope Global -Name oxideExitCode -ValueOnly -ErrorAction SilentlyContinue); $oxideLast=(Get-Variable -Scope Global -Name LASTEXITCODE -ValueOnly -ErrorAction SilentlyContinue); $oxideCode=if($null -ne $oxideExit){$oxideExit}else{if($oxideLast){$oxideLast}else{1}}; [Console]::Write((oxideEnd $oxideCode)) } else { [Console]::Write(([char]27)+']633;Oxide;prompt;'+$pwd.ProviderPath+[char]7) }; ' ' }"#;
 
 fn resolve_pwsh() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("PATH")
@@ -28,7 +28,11 @@ fn resolve_pwsh() -> Option<PathBuf> {
     {
         return Some(found);
     }
-    let standard = PathBuf::from(r"C:\Program Files\PowerShell\7\pwsh.exe");
+    let program_files = std::env::var_os("ProgramFiles")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    let standard = program_files.join(r"PowerShell\7\pwsh.exe");
     standard.is_file().then_some(standard)
 }
 
@@ -85,7 +89,15 @@ pub fn shell_launch(
                 .map(Into::into)
                 .unwrap_or_else(|| "pwsh.exe".into()),
         ),
-        _ => ("PowerShell".to_string(), "powershell.exe".into()),
+        _ => {
+            let resolved = os_tool("powershell");
+            let program = if resolved.is_file() {
+                resolved.into_os_string()
+            } else {
+                "powershell.exe".into()
+            };
+            ("PowerShell".to_string(), program)
+        }
     };
     let mut launch = ShellLaunch {
         name,
@@ -136,7 +148,7 @@ pub fn block_script(token: &str, command: &str) -> io::Result<String> {
 pub fn completion_script(token: u32, line: &str, cursor: usize) -> Option<String> {
     let input = base64::engine::general_purpose::STANDARD.encode(line);
     Some(format!(
-        "$oxideLineText=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{input}')); $oxideCompletion=TabExpansion2 $oxideLineText {cursor}; $oxideResult=@{{replacementIndex=[Math]::Max(0,$oxideCompletion.ReplacementIndex); replacementLength=[Math]::Max(0,$oxideCompletion.ReplacementLength); matches=@($oxideCompletion.CompletionMatches | Select-Object -First 200 | ForEach-Object {{ @{{text=[string]$_.CompletionText; label=[string]$_.ListItemText; detail=[string]$_.ToolTip}} }})}} | ConvertTo-Json -Depth 5 -Compress; [Console]::Write(([char]27)+']633;Oxide;complete;{token};'+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($oxideResult))+[char]7)\r"
+        "; $oxideLineText=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{input}')); $oxideCompletion=$null; try {{ $oxideCompletion=TabExpansion2 $oxideLineText {cursor} }} catch {{ $oxideCompletion=$null }}; $oxideMatches=if($null -ne $oxideCompletion){{@($oxideCompletion.CompletionMatches | Select-Object -First 200 | ForEach-Object {{ @{{text=[string]$_.CompletionText; label=[string]$_.ListItemText; detail=[string]$_.ToolTip}} }})}}else{{@()}}; $oxideResult=@{{replacementIndex=if($null -ne $oxideCompletion){{[Math]::Max(0,$oxideCompletion.ReplacementIndex)}}else{{{cursor}}}; replacementLength=if($null -ne $oxideCompletion){{[Math]::Max(0,$oxideCompletion.ReplacementLength)}}else{{0}}; matches=$oxideMatches}} | ConvertTo-Json -Depth 5 -Compress; [Console]::Write(([char]27)+']633;Oxide;complete;{token};'+[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($oxideResult))+[char]7)\r"
     ))
 }
 
@@ -150,9 +162,9 @@ pub fn create_shell_init_file(
     Ok(None)
 }
 
-/// Windows contains a shell's tree in a Job Object, not in a process group.
-pub fn session_group(_shell_pid: u32, _master: &dyn MasterPty) -> Option<i32> {
-    None
+/// Windows contains a shell's tree in a Job Object keyed by `shell_pid`.
+pub fn session_group(shell_pid: u32, _master: &dyn MasterPty) -> Option<i32> {
+    (shell_pid > 0).then_some(shell_pid as i32)
 }
 
 /// Writes `input` to the shell. Ctrl+C (0x03) goes through ConPTY like any key: the console
@@ -187,9 +199,13 @@ pub fn running_programs(shell_pids: &[u32]) -> Vec<String> {
     super::process::descendant_programs(&roots).unwrap_or_default()
 }
 
-/// Ends a shell: killing the process ends its Job Object, and with it the rest.
-pub fn close_session(_group: Option<i32>, _grace: Duration, shell: &mut dyn ShellProcess) {
-    shell.kill();
+/// Ends a shell and its Job Object tree, releasing the Job handle.
+pub fn close_session(group: Option<i32>, grace: Duration, shell: &mut dyn ShellProcess) {
+    if let Some(pid) = group {
+        super::process::terminate_group(pid, grace, || shell.reap());
+    } else {
+        shell.kill();
+    }
 }
 
 /// Nothing outlives a Job Object.

@@ -287,6 +287,7 @@ impl UiStorage {
             let mut file = oxide_platform::fs::create_private_file(&tmp_path)?;
             file.write_all(&encoded)?;
             file.sync_all()?;
+            drop(file);
             std::fs::rename(&tmp_path, path)?;
             Ok(())
         })();

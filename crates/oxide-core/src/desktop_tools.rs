@@ -9,12 +9,8 @@ pub fn resolve(program: &str) -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
-    dirs.extend([
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-    ]);
     if cfg!(windows) {
-        for name in ["ProgramFiles", "LOCALAPPDATA"] {
+        for name in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
             if let Some(root) = std::env::var_os(name) {
                 let root = PathBuf::from(root);
                 dirs.extend([
@@ -22,8 +18,25 @@ pub fn resolve(program: &str) -> Option<PathBuf> {
                     root.join("GitHub CLI"),
                     root.join("Programs/Git/cmd"),
                     root.join("Programs/GitHub CLI"),
+                    root.join("Microsoft/WindowsApps"),
                 ]);
             }
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            dirs.push(PathBuf::from(profile).join("scoop/shims"));
+        }
+        if let Some(program_data) = std::env::var_os("ProgramData") {
+            dirs.push(PathBuf::from(program_data).join("chocolatey/bin"));
+        }
+    } else {
+        dirs.extend([
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/snap/bin"),
+            PathBuf::from("/home/linuxbrew/.linuxbrew/bin"),
+        ]);
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(PathBuf::from(home).join(".local/bin"));
         }
     }
     find_in(

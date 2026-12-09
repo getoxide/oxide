@@ -106,9 +106,26 @@ pub fn relaunch_current_app() -> std::io::Result<()> {
     Ok(())
 }
 
+fn spawn_detached_reaped(label: &'static str, mut command: std::process::Command) {
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    match command.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                diag::best_effort(label, child.wait());
+            });
+        }
+        Err(err) => diag::best_effort::<(), _>(label, Err(err)),
+    }
+}
+
 /// `open`.
 pub fn open_url(url: &str) {
-    diag::best_effort("open", crate::command::os_command("open").arg(url).spawn());
+    let mut cmd = crate::command::os_command("open");
+    cmd.arg(url);
+    spawn_detached_reaped("open", cmd);
 }
 
 /// Finder.
@@ -118,13 +135,9 @@ pub fn file_manager_name() -> &'static str {
 
 /// Shows `path` selected in Finder.
 pub fn reveal_in_file_manager(path: &Path) {
-    diag::best_effort(
-        "open",
-        crate::command::os_command("open")
-            .arg("-R")
-            .arg(path)
-            .spawn(),
-    );
+    let mut cmd = crate::command::os_command("open");
+    cmd.arg("-R").arg(path);
+    spawn_detached_reaped("open", cmd);
 }
 
 /// Shows the "Oxide Dev" icon in the Dock when running a bare development binary with no bundle,

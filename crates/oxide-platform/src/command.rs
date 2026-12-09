@@ -50,7 +50,11 @@ pub fn os_tool(name: &str) -> PathBuf {
         OsFamily::Other
     };
     let system_root = std::env::var("SystemRoot").ok();
-    os_tool_for(family, system_root.as_deref(), name)
+    let tool = os_tool_for(family, system_root.as_deref(), name);
+    if family == OsFamily::Other && tool.is_absolute() && !tool.exists() {
+        return PathBuf::from(name);
+    }
+    tool
 }
 
 fn os_tool_for(family: OsFamily, system_root: Option<&str>, name: &str) -> PathBuf {
@@ -84,6 +88,7 @@ fn os_tool_for(family: OsFamily, system_root: Option<&str>, name: &str) -> PathB
             .into()
         }
         OsFamily::Other => match name {
+            "sh" => "/bin/sh",
             "ps" => "/bin/ps",
             "fc-list" => "/usr/bin/fc-list",
             other => other,
@@ -95,22 +100,51 @@ fn os_tool_for(family: OsFamily, system_root: Option<&str>, name: &str) -> PathB
 /// Finds a CLI in `path`. Explicit paths stay explicit; Windows command names are expanded
 /// in PATHEXT order (with the standard executable extensions when PATHEXT is absent).
 pub fn find_in(path: &OsStr, program: &OsStr, pathext: Option<&OsStr>) -> Option<PathBuf> {
+    find_in_for(cfg!(windows), path, program, pathext)
+}
+
+fn find_in_for(
+    is_windows: bool,
+    path: &OsStr,
+    program: &OsStr,
+    pathext: Option<&OsStr>,
+) -> Option<PathBuf> {
     let program = Path::new(program);
-    let candidates: Vec<PathBuf> = if !cfg!(windows) || program.extension().is_some() {
+    let candidates: Vec<PathBuf> = if !is_windows {
         vec![program.to_path_buf()]
     } else {
-        pathext
+        let extensions: Vec<String> = pathext
+            .filter(|ext| !ext.is_empty())
             .unwrap_or_else(|| OsStr::new(".COM;.EXE;.BAT;.CMD"))
             .to_string_lossy()
             .split(';')
             .map(str::trim)
             .filter(|extension| !extension.is_empty())
-            .map(|extension| {
+            .map(str::to_string)
+            .collect();
+        let has_pathext = program
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                let dotted = format!(".{ext}");
+                extensions
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(&dotted))
+            });
+        if has_pathext {
+            vec![program.to_path_buf()]
+        } else {
+            let mut list = Vec::new();
+            if program.extension().is_some() {
+                list.push(program.to_path_buf());
+            }
+            for extension in &extensions {
                 let mut name = program.as_os_str().to_os_string();
                 name.push(extension);
-                PathBuf::from(name)
-            })
-            .collect()
+                list.push(PathBuf::from(name));
+            }
+            list
+        }
     };
 
     let dirs = if program.components().count() > 1 || program.is_absolute() {
@@ -175,8 +209,37 @@ mod tests {
             PathBuf::from("/usr/bin/fc-list")
         );
         assert_eq!(
+            os_tool_for(OsFamily::Other, None, "sh"),
+            PathBuf::from("/bin/sh")
+        );
+        assert_eq!(
             os_tool_for(OsFamily::Other, None, "xdg-open"),
             PathBuf::from("xdg-open")
+        );
+    }
+
+    #[test]
+    fn find_in_handles_empty_pathext_and_dotted_windows_names() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let py = dir.path().join("python3.12.EXE");
+        std::fs::write(&py, b"").expect("write");
+        assert_eq!(
+            find_in_for(
+                true,
+                dir.path().as_os_str(),
+                OsStr::new("python3.12"),
+                Some(OsStr::new("")),
+            ),
+            Some(py.clone())
+        );
+        assert_eq!(
+            find_in_for(
+                true,
+                dir.path().as_os_str(),
+                OsStr::new("python3.12.EXE"),
+                Some(OsStr::new(".EXE;.CMD")),
+            ),
+            Some(py)
         );
     }
 }

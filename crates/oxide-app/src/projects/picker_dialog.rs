@@ -95,9 +95,12 @@ impl NewTerminalPicker {
         let github_query_input = cx
             .new(|cx| InputState::new(window, cx).placeholder("Search your GitHub repositories…"));
 
-        let default_parent = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .unwrap_or_default();
+        let default_parent = if cfg!(windows) {
+            std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"))
+        } else {
+            std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"))
+        }
+        .unwrap_or_default();
 
         let _subscriptions = vec![
             cx.subscribe_in(

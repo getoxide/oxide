@@ -251,6 +251,25 @@ impl Render for TerminalHistoryModal {
             .w_full()
             .overflow_hidden()
             .rounded(theme.radius_lg)
+            .capture_action(
+                cx.listener(|this, _: &crate::shortcuts::NewTerminalPicker, _, cx| {
+                    if !cfg!(target_os = "macos")
+                        && cx
+                            .try_global::<crate::shortcuts::ShortcutsGlobal>()
+                            .and_then(|s| {
+                                crate::shortcuts::ParsedShortcut::parse(
+                                    s.binding(
+                                        crate::shortcuts::ShortcutActionId::NewTerminalPicker,
+                                    ),
+                                )
+                            })
+                            .is_some_and(|p| p.mod_key && !p.shift && !p.alt && p.key == "n")
+                    {
+                        this.move_selection(1, true, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
                 this.move_selection(-1, false, cx);
                 cx.stop_propagation();
@@ -432,14 +451,22 @@ impl Render for TerminalHistoryModal {
                         h_flex()
                             .gap_1p5()
                             .items_center()
-                            .child(Kbd::label("↵"))
+                            .child(Kbd::label(if cfg!(target_os = "macos") {
+                                "↵"
+                            } else {
+                                "Enter"
+                            }))
                             .child("Insert"),
                     )
                     .child(
                         h_flex()
                             .gap_1p5()
                             .items_center()
-                            .child(Kbd::label("⇧↵"))
+                            .child(Kbd::label(if cfg!(target_os = "macos") {
+                                "⇧↵"
+                            } else {
+                                "Shift+Enter"
+                            }))
                             .child("Run"),
                     )
                     .child(

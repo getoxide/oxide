@@ -3,6 +3,10 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use gpui_kit::component::input::{
+    Copy as InputCopy, Cut as InputCut, Paste as InputPaste, Redo as InputRedo,
+    SelectAll as InputSelectAll, Undo as InputUndo,
+};
 use gpui_kit::{
     Action, App, Global, KeyBinding, KeyBindingContextPredicate, Keystroke, Menu, MenuItem,
     OsAction, actions,
@@ -63,12 +67,6 @@ actions!(
         CodeBackspace,
         CodeIndent,
         CodeOutdent,
-        Undo,
-        Redo,
-        Cut,
-        Copy,
-        Paste,
-        SelectAll,
         Quit,
         TerminalTab,
         TerminalTabPrev,
@@ -653,7 +651,20 @@ impl ParsedShortcut {
         keystroke.key.eq_ignore_ascii_case(&self.gpui_key_name())
     }
 
-    /// Returns `true` if `binding` collides with bare `Ctrl+<letter>` or `Escape` in a Terminal.
+    /// Returns `true` if `other` resolves to the exact same keystroke on the given OS family.
+    pub fn same_on_os(&self, other: &Self, is_mac: bool) -> bool {
+        let want_ctrl_a = self.ctrl || (!is_mac && self.mod_key);
+        let want_plat_a = self.meta || (is_mac && self.mod_key);
+        let want_ctrl_b = other.ctrl || (!is_mac && other.mod_key);
+        let want_plat_b = other.meta || (is_mac && other.mod_key);
+        want_ctrl_a == want_ctrl_b
+            && want_plat_a == want_plat_b
+            && self.alt == other.alt
+            && self.shift == other.shift
+            && self.gpui_key_name() == other.gpui_key_name()
+    }
+
+    /// Returns `true` if `binding` collides with bare `Ctrl+<letter/control>` or `Escape` in a Terminal.
     pub fn is_terminal_conflict(&self, is_mac: bool) -> bool {
         if self.key == "Escape"
             && !self.mod_key
@@ -669,7 +680,10 @@ impl ParsedShortcut {
         has_ctrl
             && !has_other
             && self.key.len() == 1
-            && self.key.chars().all(|c| c.is_ascii_alphabetic())
+            && self
+                .key
+                .chars()
+                .all(|c| c.is_ascii_alphabetic() || matches!(c, '\\' | '[' | ']' | '^' | '_' | '-'))
     }
 }
 
@@ -738,12 +752,16 @@ pub fn format_shortcut_parts(binding: &str, is_mac: bool) -> Vec<String> {
             other if other.len() == 1 => other.to_ascii_uppercase(),
             other => other.to_string(),
         }
-    } else if parsed.key == " " {
-        "Space".to_string()
-    } else if parsed.key.len() == 1 {
-        parsed.key.to_ascii_uppercase()
     } else {
-        parsed.key.clone()
+        match parsed.key.as_str() {
+            "ArrowUp" => "Up".to_string(),
+            "ArrowDown" => "Down".to_string(),
+            "ArrowLeft" => "Left".to_string(),
+            "ArrowRight" => "Right".to_string(),
+            " " => "Space".to_string(),
+            other if other.len() == 1 => other.to_ascii_uppercase(),
+            other => other.to_string(),
+        }
     };
 
     let mut parts = Vec::new();
@@ -1042,7 +1060,21 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         }
     }
 
-    if let Ok(binding) = KeyBinding::load("secondary-q", Box::new(Quit), None, false, None, cx) {
+    let quit_predicate = if cfg!(target_os = "macos") {
+        None
+    } else {
+        KeyBindingContextPredicate::parse(&format!("!{TERMINAL_CONTEXT}"))
+            .ok()
+            .map(Rc::new)
+    };
+    if let Ok(binding) = KeyBinding::load(
+        "secondary-q",
+        Box::new(Quit),
+        quit_predicate,
+        false,
+        None,
+        cx,
+    ) {
         bindings.push(binding);
     }
 
@@ -1079,13 +1111,13 @@ fn build_menus() -> Vec<Menu> {
         Menu {
             name: "Edit".into(),
             items: vec![
-                MenuItem::os_action("Undo", Undo, OsAction::Undo),
-                MenuItem::os_action("Redo", Redo, OsAction::Redo),
+                MenuItem::os_action("Undo", InputUndo, OsAction::Undo),
+                MenuItem::os_action("Redo", InputRedo, OsAction::Redo),
                 MenuItem::separator(),
-                MenuItem::os_action("Cut", Cut, OsAction::Cut),
-                MenuItem::os_action("Copy", Copy, OsAction::Copy),
-                MenuItem::os_action("Paste", Paste, OsAction::Paste),
-                MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+                MenuItem::os_action("Cut", InputCut, OsAction::Cut),
+                MenuItem::os_action("Copy", InputCopy, OsAction::Copy),
+                MenuItem::os_action("Paste", InputPaste, OsAction::Paste),
+                MenuItem::os_action("Select All", InputSelectAll, OsAction::SelectAll),
                 MenuItem::separator(),
                 MenuItem::action("Find", FindInFile),
                 MenuItem::action("Find and Replace", FindAndReplace),
@@ -1532,5 +1564,22 @@ mod tests {
                 .expect("workspace predicate");
             assert_eq!(predicate.to_string(), WORKSPACE_CONTEXT);
         });
+    }
+
+    #[test]
+    fn ctrl_backslash_is_a_terminal_conflict_on_linux_and_windows() {
+        let toggle_tools = ParsedShortcut::parse("Mod+\\").expect("valid Mod+\\");
+        assert!(!toggle_tools.is_terminal_conflict(true));
+        assert!(toggle_tools.is_terminal_conflict(false));
+    }
+
+    #[test]
+    fn non_macos_arrow_shortcuts_display_short_names_and_resolve_aliases() {
+        assert_eq!(format_shortcut("Alt+Left", false), "Alt+Left");
+        assert_eq!(format_shortcut("Alt+Up", false), "Alt+Up");
+        let mod_h = ParsedShortcut::parse("Mod+H").expect("Mod+H");
+        let ctrl_h = ParsedShortcut::parse("Ctrl+H").expect("Ctrl+H");
+        assert!(mod_h.same_on_os(&ctrl_h, false));
+        assert!(!mod_h.same_on_os(&ctrl_h, true));
     }
 }

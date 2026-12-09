@@ -390,7 +390,7 @@ impl FilesView {
             return;
         }
         let rel = match self.new_file_parent.as_deref() {
-            Some(parent) if !parent.is_empty() && !raw.contains('/') => {
+            Some(parent) if !parent.is_empty() && !raw.contains('/') && !raw.contains('\\') => {
                 format!("{parent}/{raw}")
             }
             _ => raw,
@@ -498,7 +498,7 @@ impl FilesView {
             .rsplit_once('/')
             .map(|(p, _)| p.to_string())
             .unwrap_or_default();
-        let to = if !parent.is_empty() && !raw.contains('/') {
+        let to = if !parent.is_empty() && !raw.contains('/') && !raw.contains('\\') {
             format!("{parent}/{raw}")
         } else {
             raw
@@ -650,10 +650,14 @@ impl FilesView {
     }
 
     fn full_path(&self, rel_path: &str) -> PathBuf {
-        match &self.folder {
-            Some(folder) => PathBuf::from(folder).join(rel_path),
-            None => PathBuf::from(rel_path),
+        let mut out = match &self.folder {
+            Some(folder) => PathBuf::from(folder),
+            None => PathBuf::new(),
+        };
+        for part in rel_path.split(['/', '\\']).filter(|s| !s.is_empty()) {
+            out.push(part);
         }
+        out
     }
 
     fn copy_entry_path(&mut self, rel_path: &str, cx: &mut Context<Self>) {

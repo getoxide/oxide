@@ -7273,6 +7273,8 @@ fn titlebar_update_button_starts_install_on_first_click(cx: &mut TestAppContext)
                     error_text: None,
                     update_available_version: Some("9.9.9"),
                     update_installing: false,
+                    update_restart_ready: false,
+                    update_tooltip: None,
                     menu_bar: None,
                     on_toggle_sidebar: Box::new(|_, _| {}),
                     on_toggle_settings: Box::new(|_, _| {}),

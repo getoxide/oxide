@@ -84,6 +84,41 @@ const SYSTEM_MONO_FONT: &str = if cfg!(target_os = "macos") {
     "DejaVu Sans Mono"
 };
 
+fn resolved_system_font(role: FontRole, system_fonts: Option<&Vec<String>>) -> &'static str {
+    if cfg!(target_os = "macos") || cfg!(windows) {
+        return match role {
+            FontRole::Ui | FontRole::Surfaces => SYSTEM_UI_FONT,
+            FontRole::Code | FontRole::Terminal => SYSTEM_MONO_FONT,
+        };
+    }
+    let candidates: &[&str] = match role {
+        FontRole::Ui | FontRole::Surfaces => &[
+            "Cantarell",
+            "Adwaita Sans",
+            "Noto Sans",
+            "Ubuntu",
+            "DejaVu Sans",
+        ],
+        FontRole::Code | FontRole::Terminal => &[
+            "DejaVu Sans Mono",
+            "Liberation Mono",
+            "Noto Sans Mono",
+            "Ubuntu Mono",
+        ],
+    };
+    if let Some(installed) = system_fonts {
+        for &candidate in candidates {
+            if installed.iter().any(|f| f.eq_ignore_ascii_case(candidate)) {
+                return candidate;
+            }
+        }
+    }
+    match role {
+        FontRole::Ui | FontRole::Surfaces => SYSTEM_UI_FONT,
+        FontRole::Code | FontRole::Terminal => SYSTEM_MONO_FONT,
+    }
+}
+
 #[derive(Clone)]
 struct SelectOption {
     label: SharedString,
@@ -270,12 +305,16 @@ pub struct SettingsView {
 }
 
 /// The two fonts Oxide recommends for a role: its bundled font and the platform's system font.
-fn recommended_fonts(role: FontRole) -> [(&'static str, &'static str); 2] {
+fn recommended_fonts(
+    role: FontRole,
+    system_fonts: Option<&Vec<String>>,
+) -> [(&'static str, &'static str); 2] {
+    let sys = resolved_system_font(role, system_fonts);
     match role {
-        FontRole::Ui | FontRole::Surfaces => [("Inter", "Inter"), ("System", SYSTEM_UI_FONT)],
+        FontRole::Ui | FontRole::Surfaces => [("Inter", "Inter"), ("System", sys)],
         FontRole::Code | FontRole::Terminal => [
             ("JetBrains Mono", "JetBrains Mono"),
-            ("System monospace", SYSTEM_MONO_FONT),
+            ("System monospace", sys),
         ],
     }
 }
@@ -286,7 +325,7 @@ fn font_options(
     show_all: bool,
     system_fonts: Option<&Vec<String>>,
 ) -> Vec<SelectOption> {
-    let mut options: Vec<SelectOption> = recommended_fonts(role)
+    let mut options: Vec<SelectOption> = recommended_fonts(role, system_fonts)
         .into_iter()
         .map(|(label, family)| SelectOption::new(label, family))
         .collect();
@@ -1037,16 +1076,22 @@ impl SettingsView {
             return;
         }
         let m = &ev.keystroke.modifiers;
-        let has_mod = if cfg!(target_os = "macos") {
-            m.platform
-        } else {
-            m.control
-        };
+        let is_mac = cfg!(target_os = "macos");
         let mut parts = Vec::new();
-        if has_mod {
-            parts.push("Mod".to_string());
-        } else if m.control {
-            parts.push("Ctrl".to_string());
+        if is_mac {
+            if m.platform {
+                parts.push("Mod".to_string());
+            }
+            if m.control {
+                parts.push("Ctrl".to_string());
+            }
+        } else {
+            if m.control {
+                parts.push("Mod".to_string());
+            }
+            if m.platform {
+                parts.push("Meta".to_string());
+            }
         }
         if m.alt {
             parts.push("Alt".to_string());
@@ -1062,17 +1107,21 @@ impl SettingsView {
         let candidate = parts.join("+");
 
         let shortcuts = cx.global::<ShortcutsGlobal>().clone();
-        if let Some((other_id, _)) = shortcuts
-            .resolved
-            .iter()
-            .find(|(id, b)| **id != target_id && b.eq_ignore_ascii_case(&candidate))
-        {
+        let candidate_parsed = ParsedShortcut::parse(&candidate);
+        if let Some((other_id, _)) = shortcuts.resolved.iter().find(|(id, b)| {
+            **id != target_id
+                && (b.eq_ignore_ascii_case(&candidate)
+                    || candidate_parsed.as_ref().is_some_and(|cp| {
+                        ParsedShortcut::parse(b).is_some_and(|op| cp.same_on_os(&op, is_mac))
+                    }))
+        }) {
             let other_label = SHORTCUT_SPECS
                 .iter()
                 .find(|s| s.id == *other_id)
                 .map(|s| s.label)
                 .unwrap_or("another action");
-            self.shortcut_error = Some(format!("{candidate} is already bound to {other_label}."));
+            let formatted = format_shortcut(&candidate, is_mac);
+            self.shortcut_error = Some(format!("{formatted} is already bound to {other_label}."));
             cx.notify();
             return;
         }
@@ -1898,7 +1947,12 @@ impl SettingsView {
                 let id = spec.id;
                 let binding = shortcuts.binding(id).to_string();
                 let recording = self.recording_shortcut == Some(id);
-                let is_custom = binding != spec.default_binding;
+                let parsed_binding = ParsedShortcut::parse(&binding);
+                let is_custom = match (&parsed_binding, ParsedShortcut::parse(spec.default_binding))
+                {
+                    (Some(cur), Some(def)) => !cur.same_on_os(&def, is_mac),
+                    _ => binding != spec.default_binding,
+                };
                 let parts = format_shortcut_parts(&binding, is_mac);
                 let duplicates: Vec<&str> = if binding.is_empty() {
                     Vec::new()
@@ -1907,7 +1961,11 @@ impl SettingsView {
                         .iter()
                         .filter(|other| {
                             other.id != id
-                                && shortcuts.binding(other.id).eq_ignore_ascii_case(&binding)
+                                && (shortcuts.binding(other.id).eq_ignore_ascii_case(&binding)
+                                    || parsed_binding.as_ref().is_some_and(|cur| {
+                                        ParsedShortcut::parse(shortcuts.binding(other.id))
+                                            .is_some_and(|other_p| cur.same_on_os(&other_p, is_mac))
+                                    }))
                         })
                         .map(|other| other.label)
                         .collect()

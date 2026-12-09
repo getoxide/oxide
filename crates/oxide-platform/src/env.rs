@@ -6,9 +6,9 @@ use crate::imp::env as imp;
 /// user installed (in `~/.local/bin`, Homebrew, a Node version manager) are found. Call it once,
 /// first thing at startup, before any thread starts.
 ///
-/// macOS starts an app opened from the Dock or Finder with launchd's bare
-/// `/usr/bin:/bin:/usr/sbin:/sbin`, so it asks the user's login shell for its `PATH` and merges it
-/// in. Linux and Windows start the app with the session's `PATH` and change nothing.
+/// macOS and Linux desktop sessions may start a GUI app without running the user's interactive
+/// shell rc files, so both ask the user's login shell for its `PATH` and merge it in. Windows
+/// starts the app with the session's `PATH` and changes nothing.
 pub fn inherit_login_shell_path() {
     imp::inherit_login_shell_path();
 }
