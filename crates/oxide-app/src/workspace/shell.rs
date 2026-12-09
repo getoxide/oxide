@@ -993,7 +993,7 @@ impl WorkspaceShell {
                 .when_some(project_id, |m, pid| {
                     m.item(context_menu_item(
                         ("ctx-term-reveal", tab_id),
-                        "Reveal folder",
+                        crate::shared::menu::reveal_label(),
                         Some(IconName::ExternalLink),
                         true,
                         move |_, _, cx| {
@@ -1257,7 +1257,7 @@ impl WorkspaceShell {
                                         .separator()
                                         .item(context_menu_item(
                                             ("ctx-proj-reveal", pid),
-                                            "Reveal folder",
+                                            crate::shared::menu::reveal_label(),
                                             Some(IconName::ExternalLink),
                                             true,
                                             move |_, _, cx| {

@@ -935,14 +935,14 @@ impl Core {
     }
 
     /// The children of one directory of the Project's folder (`""` is the
-    /// root), without `.git` or gitignored entries.
+    /// root), without `.git`; gitignored entries are listed.
     pub fn list_dir(&self, project_id: u32, path: &str) -> Result<Vec<FileEntry>> {
         files::list_dir(Path::new(&self.checkout_path(project_id)?), path)
     }
 
     /// The children of one directory of the Terminal's folder (`""` is the folder itself),
-    /// without `.git` or gitignored entries. `path` is resolved inside the folder and may not
-    /// leave it.
+    /// without `.git`; gitignored entries are listed. `path` is resolved inside the folder and
+    /// may not leave it.
     pub fn list_terminal_dir(&self, terminal_id: u32, path: &str) -> Result<FolderListing> {
         let folder = self.terminal(terminal_id)?.live_cwd();
         let entries = files::list_dir(Path::new(&folder), path)?;
@@ -1068,6 +1068,21 @@ impl Core {
     pub fn reveal_terminal_folder(&self, terminal_id: u32) -> Result<()> {
         let folder = self.terminal(terminal_id)?.live_cwd();
         self.system().reveal_in_finder(Path::new(&folder));
+        Ok(())
+    }
+
+    /// Shows one entry of the Terminal's folder, selected, in the OS file manager. Opens something
+    /// outside the app. `path` is resolved inside the folder and may not leave it;
+    /// `expected_folder` is the folder the caller showed, like `create_terminal_file`.
+    pub fn reveal_terminal_entry(
+        &self,
+        terminal_id: u32,
+        expected_folder: &str,
+        path: &str,
+    ) -> Result<()> {
+        let folder = self.terminal_folder(terminal_id, expected_folder)?;
+        let full = files::resolve(Path::new(&folder), path)?;
+        self.system().reveal_in_finder(&full);
         Ok(())
     }
 

@@ -25,7 +25,7 @@ use oxide_core::{FileEntry, FolderWatcher};
 use crate::assets::LucideIcon;
 use crate::bridge::run_core;
 use crate::editor::file_icons::{file_icon_path, folder_icon_path};
-use crate::shared::menu::{context_menu_item, context_menu_item_lucide};
+use crate::shared::menu::{context_menu_item, context_menu_item_lucide, reveal_label};
 use crate::terminal::sidebar_entries::readable_path;
 use crate::theme::OxideTheme;
 
@@ -614,6 +614,24 @@ impl FilesView {
         .detach();
     }
 
+    /// Shows one entry of the folder, selected, in the file manager.
+    fn reveal_entry(&mut self, rel_path: String, cx: &mut Context<Self>) {
+        let (Some(terminal_id), Some(folder)) = (self.terminal_id, self.folder.clone()) else {
+            return;
+        };
+        run_core(
+            cx,
+            move |core| core.reveal_terminal_entry(terminal_id, &folder, &rel_path),
+            |this, result, cx| {
+                if let Err(err) = result {
+                    this.error = Some(err.to_string());
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+    }
+
     fn reveal_folder(&mut self, cx: &mut Context<Self>) {
         let Some(terminal_id) = self.terminal_id else {
             return;
@@ -864,7 +882,7 @@ impl Render for FilesView {
                                         .ghost()
                                         .xsmall()
                                         .icon(IconName::FolderOpen)
-                                        .tooltip("Reveal folder")
+                                        .tooltip(reveal_label())
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.reveal_folder(cx);
                                         })),
@@ -1066,6 +1084,7 @@ impl Render for FilesView {
                                                 let ent_copy = entity_ctx.clone();
                                                 let ent_copy_rel = entity_ctx.clone();
                                                 let ent_reveal = entity_ctx.clone();
+                                                let p_reveal = path_for_ctx.clone();
                                                 menu.item(context_menu_item(
                                                     SharedString::from(format!(
                                                         "ctx-file-open-{p_open}"
@@ -1198,12 +1217,12 @@ impl Render for FilesView {
                                                     SharedString::from(format!(
                                                         "ctx-file-reveal-{path_for_ctx}"
                                                     )),
-                                                    "Reveal folder",
+                                                    reveal_label(),
                                                     Some(IconName::ExternalLink),
                                                     true,
                                                     move |_, _, cx| {
                                                         ent_reveal.update(cx, |this, cx| {
-                                                            this.reveal_folder(cx);
+                                                            this.reveal_entry(p_reveal.clone(), cx);
                                                         });
                                                     },
                                                 ))

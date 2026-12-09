@@ -71,11 +71,22 @@ pub fn open_url(url: &str) {
     );
 }
 
-/// Opens the file manager at `path`.
+/// There is no one file manager on Linux.
+pub fn file_manager_name() -> &'static str {
+    "File Manager"
+}
+
+/// Opens the file manager at `path`, or at the folder of a file: `xdg-open` on a file would
+/// launch its application instead.
 pub fn reveal_in_file_manager(path: &Path) {
+    let folder = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
     diag::best_effort(
         "xdg-open",
-        crate::command::os_command("xdg-open").arg(path).spawn(),
+        crate::command::os_command("xdg-open").arg(folder).spawn(),
     );
 }
 

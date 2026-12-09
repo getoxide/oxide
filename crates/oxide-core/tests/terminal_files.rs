@@ -9,9 +9,21 @@
 mod support;
 
 use crossbeam_channel::Receiver;
-use oxide_core::{Core, Error, ShellKind, TerminalSettings};
+use oxide_core::{Core, Error, LockExt as _, ShellKind, System, TerminalSettings};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct RecordingSystem {
+    revealed: Mutex<Vec<PathBuf>>,
+}
+
+impl System for RecordingSystem {
+    fn reveal_in_finder(&self, path: &Path) {
+        self.revealed.lock_recover().push(path.into());
+    }
+}
 
 struct Fixture {
     _tmp: tempfile::TempDir,
@@ -148,6 +160,43 @@ fn a_path_that_leaves_the_terminal_folder_is_refused() {
         );
     }
     assert!(!f.home.join("escaped.txt").exists());
+    f.core.close_terminal(terminal).unwrap();
+}
+
+#[test]
+fn revealing_an_entry_shows_that_file_not_just_the_folder() {
+    if !support::unix_only("a POSIX shell") {
+        return;
+    }
+    let f = fixture();
+    let system = Arc::new(RecordingSystem::default());
+    f.core.set_system(system.clone());
+    std::fs::create_dir_all(f.home.join("assets/icons")).unwrap();
+    std::fs::write(f.home.join("assets/icons/app.svg"), "<svg/>").unwrap();
+    let (terminal, output) = f.terminal();
+    f.run(terminal, &output, &cd(&f.home), "home");
+    let folder = f.folder(terminal);
+
+    f.core
+        .reveal_terminal_entry(terminal, &folder, "assets/icons/app.svg")
+        .unwrap();
+    f.core
+        .reveal_terminal_entry(terminal, &folder, "assets/icons")
+        .unwrap();
+    assert_eq!(
+        system.revealed.lock_recover().as_slice(),
+        [
+            f.home.join("assets/icons/app.svg"),
+            f.home.join("assets/icons")
+        ]
+    );
+
+    assert!(matches!(
+        f.core
+            .reveal_terminal_entry(terminal, &folder, "../outside"),
+        Err(Error::InvalidPath(_))
+    ));
+    assert_eq!(system.revealed.lock_recover().len(), 2);
     f.core.close_terminal(terminal).unwrap();
 }
 
