@@ -142,6 +142,7 @@ fn usable_home_override(path: &Path) -> bool {
 /// Initializes `gpui-kit`, bundled fonts, Oxide globals, theme, shortcuts, and the updater.
 pub fn init_app(core: &Arc<Core>, storage: UiStorage, cx: &mut App) {
     gpui_kit::init(cx);
+    gpui_kit::base::Root::register_plugin(cx, shared::smooth_scroll::SmoothWheelPlugin::new);
     editor::language_rules::register_language_rules(cx);
     register_bundled_fonts(cx);
 

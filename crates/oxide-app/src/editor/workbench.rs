@@ -1,7 +1,7 @@
 //! Multi-tab Code workbench with `gpui-kit` `Editor`, optimistic saves, Quick Open,
 //! Problems drawer, Language popover, and native LSP integration.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
@@ -68,6 +68,7 @@ use super::navigation::{
     DocumentSymbolItem, clamp_line_col, enclosing_symbol_chain, filter_document_symbols,
     parse_line_col_input, path_segments, symbol_kind_label,
 };
+use super::scroll_filter::{CodeScrollFilterElement, CodeScrollFilterState};
 use super::settings::{
     AutoIndentOption, CodeEditorSettings, LineNumbersOption, RenderWhitespaceOption,
     TAB_SIZE_OPTIONS, WordWrapOption,
@@ -906,6 +907,7 @@ pub struct CodeWorkbenchView {
     watch_generation: u64,
     _watch_poll: Task<()>,
     disk_check_generation: u64,
+    trackpad_scroll_filter: Rc<RefCell<CodeScrollFilterState>>,
 }
 
 impl CodeWorkbenchView {
@@ -1017,6 +1019,7 @@ impl CodeWorkbenchView {
                 }
             }),
             disk_check_generation: 0,
+            trackpad_scroll_filter: Rc::new(RefCell::new(CodeScrollFilterState::default())),
         }
     }
 
@@ -4992,7 +4995,7 @@ impl Render for CodeWorkbenchView {
                                         let format_on_paste = self.settings.format_on_paste;
                                         let tab_truncated = tab.truncated;
                                         let line_height = self.settings.line_height;
-                                        Editor::new(&tab.editor_state)
+                                        let editor = Editor::new(&tab.editor_state)
                                             .bordered(false)
                                             .appearance(false)
                                             .readonly(tab.truncated)
@@ -5039,7 +5042,11 @@ impl Render for CodeWorkbenchView {
                                                 })
                                             })
                                             .h_full()
-                                            .w_full()
+                                            .w_full();
+                                        CodeScrollFilterElement::new(
+                                            &self.trackpad_scroll_filter,
+                                            editor,
+                                        )
                                     }),
                                 )
                                 .into_any_element()
