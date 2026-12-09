@@ -1010,6 +1010,28 @@ impl Core {
         Ok(files::watch_folders(Path::new(&folder), dirs))
     }
 
+    /// Watches `dirs` inside Project `project_id` (`""` is the checkout root), each without its
+    /// subfolders, so open editor tabs can detect on-disk changes.
+    pub fn watch_project_folders(
+        &self,
+        project_id: u32,
+        dirs: &[String],
+    ) -> Result<Option<FolderWatcher>> {
+        let root = self.checkout_path(project_id)?;
+        Ok(files::watch_folders(Path::new(&root), dirs))
+    }
+
+    /// Watches `dirs` inside an absolute folder `folder` (`""` is `folder` itself), each without
+    /// its subfolders, so open editor tabs outside any Project can detect on-disk changes.
+    pub fn watch_folder_paths(
+        &self,
+        folder: &str,
+        dirs: &[String],
+    ) -> Result<Option<FolderWatcher>> {
+        let root = resolve_folder_root(folder)?;
+        Ok(files::watch_folders(&root, dirs))
+    }
+
     /// Where a file of a Terminal's folder should open in Code: inside the innermost Project
     /// holding it, or directly in the Terminal's folder when outside every Project.
     /// `path` is resolved inside the folder and may not leave it.
