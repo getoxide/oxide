@@ -39,11 +39,12 @@ pub struct MarkdownContext<'a> {
     pub text_views: Option<Rc<RefCell<MarkdownViewCache>>>,
 }
 
-/// A cleaned segment of GitHub Markdown: either prose/blocks or an embedded image.
+/// A cleaned Markdown segment: prose/blocks, an embedded image, or a local Mermaid fence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MarkdownSegment {
     Text(SharedString),
     Image { alt: String, url: String },
+    Mermaid { source: String },
 }
 
 /// A virtualizable top-level block of GitHub Markdown for `list(...)` rendering.
@@ -283,11 +284,19 @@ fn clean_markdown_source(src: &str, allow_local_images: bool) -> String {
     let with_times = replace_relative_times(&no_dependabot);
     let with_imgs = replace_img_tags_with_markdown(&with_times, allow_local_images);
 
-    // Strip link reference definitions (`[vc]: https://...`) and `<br>` tags.
+    // Strip link reference definitions (`[vc]: https://...`) and prose `<br>` tags. Code fences
+    // are data: in particular, Mermaid labels use `<br/>` for their own line breaks.
     let mut lines = Vec::new();
+    let mut in_fence = false;
     for line in with_imgs.lines() {
         let trimmed = line.trim_start();
-        if trimmed.starts_with('[')
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            lines.push(line.to_string());
+            continue;
+        }
+        if !in_fence
+            && trimmed.starts_with('[')
             && !trimmed.starts_with("[^")
             && let Some(close) = trimmed.find("]:")
         {
@@ -296,10 +305,13 @@ fn clean_markdown_source(src: &str, allow_local_images: bool) -> String {
                 continue;
             }
         }
-        let cleaned_line = line
-            .replace("<br>", "\n")
-            .replace("<br/>", "\n")
-            .replace("<br />", "\n");
+        let cleaned_line = if in_fence {
+            line.to_string()
+        } else {
+            line.replace("<br>", "\n")
+                .replace("<br/>", "\n")
+                .replace("<br />", "\n")
+        };
         lines.push(cleaned_line);
     }
     lines.join("\n")
@@ -414,11 +426,13 @@ fn parse_markdown_image_at(
 fn split_markdown_segments_with_policy(
     src: &str,
     allow_local_images: bool,
+    allow_mermaid: bool,
 ) -> Vec<MarkdownSegment> {
     let cleaned = clean_markdown_source(src, allow_local_images);
     let mut segments: Vec<MarkdownSegment> = Vec::new();
     let mut text_buf = String::new();
     let mut in_fence = false;
+    let mut mermaid_source: Option<String> = None;
 
     let flush_text = |buf: &mut String, out: &mut Vec<MarkdownSegment>| {
         let trimmed = buf.trim();
@@ -432,6 +446,27 @@ fn split_markdown_segments_with_policy(
 
     for line in cleaned.split('\n') {
         let trimmed = line.trim_start();
+        if let Some(source) = mermaid_source.as_mut() {
+            if trimmed.starts_with("```") {
+                let source = mermaid_source.take().unwrap_or_default();
+                segments.push(MarkdownSegment::Mermaid {
+                    source: source.trim().to_string(),
+                });
+            } else {
+                source.push_str(line);
+                source.push('\n');
+            }
+            continue;
+        }
+        if allow_mermaid
+            && trimmed
+                .strip_prefix("```")
+                .is_some_and(|language| language.trim().eq_ignore_ascii_case("mermaid"))
+        {
+            flush_text(&mut text_buf, &mut segments);
+            mermaid_source = Some(String::new());
+            continue;
+        }
         if trimmed.starts_with("```") {
             in_fence = !in_fence;
             text_buf.push_str(line);
@@ -463,6 +498,11 @@ fn split_markdown_segments_with_policy(
         }
         text_buf.push('\n');
     }
+    if let Some(source) = mermaid_source {
+        segments.push(MarkdownSegment::Mermaid {
+            source: source.trim().to_string(),
+        });
+    }
     flush_text(&mut text_buf, &mut segments);
     segments
 }
@@ -470,13 +510,13 @@ fn split_markdown_segments_with_policy(
 /// Cleans GitHub Markdown and splits out embedded HTTPS images as separate segments so they
 /// can be fetched through Core and clicked to open in the Image Lightbox.
 pub fn split_markdown_segments(src: &str) -> Vec<MarkdownSegment> {
-    split_markdown_segments_with_policy(src, false)
+    split_markdown_segments_with_policy(src, false, false)
 }
 
-/// Splits Code workspace Markdown into prose and image segments, including local references.
-/// Callers must resolve local paths through Core before reading them.
+/// Splits Code workspace Markdown into prose, image, and Mermaid segments, including local
+/// references. Callers must resolve local paths through Core before reading them.
 pub fn split_local_markdown_segments(src: &str) -> Vec<MarkdownSegment> {
-    split_markdown_segments_with_policy(src, true)
+    split_markdown_segments_with_policy(src, true, true)
 }
 
 const MAX_MARKDOWN_CACHE_ENTRIES: usize = 1024;
@@ -955,7 +995,9 @@ pub fn split_markdown_blocks(src: &str) -> Vec<MarkdownBlock> {
             MarkdownSegment::Text(chunk) => MarkdownSegment::Text(SharedString::from(
                 extract_ref_link_definitions(chunk.as_ref(), &mut ref_defs),
             )),
-            img @ MarkdownSegment::Image { .. } => img,
+            segment @ MarkdownSegment::Image { .. } | segment @ MarkdownSegment::Mermaid { .. } => {
+                segment
+            }
         })
         .collect();
     let ref_defs_block = (!ref_defs.is_empty()).then(|| ref_defs.join("\n"));
@@ -967,6 +1009,11 @@ pub fn split_markdown_blocks(src: &str) -> Vec<MarkdownBlock> {
                 split_text_chunk_into_blocks(chunk.as_ref(), ref_defs_block.as_deref(), &mut blocks)
             }
             MarkdownSegment::Image { alt, url } => blocks.push(MarkdownBlock::Image { alt, url }),
+            MarkdownSegment::Mermaid { source } => split_text_chunk_into_blocks(
+                &format!("```mermaid\n{source}\n```"),
+                ref_defs_block.as_deref(),
+                &mut blocks,
+            ),
         }
     }
     blocks
@@ -1283,6 +1330,17 @@ pub fn render_markdown(
             MarkdownSegment::Image { alt, url } => {
                 children.push(render_markdown_image(&base_id, seg_idx, alt, url, md, cx));
             }
+            MarkdownSegment::Mermaid { source } => {
+                let seg_id = SharedString::from(format!("{base_id}-mermaid-{seg_idx}"));
+                let markdown = SharedString::from(format!("```mermaid\n{source}\n```"));
+                children.push(render_markdown_text_chunk(
+                    seg_id,
+                    &markdown,
+                    md,
+                    md_style.clone(),
+                    cx,
+                ));
+            }
         }
     }
 
@@ -1490,6 +1548,28 @@ updated-dependencies:
             segment,
             MarkdownSegment::Image { url, .. } if !is_https_url(url)
         )));
+    }
+
+    #[test]
+    fn local_markdown_extracts_mermaid_fences_without_changing_github_markdown() {
+        let source = "Before\n\n```mermaid\nflowchart LR\n  A[\"one<br/>two\"] -.-> B[(Store)]\n```\n\nAfter\n\n```rust\nlet br = \"<br/>\";\n```\n";
+        let local = split_local_markdown_segments(source);
+        assert!(local.iter().any(|segment| matches!(
+            segment,
+            MarkdownSegment::Mermaid { source }
+                if source == "flowchart LR\n  A[\"one<br/>two\"] -.-> B[(Store)]"
+        )));
+        assert!(local.iter().any(|segment| matches!(
+            segment,
+            MarkdownSegment::Text(text) if text.contains("let br = \"<br/>\";")
+        )));
+
+        let github = split_markdown_segments(source);
+        assert!(
+            !github
+                .iter()
+                .any(|segment| matches!(segment, MarkdownSegment::Mermaid { .. }))
+        );
     }
 
     #[test]

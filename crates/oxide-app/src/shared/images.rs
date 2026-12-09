@@ -15,8 +15,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, Global, Image, ImageFormat, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Task, TestSupportExt as _,
-    Window, div, px,
+    IntoElement, ParentElement as _, Render, RenderImage, SharedString, Styled as _, Task,
+    TestSupportExt as _, Window, div, px,
 };
 use oxide_core::SignedImage;
 
@@ -822,6 +822,11 @@ impl Render for ImageLightboxView {
     }
 }
 
+enum LightboxImage {
+    Image(Arc<Image>),
+    Rendered(Arc<RenderImage>),
+}
+
 /// Opens a large centered Image Lightbox dialog for an issue/PR/comment image.
 pub fn open_image_lightbox(
     image: Arc<Image>,
@@ -833,7 +838,7 @@ pub fn open_image_lightbox(
     cx: &mut App,
 ) {
     open_image_lightbox_inner(
-        image,
+        LightboxImage::Image(image),
         natural_size,
         alt,
         url,
@@ -852,11 +857,39 @@ pub fn open_local_image_lightbox(
     window: &mut Window,
     cx: &mut App,
 ) {
-    open_image_lightbox_inner(image, natural_size, alt, path, None, window, cx);
+    open_image_lightbox_inner(
+        LightboxImage::Image(image),
+        natural_size,
+        alt,
+        path,
+        None,
+        window,
+        cx,
+    );
+}
+
+/// Opens the Image Lightbox for an SVG already rasterized off the UI thread.
+pub fn open_local_rendered_image_lightbox(
+    image: Arc<RenderImage>,
+    natural_size: Option<(u32, u32)>,
+    alt: String,
+    path: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    open_image_lightbox_inner(
+        LightboxImage::Rendered(image),
+        natural_size,
+        alt,
+        path,
+        None,
+        window,
+        cx,
+    );
 }
 
 fn open_image_lightbox_inner(
-    image: Arc<Image>,
+    image: LightboxImage,
     natural_size: Option<(u32, u32)>,
     alt: String,
     url: String,
@@ -872,7 +905,14 @@ fn open_image_lightbox_inner(
         alt.into()
     };
     let dialog_id = Rc::new(Cell::new(None));
-    let inspection = cx.new(|cx| ImageInspectionState::new("lightbox", image, natural_size, cx));
+    let inspection = cx.new(|cx| match image {
+        LightboxImage::Image(image) => {
+            ImageInspectionState::new("lightbox", image, natural_size, cx)
+        }
+        LightboxImage::Rendered(image) => {
+            ImageInspectionState::new_rendered("lightbox", image, natural_size, cx)
+        }
+    });
     inspection.update(cx, |state, _| state.focus_on_next_render());
     let view = cx.new(|_| ImageLightboxView {
         inspection,

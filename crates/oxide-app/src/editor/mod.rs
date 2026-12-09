@@ -9,6 +9,7 @@ pub mod indentation;
 pub mod language_rules;
 pub mod languages;
 pub mod lsp;
+mod mermaid;
 pub mod navigation;
 pub mod preview;
 pub mod settings;
