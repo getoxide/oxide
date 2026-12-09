@@ -217,6 +217,10 @@ impl PreviewCapability {
         }
     }
 
+    pub(crate) fn is_markdown(self) -> bool {
+        matches!(self, Self::DualMode(PreviewKind::Markdown))
+    }
+
     pub(crate) fn is_preview_only(self) -> bool {
         matches!(self, Self::PreviewOnly(_))
     }
@@ -240,6 +244,17 @@ pub(crate) fn raster_image_format(path: &str) -> Option<ImageFormat> {
         "ico" => Some(ImageFormat::Ico),
         "tiff" | "tif" => Some(ImageFormat::Tiff),
         _ => None,
+    }
+}
+
+pub(crate) fn markdown_image_format(path: &str) -> Option<ImageFormat> {
+    if path
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("svg"))
+    {
+        Some(ImageFormat::Svg)
+    } else {
+        raster_image_format(path)
     }
 }
 
@@ -398,11 +413,55 @@ pub(crate) fn normalize_markdown_link(markdown_path: &str, href: &str) -> Option
     Some(MarkdownLink::File(segments.join("/")))
 }
 
+/// Resolves a local Markdown image to a root-relative path without touching the filesystem.
+/// Core's bounded binary reader remains the authority for canonical root and symlink containment.
+pub(crate) fn normalize_markdown_image(markdown_path: &str, source: &str) -> Option<String> {
+    let source = source.trim();
+    if source.is_empty() || source.chars().any(char::is_control) {
+        return None;
+    }
+    if url::Url::parse(source).is_ok() || source.starts_with(['/', '\\']) || source.contains('\\') {
+        return None;
+    }
+    let encoded_path = source.split(['#', '?']).next().unwrap_or_default();
+    if encoded_path.is_empty() {
+        return None;
+    }
+    let decoded = percent_encoding::percent_decode_str(encoded_path)
+        .decode_utf8()
+        .ok()?;
+    if decoded.starts_with(['/', '\\'])
+        || decoded.contains('\\')
+        || decoded.chars().any(char::is_control)
+    {
+        return None;
+    }
+
+    let mut segments: Vec<&str> = markdown_path
+        .rsplit_once('/')
+        .map_or(Vec::new(), |(parent, _)| {
+            parent.split('/').filter(|part| !part.is_empty()).collect()
+        });
+    for segment in decoded.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop()?;
+            }
+            _ => segments.push(segment),
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some(segments.join("/"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        DelimitedBounds, DelimitedKind, MarkdownLink, extract_frontmatter, normalize_markdown_link,
-        parse_delimited, preview_capability,
+        DelimitedBounds, DelimitedKind, MarkdownLink, extract_frontmatter,
+        normalize_markdown_image, normalize_markdown_link, parse_delimited, preview_capability,
     };
     use gpui_kit::ImageFormat;
 
@@ -508,6 +567,61 @@ mod tests {
             "..\\secret.md",
         ] {
             assert_eq!(normalize_markdown_link("README.md", href), None, "{href}");
+        }
+    }
+
+    #[test]
+    fn normalizes_local_markdown_images_inside_the_markdown_root() {
+        for (markdown_path, source, expected) in [
+            (
+                "docs/guide/README.md",
+                "../assets/My%20Diagram.png?raw=1#preview",
+                "docs/assets/My Diagram.png",
+            ),
+            (
+                "docs/guide/README.md",
+                "./images/logo.svg#icon",
+                "docs/guide/images/logo.svg",
+            ),
+            (
+                "docs/guide/README.md",
+                "../../assets/photo.webp",
+                "assets/photo.webp",
+            ),
+            (
+                "README.md",
+                "images/hash%23and%3Fquery.jpg?raw=1",
+                "images/hash#and?query.jpg",
+            ),
+        ] {
+            assert_eq!(
+                normalize_markdown_image(markdown_path, source).as_deref(),
+                Some(expected),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_local_markdown_images_that_leave_the_root_or_use_a_scheme() {
+        for source in [
+            "../outside.png",
+            "/etc/passwd",
+            "C:\\secret.png",
+            "file:///etc/passwd",
+            "https://example.com/image.png",
+            "%2Fetc%2Fpasswd",
+            "..%2Foutside.png",
+            "..%5Coutside.png",
+            "%00.png",
+            "%0Aoutside.png",
+            "",
+        ] {
+            assert_eq!(
+                normalize_markdown_image("README.md", source),
+                None,
+                "{source}"
+            );
         }
     }
 

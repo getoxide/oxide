@@ -707,7 +707,7 @@ struct ImageLightboxView {
     inspection: Entity<ImageInspectionState>,
     title: SharedString,
     url: String,
-    workspace_model: Entity<WorkspaceModel>,
+    workspace_model: Option<Entity<WorkspaceModel>>,
     dialog_id: Rc<Cell<Option<DialogId>>>,
 }
 
@@ -781,18 +781,21 @@ impl Render for ImageLightboxView {
                             .gap_1p5()
                             .items_center()
                             .flex_shrink_0()
-                            .child(
-                                Button::new("lightbox-open-browser")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(IconName::ExternalLink)
-                                    .label("Open in browser")
-                                    .on_click(move |_, window, cx| {
-                                        workspace_model.update(cx, |model, cx| {
-                                            model.open_external_link(&url, window, cx)
-                                        });
-                                    }),
-                            )
+                            .when_some(workspace_model, |row, workspace_model| {
+                                let url = url.clone();
+                                row.child(
+                                    Button::new("lightbox-open-browser")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::ExternalLink)
+                                        .label("Open in browser")
+                                        .on_click(move |_, window, cx| {
+                                            workspace_model.update(cx, |model, cx| {
+                                                model.open_external_link(&url, window, cx)
+                                            });
+                                        }),
+                                )
+                            })
                             .child(div().w(px(1.0)).h(px(16.0)).bg(palette.border))
                             .child(
                                 Button::new("lightbox-close")
@@ -826,6 +829,38 @@ pub fn open_image_lightbox(
     alt: String,
     url: String,
     workspace_model: Entity<WorkspaceModel>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    open_image_lightbox_inner(
+        image,
+        natural_size,
+        alt,
+        url,
+        Some(workspace_model),
+        window,
+        cx,
+    );
+}
+
+/// Opens the same Image Lightbox for a local file, without a browser action.
+pub fn open_local_image_lightbox(
+    image: Arc<Image>,
+    natural_size: Option<(u32, u32)>,
+    alt: String,
+    path: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    open_image_lightbox_inner(image, natural_size, alt, path, None, window, cx);
+}
+
+fn open_image_lightbox_inner(
+    image: Arc<Image>,
+    natural_size: Option<(u32, u32)>,
+    alt: String,
+    url: String,
+    workspace_model: Option<Entity<WorkspaceModel>>,
     window: &mut Window,
     cx: &mut App,
 ) {

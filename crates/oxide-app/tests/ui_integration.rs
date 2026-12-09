@@ -34,7 +34,7 @@ use oxide_app_lib::workspace::model::{RightTool, WorkspaceModel};
 use oxide_app_lib::workspace::shell::WorkspaceShell;
 use oxide_app_lib::workspace::split_layout::Half;
 use oxide_app_lib::{init_app, schedule_startup_check};
-use oxide_core::Core;
+use oxide_core::{Core, MAX_MEDIA_BYTES};
 
 fn synthetic_raster_bytes(format: image::ImageFormat) -> Vec<u8> {
     let mut pixels = image::RgbImage::new(2, 3);
@@ -1000,6 +1000,217 @@ fn code_workbench_markdown_defaults_to_preview_and_preserves_mode_per_tab(cx: &m
         assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Code));
         assert!(window.try_find("code-view-mode").is_none());
         assert!(window.try_find("preview-view-mode").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn code_workbench_markdown_loads_local_raster_and_svg_and_opens_lightbox(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-local-images");
+    std::fs::create_dir_all(repo_dir.join("docs/guide")).expect("create guide");
+    std::fs::create_dir_all(repo_dir.join("docs/assets")).expect("create assets");
+    std::fs::write(
+        repo_dir.join("docs/assets/pixel one.png"),
+        synthetic_raster_bytes(image::ImageFormat::Png),
+    )
+    .expect("write PNG");
+    std::fs::write(
+        repo_dir.join("docs/guide/vector.svg"),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="3" viewBox="0 0 2 3"><rect width="2" height="3" fill="red"/></svg>"#,
+    )
+    .expect("write SVG");
+    std::fs::write(
+        repo_dir.join("docs/guide/README.md"),
+        "![Pixel](../assets/pixel%20one.png?raw=1#preview)\n\n<img src=\"./vector.svg\" alt=\"Vector\">\n",
+    )
+    .expect("write README");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("docs/guide/README.md".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let raster = "markdown-local-image:../assets/pixel%20one.png?raw=1#preview:0";
+        let vector = "markdown-local-image:./vector.svg:1";
+        assert!(window.find(raster).visible());
+        assert!(window.find(vector).visible());
+        window.click(raster, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("github-image-lightbox").is_some());
+        assert_eq!(window.find("lightbox-zoom-readout").label(), Some("100%"));
+        window.click("lightbox-close", cx);
+        assert!(window.try_find("github-image-lightbox").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn code_workbench_markdown_local_image_failures_have_safe_fallbacks(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-image-failures");
+    std::fs::create_dir_all(&repo_dir).expect("create repo");
+    std::fs::write(repo_dir.join("corrupt.png"), b"not a PNG").expect("write corrupt image");
+    std::fs::write(repo_dir.join("broken.svg"), "<svg").expect("write corrupt SVG");
+    let oversized = std::fs::File::create(repo_dir.join("oversize.png")).expect("create oversized");
+    oversized
+        .set_len(MAX_MEDIA_BYTES + 1)
+        .expect("size oversized image");
+    std::fs::write(
+        temp.path().join("outside.png"),
+        synthetic_raster_bytes(image::ImageFormat::Png),
+    )
+    .expect("write outside image");
+    std::fs::write(
+        repo_dir.join("README.md"),
+        "![Missing](missing.png)\n\n![Corrupt](corrupt.png)\n\n![Oversize](oversize.png)\n\n![Escape](../outside.png)\n\n![Absolute](/etc/passwd)\n\n![Broken SVG](broken.svg)\n",
+    )
+    .expect("write README");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("README.md".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        for (source, segment_ix) in [
+            ("missing.png", 0),
+            ("corrupt.png", 1),
+            ("oversize.png", 2),
+            ("../outside.png", 3),
+            ("/etc/passwd", 4),
+            ("broken.svg", 5),
+        ] {
+            let fallback = format!("markdown-local-image-fallback:{source}:{segment_ix}");
+            assert!(
+                window
+                    .find(gpui_kit::SharedString::from(fallback.clone()))
+                    .visible(),
+                "{fallback}"
+            );
+            assert!(
+                window
+                    .try_find(gpui_kit::SharedString::from(format!(
+                        "markdown-local-image:{source}:{segment_ix}"
+                    )))
+                    .is_none(),
+                "{source} must not render as loaded"
+            );
+        }
+        assert!(
+            window
+                .find("markdown-local-image-fallback:oversize.png:2")
+                .label()
+                .is_some_and(|label| label.contains("too large"))
+        );
+        assert!(
+            window
+                .find("markdown-local-image-fallback:broken.svg:5")
+                .label()
+                .is_some_and(|label| label.contains("corrupted"))
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn code_workbench_folder_markdown_local_images_update_live_in_split(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let folder = temp.path().join("projectless-images");
+    std::fs::create_dir_all(&folder).expect("create folder");
+    std::fs::write(
+        folder.join("before.png"),
+        synthetic_raster_bytes(image::ImageFormat::Png),
+    )
+    .expect("write PNG");
+    std::fs::write(
+        folder.join("after.svg"),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="5"><rect width="4" height="5" fill="blue"/></svg>"#,
+    )
+    .expect("write SVG");
+    std::fs::write(folder.join("README.md"), "![Before](./before.png)\n").expect("write README");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let root = folder.to_string_lossy().into_owned();
+    let (handle, wb) = open_test_window(cx, 1100., 700., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new_folder(root, Rc::new(|_, _| {}), cx))
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("README.md".to_string(), true, window, cx);
+            view.set_maximized_code(true, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("markdown-local-image:./before.png:0").visible());
+        window.click("split-view-mode", cx);
+        assert!(window.try_find("markdown-split").is_some());
+        let editor = wb.read(cx).active_editor_state().expect("editor").clone();
+        editor.update(cx, |state, cx| {
+            state.replace_all(
+                "# Updated\n\n<img src=\"./after.svg\" alt=\"After\">\n",
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            wb.read(cx).active_preview_source(),
+            Some("# Updated\n\n<img src=\"./after.svg\" alt=\"After\">\n")
+        );
+        assert!(window.find("markdown-local-image:./after.svg:1").visible());
+        assert!(
+            window
+                .try_find("markdown-local-image:./before.png:0")
+                .is_none()
+        );
+        assert!(window.try_find("markdown-split").is_some());
     })
     .unwrap();
 }

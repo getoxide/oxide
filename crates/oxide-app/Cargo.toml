@@ -58,8 +58,10 @@ lsp-types = { version = "0.97.0", features = ["proposed"] }
 minisign-verify = "0.3.0"
 oxide-core = { path = "../oxide-core" }
 oxide-platform = { path = "../oxide-platform" }
+percent-encoding = "2"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
+roxmltree = "0.21"
 semver = "1.0.28"
 serde = { workspace = true }
 serde_json = { workspace = true }
