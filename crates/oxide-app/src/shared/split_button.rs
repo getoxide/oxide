@@ -14,10 +14,12 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, AnyElement, App, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
+    px,
 };
 
 use crate::assets::LucideIcon;
+use crate::shared::loading::MaterialSpinner;
 use crate::theme::OxideTheme;
 
 pub type SplitButtonAction = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -100,8 +102,23 @@ pub fn render_split_button(props: SplitButtonProps, cx: &App) -> AnyElement {
         .when_some(props.tooltip, |el, tip| {
             el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         })
-        .when_some(props.icon, |el, ic| {
-            el.child(Icon::new(ic).size(px(14.0)).text_color(fg_col))
+        .when(props.loading, |el| {
+            el.child(
+                div()
+                    .id(SharedString::from(format!("{prefix}-loading")))
+                    .test_support()
+                    .flex_shrink_0()
+                    .child(
+                        MaterialSpinner::new(SharedString::from(format!("{prefix}-spinner")))
+                            .with_size(px(14.0))
+                            .color(fg_col),
+                    ),
+            )
+        })
+        .when(!props.loading, |el| {
+            el.when_some(props.icon, |el, ic| {
+                el.child(Icon::new(ic).size(px(14.0)).text_color(fg_col))
+            })
         })
         .child(props.label);
 

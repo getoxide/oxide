@@ -8,8 +8,8 @@ use std::sync::Arc;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
-    v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, Size, StyledExt as _, WindowExt as _,
+    h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -19,6 +19,7 @@ use gpui_kit::{
 use oxide_core::{CheckState, ReviewState, SignedImage, TimelineItem};
 
 use super::avatar::render_avatar;
+use super::loading::ButtonLoadingExt as _;
 use super::markdown::{
     MarkdownContext, MarkdownViewCache, format_relative_iso, render_label_badge, render_markdown,
 };
@@ -287,9 +288,16 @@ pub fn render_timeline_item(
                                 )))
                                 .primary()
                                 .xsmall()
-                                .loading(props.submitting)
                                 .disabled(props.submitting)
-                                .label("Save")
+                                .material_loading(
+                                    SharedString::from(format!(
+                                        "{id_prefix}-edit-save-spinner-{idx}"
+                                    )),
+                                    props.submitting,
+                                    None,
+                                    "Save",
+                                    Size::XSmall,
+                                )
                                 .on_click(move |_, _, cx| {
                                     let body = input_for_save.read(cx).value().to_string();
                                     on_save(cid_save.clone(), body, cx);

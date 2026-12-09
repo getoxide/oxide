@@ -1,15 +1,19 @@
 //! Shared animated loading indicators and skeleton placeholders for GitHub lists,
 //! details, timelines, templates, and embedded images.
 
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::time::Duration;
 
-use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, Sizable, Size, StyledExt as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, Div, ElementId, Hsla, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, Pixels, SharedString, Styled as _, TestSupportExt as _,
-    bounce, div, ease_in_out, px, relative,
+    Animation, AnimationExt as _, AnyElement, App, Bounds, Div, ElementId, Hsla,
+    InteractiveElement as _, IntoElement, LineCap, LineJoin, ParentElement as _, PathBuilder,
+    PathStyle, Pixels, RenderOnce, SharedString, StrokeOptions, Styled as _, TestSupportExt as _,
+    Window, bounce, canvas, div, ease_in_out, point, px, relative,
 };
 
 use super::avatar::render_avatar;
@@ -66,13 +70,216 @@ fn skeleton_circle(size_px: f32, color: Hsla) -> Div {
         .flex_shrink_0()
 }
 
+const MATERIAL_SPINNER_PERIOD_MS: u64 = 4000;
+const MATERIAL_MIN_SWEEP_RAD: f32 = 24.0 * PI / 180.0;
+const MATERIAL_SWEEP_ADVANCE_RAD: f32 = 240.0 * PI / 180.0;
+
+/// Solves cubic-bezier(0.4, 0.0, 0.2, 1.0) (Material Design standard easing) for `x in [0, 1]`.
+pub(crate) fn material_standard_ease(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    // Cubic Bezier with P0=(0,0), P1=(0.4, 0.0), P2=(0.2, 1.0), P3=(1,1)
+    // x(t) = 3*(1-t)^2*t*0.4 + 3*(1-t)*t^2*0.2 + t^3
+    // y(t) = 3*(1-t)^2*t*0.0 + 3*(1-t)*t^2*1.0 + t^3 = 3*(1-t)*t^2 + t^3
+    let mut t = x;
+    for _ in 0..4 {
+        let u = 1.0 - t;
+        let bx = 3.0 * u * u * t * 0.4 + 3.0 * u * t * t * 0.2 + t * t * t;
+        let dbx = 3.0 * u * u * 0.4 + 6.0 * u * t * (0.2 - 0.4) + 3.0 * t * t * (1.0 - 0.2);
+        if dbx.abs() < 1e-6 {
+            break;
+        }
+        t = (t - (bx - x) / dbx).clamp(0.0, 1.0);
+    }
+    let u = 1.0 - t;
+    3.0 * u * t * t + t * t * t
+}
+
+/// Computes `(start_angle, sweep_angle)` in radians for a Google Material indeterminate spinner
+/// at normalized cycle progress `delta in [0.0, 1.0]` over a 4000ms (3-cycle) period.
+pub(crate) fn material_spinner_angles(delta: f32) -> (f32, f32) {
+    let delta = delta.rem_euclid(1.0);
+    let u = delta * 3.0;
+    let cycle = u.floor().min(2.0);
+    let t = u - cycle;
+
+    let (tail, head) = if t < 0.5 {
+        (
+            0.0,
+            MATERIAL_MIN_SWEEP_RAD + material_standard_ease(t * 2.0) * MATERIAL_SWEEP_ADVANCE_RAD,
+        )
+    } else {
+        (
+            material_standard_ease((t - 0.5) * 2.0) * MATERIAL_SWEEP_ADVANCE_RAD,
+            MATERIAL_MIN_SWEEP_RAD + MATERIAL_SWEEP_ADVANCE_RAD,
+        )
+    };
+
+    let container_rot = delta * 3.0 * TAU;
+    let start_angle = -FRAC_PI_2 + container_rot + cycle * MATERIAL_SWEEP_ADVANCE_RAD + tail;
+    let sweep_angle = (head - tail).clamp(MATERIAL_MIN_SWEEP_RAD, TAU - 0.01);
+    (start_angle, sweep_angle)
+}
+
+fn paint_material_arc(
+    bounds: Bounds<Pixels>,
+    start_angle: f32,
+    sweep_angle: f32,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let actual_size = bounds.size.width.min(bounds.size.height).as_f32();
+    let stroke_width = (actual_size * 0.14).clamp(1.5, 2.6);
+    let radius = ((actual_size - stroke_width) / 2.0 - 0.5).max(1.0);
+    let center = bounds.center();
+
+    let pt = |angle: f32| {
+        let (sin, cos) = angle.sin_cos();
+        point(center.x + px(radius * cos), center.y + px(radius * sin))
+    };
+
+    let mut path = PathBuilder::default().with_style(PathStyle::Stroke(StrokeOptions {
+        line_width: stroke_width,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Default::default()
+    }));
+
+    path.move_to(pt(start_angle));
+    let radii = point(px(radius), px(radius));
+    if sweep_angle > PI {
+        let mid_angle = start_angle + sweep_angle * 0.5;
+        let end_angle = start_angle + sweep_angle;
+        path.arc_to(radii, px(0.0), false, true, pt(mid_angle));
+        path.arc_to(radii, px(0.0), false, true, pt(end_angle));
+    } else {
+        let end_angle = start_angle + sweep_angle;
+        path.arc_to(radii, px(0.0), false, true, pt(end_angle));
+    }
+
+    if let Ok(built) = path.build() {
+        window.paint_path(built, color);
+    }
+}
+
+/// Google Material Design indeterminate circular loading indicator.
+#[derive(IntoElement)]
+pub struct MaterialSpinner {
+    id: ElementId,
+    size: Size,
+    color: Option<Hsla>,
+}
+
+impl MaterialSpinner {
+    /// Creates a new Material circular spinner with the given element ID.
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        Self {
+            id: id.into(),
+            size: Size::Medium,
+            color: None,
+        }
+    }
+
+    /// Sets an explicit stroke color; when unset, inherits `window.text_style().color`.
+    pub fn color(mut self, color: Hsla) -> Self {
+        self.color = Some(color);
+        self
+    }
+}
+
+impl Sizable for MaterialSpinner {
+    fn with_size(mut self, size: impl Into<Size>) -> Self {
+        self.size = size.into();
+        self
+    }
+}
+
+impl RenderOnce for MaterialSpinner {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let size_px = match self.size {
+            Size::XSmall => px(12.0),
+            Size::Small => px(14.0),
+            Size::Medium => px(16.0),
+            Size::Large => px(20.0),
+            Size::Size(s) => s,
+        };
+        let explicit_color = self.color;
+        let reduce_motion = cx.reduce_motion();
+
+        div()
+            .id(self.id)
+            .flex_shrink_0()
+            .size(size_px)
+            .with_animation(
+                "material-spinner-spin",
+                Animation::new(Duration::from_millis(MATERIAL_SPINNER_PERIOD_MS)).repeat_synced(),
+                move |el, delta| {
+                    let (start_angle, sweep_angle) = if reduce_motion {
+                        (-FRAC_PI_2, MATERIAL_SWEEP_ADVANCE_RAD)
+                    } else {
+                        material_spinner_angles(delta)
+                    };
+                    el.child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                let color =
+                                    explicit_color.unwrap_or_else(|| window.text_style().color);
+                                paint_material_arc(bounds, start_angle, sweep_angle, color, window);
+                            },
+                        )
+                        .size_full(),
+                    )
+                },
+            )
+    }
+}
+
 /// Compact spinning indicator for toolbar refreshes and inline loading states.
 pub fn render_compact_spinner(cx: &App) -> AnyElement {
     let palette = OxideTheme::read(cx).palette;
-    Spinner::new()
+    MaterialSpinner::new("compact-material-spinner")
         .xsmall()
         .color(palette.text_muted)
         .into_any_element()
+}
+
+/// Extension trait for rendering a [`Button`] with a [`MaterialSpinner`] when loading.
+pub trait ButtonLoadingExt {
+    fn material_loading(
+        self,
+        spinner_id: impl Into<ElementId>,
+        loading: bool,
+        icon: Option<LucideIcon>,
+        label: impl Into<SharedString>,
+        spinner_size: Size,
+    ) -> Self;
+}
+
+impl ButtonLoadingExt for Button {
+    fn material_loading(
+        self,
+        spinner_id: impl Into<ElementId>,
+        loading: bool,
+        icon: Option<LucideIcon>,
+        label: impl Into<SharedString>,
+        spinner_size: Size,
+    ) -> Self {
+        let label: SharedString = label.into();
+        if loading {
+            self.disabled(true)
+                .accessibility_label(label.clone())
+                .child(MaterialSpinner::new(spinner_id).with_size(spinner_size))
+                .child(
+                    div()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(label),
+                )
+        } else {
+            self.when_some(icon, |b, ic| b.icon(ic)).label(label)
+        }
+    }
 }
 
 /// Animated skeleton bar suitable for a loading navigation title.
@@ -614,4 +821,83 @@ pub fn render_image_loading_placeholder(alt: &str, radius: Pixels, cx: &App) -> 
                 .child(label),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::{Context, Render, size};
+
+    #[test]
+    fn material_spinner_angles_loop_seamlessly_across_cycles() {
+        let (start_0, sweep_0) = material_spinner_angles(0.0);
+        let (start_1, sweep_1) = material_spinner_angles(1.0);
+        assert!(
+            (start_0 - start_1).abs() < 1e-4,
+            "start angle should wrap smoothly: {start_0} vs {start_1}"
+        );
+        assert!(
+            (sweep_0 - sweep_1).abs() < 1e-4,
+            "sweep angle should wrap smoothly: {sweep_0} vs {sweep_1}"
+        );
+
+        for i in 0..=300 {
+            let delta = i as f32 / 300.0;
+            let (start, sweep) = material_spinner_angles(delta);
+            assert!(start.is_finite());
+            assert!(
+                (MATERIAL_MIN_SWEEP_RAD - 1e-4..TAU).contains(&sweep),
+                "sweep out of range at delta={delta}: {sweep}"
+            );
+        }
+
+        // Cycle boundaries at 1/3 and 2/3 should be continuous.
+        let eps = 1e-4;
+        for boundary in [1.0 / 3.0, 2.0 / 3.0] {
+            let (s_before, w_before) = material_spinner_angles(boundary - eps);
+            let (s_after, w_after) = material_spinner_angles(boundary + eps);
+            assert!(
+                (s_before - s_after).abs() < 0.05,
+                "start discontinuity at {boundary}: {s_before} vs {s_after}"
+            );
+            assert!(
+                (w_before - w_after).abs() < 0.05,
+                "sweep discontinuity at {boundary}: {w_before} vs {w_after}"
+            );
+        }
+    }
+
+    struct SpinnerTestHost;
+
+    impl Render for SpinnerTestHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().child(MaterialSpinner::new("test-material-spinner"))
+        }
+    }
+
+    #[gpui_kit::test]
+    fn material_spinner_respects_reduce_motion(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let window = cx.open_window(size(px(100.), px(100.)), |_, _| SpinnerTestHost);
+        cx.run_until_parked();
+
+        assert_eq!(
+            window
+                .update(cx, |_, window, cx| window.simulate_next_frame(cx))
+                .expect("window update"),
+            0
+        );
+
+        cx.update(|cx| cx.set_reduce_motion(false));
+        window
+            .update(cx, |_, _, cx| cx.notify())
+            .expect("notify spinner host");
+        cx.run_until_parked();
+        assert!(
+            window
+                .update(cx, |_, window, cx| window.simulate_next_frame(cx))
+                .expect("window update")
+                > 0
+        );
+    }
 }

@@ -5,8 +5,8 @@ use std::rc::Rc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, TitleBar,
-    h_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, Size,
+    TitleBar, h_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -15,6 +15,7 @@ use gpui_kit::{
 };
 
 use crate::assets::LucideIcon;
+use crate::shared::loading::ButtonLoadingExt as _;
 use crate::shortcuts::{ShortcutActionId, ShortcutsGlobal};
 
 /// Trailing inset of the macOS titlebar buttons, matching the traffic lights' leading margin.
@@ -157,13 +158,18 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                                 .primary()
                                 .xsmall()
                                 .occlude()
-                                .loading(props.update_installing)
                                 .disabled(props.update_installing)
-                                .label(if props.update_installing {
-                                    "Installing…".to_string()
-                                } else {
-                                    format!("Update {version}")
-                                })
+                                .material_loading(
+                                    "titlebar-update-spinner",
+                                    props.update_installing,
+                                    None,
+                                    if props.update_installing {
+                                        "Installing…".to_string()
+                                    } else {
+                                        format!("Update {version}")
+                                    },
+                                    Size::XSmall,
+                                )
                                 .tooltip("Download, verify, and install this update")
                                 .on_click(move |_, window, cx| {
                                     on_update(window, cx);
