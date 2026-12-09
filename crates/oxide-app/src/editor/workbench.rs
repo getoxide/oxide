@@ -1,4 +1,4 @@
-//! Multi-tab Code workbench with `gpui-kit` `Editor`, Markdown Code/Preview/Split modes,
+//! Multi-tab Code workbench with `gpui-kit` `Editor`, Markdown/delimited Code/Preview/Split modes,
 //! preview-only raster inspection, optimistic saves, Quick Open, Problems, and native LSP integration.
 
 use std::cell::{Cell, RefCell};
@@ -17,6 +17,7 @@ use gpui_kit::component::input::{
     RangeDecorationCollection, RangeDecorationStyle, Rope, TabSize, TextDecoration,
     TextDecorationCollection, ToggleCodeActions,
 };
+use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
@@ -32,7 +33,7 @@ use gpui_kit::{
     FocusHandle, Focusable as _, FontWeight, HighlightStyle, Hsla, ImageFormat,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render,
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    TestSupportExt as _, WeakEntity, Window, deferred, div, px, relative,
+    TestSupportExt as _, WeakEntity, Window, deferred, div, px, relative, rems,
 };
 use lsp_types::{
     DiagnosticSeverity as LspSeverity, Documentation, SignatureHelp, SignatureHelpTriggerKind,
@@ -72,8 +73,9 @@ use super::navigation::{
     parse_line_col_input, path_segments, symbol_kind_label,
 };
 use super::preview::{
+    DELIMITED_PREVIEW_COLUMN_LIMIT, DELIMITED_PREVIEW_ROW_LIMIT, DelimitedBounds, DelimitedTable,
     FileViewMode, MarkdownLink, PreviewCapability, extract_frontmatter, normalize_markdown_link,
-    preview_capability,
+    parse_delimited, preview_capability,
 };
 use super::settings::{
     AutoIndentOption, CodeEditorSettings, LineNumbersOption, RenderWhitespaceOption,
@@ -136,6 +138,7 @@ struct EditorTab {
     view_mode: FileViewMode,
     split_requested: bool,
     preview_content: String,
+    delimited_table: Option<DelimitedTable>,
     preview_generation: u64,
     _preview_task: Option<Task<()>>,
     raster_error: Option<RasterPreviewError>,
@@ -204,6 +207,16 @@ impl EditorTab {
             .clone()
             .unwrap_or_else(|| editor_language(&self.path).to_string())
     }
+
+    fn refresh_delimited_table(&mut self) {
+        self.delimited_table = self.preview_capability.delimited_kind().map(|kind| {
+            parse_delimited(
+                &self.preview_content,
+                kind,
+                DelimitedBounds::new(DELIMITED_PREVIEW_ROW_LIMIT, DELIMITED_PREVIEW_COLUMN_LIMIT),
+            )
+        });
+    }
 }
 
 type QuickOpenPickCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
@@ -214,7 +227,7 @@ const QUICK_OPEN_INDEX_LIMIT: usize = 50_000;
 const QUICK_OPEN_MAX_RESULTS: usize = 40;
 const QUICK_OPEN_DEBOUNCE_MS: u64 = 50;
 const SYNTAX_DIAG_DEBOUNCE_MS: u64 = 400;
-const MARKDOWN_PREVIEW_DEBOUNCE_MS: u64 = 200;
+const PREVIEW_DEBOUNCE_MS: u64 = 200;
 
 fn raster_format_label(format: ImageFormat) -> &'static str {
     match format {
@@ -1119,8 +1132,11 @@ impl CodeWorkbenchView {
             return;
         }
         tab.split_requested = mode == FileViewMode::Split;
-        if mode == FileViewMode::Preview {
+        if matches!(mode, FileViewMode::Preview | FileViewMode::Split) {
             tab.preview_content = tab.editor_state.read(cx).value().to_string();
+            tab.refresh_delimited_table();
+        }
+        if mode == FileViewMode::Preview {
             focus_handle.focus(window, cx);
         } else {
             let editor = tab.editor_state.clone();
@@ -1573,6 +1589,7 @@ impl CodeWorkbenchView {
             view_mode,
             split_requested: false,
             preview_content: String::new(),
+            delimited_table: None,
             preview_generation: 0,
             _preview_task: None,
             raster_error: None,
@@ -1643,6 +1660,7 @@ impl CodeWorkbenchView {
                         tab.saved_content = fc.content.clone();
                         tab.last_text = fc.content.clone();
                         tab.preview_content = fc.content.clone();
+                        tab.refresh_delimited_table();
                         tab.dirty = false;
                         let editor_state = tab.editor_state.clone();
                         let content_for_editor = fc.content.clone();
@@ -2014,7 +2032,7 @@ impl CodeWorkbenchView {
         }
     }
 
-    fn schedule_markdown_preview(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+    fn schedule_dual_mode_preview(&mut self, rel_path: &str, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) else {
             return;
         };
@@ -2028,7 +2046,7 @@ impl CodeWorkbenchView {
         let path = rel_path.to_string();
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(MARKDOWN_PREVIEW_DEBOUNCE_MS))
+                .timer(Duration::from_millis(PREVIEW_DEBOUNCE_MS))
                 .await;
             let _updated = this.update(cx, |this, cx| {
                 let Some(tab) = this.tabs.iter_mut().find(|tab| tab.path == path) else {
@@ -2036,6 +2054,7 @@ impl CodeWorkbenchView {
                 };
                 if tab.preview_generation == generation && tab.view_mode == FileViewMode::Split {
                     tab.preview_content = content;
+                    tab.refresh_delimited_table();
                     cx.notify();
                 }
             });
@@ -2093,7 +2112,7 @@ impl CodeWorkbenchView {
         self.sync_tab_visuals(rel_path, true, false, cx);
         self.refresh_tab_symbols_debounced(rel_path, cx);
         self.schedule_syntax_diagnostics(rel_path, cx);
-        self.schedule_markdown_preview(rel_path, cx);
+        self.schedule_dual_mode_preview(rel_path, cx);
         if dirty_changed || (dirty && was_preview) {
             cx.notify();
         }
@@ -2931,25 +2950,41 @@ impl CodeWorkbenchView {
             .into_any_element()
     }
 
-    fn render_active_markdown_split(
+    fn render_active_dual_mode_split(
         &self,
         view: WeakEntity<Self>,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        let preview = self.render_active_markdown_preview(view, cx)?;
         let tab = self.active_tab()?;
+        let is_delimited = tab.preview_capability.delimited_kind().is_some();
+        let preview = self.render_active_dual_mode_preview(view, cx)?;
         let editor = Self::render_editor(tab, &self.settings, cx);
+        let (split_id, resizable_id, code_pane_id, preview_pane_id) = if is_delimited {
+            (
+                "delimited-split",
+                "delimited-split-resizable",
+                "delimited-code-pane",
+                "delimited-preview-pane",
+            )
+        } else {
+            (
+                "markdown-split",
+                "markdown-split-resizable",
+                "markdown-code-pane",
+                "markdown-preview-pane",
+            )
+        };
         Some(
             div()
-                .id("markdown-split")
+                .id(split_id)
                 .test_support()
                 .size_full()
                 .child(
-                    h_resizable("markdown-split-resizable")
+                    h_resizable(resizable_id)
                         .child(
                             resizable_panel().size_range(px(240.)..Pixels::MAX).child(
                                 div()
-                                    .id("markdown-code-pane")
+                                    .id(code_pane_id)
                                     .test_support()
                                     .size_full()
                                     .child(editor),
@@ -2958,7 +2993,7 @@ impl CodeWorkbenchView {
                         .child(
                             resizable_panel().size_range(px(240.)..Pixels::MAX).child(
                                 div()
-                                    .id("markdown-preview-pane")
+                                    .id(preview_pane_id)
                                     .test_support()
                                     .size_full()
                                     .child(preview),
@@ -2969,13 +3004,28 @@ impl CodeWorkbenchView {
         )
     }
 
+    fn render_active_dual_mode_preview(
+        &self,
+        view: WeakEntity<Self>,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let tab = self.active_tab()?;
+        if tab.preview_capability.delimited_kind().is_some() {
+            Self::render_delimited_preview(tab, cx)
+        } else {
+            self.render_active_markdown_preview(view, cx)
+        }
+    }
+
     fn render_active_markdown_preview(
         &self,
         view: WeakEntity<Self>,
         cx: &mut App,
     ) -> Option<AnyElement> {
         let tab = self.active_tab()?;
-        if !tab.preview_capability.is_dual_mode() {
+        if !tab.preview_capability.is_dual_mode()
+            || tab.preview_capability.delimited_kind().is_some()
+        {
             return None;
         }
         let document = extract_frontmatter(&tab.preview_content);
@@ -3041,6 +3091,148 @@ impl CodeWorkbenchView {
                                 });
                             }),
                     ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_delimited_row(
+        row: &[String],
+        row_ix: usize,
+        column_count: usize,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let is_header = row_ix == 0;
+        let row_element = h_flex()
+            .w_full()
+            .flex_none()
+            .border_b_1()
+            .border_color(theme.border)
+            .when(is_header, |row| row.bg(theme.muted).font_semibold())
+            .when(!is_header && row_ix.is_multiple_of(2), |row| {
+                row.bg(theme.muted.opacity(0.35))
+            })
+            .children((0..column_count).map(|column_ix| {
+                let value = row.get(column_ix).map_or("", String::as_str);
+                let label = if is_header && value.is_empty() {
+                    format!("Column {}", column_ix + 1)
+                } else {
+                    value.replace('\n', " ↵ ")
+                };
+                div()
+                    .w_48()
+                    .flex_none()
+                    .overflow_hidden()
+                    .px_3()
+                    .py_1p5()
+                    .border_r_1()
+                    .border_color(theme.border)
+                    .whitespace_nowrap()
+                    .truncate()
+                    .text_sm()
+                    .text_color(theme.foreground)
+                    .child(
+                        Label::new(label)
+                            .id(("delimited-cell", row_ix * column_count + column_ix))
+                            .w_full()
+                            .truncate(),
+                    )
+            }));
+        if is_header {
+            row_element
+                .id("delimited-table-header")
+                .test_support()
+                .into_any_element()
+        } else {
+            row_element.into_any_element()
+        }
+    }
+
+    fn render_delimited_preview(tab: &EditorTab, cx: &App) -> Option<AnyElement> {
+        let table = tab.delimited_table.as_ref()?;
+        let theme = cx.theme();
+        let rows_truncated = table.total_rows() > table.rows().len();
+        let columns_truncated = table.total_columns() > table.displayed_columns();
+        let truncation = match (rows_truncated, columns_truncated) {
+            (true, true) => Some(format!(
+                "Showing {} of {} rows and {} of {} columns. Remaining data is available in Code.",
+                table.rows().len(),
+                table.total_rows(),
+                table.displayed_columns(),
+                table.total_columns()
+            )),
+            (true, false) => Some(format!(
+                "Showing {} of {} rows. Remaining data is available in Code.",
+                table.rows().len(),
+                table.total_rows()
+            )),
+            (false, true) => Some(format!(
+                "Showing {} of {} columns. Remaining data is available in Code.",
+                table.displayed_columns(),
+                table.total_columns()
+            )),
+            (false, false) => None,
+        };
+        let content = if table.rows().is_empty() {
+            v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child("No rows to preview"),
+                )
+                .into_any_element()
+        } else {
+            v_flex()
+                .id("delimited-table-content")
+                .test_support()
+                .w(rems(table.displayed_columns() as f32 * 12.))
+                .flex_none()
+                .children(table.rows().iter().enumerate().map(|(row_ix, row)| {
+                    Self::render_delimited_row(row, row_ix, table.displayed_columns(), cx)
+                }))
+                .into_any_element()
+        };
+        Some(
+            v_flex()
+                .id("delimited-table-preview")
+                .test_support()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .bg(theme.background)
+                .text_color(theme.foreground)
+                .when_some(truncation, |preview, message| {
+                    preview.child(
+                        h_flex()
+                            .id("delimited-truncation-notice")
+                            .test_support()
+                            .aria_label(message.clone())
+                            .w_full()
+                            .flex_none()
+                            .px_3()
+                            .py_2()
+                            .gap_2()
+                            .items_center()
+                            .bg(theme.warning)
+                            .text_color(theme.warning_foreground)
+                            .text_xs()
+                            .child(Icon::new(IconName::TriangleAlert).xsmall())
+                            .child(message),
+                    )
+                })
+                .child(
+                    div()
+                        .id("delimited-table-viewport")
+                        .test_support()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(div().size_full().overflow_scrollbar().child(content)),
                 )
                 .into_any_element(),
         )
@@ -4796,12 +4988,11 @@ impl Drop for CodeWorkbenchView {
 impl Render for CodeWorkbenchView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity().downgrade();
-        let (markdown_preview, markdown_split) =
-            if self.active_view_mode() == Some(FileViewMode::Split) {
-                (None, self.render_active_markdown_split(view, cx))
-            } else {
-                (self.render_active_markdown_preview(view, cx), None)
-            };
+        let (dual_mode_preview, dual_mode_split) = match self.active_view_mode() {
+            Some(FileViewMode::Split) => (None, self.render_active_dual_mode_split(view, cx)),
+            Some(FileViewMode::Preview) => (self.render_active_dual_mode_preview(view, cx), None),
+            _ => (None, None),
+        };
         let theme = cx.theme();
         let palette = OxideTheme::read(cx).palette;
         let active_tab = self.active_tab();
@@ -4827,6 +5018,17 @@ impl Render for CodeWorkbenchView {
                 status.push_str(&format!(" · {}%", inspection.read(cx).zoom_percentage()));
             }
             Some(status)
+        });
+        let active_delimited_status = active_tab.and_then(|tab| {
+            if tab.view_mode == FileViewMode::Code {
+                return None;
+            }
+            let table = tab.delimited_table.as_ref()?;
+            Some(format!(
+                "{} rows · {} columns",
+                table.total_rows(),
+                table.total_columns()
+            ))
         });
         let active_lang = active_tab.map(EditorTab::effective_language);
         let active_server_lang = if active_is_raster {
@@ -5423,16 +5625,16 @@ impl Render for CodeWorkbenchView {
                                 )
                                 .into_any_element()
                         } else if tab.view_mode == FileViewMode::Preview {
-                            markdown_preview.unwrap_or_else(|| {
+                            dual_mode_preview.unwrap_or_else(|| {
                                 v_flex()
                                     .size_full()
                                     .items_center()
                                     .justify_center()
-                                    .child("Markdown preview unavailable")
+                                    .child("Preview unavailable")
                                     .into_any_element()
                             })
                         } else if tab.view_mode == FileViewMode::Split {
-                            markdown_split.unwrap_or_else(|| {
+                            dual_mode_split.unwrap_or_else(|| {
                                 div()
                                     .size_full()
                                     .child("Split preview unavailable")
@@ -5824,6 +6026,18 @@ impl Render for CodeWorkbenchView {
                                         .child(msg),
                                 )
                             })
+                            .when_some(active_delimited_status, |el, status| {
+                                el.child(
+                                    div()
+                                        .id("delimited-table-status")
+                                        .test_support()
+                                        .aria_label(status.clone())
+                                        .whitespace_nowrap()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(status),
+                                )
+                            })
                             .when_some(active_raster_status, |el, status| {
                                 el.child(
                                     div()
@@ -6078,6 +6292,7 @@ impl Render for CodeWorkbenchView {
                                                                                             &tab.path,
                                                                                             Some(lang),
                                                                                         );
+                                                                                    tab.refresh_delimited_table();
                                                                                     if !tab
                                                                                         .preview_capability
                                                                                         .is_dual_mode()

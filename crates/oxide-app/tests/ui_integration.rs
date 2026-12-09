@@ -18,7 +18,9 @@ use gpui_kit::{
     ScrollDelta, Styled as _, TestAppContext, Window, WindowBounds, WindowOptions, div, point, px,
     size,
 };
-use oxide_app_lib::editor::preview::FileViewMode;
+use oxide_app_lib::editor::preview::{
+    DELIMITED_PREVIEW_COLUMN_LIMIT, DELIMITED_PREVIEW_ROW_LIMIT, FileViewMode,
+};
 use oxide_app_lib::editor::workbench::CodeWorkbenchView;
 use oxide_app_lib::shared::images::open_image_lightbox;
 use oxide_app_lib::shared::menu::context_menu_item;
@@ -672,6 +674,254 @@ fn code_workbench_raster_errors_and_non_previewable_binary_cards(cx: &mut TestAp
                 }
             }
             assert!(window.try_find("code-editor-view").is_none());
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn code_workbench_delimited_files_default_to_native_preview_and_support_all_modes(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("delimited-modes");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(
+        repo_dir.join("data.csv"),
+        "name,notes,extra\r\nalpha,\"comma, \"\"q\"\"\r\nnew\",x\r\nbeta,plain,unused\r\n",
+    )
+    .expect("write CSV");
+    std::fs::write(
+        repo_dir.join("data.tsv"),
+        "name\tnotes\nalpha\t\"tab\tand\nnewline\"\n",
+    )
+    .expect("write TSV");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 1100., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("data.csv".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Preview));
+        assert!(window.try_find("delimited-table-preview").is_some());
+        assert!(window.try_find("delimited-table-header").is_some());
+        assert!(window.try_find("code-editor-view").is_none());
+        assert_eq!(
+            window.find("delimited-table-status").label(),
+            Some("3 rows · 3 columns")
+        );
+        let painted = gpui_kit::base::test_support::texts(window)
+            .iter()
+            .map(|text| text.text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(painted.contains("comma, \"q\" ↵ new"), "{painted}");
+
+        window.click("code-view-mode", cx);
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Code));
+        assert!(window.try_find("code-editor-view").is_some());
+        assert!(window.try_find("delimited-table-preview").is_none());
+        window.click("preview-view-mode", cx);
+        assert!(window.try_find("delimited-table-preview").is_some());
+
+        wb.update(cx, |view, cx| view.set_maximized_code(true, cx));
+        window.render_frame(cx);
+        window.click("split-view-mode", cx);
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Split));
+        assert!(window.try_find("delimited-split").is_some());
+        assert!(window.try_find("code-editor-view").is_some());
+        assert!(window.try_find("delimited-table-preview").is_some());
+
+        wb.update(cx, |view, cx| {
+            view.open_file("data.tsv".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Preview));
+        assert!(window.try_find("delimited-table-preview").is_some());
+        assert_eq!(
+            window.find("delimited-table-status").label(),
+            Some("2 rows · 2 columns")
+        );
+        let painted = gpui_kit::base::test_support::texts(window)
+            .iter()
+            .map(|text| text.text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(painted.contains("tab\tand ↵ newline"), "{painted}");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn code_workbench_delimited_preview_scrolls_updates_live_and_reports_truncation(
+    cx: &mut TestAppContext,
+) {
+    use oxide_app_lib::theme::{Appearance, THEME_SYSTEM, apply_theme};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("delimited-live");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let row_count = DELIMITED_PREVIEW_ROW_LIMIT + 2;
+    let column_count = DELIMITED_PREVIEW_COLUMN_LIMIT + 2;
+    let mut source = (0..column_count)
+        .map(|column| format!("Column {column}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    for row in 1..row_count {
+        source.push('\n');
+        source.push_str(
+            &(0..column_count)
+                .map(|column| format!("r{row}c{column}"))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    source.push('\n');
+    std::fs::write(repo_dir.join("large.csv"), source).expect("write large CSV");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 900., 600., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("large.csv".to_string(), false, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("delimited-table-status").label(),
+            Some(format!("{row_count} rows · {column_count} columns").as_str())
+        );
+        assert_eq!(
+            window.find("delimited-truncation-notice").label(),
+            Some(
+                format!(
+                    "Showing {} of {row_count} rows and {} of {column_count} columns. Remaining data is available in Code.",
+                    DELIMITED_PREVIEW_ROW_LIMIT, DELIMITED_PREVIEW_COLUMN_LIMIT
+                )
+                .as_str()
+            )
+        );
+        let initial = window.find("delimited-table-content").bounds().origin;
+        window.scroll(
+            "delimited-table-viewport",
+            ScrollDelta::Pixels(point(px(0.), px(-80.))),
+            cx,
+        );
+        let vertically_scrolled = window.find("delimited-table-content").bounds().origin;
+        assert!(vertically_scrolled.y < initial.y - px(60.));
+        window.scroll(
+            "delimited-table-viewport",
+            ScrollDelta::Pixels(point(px(-120.), px(0.))),
+            cx,
+        );
+        let horizontally_scrolled = window.find("delimited-table-content").bounds().origin;
+        assert!(horizontally_scrolled.x < initial.x - px(100.));
+        assert_eq!(horizontally_scrolled.y, vertically_scrolled.y);
+
+        wb.update(cx, |view, cx| view.set_maximized_code(true, cx));
+        window.render_frame(cx);
+        window.click("split-view-mode", cx);
+        let editor = wb.read(cx).active_editor_state().expect("editor").clone();
+        editor.update(cx, |state, cx| {
+            state.replace_all("name,value\nbefore,row\n", window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(wb.read(cx).is_active_dirty());
+        assert!(wb.read(cx).active_tab_is_pinned());
+        assert!(window.try_find("delimited-truncation-notice").is_some());
+    })
+    .unwrap();
+
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            wb.read(cx).active_preview_source(),
+            Some("name,value\nbefore,row\n")
+        );
+        assert!(window.try_find("delimited-truncation-notice").is_none());
+        assert_eq!(
+            window.find("delimited-table-status").label(),
+            Some("2 rows · 2 columns")
+        );
+        let painted = gpui_kit::base::test_support::texts(window)
+            .iter()
+            .map(|text| text.text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(painted.contains("before"), "{painted}");
+        assert!(painted.contains("row"), "{painted}");
+
+        window.click("code-view-mode", cx);
+        let editor = wb.read(cx).active_editor_state().expect("editor").clone();
+        editor.update(cx, |state, cx| {
+            state.replace_all("name,value\nafter,immediate\n", window, cx);
+        });
+        window.click("preview-view-mode", cx);
+        assert_eq!(
+            wb.read(cx).active_preview_source(),
+            Some("name,value\nafter,immediate\n")
+        );
+    })
+    .unwrap();
+
+    for theme in [THEME_OXIDE_LIGHT, THEME_SYSTEM, THEME_OXIDE_DARK] {
+        cx.update_window(handle, |_, window, cx| {
+            apply_theme(
+                Appearance {
+                    theme_name: theme.to_string(),
+                    ..Default::default()
+                },
+                cx,
+            );
+            window.render_frame(cx);
+            assert!(window.try_find("delimited-table-preview").is_some());
+            assert!(window.try_find("delimited-table-header").is_some());
+            let painted = gpui_kit::base::test_support::texts(window)
+                .iter()
+                .map(|text| text.text())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(painted.contains("after"), "{painted}");
+            assert!(painted.contains("immediate"), "{painted}");
         })
         .unwrap();
     }

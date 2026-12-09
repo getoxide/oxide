@@ -1,4 +1,4 @@
-//! File preview capabilities, raster classification, and Markdown preview source/link processing.
+//! File preview capabilities, bounded delimited parsing, raster classification, and Markdown processing.
 
 use gpui_kit::ImageFormat;
 
@@ -9,18 +9,212 @@ pub enum FileViewMode {
     Split,
 }
 
+// Bound the retained GPUI tree to 2,500 cells while still parsing the complete source for totals.
+pub const DELIMITED_PREVIEW_ROW_LIMIT: usize = 100;
+pub const DELIMITED_PREVIEW_COLUMN_LIMIT: usize = 25;
+
+/// Delimited text dialect selected from the file extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DelimitedKind {
+    Csv,
+    Tsv,
+}
+
+impl DelimitedKind {
+    fn delimiter(self) -> char {
+        match self {
+            Self::Csv => ',',
+            Self::Tsv => '\t',
+        }
+    }
+}
+
+/// Maximum numbers of parsed records and fields retained for rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DelimitedBounds {
+    rows: usize,
+    columns: usize,
+}
+
+impl DelimitedBounds {
+    pub const fn new(rows: usize, columns: usize) -> Self {
+        Self { rows, columns }
+    }
+
+    pub const fn rows(self) -> usize {
+        self.rows
+    }
+
+    pub const fn columns(self) -> usize {
+        self.columns
+    }
+}
+
+/// Bounded table cells plus totals for the complete parsed input. The first record is the header.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelimitedTable {
+    rows: Vec<Vec<String>>,
+    total_rows: usize,
+    total_columns: usize,
+    bounds: DelimitedBounds,
+}
+
+impl DelimitedTable {
+    pub fn rows(&self) -> &[Vec<String>] {
+        &self.rows
+    }
+
+    pub const fn total_rows(&self) -> usize {
+        self.total_rows
+    }
+
+    pub const fn total_columns(&self) -> usize {
+        self.total_columns
+    }
+
+    pub const fn displayed_columns(&self) -> usize {
+        if self.total_columns < self.bounds.columns {
+            self.total_columns
+        } else {
+            self.bounds.columns
+        }
+    }
+
+    pub const fn is_truncated(&self) -> bool {
+        self.total_rows > self.bounds.rows || self.total_columns > self.bounds.columns
+    }
+}
+
+#[derive(Default)]
+struct DelimitedParseState {
+    rows: Vec<Vec<String>>,
+    total_rows: usize,
+    total_columns: usize,
+    current_row: Vec<String>,
+    current_field: String,
+    current_columns: usize,
+}
+
+impl DelimitedParseState {
+    fn finish_field(&mut self, bounds: DelimitedBounds) {
+        if self.total_rows < bounds.rows && self.current_columns < bounds.columns {
+            self.current_row
+                .push(std::mem::take(&mut self.current_field));
+        } else {
+            self.current_field.clear();
+        }
+        self.current_columns += 1;
+    }
+
+    fn finish_record(&mut self, bounds: DelimitedBounds) {
+        self.finish_field(bounds);
+        self.total_columns = self.total_columns.max(self.current_columns);
+        if self.total_rows < bounds.rows {
+            self.rows.push(std::mem::take(&mut self.current_row));
+        }
+        self.total_rows += 1;
+        self.current_columns = 0;
+    }
+
+    fn into_table(self, bounds: DelimitedBounds) -> DelimitedTable {
+        DelimitedTable {
+            rows: self.rows,
+            total_rows: self.total_rows,
+            total_columns: self.total_columns,
+            bounds,
+        }
+    }
+}
+
+/// Parses RFC 4180 records, retaining only the requested display bounds while counting everything.
+/// CRLF, LF, and CR newlines inside quoted cells are normalized to LF for native text rendering.
+pub fn parse_delimited(
+    source: &str,
+    kind: DelimitedKind,
+    bounds: DelimitedBounds,
+) -> DelimitedTable {
+    let mut state = DelimitedParseState::default();
+    let mut chars = source.chars().peekable();
+    let mut in_quotes = false;
+    let mut at_field_start = true;
+    let mut record_touched = false;
+
+    while let Some(character) = chars.next() {
+        record_touched = true;
+        if in_quotes {
+            match character {
+                '"' if chars.peek() == Some(&'"') => {
+                    chars.next();
+                    state.current_field.push('"');
+                }
+                '"' => in_quotes = false,
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    state.current_field.push('\n');
+                }
+                '\n' => state.current_field.push('\n'),
+                _ => state.current_field.push(character),
+            }
+            continue;
+        }
+
+        match character {
+            '"' if at_field_start => {
+                in_quotes = true;
+                at_field_start = false;
+            }
+            character if character == kind.delimiter() => {
+                state.finish_field(bounds);
+                at_field_start = true;
+            }
+            '\r' | '\n' => {
+                if character == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                state.finish_record(bounds);
+                at_field_start = true;
+                record_touched = false;
+            }
+            _ => {
+                state.current_field.push(character);
+                at_field_start = false;
+            }
+        }
+    }
+
+    if record_touched {
+        state.finish_record(bounds);
+    }
+    state.into_table(bounds)
+}
+
 /// Preview surfaces available for a file. Later preview kinds extend this classification without
 /// changing the per-tab view-mode state machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PreviewCapability {
     None,
-    DualMode,
+    DualMode(PreviewKind),
     PreviewOnly(ImageFormat),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreviewKind {
+    Markdown,
+    Delimited(DelimitedKind),
 }
 
 impl PreviewCapability {
     pub(crate) fn is_dual_mode(self) -> bool {
-        self == Self::DualMode
+        matches!(self, Self::DualMode(_))
+    }
+
+    pub(crate) fn delimited_kind(self) -> Option<DelimitedKind> {
+        match self {
+            Self::DualMode(PreviewKind::Delimited(kind)) => Some(kind),
+            _ => None,
+        }
     }
 
     pub(crate) fn is_preview_only(self) -> bool {
@@ -60,9 +254,21 @@ pub(crate) fn preview_capability(path: &str, language_override: Option<&str>) ->
         }),
     };
     if is_markdown {
-        PreviewCapability::DualMode
+        PreviewCapability::DualMode(PreviewKind::Markdown)
     } else if language_override.is_none() {
-        raster_image_format(path).map_or(PreviewCapability::None, PreviewCapability::PreviewOnly)
+        let delimited = path.rsplit_once('.').and_then(|(_, extension)| {
+            match extension.to_ascii_lowercase().as_str() {
+                "csv" => Some(DelimitedKind::Csv),
+                "tsv" => Some(DelimitedKind::Tsv),
+                _ => None,
+            }
+        });
+        if let Some(kind) = delimited {
+            PreviewCapability::DualMode(PreviewKind::Delimited(kind))
+        } else {
+            raster_image_format(path)
+                .map_or(PreviewCapability::None, PreviewCapability::PreviewOnly)
+        }
     } else {
         PreviewCapability::None
     }
@@ -194,19 +400,33 @@ pub(crate) fn normalize_markdown_link(markdown_path: &str, href: &str) -> Option
 
 #[cfg(test)]
 mod tests {
-    use super::{MarkdownLink, extract_frontmatter, normalize_markdown_link, preview_capability};
+    use super::{
+        DelimitedBounds, DelimitedKind, MarkdownLink, extract_frontmatter, normalize_markdown_link,
+        parse_delimited, preview_capability,
+    };
     use gpui_kit::ImageFormat;
 
     #[test]
-    fn classifies_only_markdown_as_dual_mode_for_this_slice() {
+    fn classifies_markdown_and_delimited_text_as_dual_mode() {
         for path in ["README.md", "guide.markdown", "notes.mdown", "index.mkd"] {
-            assert!(preview_capability(path, None).is_dual_mode(), "{path}");
+            let capability = preview_capability(path, None);
+            assert!(capability.is_dual_mode(), "{path}");
+            assert_eq!(capability.delimited_kind(), None, "{path}");
         }
-        for path in ["main.rs", "image.svg", "table.csv", "diagram.mmd"] {
+        for (path, kind) in [
+            ("table.csv", DelimitedKind::Csv),
+            ("table.tsv", DelimitedKind::Tsv),
+        ] {
+            let capability = preview_capability(path, None);
+            assert!(capability.is_dual_mode(), "{path}");
+            assert_eq!(capability.delimited_kind(), Some(kind), "{path}");
+        }
+        for path in ["main.rs", "image.svg", "diagram.mmd"] {
             assert!(!preview_capability(path, None).is_dual_mode(), "{path}");
         }
         assert!(preview_capability("notes.txt", Some("markdown")).is_dual_mode());
         assert!(!preview_capability("README.md", Some("plaintext")).is_dual_mode());
+        assert!(!preview_capability("table.csv", Some("plaintext")).is_dual_mode());
     }
 
     #[test]
@@ -289,5 +509,73 @@ mod tests {
         ] {
             assert_eq!(normalize_markdown_link("README.md", href), None, "{href}");
         }
+    }
+
+    #[test]
+    fn parses_rfc4180_csv_and_tsv_with_ragged_rows() {
+        let csv = parse_delimited(
+            "name,notes,optional\r\nalpha,\"comma, quote \"\" and\r\nnewline\"\r\nbeta,plain,extra,missing\r\n",
+            DelimitedKind::Csv,
+            DelimitedBounds::new(10, 10),
+        );
+        assert_eq!(
+            csv.rows(),
+            &[
+                vec![
+                    "name".to_string(),
+                    "notes".to_string(),
+                    "optional".to_string()
+                ],
+                vec![
+                    "alpha".to_string(),
+                    "comma, quote \" and\nnewline".to_string(),
+                ],
+                vec![
+                    "beta".to_string(),
+                    "plain".to_string(),
+                    "extra".to_string(),
+                    "missing".to_string(),
+                ],
+            ]
+        );
+        assert_eq!(csv.total_rows(), 3);
+        assert_eq!(csv.total_columns(), 4);
+        assert!(!csv.is_truncated());
+
+        let tsv = parse_delimited(
+            "name\tnotes\nalpha\t\"tab\tand\nnewline\"\nbeta\t\"escaped \"\"quote\"\"\"\n",
+            DelimitedKind::Tsv,
+            DelimitedBounds::new(10, 10),
+        );
+        assert_eq!(
+            tsv.rows(),
+            &[
+                vec!["name".to_string(), "notes".to_string()],
+                vec!["alpha".to_string(), "tab\tand\nnewline".to_string()],
+                vec!["beta".to_string(), "escaped \"quote\"".to_string()],
+            ]
+        );
+        assert_eq!(tsv.total_rows(), 3);
+        assert_eq!(tsv.total_columns(), 2);
+    }
+
+    #[test]
+    fn delimited_parser_bounds_display_without_losing_total_counts() {
+        let table = parse_delimited(
+            "a,b,c,d\ne,f,g\nh,i,j,k\nl,m,n,o\n",
+            DelimitedKind::Csv,
+            DelimitedBounds::new(2, 2),
+        );
+        assert_eq!(
+            table.rows(),
+            &[
+                vec!["a".to_string(), "b".to_string()],
+                vec!["e".to_string(), "f".to_string()],
+            ]
+        );
+        assert_eq!(table.total_rows(), 4);
+        assert_eq!(table.total_columns(), 4);
+        assert_eq!(table.displayed_columns(), 2);
+        assert!(table.is_truncated());
     }
 }
