@@ -10,8 +10,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{AppMenuBar, ContextMenuExt as _};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, InteractiveElementExt as _, Selectable as _, Sizable as _,
-    StyledExt as _, WindowExt as _, h_flex, scroll::ScrollableElement as _, v_flex,
+    ActiveTheme as _, Icon, IconName, InteractiveElementExt as _, Sizable as _, StyledExt as _,
+    WindowExt as _, h_flex, scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -48,7 +48,7 @@ use crate::terminal::sidebar_entries::{
 };
 use crate::terminal::status::TerminalStatus;
 use crate::terminal::status_mark::{status_color, status_mark};
-use crate::theme::OxideTheme;
+use crate::theme::{OxidePalette, OxideTheme};
 use crate::updates::{self, UpdatesGlobal};
 
 #[derive(Clone)]
@@ -1620,37 +1620,43 @@ impl WorkspaceShell {
                     && forced.is_some()
                     && layout_for_project.maximized.is_none(),
                 |col| {
+                    let palette = OxideTheme::read(cx).palette;
                     let m_term = self.model.clone();
                     let m_code = self.model.clone();
                     col.child(
                         h_flex()
+                            .id("narrow-half-switcher")
+                            .test_support()
                             .w_full()
-                            .h(px(28.0))
-                            .px(px(8.0))
-                            .gap(px(4.0))
-                            .items_center()
+                            .h(px(36.0))
+                            .px_2()
+                            .gap_1()
+                            .items_stretch()
+                            .bg(cx.theme().tab_bar)
                             .border_b_1()
                             .border_color(cx.theme().border)
-                            .child(
-                                Button::new("narrow-half-terminal")
-                                    .xsmall()
-                                    .selected(effective_mode == SplitMode::Terminal)
-                                    .label("Terminal")
-                                    .on_click(move |_, _, cx| {
-                                        m_term.update(cx, |m, cx| {
-                                            m.set_last_half(Half::Terminal, cx)
-                                        });
-                                    }),
-                            )
-                            .child(
-                                Button::new("narrow-half-code")
-                                    .xsmall()
-                                    .selected(effective_mode == SplitMode::Code)
-                                    .label("Code")
-                                    .on_click(move |_, _, cx| {
-                                        m_code.update(cx, |m, cx| m.set_last_half(Half::Code, cx));
-                                    }),
-                            ),
+                            .child(render_narrow_half_tab(
+                                "narrow-half-terminal",
+                                LucideIcon::SquareTerminal,
+                                "Terminal",
+                                effective_mode == SplitMode::Terminal,
+                                &palette,
+                                cx,
+                                move |cx| {
+                                    m_term.update(cx, |m, cx| m.set_last_half(Half::Terminal, cx))
+                                },
+                            ))
+                            .child(render_narrow_half_tab(
+                                "narrow-half-code",
+                                LucideIcon::Code,
+                                "Code",
+                                effective_mode == SplitMode::Code,
+                                &palette,
+                                cx,
+                                move |cx| {
+                                    m_code.update(cx, |m, cx| m.set_last_half(Half::Code, cx))
+                                },
+                            )),
                     )
                 },
             )
@@ -2010,4 +2016,42 @@ impl Render for WorkspaceShell {
                     }),
             )
     }
+}
+
+fn render_narrow_half_tab(
+    id: &'static str,
+    icon: LucideIcon,
+    label: &'static str,
+    active: bool,
+    palette: &OxidePalette,
+    cx: &App,
+    on_select: impl Fn(&mut App) + 'static,
+) -> impl IntoElement {
+    let element_hover = palette.element_hover;
+    let element_active = palette.element_active;
+    h_flex()
+        .id(id)
+        .test_support()
+        .px_3()
+        .gap_1p5()
+        .items_center()
+        .cursor_pointer()
+        .border_b_2()
+        .border_color(if active {
+            palette.text_accent
+        } else {
+            cx.theme().transparent
+        })
+        .text_sm()
+        .font_medium()
+        .text_color(if active {
+            palette.text_bright
+        } else {
+            cx.theme().muted_foreground
+        })
+        .hover(move |s| s.bg(element_hover).text_color(cx.theme().foreground))
+        .active(move |s| s.bg(element_active))
+        .on_click(move |_, _, cx| on_select(cx))
+        .child(Icon::new(icon).size(px(16.0)))
+        .child(label)
 }

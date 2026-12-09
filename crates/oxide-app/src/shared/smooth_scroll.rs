@@ -1,0 +1,399 @@
+//! Cross-platform smooth scrolling for discrete mouse-wheel events (`ScrollDelta::Lines`).
+//!
+//! Trackpads emit continuous pixel deltas (`ScrollDelta::Pixels`) and are left untouched;
+//! physical mouse wheels on macOS, Windows, and Linux emit `ScrollDelta::Lines` and are
+//! eased across frames while preserving exact total line distance.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Instant;
+
+use gpui_kit::base::{Root, RootPlugin};
+use gpui_kit::{
+    AnyElement, App, Bounds, Context, DispatchPhase, Element, ElementId, Empty, GlobalElementId,
+    InspectorElementId, IntoElement, LayoutId, Modifiers, Pixels, PlatformInput, Point, Render,
+    ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, Window, point,
+};
+
+const SMOOTH_TAU_SECS: f32 = 0.045;
+const MIN_DT_SECS: f32 = 1.0 / 240.0;
+const MAX_DT_SECS: f32 = 0.050;
+const SNAP_EPSILON_LINES: f32 = 0.015;
+const MAX_REMAINING_LINES: f32 = 120.0;
+
+/// Pure exponential-smoothing accumulator for mouse-wheel line deltas.
+#[derive(Debug, Default)]
+pub struct SmoothWheelCore {
+    remaining_x: f32,
+    remaining_y: f32,
+    last_step_at: Option<Instant>,
+}
+
+impl SmoothWheelCore {
+    /// Queues a mouse-wheel line delta. Returns `true` when animation frames are needed.
+    pub fn push_lines(&mut self, dx: f32, dy: f32, now: Instant) -> bool {
+        if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) {
+            return !self.is_idle();
+        }
+
+        if self.remaining_x != 0.0 && dx != 0.0 && self.remaining_x.signum() != dx.signum() {
+            self.remaining_x = 0.0;
+        }
+        if self.remaining_y != 0.0 && dy != 0.0 && self.remaining_y.signum() != dy.signum() {
+            self.remaining_y = 0.0;
+        }
+
+        self.remaining_x = (self.remaining_x + dx).clamp(-MAX_REMAINING_LINES, MAX_REMAINING_LINES);
+        self.remaining_y = (self.remaining_y + dy).clamp(-MAX_REMAINING_LINES, MAX_REMAINING_LINES);
+
+        if self.last_step_at.is_none() {
+            self.last_step_at = Some(now);
+        }
+
+        !self.is_idle()
+    }
+
+    /// Discards any pending wheel distance and resets the timer.
+    pub fn cancel(&mut self) {
+        self.remaining_x = 0.0;
+        self.remaining_y = 0.0;
+        self.last_step_at = None;
+    }
+
+    /// Returns `true` when no remaining scroll distance is queued.
+    pub fn is_idle(&self) -> bool {
+        self.remaining_x == 0.0 && self.remaining_y == 0.0
+    }
+
+    /// Drains all remaining scroll distance in a single step (used when reduce-motion is active).
+    pub fn drain_all(&mut self) -> Option<(f32, f32)> {
+        if self.is_idle() {
+            self.last_step_at = None;
+            return None;
+        }
+        let step = (self.remaining_x, self.remaining_y);
+        self.cancel();
+        Some(step)
+    }
+
+    /// Advances the exponential ease by one frame at `now`, returning the line step to emit.
+    pub fn advance(&mut self, now: Instant) -> Option<(f32, f32)> {
+        if self.is_idle() {
+            self.last_step_at = None;
+            return None;
+        }
+
+        let dt = self
+            .last_step_at
+            .map_or(MIN_DT_SECS, |prev| {
+                now.saturating_duration_since(prev).as_secs_f32()
+            })
+            .clamp(MIN_DT_SECS, MAX_DT_SECS);
+        let alpha = 1.0 - (-dt / SMOOTH_TAU_SECS).exp();
+
+        let step_x = step_axis(&mut self.remaining_x, alpha);
+        let step_y = step_axis(&mut self.remaining_y, alpha);
+
+        self.last_step_at = (!self.is_idle()).then_some(now);
+        Some((step_x, step_y))
+    }
+}
+
+fn step_axis(remaining: &mut f32, alpha: f32) -> f32 {
+    if *remaining == 0.0 {
+        return 0.0;
+    }
+    if remaining.abs() <= SNAP_EPSILON_LINES {
+        let step = *remaining;
+        *remaining = 0.0;
+        return step;
+    }
+    let mut step = *remaining * alpha;
+    *remaining -= step;
+    if remaining.abs() <= SNAP_EPSILON_LINES {
+        step += *remaining;
+        *remaining = 0.0;
+    }
+    step
+}
+
+struct SmoothWheelState {
+    core: SmoothWheelCore,
+    tick_scheduled: bool,
+    dispatching_synthetic: bool,
+    position: Point<Pixels>,
+    modifiers: Modifiers,
+    touch_phase: TouchPhase,
+    source: ScrollSource,
+}
+
+impl Default for SmoothWheelState {
+    fn default() -> Self {
+        Self {
+            core: SmoothWheelCore::default(),
+            tick_scheduled: false,
+            dispatching_synthetic: false,
+            position: Point::default(),
+            modifiers: Modifiers::default(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        }
+    }
+}
+
+/// Per-window `RootPlugin` that intercepts discrete `ScrollDelta::Lines` events and replays
+/// them smoothly across animation frames.
+pub struct SmoothWheelPlugin {
+    state: Rc<RefCell<SmoothWheelState>>,
+}
+
+impl SmoothWheelPlugin {
+    pub fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
+        Self {
+            state: Rc::new(RefCell::new(SmoothWheelState::default())),
+        }
+    }
+}
+
+impl Render for SmoothWheelPlugin {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
+impl RootPlugin for SmoothWheelPlugin {
+    fn decorate(
+        &self,
+        surface: AnyElement,
+        _root: &Root,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> impl IntoElement {
+        SmoothWheelElement {
+            child: surface,
+            state: Rc::clone(&self.state),
+        }
+    }
+
+    fn has_open_layers(&self, _cx: &App) -> bool {
+        false
+    }
+}
+
+struct SmoothWheelElement {
+    child: AnyElement,
+    state: Rc<RefCell<SmoothWheelState>>,
+}
+
+impl Element for SmoothWheelElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let state = Rc::clone(&self.state);
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            if state.borrow().dispatching_synthetic {
+                return;
+            }
+            if cx.reduce_motion() {
+                state.borrow_mut().core.cancel();
+                return;
+            }
+
+            match event.delta {
+                ScrollDelta::Pixels(_) => {
+                    state.borrow_mut().core.cancel();
+                }
+                ScrollDelta::Lines(lines) => {
+                    if !lines.x.is_finite()
+                        || !lines.y.is_finite()
+                        || (lines.x == 0.0 && lines.y == 0.0)
+                    {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    let now = cx.background_executor().now();
+                    let should_schedule = {
+                        let mut s = state.borrow_mut();
+                        s.position = event.position;
+                        s.modifiers = event.modifiers;
+                        s.touch_phase = event.touch_phase;
+                        s.source = event.source;
+                        let active = s.core.push_lines(lines.x, lines.y, now);
+                        if active && !s.tick_scheduled {
+                            s.tick_scheduled = true;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_schedule {
+                        schedule_tick(Rc::clone(&state), window);
+                    }
+                }
+            }
+        });
+
+        self.child.paint(window, cx);
+    }
+}
+
+fn schedule_tick(state: Rc<RefCell<SmoothWheelState>>, window: &Window) {
+    window.on_next_frame(move |window, cx| {
+        let now = cx.background_executor().now();
+        let next_event = {
+            let mut s = state.borrow_mut();
+            s.tick_scheduled = false;
+            let step = if cx.reduce_motion() {
+                s.core.drain_all()
+            } else {
+                s.core.advance(now)
+            };
+            let Some((step_x, step_y)) = step else {
+                return;
+            };
+            s.dispatching_synthetic = true;
+            ScrollEvent {
+                position: s.position,
+                delta: ScrollDelta::Lines(point(step_x, step_y)),
+                modifiers: s.modifiers,
+                touch_phase: s.touch_phase,
+                source: s.source,
+            }
+        };
+
+        let _ = window.dispatch_event(PlatformInput::Scroll(next_event), cx);
+
+        let should_reschedule = {
+            let mut s = state.borrow_mut();
+            s.dispatching_synthetic = false;
+            if !s.core.is_idle() && !s.tick_scheduled {
+                s.tick_scheduled = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_reschedule {
+            schedule_tick(state, window);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn conserves_total_distance_at_60hz_and_120hz() {
+        for frame_ms in [16u64, 8u64] {
+            let mut core = SmoothWheelCore::default();
+            let t0 = Instant::now();
+            assert!(core.push_lines(0.0, -3.0, t0));
+
+            let mut total_y = 0.0_f32;
+            let mut frames = 0_u32;
+            let mut t = t0;
+            while let Some((dx, dy)) = core.advance({
+                t += Duration::from_millis(frame_ms);
+                t
+            }) {
+                assert_eq!(dx, 0.0);
+                total_y += dy;
+                frames += 1;
+                assert!(frames < 120, "failed to settle within 120 frames");
+            }
+
+            assert!(frames > 2, "expected multi-frame smoothing at {frame_ms}ms");
+            assert!(
+                (total_y - (-3.0)).abs() < 1e-4,
+                "expected exact distance -3.0, got {total_y}"
+            );
+            assert!(core.is_idle());
+        }
+    }
+
+    #[test]
+    fn accumulates_rapid_notches_and_cancels_on_direction_reversal() {
+        let mut core = SmoothWheelCore::default();
+        let t0 = Instant::now();
+        assert!(core.push_lines(0.0, -3.0, t0));
+        assert!(core.push_lines(0.0, -3.0, t0 + Duration::from_millis(8)));
+
+        let t1 = t0 + Duration::from_millis(16);
+        let first = core.advance(t1);
+        assert!(first.is_some());
+        if let Some((_, dy)) = first {
+            assert!(dy < 0.0 && dy > -6.0);
+        }
+
+        // Reversing direction clears the remaining negative tail so reversal is immediate.
+        assert!(core.push_lines(0.0, 3.0, t1 + Duration::from_millis(4)));
+        let t2 = t1 + Duration::from_millis(16);
+        let reversed = core.advance(t2);
+        assert!(reversed.is_some());
+        if let Some((_, dy)) = reversed {
+            assert!(dy > 0.0, "expected positive step on reversal, got {dy}");
+        }
+    }
+
+    #[test]
+    fn ignores_zero_or_non_finite_and_cancel_clears_state() {
+        let mut core = SmoothWheelCore::default();
+        let t0 = Instant::now();
+        assert!(!core.push_lines(0.0, 0.0, t0));
+        assert!(!core.push_lines(f32::NAN, -1.0, t0));
+        assert!(!core.push_lines(0.0, f32::INFINITY, t0));
+        assert!(core.is_idle());
+
+        assert!(core.push_lines(1.5, -2.5, t0));
+        assert!(!core.is_idle());
+        core.cancel();
+        assert!(core.is_idle());
+        assert_eq!(core.advance(t0 + Duration::from_millis(16)), None);
+    }
+}

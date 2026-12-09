@@ -7491,3 +7491,297 @@ fn new_terminal_picker_escape_restores_terminal_focus(cx: &mut TestAppContext) {
     })
     .expect("update window");
 }
+
+#[gpui_kit::test]
+fn smooth_wheel_scrolling_animates_across_frames_and_settles(cx: &mut TestAppContext) {
+    use gpui_kit::{
+        InteractiveElement as _, PlatformInput, ScrollDelta, ScrollEvent, ScrollHandle,
+        StatefulInteractiveElement as _, TestSupportExt as _, point,
+    };
+    use std::time::Duration;
+
+    struct SmoothListView {
+        scroll_handle: ScrollHandle,
+    }
+
+    impl Render for SmoothListView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .id("smooth-scroll-area")
+                .test_support()
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll_handle)
+                .child(div().w_full().h(px(3000.)))
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+    cx.update(|cx| init_app(&core, storage, cx));
+
+    let scroll_handle = ScrollHandle::new();
+    let view_handle = scroll_handle.clone();
+    let (handle, _) = open_test_window(cx, 400., 300., move |_, cx| {
+        cx.new(|_| SmoothListView {
+            scroll_handle: view_handle,
+        })
+    });
+
+    let (line_height, full_target) = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let center = window
+                .try_find("smooth-scroll-area")
+                .expect("smooth-scroll-area")
+                .bounds()
+                .center();
+            let line_height = window.line_height();
+
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: center,
+                    delta: ScrollDelta::Lines(point(0.0, -6.0)),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            // Discrete line wheel event is buffered by SmoothWheelPlugin, not applied immediately.
+            assert_eq!(scroll_handle.offset().y, px(0.));
+            (line_height, line_height * -6.0)
+        })
+        .expect("update window");
+
+    cx.executor().advance_clock(Duration::from_millis(16));
+    cx.update_window(handle, |_, window, cx| {
+        assert!(window.simulate_next_frame(cx) > 0);
+        window.render_frame(cx);
+
+        let first_step = scroll_handle.offset().y;
+        assert!(
+            first_step < px(0.) && first_step > full_target,
+            "expected partial smooth step on first frame, got {first_step:?} (target {full_target:?}, line_height {line_height:?})"
+        );
+    })
+    .expect("update window");
+
+    for _ in 0..40 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        let ran = cx
+            .update_window(handle, |_, window, cx| {
+                let count = window.simulate_next_frame(cx);
+                if count > 0 {
+                    window.render_frame(cx);
+                }
+                count
+            })
+            .expect("update window");
+        if ran == 0 {
+            break;
+        }
+    }
+
+    cx.update_window(handle, |_, window, cx| {
+        let settled = scroll_handle.offset().y;
+        assert!(
+            (settled - full_target).abs() < px(1.0),
+            "expected settled offset near {full_target:?}, got {settled:?}"
+        );
+        assert_eq!(window.simulate_next_frame(cx), 0);
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn narrow_centre_switcher_renders_oxide_tabs_and_switches_half(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("narrow-switcher-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, shell) = open_test_window(cx, 640., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            if m.show_sidebar {
+                m.toggle_sidebar(cx);
+            }
+            m.open_terminal(Some(project.id), cx);
+        });
+        window.render_frame(cx);
+    })
+    .expect("update window");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |s, cx| {
+            s.open_file_in_project(project.id, "main.rs".to_string(), true, window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .expect("update window");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        assert!(window.try_find("narrow-half-switcher").is_some());
+        assert!(window.try_find("narrow-half-terminal").is_some());
+        assert!(window.try_find("narrow-half-code").is_some());
+        assert!(window.try_find(("code-workbench", project.id)).is_some());
+
+        window.click("narrow-half-terminal", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(("code-workbench", project.id)).is_none());
+
+        window.click("narrow-half-code", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(("code-workbench", project.id)).is_some());
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn code_editor_trackpad_scroll_locks_vertical_and_dampens_horizontal(cx: &mut TestAppContext) {
+    use gpui_kit::{PlatformInput, ScrollDelta, ScrollEvent, TouchPhase, point};
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("scroll-filter-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    let long_line =
+        "let very_long_identifier_name_for_horizontal_overflow = 1234567890; ".repeat(6);
+    let content = (0..120)
+        .map(|i| format!("// line {i}: {long_line}\n"))
+        .collect::<String>();
+    std::fs::write(repo_dir.join("wide.rs"), content).expect("write wide.rs");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    let root = repo_dir.to_string_lossy().into_owned();
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 500., 400., move |_, cx| {
+        cx.new(|cx| CodeWorkbenchView::new(project.id, root, Rc::new(|_, _| {}), cx))
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("wide.rs".to_string(), true, window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .expect("update window");
+    wait_until(cx, "wide.rs loaded", |cx| {
+        wb.read_with(cx, |v, cx| {
+            v.active_editor_state()
+                .is_some_and(|e| !e.read(cx).value().is_empty())
+        })
+    });
+
+    let pos = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .try_find(("code-workbench", project.id))
+                .expect("code-workbench")
+                .bounds()
+                .center()
+        })
+        .expect("update window");
+
+    for (phase, dx, dy) in [
+        (TouchPhase::Started, -2.0, -12.0),
+        (TouchPhase::Moved, -5.0, -18.0),
+        (TouchPhase::Moved, -4.0, -16.0),
+        (TouchPhase::Ended, -1.0, -4.0),
+        (TouchPhase::Moved, -3.5, -10.0),
+    ] {
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: pos,
+                    delta: ScrollDelta::Pixels(point(px(dx), px(dy))),
+                    touch_phase: phase,
+                    ..Default::default()
+                }),
+                cx,
+            );
+        })
+        .expect("update window");
+        cx.executor().advance_clock(Duration::from_millis(8));
+    }
+    cx.run_until_parked();
+
+    let offset_after_vertical = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx)
+                .active_editor_state()
+                .expect("active editor")
+                .read(cx)
+                .scroll_offset()
+        })
+        .expect("update window");
+    assert!(
+        offset_after_vertical.y < px(0.),
+        "expected vertical scroll to move down, got {offset_after_vertical:?}"
+    );
+    assert_eq!(
+        offset_after_vertical.x,
+        px(0.),
+        "expected no horizontal drift during vertical scroll, got {offset_after_vertical:?}"
+    );
+
+    // After gesture gap, a deliberate horizontal swipe should scroll horizontally (damped).
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.update_window(handle, |_, window, cx| {
+        let pos = window
+            .try_find(("code-workbench", project.id))
+            .expect("code-workbench")
+            .bounds()
+            .center();
+        window.dispatch_event(
+            PlatformInput::Scroll(ScrollEvent {
+                position: pos,
+                delta: ScrollDelta::Pixels(point(px(-20.0), px(0.0))),
+                touch_phase: TouchPhase::Started,
+                ..Default::default()
+            }),
+            cx,
+        );
+    })
+    .expect("update window");
+    cx.run_until_parked();
+
+    let offset_after_horizontal = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            wb.read(cx)
+                .active_editor_state()
+                .expect("active editor")
+                .read(cx)
+                .scroll_offset()
+        })
+        .expect("update window");
+    assert!(
+        offset_after_horizontal.x < px(0.) && offset_after_horizontal.x > px(-20.0),
+        "expected damped horizontal scroll in (-20, 0), got {offset_after_horizontal:?}"
+    );
+}
