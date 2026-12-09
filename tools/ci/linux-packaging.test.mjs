@@ -36,6 +36,7 @@ describe("Linux desktop entry and nfpm configs", () => {
       "Name=Oxide",
       "Exec=oxide-app",
       "Icon=oxide-app",
+      "StartupWMClass=com.getoxide.oxide",
       "Type=Application",
       "Terminal=false",
       "Categories=Development;",
