@@ -1,0 +1,367 @@
+//! Pure-Rust Mermaid-to-SVG rendering, theme projection, and source/theme-keyed caching.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use gpui_kit::{Hsla, Rgba};
+use mermaid_rs_renderer::{RenderOptions, Theme, render_strict};
+use oxide_core::LockExt as _;
+
+use crate::theme::OxidePalette;
+
+const MERMAID_CACHE_CAPACITY: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum MermaidThemeVariant {
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct MermaidCacheKey {
+    pub(crate) source_hash: u64,
+    pub(crate) theme: MermaidThemeVariant,
+}
+
+pub(crate) fn cache_key(source: &str, palette: OxidePalette) -> MermaidCacheKey {
+    // FNV-1a is deterministic within and across processes; cache lookups also compare the source
+    // so a hash collision cannot return another diagram's cached SVG.
+    let mut source_hash = 0xcbf29ce484222325_u64;
+    for byte in source.as_bytes() {
+        source_hash ^= u64::from(*byte);
+        source_hash = source_hash.wrapping_mul(0x100000001b3);
+    }
+    MermaidCacheKey {
+        source_hash,
+        theme: if palette.is_dark {
+            MermaidThemeVariant::Dark
+        } else {
+            MermaidThemeVariant::Light
+        },
+    }
+}
+
+#[derive(Clone)]
+struct CachedMermaid {
+    source: Arc<str>,
+    rendered: MermaidSvg,
+    last_used: u64,
+}
+
+struct MermaidCache {
+    entries: HashMap<MermaidCacheKey, CachedMermaid>,
+    capacity: usize,
+    clock: u64,
+}
+
+impl MermaidCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            capacity,
+            clock: 0,
+        }
+    }
+
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn get(&mut self, source: &str, key: MermaidCacheKey) -> Option<MermaidSvg> {
+        if !self
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.source.as_ref() == source)
+        {
+            return None;
+        }
+        let tick = self.tick();
+        let entry = self.entries.get_mut(&key)?;
+        entry.last_used = tick;
+        Some(entry.rendered.clone())
+    }
+
+    fn insert(&mut self, source: &str, key: MermaidCacheKey, rendered: MermaidSvg) {
+        if self.capacity == 0 {
+            return;
+        }
+        let tick = self.tick();
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= self.capacity
+            && let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| *key)
+        {
+            self.entries.remove(&lru_key);
+        }
+        self.entries.insert(
+            key,
+            CachedMermaid {
+                source: Arc::from(source),
+                rendered,
+                last_used: tick,
+            },
+        );
+    }
+}
+
+fn css_color(color: Hsla) -> String {
+    let color = Rgba::from(color);
+    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        channel(color.r),
+        channel(color.g),
+        channel(color.b)
+    )
+}
+
+fn renderer_theme(palette: OxidePalette) -> Theme {
+    let background = css_color(palette.background);
+    let surface = css_color(palette.surface);
+    let elevated = css_color(palette.elevated);
+    let text = css_color(palette.text);
+    let text_muted = css_color(palette.text_muted);
+    let border = css_color(palette.element_border);
+    let mut theme = Theme::modern();
+    theme.font_family = "Inter, sans-serif".to_string();
+    theme.font_size = 14.0;
+    theme.primary_color = surface.clone();
+    theme.primary_text_color = text.clone();
+    theme.primary_border_color = border.clone();
+    theme.line_color = text_muted.clone();
+    theme.secondary_color = elevated.clone();
+    theme.tertiary_color = surface.clone();
+    theme.edge_label_background = background.clone();
+    theme.cluster_background = surface.clone();
+    theme.cluster_border = border.clone();
+    theme.background = background;
+    theme.sequence_actor_fill = surface;
+    theme.sequence_actor_border = border.clone();
+    theme.sequence_actor_line = text_muted;
+    theme.sequence_note_fill = elevated.clone();
+    theme.sequence_note_border = border.clone();
+    theme.sequence_activation_fill = elevated;
+    theme.sequence_activation_border = border;
+    theme.text_color = text.clone();
+    theme.pie_title_text_color = text.clone();
+    theme.pie_section_text_color = text.clone();
+    theme.pie_legend_text_color = text;
+    theme.pie_stroke_color = css_color(palette.border);
+    theme.pie_outer_stroke_color = css_color(palette.border);
+    theme
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct MermaidSvg {
+    pub(crate) svg: Arc<str>,
+    pub(crate) natural_size: Option<(u32, u32)>,
+}
+
+fn validate_balanced_delimiters(source: &str) -> Result<(), String> {
+    let is_flowchart = source
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("%%"))
+        .and_then(|line| line.split_whitespace().next())
+        .is_some_and(|keyword| matches!(keyword, "flowchart" | "graph"));
+    if !is_flowchart {
+        return Ok(());
+    }
+    let mut stack = Vec::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    for (line_ix, line) in source.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("%%") && !trimmed.starts_with("%%{") {
+            continue;
+        }
+        for character in line.chars() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if character == '\\' && quoted {
+                escaped = true;
+                continue;
+            }
+            if character == '"' {
+                quoted = !quoted;
+                continue;
+            }
+            if quoted {
+                continue;
+            }
+            match character {
+                '(' | '[' | '{' => stack.push((character, line_ix + 1)),
+                ')' | ']' | '}' => {
+                    let expected = match character {
+                        ')' => '(',
+                        ']' => '[',
+                        _ => '{',
+                    };
+                    if stack.pop().is_none_or(|(open, _)| open != expected) {
+                        return Err(format!(
+                            "Mermaid syntax is unbalanced at line {}: unexpected `{character}`.",
+                            line_ix + 1
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some((open, line)) = stack.last() {
+        return Err(format!(
+            "Mermaid syntax is incomplete: `{open}` opened at line {line} is not closed."
+        ));
+    }
+    Ok(())
+}
+
+fn render_uncached(source: &str, palette: OxidePalette) -> Result<MermaidSvg, String> {
+    validate_balanced_delimiters(source)?;
+    let options = RenderOptions {
+        theme: renderer_theme(palette),
+        ..RenderOptions::default()
+    };
+    let svg = match std::panic::catch_unwind(|| render_strict(source, options)) {
+        Ok(Ok(svg)) => svg,
+        Ok(Err(error)) => return Err(error.to_string()),
+        Err(_) => {
+            return Err(
+                "The Mermaid renderer could not lay out this diagram. Check the source syntax."
+                    .to_string(),
+            );
+        }
+    };
+    let natural_size = super::preview::svg_dimensions(&svg)?;
+    Ok(MermaidSvg {
+        svg: Arc::from(svg),
+        natural_size,
+    })
+}
+
+pub(crate) fn render_cached(source: &str, palette: OxidePalette) -> Result<MermaidSvg, String> {
+    let key = cache_key(source, palette);
+    static CACHE: OnceLock<Mutex<MermaidCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(MermaidCache::new(MERMAID_CACHE_CAPACITY)));
+    if let Some(rendered) = cache.lock_recover().get(source, key) {
+        return Ok(rendered);
+    }
+    let rendered = render_uncached(source, palette)?;
+    cache.lock_recover().insert(source, key, rendered.clone());
+    Ok(rendered)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::{MermaidCache, MermaidSvg, MermaidThemeVariant, cache_key, render_cached};
+    use crate::theme::OxidePalette;
+
+    fn mermaid_fences(document: &str) -> Vec<&str> {
+        let mut diagrams = Vec::new();
+        let mut remainder = document;
+        while let Some(start) = remainder.find("```mermaid\n") {
+            remainder = &remainder[start + "```mermaid\n".len()..];
+            let Some(end) = remainder.find("\n```") else {
+                break;
+            };
+            diagrams.push(&remainder[..end]);
+            remainder = &remainder[end + 4..];
+        }
+        diagrams
+    }
+
+    #[test]
+    fn cache_is_source_theme_keyed_and_evicts_the_least_recent_entry() {
+        let mut cache = MermaidCache::new(2);
+        let entry = |label: &str| MermaidSvg {
+            svg: Arc::from(format!("<svg aria-label=\"{label}\">")),
+            natural_size: Some((10, 10)),
+        };
+        let dark_a = cache_key("a", OxidePalette::dark());
+        let dark_b = cache_key("b", OxidePalette::dark());
+        let dark_c = cache_key("c", OxidePalette::dark());
+        let light_a = cache_key("a", OxidePalette::light());
+        assert_ne!(dark_a, light_a);
+        assert_eq!(dark_a.theme, MermaidThemeVariant::Dark);
+
+        cache.insert("a", dark_a, entry("a"));
+        cache.insert("b", dark_b, entry("b"));
+        assert!(cache.get("a", dark_a).is_some());
+        cache.insert("c", dark_c, entry("c"));
+        assert!(cache.get("b", dark_b).is_none());
+        assert!(cache.get("a", dark_a).is_some());
+        assert!(cache.get("a", light_a).is_none());
+        assert!(cache.get("different", dark_a).is_none());
+
+        let first = render_cached("flowchart LR; A --> B", OxidePalette::dark())
+            .unwrap_or_else(|error| panic!("render dark: {error}"));
+        let second = render_cached("flowchart LR; A --> B", OxidePalette::dark())
+            .unwrap_or_else(|error| panic!("render cached dark: {error}"));
+        assert!(Arc::ptr_eq(&first.svg, &second.svg));
+        let light = render_cached("flowchart LR; A --> B", OxidePalette::light())
+            .unwrap_or_else(|error| panic!("render light: {error}"));
+        assert!(!Arc::ptr_eq(&first.svg, &light.svg));
+        assert_ne!(first.svg, light.svg);
+        assert!(first.svg.contains("#1c1c1e"));
+        assert!(light.svg.contains("#fbfbfa"));
+    }
+
+    #[test]
+    fn renders_stadium_shapes_and_rejects_invalid_or_unsupported_sources() {
+        let source = "flowchart LR\n  Start([Start<br/>here]) -.-> Store[(Database)]\n";
+        let rendered = render_cached(source, OxidePalette::light())
+            .unwrap_or_else(|error| panic!("could not render required flowchart shapes: {error}"));
+        assert!(rendered.svg.contains("<svg"));
+        assert!(rendered.svg.contains("Start"));
+        assert!(rendered.svg.contains("here"));
+        assert!(rendered.svg.contains("Database"));
+
+        for invalid in [
+            "flowchart LR\n  A[unterminated --> B\n",
+            "madeUpDiagram\n  A --> B\n",
+        ] {
+            let error = render_cached(invalid, OxidePalette::dark())
+                .err()
+                .unwrap_or_else(|| panic!("invalid source unexpectedly rendered: {invalid}"));
+            assert!(!error.trim().is_empty());
+        }
+    }
+
+    #[test]
+    fn non_flowchart_messages_keep_their_literal_delimiters() {
+        let rendered = render_cached(
+            "sequenceDiagram\n  Alice->>Bob: Progress (partial\n",
+            OxidePalette::dark(),
+        )
+        .unwrap_or_else(|error| panic!("could not render sequence message: {error}"));
+        assert!(rendered.svg.contains("Progress (partial"));
+    }
+
+    #[test]
+    fn renders_the_real_oxide_documentation_diagrams() {
+        for document in [
+            include_str!("../../../../README.md"),
+            include_str!("../../../../docs/architecture.md"),
+            include_str!("../../../../docs/terminal-lifecycle.md"),
+        ] {
+            let diagrams = mermaid_fences(document);
+            assert!(!diagrams.is_empty());
+            for source in diagrams {
+                let rendered =
+                    render_cached(source, OxidePalette::dark()).unwrap_or_else(|error| {
+                        panic!("could not render documentation diagram: {error}\n{source}")
+                    });
+                assert!(rendered.svg.contains("<svg"), "{source}");
+                assert!(rendered.natural_size.is_some(), "{source}");
+            }
+        }
+    }
+}

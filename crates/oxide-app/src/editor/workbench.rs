@@ -1,5 +1,6 @@
-//! Multi-tab Code workbench with `gpui-kit` `Editor`, Markdown/delimited Code/Preview/Split modes,
-//! preview-only raster inspection, optimistic saves, Quick Open, Problems, and native LSP integration.
+//! Multi-tab Code workbench with `gpui-kit` `Editor`, Markdown/delimited/SVG/Mermaid
+//! Code/Preview/Split modes, preview-only raster inspection, optimistic saves, Quick Open,
+//! Problems, and native LSP integration.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, VecDeque};
@@ -33,9 +34,9 @@ use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EntityInputHandler as _,
     FocusHandle, Focusable as _, FontWeight, HighlightStyle, Hsla, ImageFormat, ImageSource,
     InteractiveElement as _, IntoElement, KeyDownEvent, ObjectFit, ParentElement as _, Pixels,
-    Render, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    Subscription, Task, TestSupportExt as _, WeakEntity, Window, deferred, div, img, px, relative,
-    rems,
+    Render, RenderImage, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Subscription, SvgRenderer, Task, TestSupportExt as _, WeakEntity, Window,
+    deferred, div, img, px, relative, rems,
 };
 use lsp_types::{
     DiagnosticSeverity as LspSeverity, Documentation, SignatureHelp, SignatureHelpTriggerKind,
@@ -70,6 +71,7 @@ use super::lsp::{
     SignatureHelpRequest, WorkspaceEditApplier, active_parameter_byte_range,
     server_binary_display_name, server_language_display_name, should_trigger_signature_help,
 };
+use super::mermaid::{MermaidCacheKey, cache_key, render_cached};
 use super::navigation::{
     DocumentSymbolItem, clamp_line_col, enclosing_symbol_chain, filter_document_symbols,
     parse_line_col_input, path_segments, symbol_kind_label,
@@ -92,7 +94,10 @@ use super::workspace_edit;
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core, run_core_in};
 use crate::shared::image_inspection::ImageInspectionState;
-use crate::shared::images::{DecodedRasterImage, decode_raster_image, open_local_image_lightbox};
+use crate::shared::images::{
+    DecodedRasterImage, decode_raster_image, open_local_image_lightbox,
+    open_local_rendered_image_lightbox,
+};
 use crate::shared::markdown::{
     MarkdownSegment, MarkdownViewCache, cached_local_markdown_segments, markdown_text_view_style,
 };
@@ -137,6 +142,30 @@ enum LocalMarkdownImage {
     Failed(RasterPreviewError),
 }
 
+enum LocalMermaidDiagram {
+    Loading {
+        key: MermaidCacheKey,
+        generation: u64,
+    },
+    Loaded {
+        key: MermaidCacheKey,
+        image: std::sync::Arc<RenderImage>,
+        natural_size: Option<(u32, u32)>,
+    },
+    Failed {
+        key: MermaidCacheKey,
+        error: String,
+    },
+}
+
+impl LocalMermaidDiagram {
+    fn key(&self) -> MermaidCacheKey {
+        match self {
+            Self::Loading { key, .. } | Self::Loaded { key, .. } | Self::Failed { key, .. } => *key,
+        }
+    }
+}
+
 struct EditorTab {
     path: String,
     preview: bool,
@@ -155,12 +184,17 @@ struct EditorTab {
     delimited_table: Option<DelimitedTable>,
     markdown_images: HashMap<String, LocalMarkdownImage>,
     markdown_image_generation: u64,
+    mermaid_diagrams: HashMap<usize, LocalMermaidDiagram>,
+    mermaid_generation: u64,
     preview_generation: u64,
     _preview_task: Option<Task<()>>,
     raster_error: Option<RasterPreviewError>,
     svg_error: Option<String>,
     svg_generation: u64,
     _svg_task: Option<Task<()>>,
+    mermaid_error: Option<String>,
+    mermaid_preview_generation: u64,
+    _mermaid_preview_task: Option<Task<()>>,
     image_inspection: Option<Entity<ImageInspectionState>>,
     editor_state: Entity<EditorState>,
     gutter_decorations: GutterDecorationCollection,
@@ -278,6 +312,20 @@ fn decode_local_markdown_image(
         std::sync::Arc::new(gpui_kit::Image::from_bytes(ImageFormat::Svg, bytes)),
         None,
     ))
+}
+
+type RenderedMermaidFrame = (std::sync::Arc<RenderImage>, Option<(u32, u32)>);
+
+fn render_mermaid_frame(
+    source: &str,
+    palette: crate::theme::OxidePalette,
+    renderer: &SvgRenderer,
+) -> Result<RenderedMermaidFrame, String> {
+    let rendered = render_cached(source, palette)?;
+    let image = renderer
+        .render_single_frame(rendered.svg.as_bytes(), 1.0)
+        .map_err(|error| error.to_string())?;
+    Ok((image, rendered.natural_size))
 }
 
 fn human_readable_size(size: u64) -> String {
@@ -1074,6 +1122,11 @@ impl CodeWorkbenchView {
 
         let theme_sub = cx.observe_global::<OxideTheme>(|this, cx| {
             this.sync_all_tabs_visuals(true, cx);
+            let paths: Vec<String> = this.tabs.iter().map(|tab| tab.path.clone()).collect();
+            for path in paths {
+                this.reconcile_mermaid_diagrams(&path, cx);
+                this.refresh_mermaid_preview(&path, cx);
+            }
             cx.notify();
         });
 
@@ -1181,11 +1234,16 @@ impl CodeWorkbenchView {
         }
         tab.view_mode = mode;
         let is_svg = tab.preview_capability.is_svg();
+        let is_mermaid = tab.preview_capability.is_mermaid();
         let rel_path = tab.path.clone();
         if matches!(mode, FileViewMode::Preview | FileViewMode::Split) {
             self.reconcile_markdown_images(&rel_path, cx);
+            self.reconcile_mermaid_diagrams(&rel_path, cx);
             if is_svg {
                 self.refresh_svg_preview(&rel_path, cx);
+            }
+            if is_mermaid {
+                self.refresh_mermaid_preview(&rel_path, cx);
             }
         }
         cx.notify();
@@ -1637,12 +1695,17 @@ impl CodeWorkbenchView {
             delimited_table: None,
             markdown_images: HashMap::new(),
             markdown_image_generation: 0,
+            mermaid_diagrams: HashMap::new(),
+            mermaid_generation: 0,
             preview_generation: 0,
             _preview_task: None,
             raster_error: None,
             svg_error: None,
             svg_generation: 0,
             _svg_task: None,
+            mermaid_error: None,
+            mermaid_preview_generation: 0,
+            _mermaid_preview_task: None,
             image_inspection: None,
             editor_state,
             gutter_decorations,
@@ -1777,7 +1840,9 @@ impl CodeWorkbenchView {
                     }
                 }
                 this.reconcile_markdown_images(&rel_path, cx);
+                this.reconcile_mermaid_diagrams(&rel_path, cx);
                 this.refresh_svg_preview(&rel_path, cx);
+                this.refresh_mermaid_preview(&rel_path, cx);
                 cx.notify();
             },
         )
@@ -1896,6 +1961,156 @@ impl CodeWorkbenchView {
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) {
             tab._svg_task = Some(task);
         }
+    }
+
+    fn refresh_mermaid_preview(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) else {
+            return;
+        };
+        if !tab.preview_capability.is_mermaid() {
+            return;
+        }
+        tab.mermaid_preview_generation = tab.mermaid_preview_generation.wrapping_add(1);
+        let generation = tab.mermaid_preview_generation;
+        let source = tab.preview_content.clone();
+        let palette = OxideTheme::read(cx).palette;
+        let renderer = cx.svg_renderer();
+        let path = rel_path.to_string();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { render_mermaid_frame(&source, palette, &renderer) })
+                .await;
+            let _updated = this.update(cx, |this, cx| {
+                let Some(tab) = this.tabs.iter_mut().find(|tab| tab.path == path) else {
+                    return;
+                };
+                if tab.mermaid_preview_generation != generation {
+                    return;
+                }
+                tab._mermaid_preview_task = None;
+                match result {
+                    Ok((image, natural_size)) => {
+                        tab.mermaid_error = None;
+                        if let Some(inspection) = &tab.image_inspection {
+                            inspection.update(cx, |inspection, cx| {
+                                inspection.set_rendered_image(image, natural_size, cx);
+                            });
+                        } else {
+                            tab.image_inspection = Some(cx.new(|cx| {
+                                ImageInspectionState::new_rendered("image", image, natural_size, cx)
+                            }));
+                        }
+                    }
+                    Err(error) => tab.mermaid_error = Some(error),
+                }
+                cx.notify();
+            });
+        });
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) {
+            tab._mermaid_preview_task = Some(task);
+        }
+    }
+
+    fn reconcile_mermaid_diagrams(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        let palette = OxideTheme::read(cx).palette;
+        let mut loads = Vec::new();
+        {
+            let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) else {
+                return;
+            };
+            if !tab.preview_capability.is_markdown() {
+                tab.mermaid_diagrams.clear();
+                return;
+            }
+            let document = extract_frontmatter(&tab.preview_content);
+            let segments = cached_local_markdown_segments(&document.markdown);
+            let requested: HashMap<usize, (String, MermaidCacheKey)> = segments
+                .iter()
+                .enumerate()
+                .filter_map(|(segment_ix, segment)| match segment {
+                    MarkdownSegment::Mermaid { source } => {
+                        Some((segment_ix, (source.clone(), cache_key(source, palette))))
+                    }
+                    _ => None,
+                })
+                .collect();
+            tab.mermaid_diagrams.retain(|segment_ix, diagram| {
+                requested
+                    .get(segment_ix)
+                    .is_some_and(|(_, key)| *key == diagram.key())
+            });
+            for (segment_ix, (source, key)) in requested {
+                if tab.mermaid_diagrams.contains_key(&segment_ix) {
+                    continue;
+                }
+                tab.mermaid_generation = tab.mermaid_generation.wrapping_add(1);
+                let generation = tab.mermaid_generation;
+                tab.mermaid_diagrams
+                    .insert(segment_ix, LocalMermaidDiagram::Loading { key, generation });
+                loads.push((segment_ix, source, key, generation));
+            }
+        }
+
+        let renderer = cx.svg_renderer();
+        for (segment_ix, source, key, generation) in loads {
+            self.load_mermaid_diagram(
+                rel_path.to_string(),
+                segment_ix,
+                source,
+                palette,
+                key,
+                generation,
+                renderer.clone(),
+                cx,
+            );
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one Mermaid render request and its stale-result identity"
+    )]
+    fn load_mermaid_diagram(
+        &mut self,
+        markdown_path: String,
+        segment_ix: usize,
+        source: String,
+        palette: crate::theme::OxidePalette,
+        key: MermaidCacheKey,
+        generation: u64,
+        renderer: SvgRenderer,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { render_mermaid_frame(&source, palette, &renderer) })
+                .await;
+            let _updated = this.update(cx, |this, cx| {
+                let Some(tab) = this.tabs.iter_mut().find(|tab| tab.path == markdown_path) else {
+                    return;
+                };
+                if !matches!(
+                    tab.mermaid_diagrams.get(&segment_ix),
+                    Some(LocalMermaidDiagram::Loading {
+                        key: current_key,
+                        generation: current_generation,
+                    }) if *current_key == key && *current_generation == generation
+                ) {
+                    return;
+                }
+                let state = match result {
+                    Ok((image, natural_size)) => LocalMermaidDiagram::Loaded {
+                        key,
+                        image,
+                        natural_size,
+                    },
+                    Err(error) => LocalMermaidDiagram::Failed { key, error },
+                };
+                tab.mermaid_diagrams.insert(segment_ix, state);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn reconcile_markdown_images(&mut self, rel_path: &str, cx: &mut Context<Self>) {
@@ -2258,7 +2473,9 @@ impl CodeWorkbenchView {
                     tab.preview_content = content;
                     tab.refresh_delimited_table();
                     this.reconcile_markdown_images(&path, cx);
+                    this.reconcile_mermaid_diagrams(&path, cx);
                     this.refresh_svg_preview(&path, cx);
+                    this.refresh_mermaid_preview(&path, cx);
                     cx.notify();
                 }
             });
@@ -3177,6 +3394,13 @@ impl CodeWorkbenchView {
                 "svg-code-pane",
                 "svg-preview-pane",
             )
+        } else if tab.preview_capability.is_mermaid() {
+            (
+                "mermaid-split",
+                "mermaid-split-resizable",
+                "mermaid-code-pane",
+                "mermaid-preview-pane",
+            )
         } else {
             (
                 "markdown-split",
@@ -3225,6 +3449,8 @@ impl CodeWorkbenchView {
             Self::render_delimited_preview(tab, cx)
         } else if tab.preview_capability.is_svg() {
             Some(Self::render_svg_preview(tab, cx))
+        } else if tab.preview_capability.is_mermaid() {
+            Some(Self::render_mermaid_preview(tab, cx))
         } else {
             self.render_active_markdown_preview(view, cx)
         }
@@ -3274,6 +3500,9 @@ impl CodeWorkbenchView {
                             }
                             MarkdownSegment::Image { alt, url } => {
                                 self.render_local_markdown_image(tab, segment_ix, alt, url, cx)
+                            }
+                            MarkdownSegment::Mermaid { source } => {
+                                Self::render_local_mermaid_diagram(tab, segment_ix, source, cx)
                             }
                         }),
                 );
@@ -3331,6 +3560,114 @@ impl CodeWorkbenchView {
                 )
                 .into_any_element(),
         )
+    }
+
+    fn render_local_mermaid_diagram(
+        tab: &EditorTab,
+        segment_ix: usize,
+        source: &str,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let palette = OxideTheme::read(cx).palette;
+        match tab.mermaid_diagrams.get(&segment_ix) {
+            Some(LocalMermaidDiagram::Loaded {
+                image,
+                natural_size,
+                ..
+            }) => {
+                let image_for_click = std::sync::Arc::clone(image);
+                let natural_size = *natural_size;
+                let lightbox_path = format!("{} · diagram {}", tab.path, segment_ix + 1);
+                div()
+                    .id(format!("markdown-mermaid:{segment_ix}"))
+                    .test_support()
+                    .aria_label(if palette.is_dark {
+                        "Mermaid diagram · Dark theme"
+                    } else {
+                        "Mermaid diagram · Light theme"
+                    })
+                    .w_full()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .hover(|style| style.border_color(palette.border_focused))
+                    .active(|style| style.opacity(0.88).border_color(palette.accent))
+                    .tooltip(|window, cx| Tooltip::new("Click to view full size").build(window, cx))
+                    .on_click(move |_, window, cx| {
+                        open_local_rendered_image_lightbox(
+                            std::sync::Arc::clone(&image_for_click),
+                            natural_size,
+                            "Mermaid diagram".to_string(),
+                            lightbox_path.clone(),
+                            window,
+                            cx,
+                        );
+                    })
+                    .child(
+                        img(ImageSource::Render(std::sync::Arc::clone(image)))
+                            .w_full()
+                            .max_h(px(360.0))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .into_any_element()
+            }
+            Some(LocalMermaidDiagram::Failed { error, .. }) => v_flex()
+                .w_full()
+                .gap_2()
+                .child(
+                    div()
+                        .id(format!("markdown-mermaid-error:{segment_ix}"))
+                        .test_support()
+                        .aria_label(format!("Mermaid preview unavailable. {error}"))
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .rounded(theme.radius)
+                        .border_1()
+                        .border_color(palette.warning)
+                        .bg(theme.muted)
+                        .text_sm()
+                        .text_color(theme.foreground)
+                        .child(format!("Couldn’t render the Mermaid diagram. {error}")),
+                )
+                .child(
+                    div()
+                        .font_family(theme.mono_font_family.clone())
+                        .id(format!("markdown-mermaid-source:{segment_ix}"))
+                        .test_support()
+                        .aria_label(format!("Mermaid source\n{source}"))
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .rounded(theme.radius)
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.muted)
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .child(source.to_string()),
+                )
+                .into_any_element(),
+            _ => div()
+                .id(format!("markdown-mermaid-loading:{segment_ix}"))
+                .test_support()
+                .aria_label("Rendering Mermaid diagram…")
+                .w_full()
+                .px_3()
+                .py_2()
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.muted)
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child("Rendering Mermaid diagram…")
+                .into_any_element(),
+        }
     }
 
     fn render_markdown_image_status(
@@ -3721,6 +4058,100 @@ impl CodeWorkbenchView {
                     .text_sm()
                     .text_color(theme.muted_foreground)
                     .child("Rendering SVG…"),
+            )
+            .into_any_element()
+    }
+
+    fn render_mermaid_preview(tab: &EditorTab, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        if let Some(details) = &tab.mermaid_error {
+            return v_flex()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .gap_2()
+                .p_4()
+                .child(
+                    h_flex()
+                        .id("mermaid-image-error")
+                        .test_support()
+                        .aria_label(format!("Mermaid preview unavailable. {details}"))
+                        .w_full()
+                        .flex_shrink_0()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .rounded(theme.radius)
+                        .border_1()
+                        .border_color(theme.warning)
+                        .bg(theme.muted)
+                        .child(Icon::new(IconName::TriangleAlert).text_color(theme.warning))
+                        .child(
+                            v_flex()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme.foreground)
+                                        .child("Couldn’t render the Mermaid diagram"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(details.clone()),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(theme.mono_font_family.clone())
+                        .id("mermaid-source")
+                        .test_support()
+                        .aria_label(format!("Mermaid source\n{}", tab.preview_content))
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .rounded(theme.radius)
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.muted)
+                        .text_xs()
+                        .text_color(theme.foreground)
+                        .child(tab.preview_content.clone()),
+                )
+                .into_any_element();
+        }
+        if let Some(inspection) = &tab.image_inspection {
+            return v_flex()
+                .id("mermaid-image-preview")
+                .test_support()
+                .aria_label(if OxideTheme::read(cx).palette.is_dark {
+                    "Mermaid preview · Dark theme"
+                } else {
+                    "Mermaid preview · Light theme"
+                })
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .child(inspection.clone())
+                .into_any_element();
+        }
+        v_flex()
+            .id("mermaid-image-loading")
+            .test_support()
+            .aria_label("Rendering Mermaid diagram…")
+            .size_full()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("Rendering Mermaid diagram…"),
             )
             .into_any_element()
     }
@@ -5524,6 +5955,24 @@ impl Render for CodeWorkbenchView {
             }
             Some(status)
         });
+        let active_mermaid_status = active_tab.and_then(|tab| {
+            if !tab.preview_capability.is_mermaid() || tab.view_mode == FileViewMode::Code {
+                return None;
+            }
+            let mut status = "Mermaid · ".to_string();
+            if let Some((width, height)) = tab
+                .image_inspection
+                .as_ref()
+                .and_then(|inspection| inspection.read(cx).natural_size())
+            {
+                status.push_str(&format!("{width} × {height} px · "));
+            }
+            status.push_str(&human_readable_size(tab.preview_content.len() as u64));
+            if let Some(inspection) = &tab.image_inspection {
+                status.push_str(&format!(" · {}%", inspection.read(cx).zoom_percentage()));
+            }
+            Some(status)
+        });
         let active_delimited_status = active_tab.and_then(|tab| {
             if tab.view_mode == FileViewMode::Code {
                 return None;
@@ -6559,6 +7008,18 @@ impl Render for CodeWorkbenchView {
                                 el.child(
                                     div()
                                         .id("svg-image-status")
+                                        .test_support()
+                                        .aria_label(status.clone())
+                                        .whitespace_nowrap()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(status),
+                                )
+                            })
+                            .when_some(active_mermaid_status, |el, status| {
+                                el.child(
+                                    div()
+                                        .id("mermaid-image-status")
                                         .test_support()
                                         .aria_label(status.clone())
                                         .whitespace_nowrap()

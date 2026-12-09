@@ -204,6 +204,7 @@ pub(crate) enum PreviewKind {
     Markdown,
     Delimited(DelimitedKind),
     Svg,
+    Mermaid,
 }
 
 impl PreviewCapability {
@@ -224,6 +225,10 @@ impl PreviewCapability {
 
     pub(crate) fn is_svg(self) -> bool {
         matches!(self, Self::DualMode(PreviewKind::Svg))
+    }
+
+    pub(crate) fn is_mermaid(self) -> bool {
+        matches!(self, Self::DualMode(PreviewKind::Mermaid))
     }
 
     pub(crate) fn is_preview_only(self) -> bool {
@@ -290,6 +295,10 @@ pub(crate) fn preview_capability(path: &str, language_override: Option<&str>) ->
             .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("svg"))
         {
             PreviewCapability::DualMode(PreviewKind::Svg)
+        } else if path.rsplit_once('.').is_some_and(|(_, extension)| {
+            matches!(extension.to_ascii_lowercase().as_str(), "mmd" | "mermaid")
+        }) {
+            PreviewCapability::DualMode(PreviewKind::Mermaid)
         } else {
             raster_image_format(path)
                 .map_or(PreviewCapability::None, PreviewCapability::PreviewOnly)
@@ -537,9 +546,12 @@ mod tests {
             assert!(capability.is_dual_mode(), "{path}");
             assert!(capability.is_svg(), "{path}");
         }
-        for path in ["main.rs", "diagram.mmd"] {
-            assert!(!preview_capability(path, None).is_dual_mode(), "{path}");
+        for path in ["diagram.mmd", "diagram.mermaid"] {
+            let capability = preview_capability(path, None);
+            assert!(capability.is_dual_mode(), "{path}");
+            assert!(capability.is_mermaid(), "{path}");
         }
+        assert!(!preview_capability("main.rs", None).is_dual_mode());
         assert!(!preview_capability("image.svg", Some("plaintext")).is_dual_mode());
         assert!(preview_capability("notes.txt", Some("markdown")).is_dual_mode());
         assert!(!preview_capability("README.md", Some("plaintext")).is_dual_mode());

@@ -1357,6 +1357,336 @@ fn code_workbench_markdown_defaults_to_preview_and_preserves_mode_per_tab(cx: &m
 }
 
 #[gpui_kit::test]
+fn code_workbench_standalone_mermaid_supports_modes_and_native_inspection(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("mermaid-controls");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let source = "flowchart LR\n  Start([Ready]) -.-> Store[(Database)]\n";
+    std::fs::write(repo_dir.join("diagram.mmd"), source).expect("write Mermaid");
+    std::fs::write(
+        repo_dir.join("other.mermaid"),
+        "stateDiagram-v2\n  state \"Idle\" as Waiting\n  [*] --> Waiting\n",
+    )
+    .expect("write second Mermaid");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 1100., 750., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("diagram.mmd".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Preview));
+        assert!(window.try_find("mermaid-image-preview").is_some());
+        assert!(window.try_find("mermaid-image-error").is_none());
+        assert!(window.try_find("code-editor-view").is_none());
+        assert!(
+            window
+                .find("mermaid-image-status")
+                .label()
+                .unwrap_or("")
+                .starts_with("Mermaid · ")
+        );
+        window.click("image-zoom-in", cx);
+        assert!(
+            window
+                .find("mermaid-image-status")
+                .label()
+                .unwrap_or("")
+                .ends_with("· 125%")
+        );
+        window.click("image-zoom-100", cx);
+        window.click("image-backdrop-dark", cx);
+        assert_eq!(
+            window.find("image-inspection-viewport").label(),
+            Some("Image viewport · Dark backdrop")
+        );
+
+        window.click("code-view-mode", cx);
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Code));
+        assert!(window.try_find("code-editor-view").is_some());
+        assert!(window.try_find("mermaid-image-preview").is_none());
+        window.click("preview-view-mode", cx);
+        assert!(window.try_find("mermaid-image-preview").is_some());
+        wb.update(cx, |view, cx| view.set_maximized_code(true, cx));
+        window.render_frame(cx);
+        window.click("split-view-mode", cx);
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Split));
+        assert!(window.try_find("mermaid-split").is_some());
+        assert!(window.try_find("code-editor-view").is_some());
+        assert!(window.try_find("mermaid-image-preview").is_some());
+        wb.update(cx, |view, cx| view.set_maximized_code(false, cx));
+        window.render_frame(cx);
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Preview));
+        assert!(window.try_find("mermaid-split").is_none());
+
+        wb.update(cx, |view, cx| {
+            view.open_file("other.mermaid".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(wb.read(cx).active_path(), Some("other.mermaid"));
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Preview));
+        assert!(window.try_find("mermaid-image-preview").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn code_workbench_standalone_mermaid_live_edits_errors_and_theme_updates(cx: &mut TestAppContext) {
+    use oxide_app_lib::theme::{Appearance, THEME_SYSTEM, apply_theme};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("mermaid-live");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let source = "flowchart LR\n  A[Before] --> B[State]\n";
+    std::fs::write(repo_dir.join("live.mermaid"), source).expect("write Mermaid");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 1100., 750., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("live.mermaid".to_string(), true, window, cx);
+            view.set_maximized_code(true, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let invalid = "flowchart LR\n  A[broken --> B\n";
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("split-view-mode", cx);
+        let editor = wb.read(cx).active_editor_state().expect("editor").clone();
+        editor.update(cx, |state, cx| {
+            state.replace_all(invalid.to_string(), window, cx);
+        });
+        assert_eq!(wb.read(cx).active_preview_source(), Some(source));
+    })
+    .unwrap();
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(wb.read(cx).active_preview_source(), Some(invalid));
+        assert!(wb.read(cx).is_active_dirty());
+        assert!(
+            window
+                .find("mermaid-image-error")
+                .label()
+                .unwrap_or("")
+                .contains("Mermaid syntax is incomplete")
+        );
+        assert_eq!(
+            window.find("mermaid-source").label(),
+            Some(format!("Mermaid source\n{invalid}").as_str())
+        );
+        assert!(window.try_find("code-editor-view").is_some());
+    })
+    .unwrap();
+
+    let unsupported = "madeUpDiagram\n  A --> B\n";
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().expect("editor").clone();
+        editor.update(cx, |state, cx| {
+            state.replace_all(unsupported.to_string(), window, cx);
+        });
+    })
+    .unwrap();
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .find("mermaid-image-error")
+                .label()
+                .unwrap_or("")
+                .contains("unknown or missing Mermaid diagram header")
+        );
+        assert_eq!(
+            window.find("mermaid-source").label(),
+            Some(format!("Mermaid source\n{unsupported}").as_str())
+        );
+    })
+    .unwrap();
+
+    let recovered = "stateDiagram-v2\n  state \"At a prompt\" as AtPrompt\n  [*] --> AtPrompt\n";
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().expect("editor").clone();
+        editor.update(cx, |state, cx| {
+            state.replace_all(recovered.to_string(), window, cx);
+        });
+    })
+    .unwrap();
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+
+    for theme in [THEME_OXIDE_LIGHT, THEME_SYSTEM, THEME_OXIDE_DARK] {
+        cx.update_window(handle, |_, _, cx| {
+            apply_theme(
+                Appearance {
+                    theme_name: theme.to_string(),
+                    ..Default::default()
+                },
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            let expected_label = if OxideTheme::read(cx).palette.is_dark {
+                "Mermaid preview · Dark theme"
+            } else {
+                "Mermaid preview · Light theme"
+            };
+            window.render_frame(cx);
+            assert_eq!(wb.read(cx).active_preview_source(), Some(recovered));
+            assert!(window.try_find("mermaid-image-error").is_none());
+            assert_eq!(
+                window.find("mermaid-image-preview").label(),
+                Some(expected_label)
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn code_workbench_markdown_mermaid_renders_inline_opens_lightbox_and_recovers_errors(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-mermaid");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let flowchart = "flowchart LR\n  subgraph App[\"Oxide app\"]\n    Start([Ready<br/>to render])\n  end\n  Start -.-> Store[(Database)]\n";
+    let state = "stateDiagram-v2\n  state \"At a prompt\" as AtPrompt\n  state \"Running\" as Running\n  [*] --> AtPrompt\n  AtPrompt --> Running: Enter\n  Running --> AtPrompt: end marker\n";
+    let source = format!(
+        "# Diagrams\n\n```mermaid\n{flowchart}```\n\nBetween\n\n```mermaid\n{state}```\n\n```mermaid\nflowchart LR\n  A[unterminated --> B\n```\n\nAfter\n"
+    );
+    std::fs::write(repo_dir.join("diagrams.md"), &source).expect("write Markdown");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 1200., 850., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("diagrams.md".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("markdown-preview").is_some());
+        assert!(window.try_find("markdown-mermaid:1").is_some());
+        assert!(window.try_find("markdown-mermaid:3").is_some());
+        let error = window.find("markdown-mermaid-error:4");
+        assert!(
+            error
+                .label()
+                .unwrap_or("")
+                .contains("Mermaid syntax is incomplete")
+        );
+        assert!(
+            window
+                .find("markdown-mermaid-source:4")
+                .label()
+                .unwrap_or("")
+                .contains("A[unterminated --> B")
+        );
+
+        window.click("markdown-mermaid:1", cx);
+        assert!(window.try_find("github-image-lightbox").is_some());
+        window.click("lightbox-zoom-in", cx);
+        assert_eq!(window.find("lightbox-zoom-readout").label(), Some("125%"));
+        window.click("lightbox-close", cx);
+        assert!(window.try_find("github-image-lightbox").is_none());
+    })
+    .unwrap();
+
+    cx.update_window(handle, |_, window, cx| {
+        let editor = wb.read(cx).active_editor_state().expect("editor").clone();
+        editor.update(cx, |state, cx| {
+            state.replace_all(
+                source.replace("A[unterminated --> B", "A[Recovered] --> B"),
+                window,
+                cx,
+            );
+        });
+        window.click("code-view-mode", cx);
+        window.click("preview-view-mode", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("markdown-mermaid-error:4").is_none());
+        assert!(window.try_find("markdown-mermaid:4").is_some());
+    })
+    .unwrap();
+
+    for (theme, expected_label) in [
+        (THEME_OXIDE_LIGHT, "Mermaid diagram · Light theme"),
+        (THEME_OXIDE_DARK, "Mermaid diagram · Dark theme"),
+    ] {
+        cx.update_window(handle, |_, _, cx| {
+            oxide_app_lib::theme::apply_theme(
+                oxide_app_lib::theme::Appearance {
+                    theme_name: theme.to_string(),
+                    ..Default::default()
+                },
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("markdown-mermaid:1").label(),
+                Some(expected_label)
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn code_workbench_markdown_loads_local_raster_and_svg_and_opens_lightbox(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().expect("tempdir");
     let core = Arc::new(Core::open(temp.path()).expect("open core"));
