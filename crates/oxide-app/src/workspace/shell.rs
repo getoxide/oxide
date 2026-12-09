@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::shared::resize_handle::{HandleEdge, resize_handle};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{AppMenuBar, ContextMenuExt as _};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
@@ -15,7 +16,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Axis, ClipboardItem, Context, Empty, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
     StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
     TestSupportExt as _, Window, div, img, px, relative,
 };
@@ -41,7 +42,6 @@ use crate::shortcuts::{
     TerminalZoomOut, TerminalZoomReset, ToggleMaximizeHalf, ToggleSidebar, ToggleTools,
     WORKSPACE_CONTEXT,
 };
-use crate::terminal::rename_dialog::RenameTerminalDialog;
 use crate::terminal::session_view::{TerminalSessionView, TerminalStatusChanged};
 use crate::terminal::sidebar_entries::{
     SidebarEntry, readable_path, sidebar_entries, sidebar_order, terminal_display_title,
@@ -116,6 +116,7 @@ pub struct WorkspaceShell {
     prs_view: Entity<PullRequestsSurface>,
     settings_view: Entity<SettingsView>,
     menu_bar: Entity<AppMenuBar>,
+    renaming_tab: Option<(u32, Entity<InputState>, Subscription)>,
     /// The Terminal whose sidebar row is under the pointer.
     hovered_terminal: Option<u32>,
     last_synced: Option<LastSyncedChildren>,
@@ -282,6 +283,7 @@ impl WorkspaceShell {
             prs_view,
             settings_view,
             menu_bar,
+            renaming_tab: None,
             hovered_terminal: None,
             last_synced: None,
             auto_start_terminals,
@@ -347,7 +349,7 @@ impl WorkspaceShell {
     }
 
     fn focus_active_terminal(&self, window: &mut Window, cx: &mut App) -> bool {
-        if !self.is_terminal_visible(cx) {
+        if self.renaming_tab.is_some() || !self.is_terminal_visible(cx) {
             return false;
         }
         let Some(tv) = self.active_terminal_view(cx) else {
@@ -672,32 +674,35 @@ impl WorkspaceShell {
         else {
             return;
         };
-        let model = self.model.clone();
-        let restore_terminal_focus = self.restore_terminal_focus_callback(cx);
-        let dialog_view = cx.new(|cx| {
-            RenameTerminalDialog::new(
-                current_name,
-                Arc::new(move |next, _, cx| {
-                    model.update(cx, |m, cx| m.rename_terminal(tab_id, &next, cx));
-                }),
-                window,
-                cx,
-            )
+        let len = current_name.len();
+        let input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("Terminal name");
+            s.set_value(current_name, window, cx);
+            s.set_selected_range(0..len, cx);
+            s.focus(window, cx);
+            s
         });
-        let dialog_for_open = dialog_view.clone();
-        let dialog_id = window.open_dialog(cx, move |dialog, _, _| {
-            let on_close_restore = Arc::clone(&restore_terminal_focus);
-            dialog
-                .title("Rename Terminal")
-                .w(px(420.0))
-                .on_close(move |_, window, cx| {
-                    let restore = Arc::clone(&on_close_restore);
-                    window.defer(cx, move |window, cx| restore(window, cx));
-                })
-                .child(dialog_for_open.clone())
-        });
-        dialog_view.read(cx).set_dialog_id(dialog_id);
-        dialog_view.update(cx, |d, cx| d.focus_input(window, cx));
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            move |this, state, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } => {
+                    let next = state.read(cx).value().to_string();
+                    this.model
+                        .update(cx, |m, cx| m.rename_terminal(tab_id, &next, cx));
+                    this.renaming_tab = None;
+                    this.focus_active_terminal(window, cx);
+                    cx.notify();
+                }
+                InputEvent::Blur => {
+                    this.renaming_tab = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+        self.renaming_tab = Some((tab_id, input, sub));
+        cx.notify();
     }
 
     fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
@@ -885,6 +890,10 @@ impl WorkspaceShell {
         let is_selected = m.selected_tab_id == Some(tab.id);
         let palette = OxideTheme::read(cx).palette;
         let tab_id = tab.id;
+        let is_renaming = self
+            .renaming_tab
+            .as_ref()
+            .is_some_and(|(id, _, _)| *id == tab_id);
         let title = terminal_display_title(tab);
         let can_add_project = project_id.is_none() && tab.shell_id.is_some();
         let agent = tab.running.as_ref().and_then(|running| running.agent);
@@ -1062,7 +1071,33 @@ impl WorkspaceShell {
                     })
                     .into_any_element()
             })
-            .child(if !indented {
+            .child(if is_renaming {
+                if let Some((_, input, _)) = &self.renaming_tab {
+                    div()
+                        .id("terminal-rename-input")
+                        .test_support()
+                        .flex_1()
+                        .min_w_0()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(palette.background)
+                        .border_1()
+                        .border_color(palette.accent.opacity(0.75))
+                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                            if ev.keystroke.key == "escape" {
+                                this.renaming_tab = None;
+                                this.focus_active_terminal(window, cx);
+                                cx.notify();
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child(Input::new(input).xsmall().appearance(false))
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                }
+            } else if !indented {
                 v_flex()
                     .flex_1()
                     .min_w_0()

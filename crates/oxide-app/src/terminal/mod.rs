@@ -7,7 +7,6 @@ pub mod branch_chip;
 pub mod completion_menu;
 pub mod grid_element;
 pub mod history_modal;
-pub mod rename_dialog;
 pub mod session_view;
 pub mod sidebar_entries;
 pub mod status;

@@ -7787,7 +7787,7 @@ fn code_editor_trackpad_scroll_locks_vertical_and_dampens_horizontal(cx: &mut Te
 }
 
 #[gpui_kit::test]
-fn rename_terminal_dialog_updates_name_and_restores_focus(cx: &mut TestAppContext) {
+fn inline_terminal_rename_updates_name_and_restores_focus(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().expect("tempdir");
     let core = Arc::new(Core::open(temp.path()).expect("open core"));
     let storage = UiStorage::in_memory();
@@ -7811,21 +7811,13 @@ fn rename_terminal_dialog_updates_name_and_restores_focus(cx: &mut TestAppContex
         })
         .expect("update window");
 
-    // Open the Rename Terminal dialog and dismiss with Escape.
+    // Start in-place rename and dismiss with Escape.
     cx.update_window(handle, |_, window, cx| {
         shell.update(cx, |s, cx| s.start_rename_tab(tab_id, window, cx));
         window.render_frame(cx);
         assert!(
-            window.try_find("rename-terminal-dialog").is_some(),
-            "RenameTerminalDialog must open"
-        );
-        assert!(
-            window.try_find("rename-terminal-input").is_some(),
-            "RenameTerminalDialog must render its input"
-        );
-        assert!(
-            window.try_find("rename-terminal-submit").is_some(),
-            "RenameTerminalDialog must render its Rename button"
+            window.try_find("terminal-rename-input").is_some(),
+            "in-place terminal rename input must render"
         );
     })
     .expect("update window");
@@ -7835,8 +7827,8 @@ fn rename_terminal_dialog_updates_name_and_restores_focus(cx: &mut TestAppContex
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(
-            window.try_find("rename-terminal-dialog").is_none(),
-            "Escape must close RenameTerminalDialog"
+            window.try_find("terminal-rename-input").is_none(),
+            "Escape must close in-place terminal rename"
         );
         let tab = shell
             .read(cx)
@@ -7860,11 +7852,11 @@ fn rename_terminal_dialog_updates_name_and_restores_focus(cx: &mut TestAppContex
     })
     .expect("update window");
 
-    // Re-open, replace the pre-selected name, and submit with Enter.
+    // Re-open in-place rename, replace the pre-selected name, and submit with Enter.
     cx.update_window(handle, |_, window, cx| {
         shell.update(cx, |s, cx| s.start_rename_tab(tab_id, window, cx));
         window.render_frame(cx);
-        assert!(window.try_find("rename-terminal-dialog").is_some());
+        assert!(window.try_find("terminal-rename-input").is_some());
     })
     .expect("update window");
 
@@ -7873,8 +7865,8 @@ fn rename_terminal_dialog_updates_name_and_restores_focus(cx: &mut TestAppContex
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(
-            window.try_find("rename-terminal-dialog").is_none(),
-            "Enter must submit and close RenameTerminalDialog"
+            window.try_find("terminal-rename-input").is_none(),
+            "Enter must submit and close in-place terminal rename"
         );
         let tab = shell
             .read(cx)
