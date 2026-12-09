@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use crate::shared::resize_handle::{HandleEdge, resize_handle};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{AppMenuBar, ContextMenuExt as _};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
@@ -16,7 +15,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Axis, ClipboardItem, Context, Empty, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render,
     StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
     TestSupportExt as _, Window, div, img, px, relative,
 };
@@ -42,6 +41,7 @@ use crate::shortcuts::{
     TerminalZoomOut, TerminalZoomReset, ToggleMaximizeHalf, ToggleSidebar, ToggleTools,
     WORKSPACE_CONTEXT,
 };
+use crate::terminal::rename_dialog::RenameTerminalDialog;
 use crate::terminal::session_view::{TerminalSessionView, TerminalStatusChanged};
 use crate::terminal::sidebar_entries::{
     SidebarEntry, readable_path, sidebar_entries, sidebar_order, terminal_display_title,
@@ -116,7 +116,6 @@ pub struct WorkspaceShell {
     prs_view: Entity<PullRequestsSurface>,
     settings_view: Entity<SettingsView>,
     menu_bar: Entity<AppMenuBar>,
-    renaming_tab: Option<(u32, Entity<InputState>, Subscription)>,
     /// The Terminal whose sidebar row is under the pointer.
     hovered_terminal: Option<u32>,
     last_synced: Option<LastSyncedChildren>,
@@ -127,6 +126,8 @@ pub struct WorkspaceShell {
     _window_save_task: Option<gpui_kit::Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
+
+type FocusCallback = Arc<dyn Fn(&mut Window, &mut App)>;
 
 impl WorkspaceShell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -281,7 +282,6 @@ impl WorkspaceShell {
             prs_view,
             settings_view,
             menu_bar,
-            renaming_tab: None,
             hovered_terminal: None,
             last_synced: None,
             auto_start_terminals,
@@ -347,7 +347,7 @@ impl WorkspaceShell {
     }
 
     fn focus_active_terminal(&self, window: &mut Window, cx: &mut App) -> bool {
-        if self.renaming_tab.is_some() || !self.is_terminal_visible(cx) {
+        if !self.is_terminal_visible(cx) {
             return false;
         }
         let Some(tv) = self.active_terminal_view(cx) else {
@@ -614,14 +614,9 @@ impl WorkspaceShell {
         }
     }
 
-    fn open_new_terminal_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let model = self.model.read(cx);
-        let projects = model.projects.clone();
-        let current_project = model.selected_project().map(|p| p.id);
-        let model_home = self.model.clone();
-        let model_proj = self.model.clone();
+    fn restore_terminal_focus_callback(&self, cx: &Context<Self>) -> FocusCallback {
         let shell_weak = cx.entity().downgrade();
-        let restore_terminal_focus = Arc::new(move |window: &mut Window, cx: &mut App| {
+        Arc::new(move |window: &mut Window, cx: &mut App| {
             if let Some(shell) = shell_weak.upgrade() {
                 shell.update(cx, |shell, cx| {
                     if !shell.focus_active_terminal(window, cx) && window.focused(cx).is_none() {
@@ -629,7 +624,16 @@ impl WorkspaceShell {
                     }
                 });
             }
-        });
+        })
+    }
+
+    fn open_new_terminal_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        let projects = model.projects.clone();
+        let current_project = model.selected_project().map(|p| p.id);
+        let model_home = self.model.clone();
+        let model_proj = self.model.clone();
+        let restore_terminal_focus = self.restore_terminal_focus_callback(cx);
         let callbacks = PickerCallbacks {
             on_open_home: Arc::new(move |_, cx| {
                 model_home.update(cx, |m, cx| m.open_terminal(None, cx));
@@ -657,37 +661,43 @@ impl WorkspaceShell {
         picker.update(cx, |p, cx| p.focus_search(window, cx));
     }
 
-    fn start_rename_tab(&mut self, tab_id: u32, window: &mut Window, cx: &mut Context<Self>) {
-        let current_name = self
+    pub fn start_rename_tab(&mut self, tab_id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(current_name) = self
             .model
             .read(cx)
             .tabs
             .iter()
             .find(|t| t.id == tab_id)
             .map(|t| t.name.clone())
-            .unwrap_or_default();
-        let input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx);
-            s.set_value(current_name, window, cx);
-            s.focus(window, cx);
-            s
+        else {
+            return;
+        };
+        let model = self.model.clone();
+        let restore_terminal_focus = self.restore_terminal_focus_callback(cx);
+        let dialog_view = cx.new(|cx| {
+            RenameTerminalDialog::new(
+                current_name,
+                Arc::new(move |next, _, cx| {
+                    model.update(cx, |m, cx| m.rename_terminal(tab_id, &next, cx));
+                }),
+                window,
+                cx,
+            )
         });
-        let sub = cx.subscribe(&input, move |this, state, ev: &InputEvent, cx| match ev {
-            InputEvent::PressEnter { .. } => {
-                let next = state.read(cx).value().to_string();
-                this.model
-                    .update(cx, |m, cx| m.rename_terminal(tab_id, &next, cx));
-                this.renaming_tab = None;
-                cx.notify();
-            }
-            InputEvent::Blur => {
-                this.renaming_tab = None;
-                cx.notify();
-            }
-            _ => {}
+        let dialog_for_open = dialog_view.clone();
+        let dialog_id = window.open_dialog(cx, move |dialog, _, _| {
+            let on_close_restore = Arc::clone(&restore_terminal_focus);
+            dialog
+                .title("Rename Terminal")
+                .w(px(420.0))
+                .on_close(move |_, window, cx| {
+                    let restore = Arc::clone(&on_close_restore);
+                    window.defer(cx, move |window, cx| restore(window, cx));
+                })
+                .child(dialog_for_open.clone())
         });
-        self.renaming_tab = Some((tab_id, input, sub));
-        cx.notify();
+        dialog_view.read(cx).set_dialog_id(dialog_id);
+        dialog_view.update(cx, |d, cx| d.focus_input(window, cx));
     }
 
     fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
@@ -875,10 +885,6 @@ impl WorkspaceShell {
         let is_selected = m.selected_tab_id == Some(tab.id);
         let palette = OxideTheme::read(cx).palette;
         let tab_id = tab.id;
-        let is_renaming = self
-            .renaming_tab
-            .as_ref()
-            .is_some_and(|(id, _, _)| *id == tab_id);
         let title = terminal_display_title(tab);
         let can_add_project = project_id.is_none() && tab.shell_id.is_some();
         let agent = tab.running.as_ref().and_then(|running| running.agent);
@@ -1056,24 +1062,7 @@ impl WorkspaceShell {
                     })
                     .into_any_element()
             })
-            .child(if is_renaming {
-                if let Some((_, input, _)) = &self.renaming_tab {
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                            if ev.keystroke.key == "escape" {
-                                this.renaming_tab = None;
-                                cx.notify();
-                                cx.stop_propagation();
-                            }
-                        }))
-                        .child(Input::new(input).xsmall())
-                        .into_any_element()
-                } else {
-                    div().into_any_element()
-                }
-            } else if !indented {
+            .child(if !indented {
                 v_flex()
                     .flex_1()
                     .min_w_0()

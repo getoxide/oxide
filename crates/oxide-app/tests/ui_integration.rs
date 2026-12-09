@@ -7785,3 +7785,116 @@ fn code_editor_trackpad_scroll_locks_vertical_and_dampens_horizontal(cx: &mut Te
         "expected damped horizontal scroll in (-20, 0), got {offset_after_horizontal:?}"
     );
 }
+
+#[gpui_kit::test]
+fn rename_terminal_dialog_updates_name_and_restores_focus(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    let (tab_id, initial_name) = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let model = shell.read(cx).model().clone();
+            let tab = model
+                .read(cx)
+                .tabs
+                .first()
+                .expect("initial terminal tab")
+                .clone();
+            (tab.id, tab.name)
+        })
+        .expect("update window");
+
+    // Open the Rename Terminal dialog and dismiss with Escape.
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |s, cx| s.start_rename_tab(tab_id, window, cx));
+        window.render_frame(cx);
+        assert!(
+            window.try_find("rename-terminal-dialog").is_some(),
+            "RenameTerminalDialog must open"
+        );
+        assert!(
+            window.try_find("rename-terminal-input").is_some(),
+            "RenameTerminalDialog must render its input"
+        );
+        assert!(
+            window.try_find("rename-terminal-submit").is_some(),
+            "RenameTerminalDialog must render its Rename button"
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "escape");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("rename-terminal-dialog").is_none(),
+            "Escape must close RenameTerminalDialog"
+        );
+        let tab = shell
+            .read(cx)
+            .model()
+            .read(cx)
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .expect("terminal tab")
+            .clone();
+        assert_eq!(tab.name, initial_name);
+        assert!(!tab.custom_name);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "terminal must regain focus after Escape"
+        );
+    })
+    .expect("update window");
+
+    // Re-open, replace the pre-selected name, and submit with Enter.
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |s, cx| s.start_rename_tab(tab_id, window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("rename-terminal-dialog").is_some());
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "backend enter");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("rename-terminal-dialog").is_none(),
+            "Enter must submit and close RenameTerminalDialog"
+        );
+        let tab = shell
+            .read(cx)
+            .model()
+            .read(cx)
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .expect("terminal tab")
+            .clone();
+        assert_eq!(tab.name, "backend");
+        assert!(tab.custom_name);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "terminal must regain focus after renaming"
+        );
+    })
+    .expect("update window");
+}
