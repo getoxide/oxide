@@ -34,6 +34,9 @@ use crate::editor::settings::{
     AutoIndentOption, CodeEditorSettings, LINE_HEIGHT_OPTIONS, LineNumbersOption,
     RenderWhitespaceOption, TAB_SIZE_OPTIONS, WordWrapOption,
 };
+use crate::pull_requests::{
+    MERGED_PR_LINGER_OPTIONS, merged_pr_linger_secs, set_merged_pr_linger_secs,
+};
 use crate::shared::loading::MaterialSpinner;
 use crate::shortcuts::{
     ParsedShortcut, SHORTCUT_SPECS, ShortcutActionId, ShortcutCategory, ShortcutScope,
@@ -236,6 +239,7 @@ pub struct SettingsView {
     terminal_settings: TerminalSettings,
     terminal_error: Option<String>,
     shell_select: SelectEntity,
+    merged_pr_linger_select: SelectEntity,
 
     code_settings: CodeEditorSettings,
     code_selects: CodeSelects,
@@ -388,6 +392,20 @@ fn line_height_value(height: f32) -> SharedString {
     SharedString::from(format!("{height:.1}"))
 }
 
+fn merged_pr_linger_options() -> Vec<SelectOption> {
+    MERGED_PR_LINGER_OPTIONS
+        .iter()
+        .map(|&secs| {
+            let label = if secs == 0 {
+                "Immediately".to_string()
+            } else {
+                format!("{secs} seconds")
+            };
+            SelectOption::new(label, secs.to_string())
+        })
+        .collect()
+}
+
 fn new_select(
     options: Vec<SelectOption>,
     selected: &str,
@@ -472,6 +490,13 @@ impl SettingsView {
         ];
 
         let shell_select = new_select(Vec::new(), "", false, window, cx);
+        let merged_pr_linger_select = new_select(
+            merged_pr_linger_options(),
+            &merged_pr_linger_secs(&storage).to_string(),
+            false,
+            window,
+            cx,
+        );
 
         let s = &code_settings;
         let code_selects = CodeSelects {
@@ -606,6 +631,17 @@ impl SettingsView {
             }
         }));
 
+        subscriptions.push(
+            cx.subscribe(&merged_pr_linger_select, |_, _, ev: &SelectEv, cx| {
+                if let SelectEvent::Confirm(Some(val)) = ev
+                    && let Ok(secs) = val.parse::<u64>()
+                {
+                    let storage = CoreGlobal::read(cx).storage.clone();
+                    set_merged_pr_linger_secs(&storage, secs);
+                }
+            }),
+        );
+
         subscriptions.push(cx.subscribe_in(
             &code_selects.tab_size,
             window,
@@ -670,6 +706,7 @@ impl SettingsView {
             terminal_settings: TerminalSettings::default(),
             terminal_error: None,
             shell_select,
+            merged_pr_linger_select,
             code_settings,
             code_selects,
             language_tools,
@@ -2217,6 +2254,24 @@ impl SettingsView {
             .w_full()
             .gap(px(10.0))
             .child(card(p, vec![account_row]))
+            .child(group_title(p, "Pull requests"))
+            .child(card(
+                p,
+                vec![
+                    div()
+                        .id("settings-merged-pr-linger")
+                        .test_support()
+                        .w_full()
+                        .child(Self::select_row(
+                            p,
+                            "Keep merged PR in list",
+                            Some("How long a merged pull request stays visible in the list before disappearing."),
+                            &self.merged_pr_linger_select,
+                            148.0,
+                        ))
+                        .into_any_element(),
+                ],
+            ))
             .child(group_title(p, "CLI tools"))
             .child(card(p, tool_rows))
             .when(self.installing_tool.is_some(), |col| {

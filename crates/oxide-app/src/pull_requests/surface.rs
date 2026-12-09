@@ -35,8 +35,9 @@ use super::logic::{
     default_merge_method, format_create_pr_error, merge_action_label, merge_box, merge_method_help,
     merge_method_label,
 };
+use super::merged_pr_linger_duration;
 use crate::assets::LucideIcon;
-use crate::bridge::run_core;
+use crate::bridge::{CoreGlobal, run_core};
 use crate::shared::avatar::render_avatar;
 use crate::shared::github_cache::GithubProjectCache;
 use crate::shared::images::GithubImageCache;
@@ -62,7 +63,6 @@ const SEARCH_DELAY_MS: u64 = 350;
 const AUTO_REFRESH_SECS: u64 = 60;
 const CHECKS_FAST_POLL_SECS: u64 = 6;
 const UNKNOWN_MERGE_STATE_MAX_POLLS: u32 = 10;
-const MERGED_PR_LINGER_DURATION: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrMode {
@@ -81,6 +81,7 @@ enum MergeActionInFlight {
 struct RecentlyMergedPr {
     pr: PullRequest,
     merged_at: std::time::Instant,
+    duration: Duration,
     preferred_index: usize,
     _dismiss_task: Task<()>,
 }
@@ -1041,15 +1042,21 @@ impl PullRequestsSurface {
             .or_else(|| existing_index.and_then(|idx| self.prs.get(idx).cloned()));
 
         self.prs.retain(|pr| pr.number != number);
+        self.recently_merged.retain(|m| m.pr.number != number);
 
-        if let Some(mut pr) = snapshot {
+        let linger_duration = merged_pr_linger_duration(&CoreGlobal::read(cx).storage);
+        if let Some(pid) = self.project_id
+            && let Some(cache) = GithubProjectCache::try_entity(cx)
+        {
+            cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
+        }
+        if !linger_duration.is_zero()
+            && let Some(mut pr) = snapshot
+        {
             pr.draft = false;
-            self.recently_merged.retain(|m| m.pr.number != number);
             let merged_at = cx.background_executor().now();
             let dismiss_task = cx.spawn(async move |weak, cx| {
-                cx.background_executor()
-                    .timer(MERGED_PR_LINGER_DURATION)
-                    .await;
+                cx.background_executor().timer(linger_duration).await;
                 let _updated = weak.update(cx, |this, cx| {
                     this.dismiss_recently_merged(number, cx);
                 });
@@ -1057,11 +1064,12 @@ impl PullRequestsSurface {
             self.recently_merged.push(RecentlyMergedPr {
                 pr,
                 merged_at,
+                duration: linger_duration,
                 preferred_index: existing_index.unwrap_or(0),
                 _dismiss_task: dismiss_task,
             });
-            self.pr_list_generation = self.pr_list_generation.wrapping_add(1);
         }
+        self.pr_list_generation = self.pr_list_generation.wrapping_add(1);
 
         self.outcome = None;
         self._outcome_task = None;
@@ -1310,9 +1318,6 @@ impl PullRequestsSurface {
                     this.auto_merge = true;
                     this.fetch_detail(number, cx);
                 } else {
-                    if let Some(cache) = GithubProjectCache::try_entity(cx) {
-                        cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
-                    }
                     this.finish_pr_merge(number, cx);
                 }
             },
@@ -2082,11 +2087,11 @@ impl PullRequestsSurface {
         let Some(entry) = entries.get(pr_ix) else {
             return div().id(("pr-list-missing", ix)).into_any_element();
         };
-        let (pr, merged_at) = match entry {
+        let (pr, merged_info) = match entry {
             PrListEntry::Open(pr) => (*pr, None),
-            PrListEntry::Merged(merged) => (&merged.pr, Some(merged.merged_at)),
+            PrListEntry::Merged(merged) => (&merged.pr, Some((merged.merged_at, merged.duration))),
         };
-        let is_merged = merged_at.is_some();
+        let is_merged = merged_info.is_some();
         let number = pr.number;
         let (pr_icon, pr_color) = if is_merged {
             (LucideIcon::GitMerge, palette.hint)
@@ -2121,41 +2126,11 @@ impl PullRequestsSurface {
                     .min_w_0()
                     .gap_1()
                     .child(
-                        h_flex()
-                            .w_full()
-                            .gap_1p5()
-                            .items_start()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(14.0))
-                                    .font_semibold()
-                                    .text_color(palette.text_bright)
-                                    .child(pr.title.clone()),
-                            )
-                            .when(is_merged, |row| {
-                                row.child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "pr-row-merged-badge-{number}"
-                                        )))
-                                        .test_support()
-                                        .flex_shrink_0()
-                                        .h(px(18.0))
-                                        .px(px(7.0))
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(palette.tint(palette.hint, 0.32))
-                                        .bg(palette.tint(palette.hint, 0.13))
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(11.0))
-                                        .font_semibold()
-                                        .text_color(palette.purple_on_tint())
-                                        .child("Merged"),
-                                )
-                            }),
+                        div()
+                            .text_size(px(14.0))
+                            .font_semibold()
+                            .text_color(palette.text_bright)
+                            .child(pr.title.clone()),
                     )
                     .child(
                         h_flex()
@@ -2165,6 +2140,18 @@ impl PullRequestsSurface {
                             .text_xs()
                             .text_color(palette.text_muted)
                             .child(div().font_family(mono_font).child(format!("#{number}")))
+                            .when(is_merged, |row| {
+                                row.child("·").child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "pr-row-merged-badge-{number}"
+                                        )))
+                                        .test_support()
+                                        .font_semibold()
+                                        .text_color(palette.hint)
+                                        .child("Merged"),
+                                )
+                            })
                             .child("·")
                             .child(render_avatar(&pr.author, 16.0, pid, cx))
                             .child(pr.author.clone())
@@ -2213,11 +2200,11 @@ impl PullRequestsSurface {
                         this.open_detail(number, cx);
                     }))
                     .child(row_body)
-                    .when_some(merged_at, |card, merged_at| {
+                    .when_some(merged_info, |card, (merged_at, duration)| {
                         card.child(render_merged_countdown_bar(
                             number,
                             merged_at,
-                            MERGED_PR_LINGER_DURATION,
+                            duration,
                             palette.tint(palette.hint, 0.16),
                             palette.hint,
                         ))
@@ -3900,6 +3887,13 @@ impl PullRequestsSurface {
     }
 }
 
+fn merged_countdown_remaining(elapsed: Duration, duration: Duration) -> f32 {
+    if duration.is_zero() {
+        return 0.0;
+    }
+    (1.0 - elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0)
+}
+
 fn render_merged_countdown_bar(
     number: u32,
     merged_at: std::time::Instant,
@@ -3923,12 +3917,12 @@ fn render_merged_countdown_bar(
                         .background_executor()
                         .now()
                         .saturating_duration_since(merged_at);
-                    let progress = if cx.reduce_motion() {
+                    let remaining = if cx.reduce_motion() {
                         1.0
                     } else {
-                        (elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0)
+                        merged_countdown_remaining(elapsed, duration)
                     };
-                    let fill_width = bounds.size.width * progress;
+                    let fill_width = bounds.size.width * remaining;
                     if fill_width > px(0.0) {
                         window.paint_quad(fill(
                             Bounds::new(bounds.origin, size(fill_width, bounds.size.height)),
@@ -4333,9 +4327,11 @@ mod tests {
         })
         .unwrap();
 
-        // Advance past the 5-second linger duration and verify the card disappears.
-        cx.background_executor
-            .advance_clock(MERGED_PR_LINGER_DURATION + Duration::from_millis(50));
+        // Advance past the default 5-second linger duration and verify the card disappears.
+        cx.background_executor.advance_clock(
+            Duration::from_secs(super::super::DEFAULT_MERGED_PR_LINGER_SECS)
+                + Duration::from_millis(50),
+        );
         cx.run_until_parked();
 
         cx.update_window(handle, |_, window, cx| {
@@ -4344,6 +4340,88 @@ mod tests {
             assert_eq!(state.visible_pr_count(), 0);
             assert!(window.try_find("pr-row-10").is_none());
             assert!(window.try_find("pr-row-merged-badge-10").is_none());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn merged_countdown_remaining_drains_from_right_to_left() {
+        let dur = Duration::from_secs(5);
+        assert!((merged_countdown_remaining(Duration::ZERO, dur) - 1.0).abs() < 1e-6);
+        assert!((merged_countdown_remaining(Duration::from_millis(2500), dur) - 0.5).abs() < 1e-6);
+        assert!(merged_countdown_remaining(dur, dur).abs() < 1e-6);
+        assert!(merged_countdown_remaining(Duration::from_secs(9), dur).abs() < 1e-6);
+        assert!(merged_countdown_remaining(Duration::from_secs(1), Duration::ZERO).abs() < 1e-6);
+    }
+
+    #[gpui_kit::test]
+    fn merged_pr_lingers_for_configured_duration_and_respects_immediate_mode(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_temp, handle, surface) = setup_surface(cx);
+        let d1 = sample_pr_detail(10, "PR Ten", "Body ten");
+        let d2 = sample_pr_detail(11, "PR Eleven", "Body eleven");
+
+        cx.update_window(handle, |_, window, cx| {
+            let storage = CoreGlobal::read(cx).storage.clone();
+            super::super::set_merged_pr_linger_secs(&storage, 10);
+
+            GithubProjectCache::try_entity(cx)
+                .expect("cache global")
+                .update(cx, |cache, _| {
+                    cache.put_state(
+                        1,
+                        IssuesState {
+                            availability: GithubAvailability::Ready,
+                            guidance: None,
+                        },
+                    );
+                    cache.put_prs_list(
+                        1,
+                        (false, String::new()),
+                        vec![sample_pr(10, "PR Ten"), sample_pr(11, "PR Eleven")],
+                    );
+                    cache.put_pr_detail(1, 10, d1);
+                    cache.put_pr_detail(1, 11, d2);
+                });
+
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+                s.open_detail(10, cx);
+                s.finish_pr_merge(10, cx);
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("pr-row-merged-badge-10").is_some());
+        })
+        .unwrap();
+
+        // Still visible after 5 seconds when configured to 10 seconds.
+        cx.background_executor.advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("pr-row-merged-badge-10").is_some());
+        })
+        .unwrap();
+
+        // Disappears after the remaining 5+ seconds.
+        cx.background_executor
+            .advance_clock(Duration::from_secs(5) + Duration::from_millis(50));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("pr-row-10").is_none());
+
+            // Immediate mode (0s) removes the merged PR right away.
+            let storage = CoreGlobal::read(cx).storage.clone();
+            super::super::set_merged_pr_linger_secs(&storage, 0);
+            surface.update(cx, |s, cx| {
+                s.open_detail(11, cx);
+                s.finish_pr_merge(11, cx);
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("pr-row-11").is_none());
+            assert!(window.try_find("pr-row-merged-badge-11").is_none());
         })
         .unwrap();
     }
