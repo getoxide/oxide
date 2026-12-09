@@ -343,14 +343,13 @@ pub fn mark_conflicts_recomputing(prs: &mut [PullRequest]) -> HashMap<u32, Merge
 }
 
 /// Puts back the state a pull request had before its conflicts were marked as being computed,
-/// for the ones still waiting for an answer.
+/// for the ones still waiting for an answer (clean when it was not known).
 pub fn restore_conflicts(prs: &mut [PullRequest], before: &HashMap<u32, MergeState>) {
     for pr in prs {
         if let Some(status) = pr.status.as_mut()
             && status.merge_state == MergeState::Unknown
-            && let Some(prev) = before.get(&pr.number)
         {
-            status.merge_state = *prev;
+            status.merge_state = before.get(&pr.number).copied().unwrap_or(MergeState::Clean);
         }
     }
 }

@@ -1,7 +1,7 @@
 //! Retained [`PullRequestsSurface`] entity for browsing, creating, reviewing, and merging PRs.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -362,6 +362,12 @@ pub struct PullRequestsSurface {
     conflicts_recompute_since: Option<std::time::Instant>,
     /// What the conflicts of each card were before they were marked as being recomputed.
     conflicts_before: HashMap<u32, MergeState>,
+    /// Pull requests whose conflicts GitHub never answered: they keep their last known state.
+    conflicts_gave_up: HashSet<u32>,
+    /// The project, filter and search the shown list belongs to.
+    list_key: Option<(Option<u32>, bool, String)>,
+    /// A background refresh of the list is on its way.
+    list_poll_in_flight: bool,
     _poll_task: Option<Task<()>>,
     _fast_poll_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -574,6 +580,9 @@ impl PullRequestsSurface {
             unknown_merge_polls: 0,
             conflicts_recompute_since: None,
             conflicts_before: HashMap::new(),
+            conflicts_gave_up: HashSet::new(),
+            list_key: None,
+            list_poll_in_flight: false,
             _poll_task: Some(poll_task),
             _fast_poll_task: Some(fast_poll_task),
             _subscriptions: subs,
@@ -727,13 +736,19 @@ impl PullRequestsSurface {
         };
         match self.mode {
             PrMode::List => {
+                if self.list_poll_in_flight {
+                    return;
+                }
+                self.list_poll_in_flight = true;
                 let mine = self.mine_filter;
                 let search = self.search_input.read(cx).value().trim().to_string();
                 let key = (mine, search.clone());
+                let list_key = (Some(pid), mine, search.clone());
                 run_core(
                     cx,
                     move |core| core.list_pull_requests(pid, mine, &search),
                     move |this, result, cx| {
+                        this.list_poll_in_flight = false;
                         if let Ok(mut list) = result {
                             list.retain(|pr| !this.is_recently_merged(pr.number));
                             if let Some(cache) = GithubProjectCache::try_entity(cx) {
@@ -742,7 +757,7 @@ impl PullRequestsSurface {
                                 });
                             }
                             if this.project_id == Some(pid) && this.mode == PrMode::List {
-                                this.replace_list(list, cx);
+                                this.replace_list(list, list_key, cx);
                                 cx.notify();
                             }
                         }
@@ -777,13 +792,53 @@ impl PullRequestsSurface {
 
     /// Swaps in a fresh list. When a pull request left it, the others are being compared with a
     /// new base, so their conflicts show as being recomputed until GitHub answers.
-    fn replace_list(&mut self, list: Vec<PullRequest>, cx: &mut Context<Self>) {
-        let left = any_pull_request_left(&self.prs, &list);
+    fn replace_list(
+        &mut self,
+        list: Vec<PullRequest>,
+        key: (Option<u32>, bool, String),
+        cx: &mut Context<Self>,
+    ) {
+        // Only a list of the same project, filter and search can tell that a pull request left.
+        let left = self.list_key.as_ref() == Some(&key) && any_pull_request_left(&self.prs, &list);
+        if self.list_key.as_ref() != Some(&key) {
+            self.conflicts_recompute_since = None;
+            self.conflicts_before.clear();
+            self.conflicts_gave_up.clear();
+        }
+        let reordered = self.prs.len() != list.len()
+            || self
+                .prs
+                .iter()
+                .zip(&list)
+                .any(|(a, b)| a.number != b.number);
+        self.list_key = Some(key);
         self.prs = list;
         self.track_conflicts(left, cx);
+        if reordered {
+            self.pr_list_generation = self.pr_list_generation.wrapping_add(1);
+        }
     }
 
     fn track_conflicts(&mut self, left: bool, cx: &mut Context<Self>) {
+        // Cards GitHub never answered for keep their last known state instead of pulsing again.
+        if !self.conflicts_gave_up.is_empty() {
+            let gave_up = std::mem::take(&mut self.conflicts_gave_up);
+            let mut still_waiting = Vec::new();
+            for pr in &mut self.prs {
+                if gave_up.contains(&pr.number)
+                    && let Some(status) = pr.status.as_mut()
+                    && status.merge_state == MergeState::Unknown
+                {
+                    still_waiting.push(pr.number);
+                    status.merge_state = self
+                        .conflicts_before
+                        .get(&pr.number)
+                        .copied()
+                        .unwrap_or(MergeState::Clean);
+                }
+            }
+            self.conflicts_gave_up = still_waiting.into_iter().collect();
+        }
         if left {
             let marked = mark_conflicts_recomputing(&mut self.prs);
             self.conflicts_before.extend(marked);
@@ -797,9 +852,10 @@ impl PullRequestsSurface {
             }
         } else {
             self.conflicts_recompute_since = None;
-            self.conflicts_before.clear();
+            if self.conflicts_gave_up.is_empty() {
+                self.conflicts_before.clear();
+            }
         }
-        self.pr_list_generation = self.pr_list_generation.wrapping_add(1);
     }
 
     /// One tick of the fast refresh of the list: poll while GitHub recomputes conflicts, and give
@@ -810,10 +866,18 @@ impl PullRequestsSurface {
         };
         let waited = cx.background_executor().now().duration_since(since);
         if waited >= Duration::from_secs(CONFLICTS_RECOMPUTE_WINDOW_SECS) {
-            let before = std::mem::take(&mut self.conflicts_before);
-            restore_conflicts(&mut self.prs, &before);
+            self.conflicts_gave_up.extend(
+                self.prs
+                    .iter()
+                    .filter(|pr| {
+                        pr.status
+                            .as_ref()
+                            .is_some_and(|s| s.merge_state == MergeState::Unknown)
+                    })
+                    .map(|pr| pr.number),
+            );
+            restore_conflicts(&mut self.prs, &self.conflicts_before);
             self.conflicts_recompute_since = None;
-            self.pr_list_generation = self.pr_list_generation.wrapping_add(1);
             cx.notify();
         } else {
             self.silent_poll(cx);
@@ -868,6 +932,7 @@ impl PullRequestsSurface {
         let mine = self.mine_filter;
         let search = self.search_input.read(cx).value().trim().to_string();
         let key = (mine, search.clone());
+        let list_key = (Some(pid), mine, search.clone());
         self.list_request_id = self.list_request_id.wrapping_add(1);
         let req_id = self.list_request_id;
         self._list_fetch_task = None;
@@ -876,6 +941,7 @@ impl PullRequestsSurface {
             && let Some((cached, at)) = cache.read(cx).get_prs_list(pid, &key).cloned()
         {
             self.prs = cached;
+            self.list_key = Some(list_key.clone());
             self.pr_list_generation = self.pr_list_generation.wrapping_add(1);
             self.loading = false;
             self.awaiting_prefetch = false;
@@ -910,8 +976,7 @@ impl PullRequestsSurface {
                 this.loading = false;
                 match result {
                     Ok(list) => {
-                        this.replace_list(list, cx);
-                        this.pr_list_generation = this.pr_list_generation.wrapping_add(1);
+                        this.replace_list(list, list_key, cx);
                     }
                     Err(err) => this.error = Some(err.to_string()),
                 }
