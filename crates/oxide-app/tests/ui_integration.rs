@@ -7797,7 +7797,7 @@ fn inline_terminal_rename_updates_name_and_restores_focus(cx: &mut TestAppContex
         cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
     });
 
-    let (tab_id, initial_name) = cx
+    let (tab_id, initial_name, row_bounds_before, title_bounds_before) = cx
         .update_window(handle, |_, window, cx| {
             window.render_frame(cx);
             let model = shell.read(cx).model().clone();
@@ -7807,7 +7807,15 @@ fn inline_terminal_rename_updates_name_and_restores_focus(cx: &mut TestAppContex
                 .first()
                 .expect("initial terminal tab")
                 .clone();
-            (tab.id, tab.name)
+            let row_bounds = window
+                .try_find(("sidebar-terminal", tab.id))
+                .expect("sidebar terminal row")
+                .bounds();
+            let title_bounds = window
+                .try_find(("sidebar-terminal-title", tab.id))
+                .expect("sidebar terminal title")
+                .bounds();
+            (tab.id, tab.name, row_bounds, title_bounds)
         })
         .expect("update window");
 
@@ -7815,9 +7823,25 @@ fn inline_terminal_rename_updates_name_and_restores_focus(cx: &mut TestAppContex
     cx.update_window(handle, |_, window, cx| {
         shell.update(cx, |s, cx| s.start_rename_tab(tab_id, window, cx));
         window.render_frame(cx);
-        assert!(
-            window.try_find("terminal-rename-input").is_some(),
-            "in-place terminal rename input must render"
+        let input_bounds = window
+            .try_find("terminal-rename-input")
+            .expect("in-place terminal rename input must render")
+            .bounds();
+        let row_bounds_during = window
+            .try_find(("sidebar-terminal", tab_id))
+            .expect("sidebar terminal row during rename")
+            .bounds();
+        assert_eq!(
+            row_bounds_during.size.height, row_bounds_before.size.height,
+            "sidebar row height must not change during inline rename"
+        );
+        assert_eq!(
+            input_bounds.origin, title_bounds_before.origin,
+            "inline rename input origin must match title origin"
+        );
+        assert_eq!(
+            input_bounds.size.height, title_bounds_before.size.height,
+            "inline rename input height must match title height"
         );
     })
     .expect("update window");

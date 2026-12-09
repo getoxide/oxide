@@ -932,6 +932,7 @@ impl WorkspaceShell {
                     }))
                     .child(
                         Input::new(input)
+                            .xsmall()
                             .appearance(false)
                             .bordered(false)
                             .p_0()
@@ -1128,6 +1129,8 @@ impl WorkspaceShell {
                     })
                     .child(rename_input_el.unwrap_or_else(|| {
                         div()
+                            .id(("sidebar-terminal-title", tab_id))
+                            .test_support()
                             .text_size(px(14.0))
                             .line_height(px(20.0))
                             .font_medium()
