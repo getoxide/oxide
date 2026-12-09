@@ -729,11 +729,11 @@ impl IssuesSurface {
             self.sub_issues_open = true;
             self.blocked_by_open = true;
             self.blocking_open = true;
+            self.body_open = true;
         }
         self.editing_title = false;
         self.editing_body = false;
         self.editing_comment = None;
-        self.body_open = true;
         self.error = None;
 
         self.detail_request_id = self.detail_request_id.wrapping_add(1);
@@ -4407,6 +4407,75 @@ mod tests {
             assert!(window.try_find("issue-detail-skeleton").is_none());
             assert!(window.try_find("issue-detail-loaded").is_some());
             assert!(window.try_find("issue-detail-description").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn refreshing_same_issue_preserves_collapsed_description_while_switching_resets_it(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_temp, handle, surface) = setup_surface(cx);
+        let d1 = sample_detail(1, "Issue One", "Body for issue one");
+        let d1_refreshed = sample_detail(1, "Issue One", "Body for issue one");
+        let d2 = sample_detail(2, "Issue Two", "Body for issue two");
+
+        cx.update_window(handle, |_, window, cx| {
+            GithubProjectCache::try_entity(cx)
+                .expect("cache global")
+                .update(cx, |cache, _| {
+                    cache.put_state(
+                        1,
+                        IssuesState {
+                            availability: GithubAvailability::Ready,
+                            guidance: None,
+                        },
+                    );
+                    cache.put_issues_list(
+                        1,
+                        (false, false, String::new()),
+                        vec![
+                            sample_summary(1, "Issue One"),
+                            sample_summary(2, "Issue Two"),
+                        ],
+                    );
+                    cache.put_issue_detail(1, 1, d1);
+                    cache.put_issue_detail(1, 2, d2);
+                });
+
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+                s.open_detail(1, cx);
+            });
+            window.render_frame(cx);
+            assert!(surface.read(cx).body_open);
+
+            // User collapses the issue description.
+            surface.update(cx, |s, cx| {
+                s.body_open = false;
+                s.sync_detail_slots();
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(!surface.read(cx).body_open);
+
+            // Refreshing the same issue (e.g. after submitting a comment) must keep it collapsed.
+            surface.update(cx, |s, cx| {
+                s.fetch_detail(1, cx);
+            });
+            let req_id = surface.read(cx).detail_request_id;
+            surface.update(cx, |s, cx| {
+                s.apply_detail_result(req_id, 1, 1, Ok((d1_refreshed, None)), cx);
+            });
+            window.render_frame(cx);
+            assert!(!surface.read(cx).body_open);
+
+            // Switching to a different issue resets description to open.
+            surface.update(cx, |s, cx| {
+                s.open_detail(2, cx);
+            });
+            window.render_frame(cx);
+            assert!(surface.read(cx).body_open);
         })
         .unwrap();
     }

@@ -52,7 +52,10 @@ use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, bridge_byte_channel_until_end, bridge_channel, run_core};
 use crate::editor::files_view::DraggedFilePath;
 use crate::shared::menu::context_menu_item;
-use crate::shortcuts::{TERMINAL_CONTEXT, TerminalTab, TerminalTabPrev};
+use crate::shortcuts::{
+    ParsedShortcut, ShortcutActionId, ShortcutsGlobal, TERMINAL_CONTEXT, TerminalTab,
+    TerminalTabPrev,
+};
 use crate::storage::keys;
 use crate::theme::{OxidePalette, OxideTheme, mix_hsla};
 use crate::workspace::model::RunningProgram;
@@ -2163,6 +2166,16 @@ impl TerminalSessionView {
             m.control && !m.platform && !m.alt
         };
         if is_zoom_mod && (matches!(key, "+" | "=") || (!m.shift && matches!(key, "-" | "0"))) {
+            return;
+        }
+
+        // Let the New Terminal shortcut reach GPUI's keybinding dispatcher instead of
+        // `translate_pty_key` (on Windows/Linux Ctrl+N would otherwise be swallowed as 0x0e).
+        if let Some(shortcuts) = cx.try_global::<ShortcutsGlobal>()
+            && let Some(parsed) =
+                ParsedShortcut::parse(shortcuts.binding(ShortcutActionId::NewTerminalPicker))
+            && parsed.matches_keystroke(&event.keystroke, cfg!(target_os = "macos"))
+        {
             return;
         }
 
