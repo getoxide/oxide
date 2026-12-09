@@ -921,8 +921,7 @@ impl WorkspaceShell {
                     .test_support()
                     .w_full()
                     .min_w_0()
-                    .border_b_1()
-                    .border_color(palette.text_accent.opacity(0.65))
+                    .h(px(20.0))
                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                         if ev.keystroke.key == "escape" {
                             this.renaming_tab = None;
