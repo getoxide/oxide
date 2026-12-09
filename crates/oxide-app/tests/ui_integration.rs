@@ -7785,3 +7785,132 @@ fn code_editor_trackpad_scroll_locks_vertical_and_dampens_horizontal(cx: &mut Te
         "expected damped horizontal scroll in (-20, 0), got {offset_after_horizontal:?}"
     );
 }
+
+#[gpui_kit::test]
+fn inline_terminal_rename_updates_name_and_restores_focus(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    let (tab_id, initial_name, row_bounds_before, title_bounds_before) = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let model = shell.read(cx).model().clone();
+            let tab = model
+                .read(cx)
+                .tabs
+                .first()
+                .expect("initial terminal tab")
+                .clone();
+            let row_bounds = window
+                .try_find(("sidebar-terminal", tab.id))
+                .expect("sidebar terminal row")
+                .bounds();
+            let title_bounds = window
+                .try_find(("sidebar-terminal-title", tab.id))
+                .expect("sidebar terminal title")
+                .bounds();
+            (tab.id, tab.name, row_bounds, title_bounds)
+        })
+        .expect("update window");
+
+    // Start in-place rename and dismiss with Escape.
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |s, cx| s.start_rename_tab(tab_id, window, cx));
+        window.render_frame(cx);
+        let input_bounds = window
+            .try_find("terminal-rename-input")
+            .expect("in-place terminal rename input must render")
+            .bounds();
+        let row_bounds_during = window
+            .try_find(("sidebar-terminal", tab_id))
+            .expect("sidebar terminal row during rename")
+            .bounds();
+        assert_eq!(
+            row_bounds_during.size.height, row_bounds_before.size.height,
+            "sidebar row height must not change during inline rename"
+        );
+        assert_eq!(
+            input_bounds.origin, title_bounds_before.origin,
+            "inline rename input origin must match title origin"
+        );
+        assert_eq!(
+            input_bounds.size.height, title_bounds_before.size.height,
+            "inline rename input height must match title height"
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "escape");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("terminal-rename-input").is_none(),
+            "Escape must close in-place terminal rename"
+        );
+        let tab = shell
+            .read(cx)
+            .model()
+            .read(cx)
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .expect("terminal tab")
+            .clone();
+        assert_eq!(tab.name, initial_name);
+        assert!(!tab.custom_name);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "terminal must regain focus after Escape"
+        );
+    })
+    .expect("update window");
+
+    // Re-open in-place rename, replace the pre-selected name, and submit with Enter.
+    cx.update_window(handle, |_, window, cx| {
+        shell.update(cx, |s, cx| s.start_rename_tab(tab_id, window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("terminal-rename-input").is_some());
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "backend enter");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("terminal-rename-input").is_none(),
+            "Enter must submit and close in-place terminal rename"
+        );
+        let tab = shell
+            .read(cx)
+            .model()
+            .read(cx)
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .expect("terminal tab")
+            .clone();
+        assert_eq!(tab.name, "backend");
+        assert!(tab.custom_name);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "terminal must regain focus after renaming"
+        );
+    })
+    .expect("update window");
+}

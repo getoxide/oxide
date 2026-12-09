@@ -128,6 +128,8 @@ pub struct WorkspaceShell {
     _subscriptions: Vec<Subscription>,
 }
 
+type FocusCallback = Arc<dyn Fn(&mut Window, &mut App)>;
+
 impl WorkspaceShell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::build(true, window, cx)
@@ -614,14 +616,9 @@ impl WorkspaceShell {
         }
     }
 
-    fn open_new_terminal_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let model = self.model.read(cx);
-        let projects = model.projects.clone();
-        let current_project = model.selected_project().map(|p| p.id);
-        let model_home = self.model.clone();
-        let model_proj = self.model.clone();
+    fn restore_terminal_focus_callback(&self, cx: &Context<Self>) -> FocusCallback {
         let shell_weak = cx.entity().downgrade();
-        let restore_terminal_focus = Arc::new(move |window: &mut Window, cx: &mut App| {
+        Arc::new(move |window: &mut Window, cx: &mut App| {
             if let Some(shell) = shell_weak.upgrade() {
                 shell.update(cx, |shell, cx| {
                     if !shell.focus_active_terminal(window, cx) && window.focused(cx).is_none() {
@@ -629,7 +626,16 @@ impl WorkspaceShell {
                     }
                 });
             }
-        });
+        })
+    }
+
+    fn open_new_terminal_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let model = self.model.read(cx);
+        let projects = model.projects.clone();
+        let current_project = model.selected_project().map(|p| p.id);
+        let model_home = self.model.clone();
+        let model_proj = self.model.clone();
+        let restore_terminal_focus = self.restore_terminal_focus_callback(cx);
         let callbacks = PickerCallbacks {
             on_open_home: Arc::new(move |_, cx| {
                 model_home.update(cx, |m, cx| m.open_terminal(None, cx));
@@ -657,35 +663,44 @@ impl WorkspaceShell {
         picker.update(cx, |p, cx| p.focus_search(window, cx));
     }
 
-    fn start_rename_tab(&mut self, tab_id: u32, window: &mut Window, cx: &mut Context<Self>) {
-        let current_name = self
+    pub fn start_rename_tab(&mut self, tab_id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(current_name) = self
             .model
             .read(cx)
             .tabs
             .iter()
             .find(|t| t.id == tab_id)
             .map(|t| t.name.clone())
-            .unwrap_or_default();
+        else {
+            return;
+        };
+        let len = current_name.len();
         let input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx);
+            let mut s = InputState::new(window, cx).placeholder("Terminal name");
             s.set_value(current_name, window, cx);
+            s.set_selected_range(0..len, cx);
             s.focus(window, cx);
             s
         });
-        let sub = cx.subscribe(&input, move |this, state, ev: &InputEvent, cx| match ev {
-            InputEvent::PressEnter { .. } => {
-                let next = state.read(cx).value().to_string();
-                this.model
-                    .update(cx, |m, cx| m.rename_terminal(tab_id, &next, cx));
-                this.renaming_tab = None;
-                cx.notify();
-            }
-            InputEvent::Blur => {
-                this.renaming_tab = None;
-                cx.notify();
-            }
-            _ => {}
-        });
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            move |this, state, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } => {
+                    let next = state.read(cx).value().to_string();
+                    this.model
+                        .update(cx, |m, cx| m.rename_terminal(tab_id, &next, cx));
+                    this.renaming_tab = None;
+                    this.focus_active_terminal(window, cx);
+                    cx.notify();
+                }
+                InputEvent::Blur => {
+                    this.renaming_tab = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
         self.renaming_tab = Some((tab_id, input, sub));
         cx.notify();
     }
@@ -897,6 +912,39 @@ impl WorkspaceShell {
         let folder_ctx = tab.folder.clone();
         let shell_weak = cx.entity().downgrade();
 
+        let rename_input_el = is_renaming
+            .then(|| self.renaming_tab.as_ref().map(|(_, input, _)| input))
+            .flatten()
+            .map(|input| {
+                div()
+                    .id("terminal-rename-input")
+                    .test_support()
+                    .w_full()
+                    .min_w_0()
+                    .h(px(20.0))
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                        if ev.keystroke.key == "escape" {
+                            this.renaming_tab = None;
+                            this.focus_active_terminal(window, cx);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(
+                        Input::new(input)
+                            .xsmall()
+                            .appearance(false)
+                            .bordered(false)
+                            .p_0()
+                            .h(px(20.0))
+                            .text_size(px(14.0))
+                            .line_height(px(20.0))
+                            .font_medium()
+                            .text_color(palette.text_bright),
+                    )
+                    .into_any_element()
+            });
+
         h_flex()
             .id(("sidebar-terminal", tab_id))
             .test_support()
@@ -1056,24 +1104,7 @@ impl WorkspaceShell {
                     })
                     .into_any_element()
             })
-            .child(if is_renaming {
-                if let Some((_, input, _)) = &self.renaming_tab {
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                            if ev.keystroke.key == "escape" {
-                                this.renaming_tab = None;
-                                cx.notify();
-                                cx.stop_propagation();
-                            }
-                        }))
-                        .child(Input::new(input).xsmall())
-                        .into_any_element()
-                } else {
-                    div().into_any_element()
-                }
-            } else if !indented {
+            .child(if !indented {
                 v_flex()
                     .flex_1()
                     .min_w_0()
@@ -1096,8 +1127,10 @@ impl WorkspaceShell {
                                 .child(sub),
                         )
                     })
-                    .child(
+                    .child(rename_input_el.unwrap_or_else(|| {
                         div()
+                            .id(("sidebar-terminal-title", tab_id))
+                            .test_support()
                             .text_size(px(14.0))
                             .line_height(px(20.0))
                             .font_medium()
@@ -1107,9 +1140,12 @@ impl WorkspaceShell {
                             } else {
                                 palette.text_muted
                             })
-                            .child(title),
-                    )
+                            .child(title)
+                            .into_any_element()
+                    }))
                     .into_any_element()
+            } else if let Some(input_el) = rename_input_el {
+                div().flex_1().min_w_0().child(input_el).into_any_element()
             } else {
                 div()
                     .flex_1()
