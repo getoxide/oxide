@@ -683,7 +683,7 @@ impl ParsedShortcut {
             && self
                 .key
                 .chars()
-                .all(|c| c.is_ascii_alphabetic() || matches!(c, '\\' | '[' | ']' | '^' | '_' | '-'))
+                .all(|c| c.is_ascii_alphabetic() || matches!(c, '\\' | '[' | ']' | '^' | '_'))
     }
 }
 
