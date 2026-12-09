@@ -89,7 +89,7 @@ fn tone_color(tone: Tone, palette: &crate::theme::OxidePalette) -> gpui_kit::Hsl
 }
 
 /// Large state glyph at the right of a merge box row; in-progress is a spinning ring.
-fn render_row_glyph(state: RowState, color: gpui_kit::Hsla, _cx: &gpui_kit::App) -> AnyElement {
+fn render_row_glyph(state: RowState, color: gpui_kit::Hsla) -> AnyElement {
     let glyph = match state {
         RowState::Progress => {
             return div()
@@ -213,6 +213,8 @@ struct PrDetailCache {
     has_required_checks: bool,
     /// Only for live (open or draft) pull requests.
     merge_box: Option<MergeBox>,
+    /// Open or draft; finished pull requests show the CI row and its jobs only.
+    live: bool,
     conversation_count: usize,
 }
 
@@ -222,8 +224,8 @@ impl PrDetailCache {
         let deduped_checks = dedupe_checks(&d.checks);
         let has_required_checks = d.checks.iter().any(|c| c.required);
         let live = matches!(d.phase, PullRequestPhase::Open | PullRequestPhase::Draft);
-        let merge_box =
-            live.then(|| merge_box(d.phase, &d.checks, d.merge_state, d.review_decision));
+        let merge_box = (live || !deduped_checks.is_empty())
+            .then(|| merge_box(d.phase, &d.checks, d.merge_state, d.review_decision));
         let conversation_count = d
             .timeline
             .iter()
@@ -239,6 +241,7 @@ impl PrDetailCache {
             deduped_checks,
             has_required_checks,
             merge_box,
+            live,
             conversation_count,
         }
     }
@@ -1398,6 +1401,7 @@ impl PullRequestsSurface {
     fn toggle_checks(&mut self, cx: &mut Context<Self>) {
         self.checks_open = !self.checks_open;
         let target = if self.checks_open { 1.0_f32 } else { 0.0 };
+        let mut last = std::time::Instant::now();
         self._checks_anim_task = Some(cx.spawn(async move |weak, cx| {
             loop {
                 cx.background_executor()
@@ -1405,7 +1409,9 @@ impl PullRequestsSurface {
                     .await;
                 let done = weak
                     .update(cx, |this, cx| {
-                        let step = 16.0 / 250.0;
+                        let now = std::time::Instant::now();
+                        let step = now.duration_since(last).as_secs_f32() / 0.25;
+                        last = now;
                         this.checks_anim = if target > this.checks_anim {
                             (this.checks_anim + step).min(target)
                         } else {
@@ -3164,7 +3170,7 @@ impl PullRequestsSurface {
             Verdict::Draft => LucideIcon::GitPullRequestDraft,
         };
 
-        const JOB_ROW_HEIGHT: f32 = 32.0;
+        const JOB_ROW_HEIGHT: f32 = 36.0;
         let eased = {
             let t = self.checks_anim.clamp(0.0, 1.0);
             t * t * (3.0 - 2.0 * t)
@@ -3172,6 +3178,7 @@ impl PullRequestsSurface {
         let job_count = cache.deduped_checks.len();
         let list_height = JOB_ROW_HEIGHT * job_count as f32 * eased;
 
+        let live = cache.live;
         let header = h_flex()
             .w_full()
             .px_3()
@@ -3210,118 +3217,122 @@ impl PullRequestsSurface {
                     }),
             );
 
-        let rows = mb.rows.iter().map(|row| {
-            let color = tone_color(row.state.tone(), &palette);
-            let category = match row.kind {
-                MergeRowKind::Ci => LucideIcon::ListChecks,
-                MergeRowKind::Conflicts => LucideIcon::GitMerge,
-                MergeRowKind::Review => LucideIcon::Eye,
-            };
-            let is_ci = row.kind == MergeRowKind::Ci;
-            let expandable = is_ci && job_count > 0;
-            let tinted = !matches!(row.state, RowState::NotApplicable);
-            let row_id = match row.kind {
-                MergeRowKind::Ci => "pr-merge-row-ci",
-                MergeRowKind::Conflicts => "pr-merge-row-conflicts",
-                MergeRowKind::Review => "pr-merge-row-review",
-            };
-            let show_detail = row.state != RowState::Done;
-            let counts = is_ci.then(|| ci_bar_segments(&cache.deduped_checks, &palette));
-            h_flex()
-                .id(row_id)
-                .group("pr-merge-row")
-                .w_full()
-                .px_3()
-                .py_2p5()
-                .gap_2p5()
-                .items_start()
-                .border_t_1()
-                .border_color(palette.border)
-                .when(tinted, |r| r.bg(palette.tint(color, 0.06)))
-                .when(expandable, |r| {
-                    r.cursor_pointer()
-                        .hover(|s| s.bg(palette.tint(color, 0.12)))
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_checks(cx)))
-                })
-                .child(
-                    div()
-                        .pt(px(1.0))
-                        .child(Icon::new(category).size(px(16.0)).text_color(color)),
-                )
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(3.0))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(palette.text_bright)
-                                .child(row.title.clone()),
-                        )
-                        .when_some(row.detail.as_ref().filter(|_| show_detail), |c, detail| {
-                            c.child(
+        let rows = mb
+            .rows
+            .iter()
+            .filter(|row| live || row.kind == MergeRowKind::Ci)
+            .map(|row| {
+                let color = tone_color(row.state.tone(), &palette);
+                let category = match row.kind {
+                    MergeRowKind::Ci => LucideIcon::ListChecks,
+                    MergeRowKind::Conflicts => LucideIcon::GitMerge,
+                    MergeRowKind::Review => LucideIcon::Eye,
+                };
+                let is_ci = row.kind == MergeRowKind::Ci;
+                let expandable = is_ci && job_count > 0;
+                let tinted = !matches!(row.state, RowState::NotApplicable);
+                let row_id = match row.kind {
+                    MergeRowKind::Ci => "pr-merge-row-ci",
+                    MergeRowKind::Conflicts => "pr-merge-row-conflicts",
+                    MergeRowKind::Review => "pr-merge-row-review",
+                };
+                let show_detail = row.state != RowState::Done;
+                let counts = is_ci.then(|| ci_bar_segments(&cache.deduped_checks, &palette));
+                h_flex()
+                    .id(row_id)
+                    .group("pr-merge-row")
+                    .w_full()
+                    .px_3()
+                    .py_2p5()
+                    .gap_2p5()
+                    .items_start()
+                    .border_t_1()
+                    .border_color(palette.border)
+                    .when(tinted, |r| r.bg(palette.tint(color, 0.06)))
+                    .when(expandable, |r| {
+                        r.cursor_pointer()
+                            .hover(|s| s.bg(palette.tint(color, 0.12)))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_checks(cx)))
+                    })
+                    .child(
+                        div()
+                            .pt(px(1.0))
+                            .child(Icon::new(category).size(px(16.0)).text_color(color)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(3.0))
+                            .child(
                                 div()
                                     .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .child(detail.clone()),
+                                    .font_semibold()
+                                    .text_color(palette.text_bright)
+                                    .child(row.title.clone()),
                             )
-                        })
-                        .when_some(counts.filter(|segs| !segs.is_empty()), |c, segs| {
-                            c.child(
-                                h_flex()
-                                    .w_full()
-                                    .h(px(6.0))
-                                    .mt_1()
-                                    .rounded_full()
-                                    .overflow_hidden()
-                                    .bg(palette.element)
-                                    .children(segs.into_iter().map(|(n, seg_color)| {
-                                        div().h_full().flex_grow(n as f32).bg(seg_color)
-                                    })),
-                            )
-                        })
-                        .when(row.behind, |c| {
-                            c.child(
-                                div().pt_1().child(
-                                    Button::new("pr-update-branch")
-                                        .outline()
-                                        .xsmall()
-                                        .loading(self.submitting)
-                                        .disabled(self.submitting)
-                                        .label(if self.submitting {
-                                            "Updating…"
-                                        } else {
-                                            "Update branch"
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.update_branch(number, cx);
+                            .when_some(row.detail.as_ref().filter(|_| show_detail), |c, detail| {
+                                c.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .child(detail.clone()),
+                                )
+                            })
+                            .when_some(counts.filter(|segs| !segs.is_empty()), |c, segs| {
+                                c.child(
+                                    h_flex()
+                                        .w_full()
+                                        .h(px(6.0))
+                                        .mt_1()
+                                        .rounded_full()
+                                        .overflow_hidden()
+                                        .bg(palette.element)
+                                        .children(segs.into_iter().map(|(n, seg_color)| {
+                                            div().h_full().flex_grow(n as f32).bg(seg_color)
                                         })),
-                                ),
-                            )
-                        }),
-                )
-                .when(expandable, |r| {
-                    r.child(
-                        div()
-                            .pt(px(2.0))
-                            .opacity(0.0)
-                            .group_hover("pr-merge-row", |s| s.opacity(1.0))
-                            .child(
-                                Icon::new(if self.checks_open {
-                                    IconName::ChevronUp
-                                } else {
-                                    IconName::ChevronDown
-                                })
-                                .xsmall()
-                                .text_color(palette.text_muted),
-                            ),
+                                )
+                            })
+                            .when(row.behind, |c| {
+                                c.child(
+                                    div().pt_1().child(
+                                        Button::new("pr-update-branch")
+                                            .outline()
+                                            .xsmall()
+                                            .loading(self.submitting)
+                                            .disabled(self.submitting)
+                                            .label(if self.submitting {
+                                                "Updating…"
+                                            } else {
+                                                "Update branch"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.update_branch(number, cx);
+                                            })),
+                                    ),
+                                )
+                            }),
                     )
-                })
-                .child(render_row_glyph(row.state, color, cx))
-                .into_any_element()
-        });
+                    .when(expandable, |r| {
+                        r.child(
+                            div()
+                                .pt(px(2.0))
+                                .opacity(0.0)
+                                .group_hover("pr-merge-row", |s| s.opacity(1.0))
+                                .child(
+                                    Icon::new(if self.checks_open {
+                                        IconName::ChevronUp
+                                    } else {
+                                        IconName::ChevronDown
+                                    })
+                                    .xsmall()
+                                    .text_color(palette.text_muted),
+                                ),
+                        )
+                    })
+                    .child(render_row_glyph(row.state, color))
+                    .into_any_element()
+            });
 
         let jobs = (list_height > 0.0).then(|| {
             v_flex()
@@ -3329,12 +3340,15 @@ impl PullRequestsSurface {
                 .h(px(list_height))
                 .overflow_hidden()
                 .children(cache.deduped_checks.iter().enumerate().map(|(idx, chk)| {
-                    div().h(px(JOB_ROW_HEIGHT)).child(self.render_check_row(
-                        &format!("pr-chk-{idx}"),
-                        chk,
-                        cache.has_required_checks && !chk.required,
-                        cx,
-                    ))
+                    div()
+                        .h(px(JOB_ROW_HEIGHT))
+                        .overflow_hidden()
+                        .child(self.render_check_row(
+                            &format!("pr-chk-{idx}"),
+                            chk,
+                            cache.has_required_checks && !chk.required,
+                            cx,
+                        ))
                 }))
         });
 
@@ -3359,7 +3373,7 @@ impl PullRequestsSurface {
                     .border_color(palette.border)
                     .bg(palette.surface)
                     .overflow_hidden()
-                    .child(header)
+                    .when(live, |c| c.child(header))
                     .children(card_rows),
             )
             .into_any_element()
@@ -3499,15 +3513,14 @@ impl PullRequestsSurface {
             ("Disable auto-merge".into(), LucideIcon::GitMerge)
         } else if auto {
             ("Merge when ready".into(), LucideIcon::GitMerge)
-        } else if checks_running {
-            (
-                merge_action_label(Verdict::Waiting, method).into(),
-                LucideIcon::Clock,
-            )
         } else {
             (
                 merge_action_label(verdict, method).into(),
-                LucideIcon::GitMerge,
+                if verdict == Verdict::Waiting {
+                    LucideIcon::Clock
+                } else {
+                    LucideIcon::GitMerge
+                },
             )
         };
 
