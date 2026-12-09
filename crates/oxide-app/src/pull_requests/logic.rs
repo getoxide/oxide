@@ -16,46 +16,6 @@ pub enum Tone {
     Neutral,
 }
 
-impl Tone {
-    fn rank(self) -> u8 {
-        match self {
-            Tone::Bad => 0,
-            Tone::Warn => 1,
-            Tone::Neutral => 2,
-            Tone::Ok => 3,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MergeRequirementKind {
-    Draft,
-    Conflicts,
-    Behind,
-    Review,
-    Checks,
-}
-
-impl MergeRequirementKind {
-    fn rank(self) -> u8 {
-        match self {
-            MergeRequirementKind::Draft => 0,
-            MergeRequirementKind::Conflicts => 1,
-            MergeRequirementKind::Behind => 2,
-            MergeRequirementKind::Review => 3,
-            MergeRequirementKind::Checks => 4,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MergeRequirement {
-    pub kind: MergeRequirementKind,
-    pub tone: Tone,
-    pub title: String,
-    pub detail: Option<String>,
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CheckCounts {
     pub failing: usize,
@@ -124,10 +84,10 @@ pub fn count_deciding_checks(checks: &[PullRequestCheck]) -> CheckCounts {
     count_checks(&deciding_checks(checks))
 }
 
-/// Formats check counts in GitHub's summary order: failing, neutral, skipped, running, passed.
+/// Formats check counts in GitHub's summary order: failed, neutral, skipped, running, passed.
 pub fn describe_checks(counts: CheckCounts, separator: &str) -> String {
     let parts = [
-        (counts.failing, "failing"),
+        (counts.failing, "failed"),
         (counts.neutral, "neutral"),
         (counts.skipped, "skipped"),
         (counts.pending, "running"),
@@ -183,125 +143,225 @@ fn plural(n: usize, word: &str) -> String {
     }
 }
 
-/// Merge box requirements, ordered worst-first to match GitHub.
-pub fn merge_requirements(
-    phase: PullRequestPhase,
-    checks: &[PullRequestCheck],
-    merge_state: MergeState,
-    review_decision: Option<ReviewDecision>,
-) -> Vec<MergeRequirement> {
-    let mut rows = Vec::new();
-    if phase == PullRequestPhase::Draft {
-        rows.push(MergeRequirement {
-            kind: MergeRequirementKind::Draft,
-            tone: Tone::Neutral,
-            title: "This pull request is still a draft".to_string(),
-            detail: Some("Mark it ready for review to merge it.".to_string()),
-        });
-    }
-    match review_decision {
-        Some(ReviewDecision::ChangesRequested) => rows.push(MergeRequirement {
-            kind: MergeRequirementKind::Review,
-            tone: Tone::Bad,
-            title: "Changes requested".to_string(),
-            detail: Some("A reviewer asked for changes.".to_string()),
-        }),
-        Some(ReviewDecision::ReviewRequired) => rows.push(MergeRequirement {
-            kind: MergeRequirementKind::Review,
-            tone: Tone::Warn,
-            title: "Review required".to_string(),
-            detail: Some("An approving review is needed to merge.".to_string()),
-        }),
-        Some(ReviewDecision::Approved) => rows.push(MergeRequirement {
-            kind: MergeRequirementKind::Review,
-            tone: Tone::Ok,
-            title: "Changes approved".to_string(),
-            detail: None,
-        }),
-        None => {}
-    }
-
-    let deciding = count_deciding_checks(checks);
-    if deciding.failing > 0 {
-        rows.push(MergeRequirement {
-            kind: MergeRequirementKind::Checks,
-            tone: Tone::Bad,
-            title: format!("{} failing", plural(deciding.failing, "check")),
-            detail: Some("Open a failing check to see what went wrong.".to_string()),
-        });
-    } else if deciding.pending == 0 && !checks.is_empty() {
-        rows.push(MergeRequirement {
-            kind: MergeRequirementKind::Checks,
-            tone: Tone::Ok,
-            title: if deciding.passing > 0 {
-                "All checks passed".to_string()
-            } else {
-                "All checks completed".to_string()
-            },
-            detail: None,
-        });
-    }
-
-    match merge_state {
-        MergeState::Conflicting => rows.push(MergeRequirement {
-            kind: MergeRequirementKind::Conflicts,
-            tone: Tone::Bad,
-            title: "This branch has conflicts that must be resolved".to_string(),
-            detail: Some("Check the branch out to resolve them, then push.".to_string()),
-        }),
-        MergeState::Behind => rows.push(MergeRequirement {
-            kind: MergeRequirementKind::Behind,
-            tone: Tone::Warn,
-            title: "This branch is out of date with the base branch".to_string(),
-            detail: None,
-        }),
-        MergeState::Unknown => {
-            if matches!(phase, PullRequestPhase::Draft | PullRequestPhase::Open) {
-                rows.push(MergeRequirement {
-                    kind: MergeRequirementKind::Conflicts,
-                    tone: Tone::Neutral,
-                    title: "Checking for conflicts…".to_string(),
-                    detail: Some("It is still being worked out. Reload in a moment.".to_string()),
-                });
-            }
-        }
-        MergeState::Clean | MergeState::Blocked | MergeState::Unstable => {
-            rows.push(MergeRequirement {
-                kind: MergeRequirementKind::Conflicts,
-                tone: Tone::Ok,
-                title: "No conflicts with the base branch".to_string(),
-                detail: None,
-            });
-        }
-    }
-
-    rows.sort_by(|a, b| {
-        a.tone
-            .rank()
-            .cmp(&b.tone.rank())
-            .then_with(|| a.kind.rank().cmp(&b.kind.rank()))
-    });
-    rows
+/// State of one merge box requirement row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowState {
+    Done,
+    Failed,
+    /// Something is needed from a person (a review, a branch update).
+    Attention,
+    /// The system is still working it out (CI running, conflicts being computed).
+    Progress,
+    NotApplicable,
 }
 
-/// One-glance readiness verdict shown above the merge split button.
-pub fn readiness(
+impl RowState {
+    pub fn tone(self) -> Tone {
+        match self {
+            RowState::Done => Tone::Ok,
+            RowState::Failed => Tone::Bad,
+            RowState::Attention | RowState::Progress => Tone::Warn,
+            RowState::NotApplicable => Tone::Neutral,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeRowKind {
+    Ci,
+    Conflicts,
+    Review,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeRow {
+    pub kind: MergeRowKind,
+    pub state: RowState,
+    pub title: String,
+    pub detail: Option<String>,
+    /// The branch is behind its base: the row offers "Update branch".
+    pub behind: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Ready,
+    Waiting,
+    Blocked,
+    Draft,
+}
+
+impl Verdict {
+    pub fn tone(self) -> Tone {
+        match self {
+            Verdict::Ready => Tone::Ok,
+            Verdict::Waiting => Tone::Warn,
+            Verdict::Blocked => Tone::Bad,
+            Verdict::Draft => Tone::Neutral,
+        }
+    }
+}
+
+/// The merge box: one verdict and three requirement rows in a fixed order (CI, Conflicts, Review).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeBox {
+    pub verdict: Verdict,
+    pub headline: String,
+    pub summary: String,
+    pub rows: [MergeRow; 3],
+}
+
+fn ci_row(checks: &[PullRequestCheck]) -> MergeRow {
+    let deduped = dedupe_checks(checks);
+    if deduped.is_empty() {
+        return MergeRow {
+            kind: MergeRowKind::Ci,
+            state: RowState::NotApplicable,
+            title: "CI".to_string(),
+            detail: Some("No checks reported".to_string()),
+            behind: false,
+        };
+    }
+    let deciding = count_deciding_checks(checks);
+    let (state, detail) = if deciding.failing > 0 {
+        (
+            RowState::Failed,
+            format!("{} failed", plural(deciding.failing, "check")),
+        )
+    } else if deciding.pending > 0 {
+        (RowState::Progress, "Checks are still running".to_string())
+    } else {
+        (RowState::Done, "All checks passed".to_string())
+    };
+    MergeRow {
+        kind: MergeRowKind::Ci,
+        state,
+        title: format!("CI · {}", describe_checks(count_checks(checks), " · ")),
+        detail: Some(detail),
+        behind: false,
+    }
+}
+
+fn conflicts_row(merge_state: MergeState) -> MergeRow {
+    let (state, title, detail, behind) = match merge_state {
+        MergeState::Conflicting => (
+            RowState::Failed,
+            "Conflicts with the base branch",
+            Some("Check the branch out to resolve them, then push."),
+            false,
+        ),
+        MergeState::Behind => (
+            RowState::Attention,
+            "Branch is behind the base branch",
+            Some("Update the branch to merge."),
+            true,
+        ),
+        MergeState::Unknown => (
+            RowState::Progress,
+            "Checking for conflicts…",
+            Some("It is still being worked out. Reload in a moment."),
+            false,
+        ),
+        MergeState::Clean | MergeState::Blocked | MergeState::Unstable => (
+            RowState::Done,
+            "No conflicts with the base branch",
+            None,
+            false,
+        ),
+    };
+    MergeRow {
+        kind: MergeRowKind::Conflicts,
+        state,
+        title: title.to_string(),
+        detail: detail.map(str::to_string),
+        behind,
+    }
+}
+
+fn review_row(review_decision: Option<ReviewDecision>) -> MergeRow {
+    let (state, title, detail) = match review_decision {
+        Some(ReviewDecision::Approved) => (RowState::Done, "Changes approved", None),
+        Some(ReviewDecision::ChangesRequested) => (
+            RowState::Failed,
+            "Changes requested",
+            Some("A reviewer asked for changes."),
+        ),
+        Some(ReviewDecision::ReviewRequired) => (
+            RowState::Attention,
+            "Review required",
+            Some("An approving review is needed to merge."),
+        ),
+        None => (RowState::NotApplicable, "Review not required", None),
+    };
+    MergeRow {
+        kind: MergeRowKind::Review,
+        state,
+        title: title.to_string(),
+        detail: detail.map(str::to_string),
+        behind: false,
+    }
+}
+
+/// Builds the merge box for a live (open or draft) pull request.
+pub fn merge_box(
     phase: PullRequestPhase,
     checks: &[PullRequestCheck],
     merge_state: MergeState,
     review_decision: Option<ReviewDecision>,
-) -> (Tone, String) {
-    let reqs = merge_requirements(phase, checks, merge_state, review_decision);
-    let Some(first) = reqs.first() else {
-        return (Tone::Neutral, "No checks reported".to_string());
+) -> MergeBox {
+    let rows = [
+        ci_row(checks),
+        conflicts_row(merge_state),
+        review_row(review_decision),
+    ];
+    let to_fix = rows.iter().filter(|r| r.state == RowState::Failed).count();
+    let pending = rows
+        .iter()
+        .filter(|r| matches!(r.state, RowState::Attention | RowState::Progress))
+        .count();
+    let verdict = if phase == PullRequestPhase::Draft {
+        Verdict::Draft
+    } else if to_fix > 0 {
+        Verdict::Blocked
+    } else if pending > 0 {
+        Verdict::Waiting
+    } else {
+        Verdict::Ready
     };
-    if first.tone == Tone::Ok && count_deciding_checks(checks).pending > 0 {
-        return (Tone::Warn, "Checks still running".to_string());
+    let count_summary = match (to_fix, pending) {
+        (0, 0) => None,
+        (f, 0) => Some(format!("{f} to fix")),
+        (0, p) => Some(format!("{p} pending")),
+        (f, p) => Some(format!("{f} to fix · {p} pending")),
+    };
+    let (headline, summary) = match verdict {
+        Verdict::Ready => (
+            "Ready to merge",
+            "Everything required is in place".to_string(),
+        ),
+        Verdict::Waiting => ("Waiting", count_summary.unwrap_or_default()),
+        Verdict::Blocked => ("Blocked", count_summary.unwrap_or_default()),
+        Verdict::Draft => (
+            "Draft",
+            count_summary.unwrap_or_else(|| "Everything required is in place".to_string()),
+        ),
+    };
+    MergeBox {
+        verdict,
+        headline: headline.to_string(),
+        summary,
+        rows,
     }
-    if first.tone == Tone::Ok {
-        return (Tone::Ok, "Ready to merge".to_string());
+}
+
+/// Text of the main merge button for a verdict.
+pub fn merge_action_label(verdict: Verdict, method: MergeMethod) -> &'static str {
+    match verdict {
+        Verdict::Ready => merge_method_label(method),
+        Verdict::Waiting => "Merge when ready",
+        Verdict::Draft => "Ready for review",
+        Verdict::Blocked => "Merge unavailable",
     }
-    (first.tone, first.title.clone())
 }
 
 pub fn review_summary(
@@ -370,33 +430,145 @@ mod tests {
         let counts = count_checks(&checks);
         assert_eq!(
             describe_checks(counts, " · "),
-            "1 failing · 1 neutral · 1 skipped · 1 passed"
+            "1 failed · 1 neutral · 1 skipped · 1 passed"
         );
     }
 
     #[test]
-    fn computes_merge_requirements_and_readiness() {
-        let checks = vec![
-            chk("ci", CheckState::Success, true),
-            chk("optional", CheckState::Failure, false),
-        ];
-        let (tone, label) = readiness(
+    fn merge_box_has_three_fixed_rows_and_one_verdict() {
+        let ok = [chk("ci", CheckState::Success, true)];
+        let mb = merge_box(
             PullRequestPhase::Open,
-            &checks,
+            &ok,
             MergeState::Clean,
             Some(ReviewDecision::Approved),
         );
-        assert_eq!(tone, Tone::Ok);
-        assert_eq!(label, "Ready to merge");
+        assert_eq!(mb.verdict, Verdict::Ready);
+        assert_eq!(
+            mb.rows.iter().map(|r| r.kind).collect::<Vec<_>>(),
+            vec![
+                MergeRowKind::Ci,
+                MergeRowKind::Conflicts,
+                MergeRowKind::Review
+            ]
+        );
+        assert!(mb.rows.iter().all(|r| r.state == RowState::Done));
+    }
 
-        let (warn_tone, warn_label) = readiness(
+    #[test]
+    fn optional_failures_do_not_block_and_review_not_required_is_neutral() {
+        let checks = [
+            chk("ci", CheckState::Success, true),
+            chk("optional", CheckState::Failure, false),
+        ];
+        let mb = merge_box(PullRequestPhase::Open, &checks, MergeState::Clean, None);
+        assert_eq!(mb.verdict, Verdict::Ready);
+        assert_eq!(mb.rows[2].state, RowState::NotApplicable);
+        assert_eq!(mb.rows[0].title, "CI · 1 failed · 1 passed");
+    }
+
+    #[test]
+    fn failure_blocks_and_running_waits() {
+        let failed = merge_box(
             PullRequestPhase::Open,
-            &[chk("ci", CheckState::Pending, true)],
-            MergeState::Clean,
+            &[
+                chk("a", CheckState::Failure, false),
+                chk("b", CheckState::Pending, false),
+            ],
+            MergeState::Conflicting,
+            Some(ReviewDecision::ReviewRequired),
+        );
+        assert_eq!(failed.verdict, Verdict::Blocked);
+        assert_eq!(failed.summary, "2 to fix · 1 pending");
+        assert_eq!(failed.rows[0].state, RowState::Failed);
+        assert_eq!(failed.rows[1].state, RowState::Failed);
+        assert_ne!(failed.rows[0].title, failed.rows[1].title);
+
+        let waiting = merge_box(
+            PullRequestPhase::Open,
+            &[chk("a", CheckState::Pending, false)],
+            MergeState::Unknown,
             None,
         );
-        assert_eq!(warn_tone, Tone::Warn);
-        assert_eq!(warn_label, "Checks still running");
+        assert_eq!(waiting.verdict, Verdict::Waiting);
+        assert_eq!(waiting.rows[0].state, RowState::Progress);
+        assert_eq!(waiting.rows[1].state, RowState::Progress);
+        assert_eq!(waiting.summary, "2 pending");
+    }
+
+    #[test]
+    fn behind_branch_waits_and_offers_update() {
+        let mb = merge_box(PullRequestPhase::Open, &[], MergeState::Behind, None);
+        assert_eq!(mb.verdict, Verdict::Waiting);
+        assert!(mb.rows[1].behind);
+        assert_eq!(mb.rows[0].state, RowState::NotApplicable);
+        assert_eq!(mb.rows[0].detail.as_deref(), Some("No checks reported"));
+    }
+
+    #[test]
+    fn draft_keeps_rows_and_says_draft() {
+        let mb = merge_box(
+            PullRequestPhase::Draft,
+            &[chk("ci", CheckState::Success, true)],
+            MergeState::Clean,
+            Some(ReviewDecision::Approved),
+        );
+        assert_eq!(mb.verdict, Verdict::Draft);
+        assert_eq!(mb.headline, "Draft");
+        assert!(mb.rows.iter().all(|r| r.state == RowState::Done));
+        assert_eq!(
+            merge_action_label(mb.verdict, MergeMethod::Squash),
+            "Ready for review"
+        );
+    }
+
+    #[test]
+    fn every_combination_yields_a_coherent_verdict() {
+        let sets: Vec<Vec<PullRequestCheck>> = vec![
+            vec![],
+            vec![chk("a", CheckState::Pending, true)],
+            vec![chk("a", CheckState::Success, true)],
+            vec![chk("a", CheckState::Failure, true)],
+            vec![
+                chk("a", CheckState::Failure, true),
+                chk("b", CheckState::Pending, true),
+            ],
+        ];
+        for phase in [PullRequestPhase::Open, PullRequestPhase::Draft] {
+            for checks in &sets {
+                for ms in [
+                    MergeState::Unknown,
+                    MergeState::Clean,
+                    MergeState::Conflicting,
+                    MergeState::Behind,
+                ] {
+                    for rd in [
+                        None,
+                        Some(ReviewDecision::ReviewRequired),
+                        Some(ReviewDecision::Approved),
+                        Some(ReviewDecision::ChangesRequested),
+                    ] {
+                        let mb = merge_box(phase, checks, ms, rd);
+                        let failed = mb.rows.iter().any(|r| r.state == RowState::Failed);
+                        let open = mb
+                            .rows
+                            .iter()
+                            .any(|r| matches!(r.state, RowState::Attention | RowState::Progress));
+                        let expected = if phase == PullRequestPhase::Draft {
+                            Verdict::Draft
+                        } else if failed {
+                            Verdict::Blocked
+                        } else if open {
+                            Verdict::Waiting
+                        } else {
+                            Verdict::Ready
+                        };
+                        assert_eq!(mb.verdict, expected);
+                        assert!(!mb.headline.is_empty());
+                    }
+                }
+            }
+        }
     }
 
     #[test]

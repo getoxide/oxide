@@ -9,6 +9,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
+use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Selectable as _, Sizable as _,
@@ -30,9 +31,9 @@ use oxide_core::{
 };
 
 use super::logic::{
-    CheckCounts, MergeRequirement, MergeRequirementKind, Tone, count_checks, count_deciding_checks,
-    dedupe_checks, default_merge_method, describe_checks, format_create_pr_error,
-    merge_method_help, merge_method_label, merge_requirements, readiness,
+    MergeBox, MergeRowKind, RowState, Tone, Verdict, count_deciding_checks, dedupe_checks,
+    default_merge_method, format_create_pr_error, merge_action_label, merge_box, merge_method_help,
+    merge_method_label,
 };
 use crate::assets::LucideIcon;
 use crate::bridge::run_core;
@@ -78,19 +79,58 @@ fn phase_label(phase: PullRequestPhase) -> &'static str {
     }
 }
 
-fn render_tone_icon(tone: Tone, size_px: f32, cx: &gpui_kit::App) -> AnyElement {
-    let palette = OxideTheme::read(cx).palette;
-    let (icon, color) = match tone {
-        Tone::Ok => (LucideIcon::CircleCheck, palette.success),
-        Tone::Warn => (LucideIcon::TriangleAlert, palette.warning),
-        Tone::Bad => (LucideIcon::CircleX, palette.error),
-        Tone::Neutral => (LucideIcon::CircleDot, palette.text_disabled),
+fn tone_color(tone: Tone, palette: &crate::theme::OxidePalette) -> gpui_kit::Hsla {
+    match tone {
+        Tone::Ok => palette.success,
+        Tone::Warn => palette.warning,
+        Tone::Bad => palette.error,
+        Tone::Neutral => palette.text_disabled,
+    }
+}
+
+/// Large state glyph at the right of a merge box row; in-progress is a spinning ring.
+fn render_row_glyph(state: RowState, color: gpui_kit::Hsla, _cx: &gpui_kit::App) -> AnyElement {
+    let glyph = match state {
+        RowState::Progress => {
+            return div()
+                .size(px(20.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Spinner::new().small().color(color))
+                .into_any_element();
+        }
+        RowState::Done => LucideIcon::CircleCheck,
+        RowState::Failed => LucideIcon::CircleX,
+        RowState::Attention => LucideIcon::TriangleAlert,
+        RowState::NotApplicable => LucideIcon::CircleSlash,
     };
-    Icon::new(icon)
-        .size(px(size_px))
+    Icon::new(glyph)
+        .size(px(20.0))
         .text_color(color)
         .flex_shrink_0()
         .into_any_element()
+}
+
+/// Segments of the continuous CI bar, in order: failed, running, passed, skipped.
+fn ci_bar_segments(
+    checks: &[oxide_core::PullRequestCheck],
+    palette: &crate::theme::OxidePalette,
+) -> Vec<(usize, gpui_kit::Hsla)> {
+    let count = |f: fn(CheckState) -> bool| checks.iter().filter(|c| f(c.state)).count();
+    [
+        (count(|s| s == CheckState::Failure), palette.error),
+        (count(|s| s == CheckState::Pending), palette.warning),
+        (count(|s| s == CheckState::Success), palette.success),
+        (
+            count(|s| matches!(s, CheckState::Skipped | CheckState::Neutral)),
+            palette.text_disabled,
+        ),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .collect()
 }
 
 fn check_state_word(state: CheckState) -> &'static str {
@@ -159,10 +199,6 @@ enum PrDetailSlot {
     DescriptionBlock(usize),
     DescriptionFooter,
     MergeBox,
-    ChecksHeader,
-    AttentionCheck(usize),
-    ChecksCompletedToggle,
-    CompletedCheck(usize),
     People,
     ConversationHeader,
     Timeline(usize),
@@ -172,15 +208,11 @@ enum PrDetailSlot {
 
 struct PrDetailCache {
     description_blocks: Arc<[MarkdownBlock]>,
+    /// One entry per job, failed first, then running, passed and skipped.
     deduped_checks: Vec<oxide_core::PullRequestCheck>,
-    attention_checks: Vec<usize>,
-    completed_checks: Vec<usize>,
-    counts: CheckCounts,
-    completed_counts: CheckCounts,
     has_required_checks: bool,
-    inline_completed: bool,
-    reqs: Vec<MergeRequirement>,
-    verdict: (Tone, String),
+    /// Only for live (open or draft) pull requests.
+    merge_box: Option<MergeBox>,
     conversation_count: usize,
 }
 
@@ -188,28 +220,10 @@ impl PrDetailCache {
     fn from_detail(d: &PullRequestDetail) -> Self {
         let description_blocks = cached_markdown_blocks(&d.body);
         let deduped_checks = dedupe_checks(&d.checks);
-        let counts = count_checks(&d.checks);
         let has_required_checks = d.checks.iter().any(|c| c.required);
-        let mut attention_checks = Vec::new();
-        let mut completed_checks = Vec::new();
-        let mut completed_runs = Vec::new();
-        for (idx, chk) in deduped_checks.iter().enumerate() {
-            if matches!(chk.state, CheckState::Failure | CheckState::Pending) {
-                attention_checks.push(idx);
-            } else {
-                completed_checks.push(idx);
-                completed_runs.push(chk.clone());
-            }
-        }
-        let completed_counts = count_checks(&completed_runs);
-        let inline_completed = attention_checks.is_empty() && completed_checks.len() <= 3;
         let live = matches!(d.phase, PullRequestPhase::Open | PullRequestPhase::Draft);
-        let reqs = if live {
-            merge_requirements(d.phase, &d.checks, d.merge_state, d.review_decision)
-        } else {
-            Vec::new()
-        };
-        let verdict = readiness(d.phase, &d.checks, d.merge_state, d.review_decision);
+        let merge_box =
+            live.then(|| merge_box(d.phase, &d.checks, d.merge_state, d.review_decision));
         let conversation_count = d
             .timeline
             .iter()
@@ -223,14 +237,8 @@ impl PrDetailCache {
         Self {
             description_blocks,
             deduped_checks,
-            attention_checks,
-            completed_checks,
-            counts,
-            completed_counts,
             has_required_checks,
-            inline_completed,
-            reqs,
-            verdict,
+            merge_box,
             conversation_count,
         }
     }
@@ -268,7 +276,10 @@ pub struct PullRequestsSurface {
     _detail_fetch_task: Option<Task<()>>,
     candidates: Option<Arc<PullRequestCandidates>>,
     description_open: bool,
-    checks_completed_open: bool,
+    checks_open: bool,
+    /// Progress of the job list height transition, 0 (closed) to 1 (open).
+    checks_anim: f32,
+    _checks_anim_task: Option<Task<()>>,
     title_expanded: bool,
     copied_link: bool,
     _copy_reset_task: Option<Task<()>>,
@@ -473,7 +484,9 @@ impl PullRequestsSurface {
             _detail_fetch_task: None,
             candidates: None,
             description_open: false,
-            checks_completed_open: false,
+            checks_open: false,
+            checks_anim: 0.0,
+            _checks_anim_task: None,
             title_expanded: false,
             copied_link: false,
             _copy_reset_task: None,
@@ -800,7 +813,9 @@ impl PullRequestsSurface {
 
     pub fn open_detail(&mut self, number: u32, cx: &mut Context<Self>) {
         self.description_open = false;
-        self.checks_completed_open = false;
+        self.checks_open = false;
+        self.checks_anim = 0.0;
+        self._checks_anim_task = None;
         self.title_expanded = false;
         self.auto_merge = false;
         self.manual_merge_chosen = false;
@@ -820,7 +835,9 @@ impl PullRequestsSurface {
             self.markdown_views.borrow_mut().clear();
             self.title_expanded = false;
             self.description_open = false;
-            self.checks_completed_open = false;
+            self.checks_open = false;
+            self.checks_anim = 0.0;
+            self._checks_anim_task = None;
             self.auto_merge = false;
             self.manual_merge_chosen = false;
             self.merge_menu_open = false;
@@ -1377,6 +1394,35 @@ impl PullRequestsSurface {
         }
     }
 
+    /// Opens or closes the job list with a single eased height transition (about 250 ms).
+    fn toggle_checks(&mut self, cx: &mut Context<Self>) {
+        self.checks_open = !self.checks_open;
+        let target = if self.checks_open { 1.0_f32 } else { 0.0 };
+        self._checks_anim_task = Some(cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let done = weak
+                    .update(cx, |this, cx| {
+                        let step = 16.0 / 250.0;
+                        this.checks_anim = if target > this.checks_anim {
+                            (this.checks_anim + step).min(target)
+                        } else {
+                            (this.checks_anim - step).max(target)
+                        };
+                        this.remeasure_slot(PrDetailSlot::MergeBox);
+                        cx.notify();
+                        this.checks_anim == target
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+            }
+        }));
+    }
+
     fn remeasure_slot(&mut self, slot: PrDetailSlot) {
         if let Some(ix) = self.detail_slots.iter().position(|&s| s == slot) {
             self.detail_list_state.remeasure_items(ix..ix + 1);
@@ -1423,29 +1469,8 @@ impl PullRequestsSurface {
             slots.push(PrDetailSlot::DescriptionFooter);
         }
 
-        if !cache.reqs.is_empty() {
+        if cache.merge_box.is_some() {
             slots.push(PrDetailSlot::MergeBox);
-        }
-
-        if !cache.deduped_checks.is_empty() {
-            slots.push(PrDetailSlot::ChecksHeader);
-            for idx in 0..cache.attention_checks.len() {
-                slots.push(PrDetailSlot::AttentionCheck(idx));
-            }
-            if !cache.completed_checks.is_empty() {
-                if cache.inline_completed {
-                    for idx in 0..cache.completed_checks.len() {
-                        slots.push(PrDetailSlot::CompletedCheck(idx));
-                    }
-                } else {
-                    slots.push(PrDetailSlot::ChecksCompletedToggle);
-                    if self.checks_completed_open {
-                        for idx in 0..cache.completed_checks.len() {
-                            slots.push(PrDetailSlot::CompletedCheck(idx));
-                        }
-                    }
-                }
-            }
         }
 
         slots.push(PrDetailSlot::People);
@@ -2492,11 +2517,11 @@ impl PullRequestsSurface {
             }
             self.sync_detail_slots();
 
-            let (verdict_tone, _verdict_label) = self
+            let verdict = self
                 .detail_cache
                 .as_ref()
-                .map(|c| c.verdict.clone())
-                .unwrap_or_else(|| readiness(d.phase, &d.checks, d.merge_state, d.review_decision));
+                .and_then(|c| c.merge_box.as_ref().map(|m| m.verdict))
+                .unwrap_or(Verdict::Ready);
 
             let callbacks = self.timeline_callbacks(cx);
             let list_state = self.detail_list_state.clone();
@@ -2521,7 +2546,7 @@ impl PullRequestsSurface {
                 .child(Scrollbar::vertical(&list_state));
 
             // Sticky footer (.pr-merge)
-            let footer = self.render_merge_footer(number, &d, verdict_tone, cx);
+            let footer = self.render_merge_footer(number, &d, verdict, cx);
 
             v_flex()
                 .id("pr-detail-loaded")
@@ -2790,286 +2815,12 @@ impl PullRequestsSurface {
                 )
                 .into_any_element(),
 
-            PrDetailSlot::MergeBox => div()
-                .id(("pr-slot-merge", number as usize))
-                .w_full()
-                .px_3()
-                .pb_3()
-                .child(
-                    v_flex()
-                        .w_full()
-                        .rounded(radius_lg)
-                        .border_1()
-                        .border_color(palette.border)
-                        .bg(palette.surface)
-                        .overflow_hidden()
-                        .children(cache.reqs.iter().enumerate().map(|(idx, req)| {
-                            h_flex()
-                                .w_full()
-                                .px_3()
-                                .py_2p5()
-                                .gap_2p5()
-                                .items_start()
-                                .when(idx > 0, |r| r.border_t_1().border_color(palette.border))
-                                .when(req.tone == Tone::Bad, |r| {
-                                    r.bg(palette.tint(palette.error, 0.07))
-                                })
-                                .child(
-                                    div()
-                                        .pt(px(1.0))
-                                        .child(render_tone_icon(req.tone, 15.0, cx)),
-                                )
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap(px(2.0))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_semibold()
-                                                .text_color(palette.text_bright)
-                                                .child(req.title.clone()),
-                                        )
-                                        .when_some(
-                                            req.detail.as_ref().filter(|_| req.tone != Tone::Ok),
-                                            |c, detail_txt| {
-                                                c.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(palette.text_muted)
-                                                        .child(detail_txt.clone()),
-                                                )
-                                            },
-                                        ),
-                                )
-                                .when(req.kind == MergeRequirementKind::Behind, |r| {
-                                    r.child(
-                                        Button::new("pr-update-branch")
-                                            .outline()
-                                            .xsmall()
-                                            .loading(self.submitting)
-                                            .disabled(self.submitting)
-                                            .label(if self.submitting {
-                                                "Updating…"
-                                            } else {
-                                                "Update branch"
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.update_branch(number, cx);
-                                            })),
-                                    )
-                                })
-                        })),
-                )
-                .into_any_element(),
-
-            PrDetailSlot::ChecksHeader => {
-                let summary = describe_checks(cache.counts, " · ");
-                let segments = [
-                    (cache.counts.failing, palette.error),
-                    (cache.counts.neutral, palette.text_muted),
-                    (cache.counts.skipped, palette.text_disabled),
-                    (cache.counts.pending, palette.warning),
-                    (cache.counts.passing, palette.success),
-                ];
-                let has_rows =
-                    !cache.attention_checks.is_empty() || !cache.completed_checks.is_empty();
-                div()
-                    .id(("pr-slot-chk-hdr", number as usize))
-                    .w_full()
-                    .px_3()
-                    .when(!has_rows, |el| el.pb_3())
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .px_3()
-                            .py_2p5()
-                            .gap_2p5()
-                            .items_center()
-                            .rounded_t(radius_lg)
-                            .when(!has_rows, |el| el.rounded_b(radius_lg).border_b_1())
-                            .border_t_1()
-                            .border_l_1()
-                            .border_r_1()
-                            .border_color(palette.border)
-                            .bg(palette.surface)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(palette.text_bright)
-                                    .child("Checks"),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .child(summary),
-                            )
-                            .child(
-                                h_flex()
-                                    .w(px(96.0))
-                                    .h(px(6.0))
-                                    .gap(px(2.0))
-                                    .rounded_full()
-                                    .overflow_hidden()
-                                    .flex_shrink_0()
-                                    .children(segments.into_iter().filter(|(n, _)| *n > 0).map(
-                                        |(n, color)| {
-                                            div()
-                                                .h_full()
-                                                .min_w(px(6.0))
-                                                .flex_grow(n as f32)
-                                                .bg(color)
-                                        },
-                                    )),
-                            ),
-                    )
-                    .into_any_element()
-            }
-
-            PrDetailSlot::AttentionCheck(attn_idx) => {
-                let Some(&chk_idx) = cache.attention_checks.get(attn_idx) else {
-                    return div().id(("pr-slot-chk-attn", attn_idx)).into_any_element();
-                };
-                let chk = &cache.deduped_checks[chk_idx];
-                let is_last = attn_idx + 1 == cache.attention_checks.len()
-                    && cache.completed_checks.is_empty();
-                div()
-                    .id(("pr-slot-chk-attn", attn_idx))
-                    .w_full()
-                    .px_3()
-                    .when(is_last, |el| el.pb_3())
-                    .child(
-                        div()
-                            .w_full()
-                            .border_l_1()
-                            .border_r_1()
-                            .border_color(palette.border)
-                            .bg(palette.surface)
-                            .when(is_last, |el| {
-                                el.rounded_b(radius_lg).border_b_1().overflow_hidden()
-                            })
-                            .child(self.render_check_row(
-                                &format!("pr-chk-attn-{attn_idx}"),
-                                chk,
-                                cache.has_required_checks && !chk.required,
-                                cx,
-                            )),
-                    )
-                    .into_any_element()
-            }
-
-            PrDetailSlot::ChecksCompletedToggle => {
-                let completed_label = if !cache.attention_checks.is_empty() {
-                    describe_checks(cache.completed_counts, " · ")
-                } else if cache.completed_counts.passing == cache.completed_checks.len() {
-                    format!("All {} passed", cache.completed_checks.len())
-                } else {
-                    format!(
-                        "All {} completed: {}",
-                        cache.completed_checks.len(),
-                        describe_checks(cache.completed_counts, " · ")
-                    )
-                };
-                let is_last = !self.checks_completed_open;
-                div()
-                    .id(("pr-slot-chk-tog", number as usize))
-                    .w_full()
-                    .px_3()
-                    .when(is_last, |el| el.pb_3())
-                    .child(
-                        h_flex()
-                            .id("pr-checks-completed-toggle")
-                            .w_full()
-                            .min_h(px(36.0))
-                            .px_3()
-                            .gap_2p5()
-                            .items_center()
-                            .border_t_1()
-                            .border_l_1()
-                            .border_r_1()
-                            .border_color(palette.border)
-                            .bg(palette.surface)
-                            .when(is_last, |el| el.rounded_b(radius_lg).border_b_1())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(palette.elevated))
-                            .active(|s| s.bg(palette.element_active))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.checks_completed_open = !this.checks_completed_open;
-                                this.sync_detail_slots();
-                                this.remeasure_slot(PrDetailSlot::ChecksCompletedToggle);
-                                cx.notify();
-                            }))
-                            .child(
-                                Icon::new(LucideIcon::CircleCheck)
-                                    .size(px(14.0))
-                                    .text_color(
-                                        if cache.completed_counts.passing
-                                            == cache.completed_checks.len()
-                                        {
-                                            palette.success
-                                        } else {
-                                            palette.text_muted
-                                        },
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .child(completed_label),
-                            )
-                            .child(
-                                Icon::new(if self.checks_completed_open {
-                                    IconName::ChevronUp
-                                } else {
-                                    IconName::ChevronDown
-                                })
-                                .xsmall()
-                                .text_color(palette.text_disabled),
-                            ),
-                    )
-                    .into_any_element()
-            }
-
-            PrDetailSlot::CompletedCheck(done_idx) => {
-                let Some(&chk_idx) = cache.completed_checks.get(done_idx) else {
-                    return div().id(("pr-slot-chk-done", done_idx)).into_any_element();
-                };
-                let chk = &cache.deduped_checks[chk_idx];
-                let is_last = done_idx + 1 == cache.completed_checks.len();
-                div()
-                    .id(("pr-slot-chk-done", done_idx))
-                    .w_full()
-                    .px_3()
-                    .when(is_last, |el| el.pb_3())
-                    .child(
-                        div()
-                            .w_full()
-                            .border_l_1()
-                            .border_r_1()
-                            .border_color(palette.border)
-                            .bg(palette.surface)
-                            .when(is_last, |el| {
-                                el.rounded_b(radius_lg).border_b_1().overflow_hidden()
-                            })
-                            .child(self.render_check_row(
-                                &format!("pr-chk-done-{done_idx}"),
-                                chk,
-                                cache.has_required_checks && !chk.required,
-                                cx,
-                            )),
-                    )
-                    .into_any_element()
-            }
+            PrDetailSlot::MergeBox => match cache.merge_box.as_ref() {
+                Some(mb) => self.render_merge_box_card(number, mb, cache, cx),
+                None => div()
+                    .id(("pr-slot-merge", number as usize))
+                    .into_any_element(),
+            },
 
             PrDetailSlot::People => {
                 let live = matches!(d.phase, PullRequestPhase::Open | PullRequestPhase::Draft);
@@ -3396,11 +3147,229 @@ impl PullRequestsSurface {
             .into_any_element()
     }
 
+    fn render_merge_box_card(
+        &self,
+        number: u32,
+        mb: &MergeBox,
+        cache: &PrDetailCache,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = OxideTheme::read(cx).palette;
+        let radius_lg = cx.theme().radius_lg;
+        let verdict_color = tone_color(mb.verdict.tone(), &palette);
+        let verdict_icon = match mb.verdict {
+            Verdict::Ready => LucideIcon::CircleCheck,
+            Verdict::Waiting => LucideIcon::Clock,
+            Verdict::Blocked => LucideIcon::CircleX,
+            Verdict::Draft => LucideIcon::GitPullRequestDraft,
+        };
+
+        const JOB_ROW_HEIGHT: f32 = 32.0;
+        let eased = {
+            let t = self.checks_anim.clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let job_count = cache.deduped_checks.len();
+        let list_height = JOB_ROW_HEIGHT * job_count as f32 * eased;
+
+        let header = h_flex()
+            .w_full()
+            .px_3()
+            .py_3()
+            .gap_3()
+            .items_center()
+            .bg(palette.tint(verdict_color, 0.08))
+            .child(
+                Icon::new(verdict_icon)
+                    .size(px(28.0))
+                    .text_color(verdict_color)
+                    .flex_shrink_0(),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(18.0))
+                            .font_bold()
+                            .text_color(if mb.verdict == Verdict::Draft {
+                                palette.text_bright
+                            } else {
+                                verdict_color
+                            })
+                            .child(mb.headline.clone()),
+                    )
+                    .when(!mb.summary.is_empty(), |c| {
+                        c.child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child(mb.summary.clone()),
+                        )
+                    }),
+            );
+
+        let rows = mb.rows.iter().map(|row| {
+            let color = tone_color(row.state.tone(), &palette);
+            let category = match row.kind {
+                MergeRowKind::Ci => LucideIcon::ListChecks,
+                MergeRowKind::Conflicts => LucideIcon::GitMerge,
+                MergeRowKind::Review => LucideIcon::Eye,
+            };
+            let is_ci = row.kind == MergeRowKind::Ci;
+            let expandable = is_ci && job_count > 0;
+            let tinted = !matches!(row.state, RowState::NotApplicable);
+            let row_id = match row.kind {
+                MergeRowKind::Ci => "pr-merge-row-ci",
+                MergeRowKind::Conflicts => "pr-merge-row-conflicts",
+                MergeRowKind::Review => "pr-merge-row-review",
+            };
+            let show_detail = row.state != RowState::Done;
+            let counts = is_ci.then(|| ci_bar_segments(&cache.deduped_checks, &palette));
+            h_flex()
+                .id(row_id)
+                .group("pr-merge-row")
+                .w_full()
+                .px_3()
+                .py_2p5()
+                .gap_2p5()
+                .items_start()
+                .border_t_1()
+                .border_color(palette.border)
+                .when(tinted, |r| r.bg(palette.tint(color, 0.06)))
+                .when(expandable, |r| {
+                    r.cursor_pointer()
+                        .hover(|s| s.bg(palette.tint(color, 0.12)))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_checks(cx)))
+                })
+                .child(
+                    div()
+                        .pt(px(1.0))
+                        .child(Icon::new(category).size(px(16.0)).text_color(color)),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(palette.text_bright)
+                                .child(row.title.clone()),
+                        )
+                        .when_some(row.detail.as_ref().filter(|_| show_detail), |c, detail| {
+                            c.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .child(detail.clone()),
+                            )
+                        })
+                        .when_some(counts.filter(|segs| !segs.is_empty()), |c, segs| {
+                            c.child(
+                                h_flex()
+                                    .w_full()
+                                    .h(px(6.0))
+                                    .mt_1()
+                                    .rounded_full()
+                                    .overflow_hidden()
+                                    .bg(palette.element)
+                                    .children(segs.into_iter().map(|(n, seg_color)| {
+                                        div().h_full().flex_grow(n as f32).bg(seg_color)
+                                    })),
+                            )
+                        })
+                        .when(row.behind, |c| {
+                            c.child(
+                                div().pt_1().child(
+                                    Button::new("pr-update-branch")
+                                        .outline()
+                                        .xsmall()
+                                        .loading(self.submitting)
+                                        .disabled(self.submitting)
+                                        .label(if self.submitting {
+                                            "Updating…"
+                                        } else {
+                                            "Update branch"
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.update_branch(number, cx);
+                                        })),
+                                ),
+                            )
+                        }),
+                )
+                .when(expandable, |r| {
+                    r.child(
+                        div()
+                            .pt(px(2.0))
+                            .opacity(0.0)
+                            .group_hover("pr-merge-row", |s| s.opacity(1.0))
+                            .child(
+                                Icon::new(if self.checks_open {
+                                    IconName::ChevronUp
+                                } else {
+                                    IconName::ChevronDown
+                                })
+                                .xsmall()
+                                .text_color(palette.text_muted),
+                            ),
+                    )
+                })
+                .child(render_row_glyph(row.state, color, cx))
+                .into_any_element()
+        });
+
+        let jobs = (list_height > 0.0).then(|| {
+            v_flex()
+                .w_full()
+                .h(px(list_height))
+                .overflow_hidden()
+                .children(cache.deduped_checks.iter().enumerate().map(|(idx, chk)| {
+                    div().h(px(JOB_ROW_HEIGHT)).child(self.render_check_row(
+                        &format!("pr-chk-{idx}"),
+                        chk,
+                        cache.has_required_checks && !chk.required,
+                        cx,
+                    ))
+                }))
+        });
+
+        let mut rows: Vec<AnyElement> = rows.collect();
+        let mut card_rows: Vec<AnyElement> = Vec::with_capacity(4);
+        // The job list opens right under the CI row (the first row).
+        let rest = rows.split_off(1);
+        card_rows.extend(rows);
+        card_rows.extend(jobs.map(|j| j.into_any_element()));
+        card_rows.extend(rest);
+
+        div()
+            .id(("pr-slot-merge", number as usize))
+            .w_full()
+            .px_3()
+            .pb_3()
+            .child(
+                v_flex()
+                    .w_full()
+                    .rounded(radius_lg)
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
+                    .overflow_hidden()
+                    .child(header)
+                    .children(card_rows),
+            )
+            .into_any_element()
+    }
+
     fn render_merge_footer(
         &self,
         number: u32,
         d: &PullRequestDetail,
-        verdict_tone: Tone,
+        verdict: Verdict,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = OxideTheme::read(cx).palette;
@@ -3471,20 +3440,6 @@ impl PullRequestsSurface {
                 .border_color(palette.border)
                 .child(
                     h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(palette.text_muted)
-                        .child(
-                            Icon::new(LucideIcon::GitPullRequestDraft)
-                                .size(px(14.0))
-                                .text_color(palette.text_disabled),
-                        )
-                        .child("Draft: not ready for review yet"),
-                )
-                .child(
-                    h_flex()
                         .w_full()
                         .gap_2()
                         .items_center()
@@ -3538,16 +3493,22 @@ impl PullRequestsSurface {
         let auto = self.auto_merge || (can_auto_merge && !self.manual_merge_chosen);
         let checks_running = count_deciding_checks(&d.checks).pending > 0;
         let waiting_for_checks = !auto && checks_running;
-        let risky = verdict_tone == Tone::Bad && !auto && !waiting_for_checks;
+        let risky = verdict == Verdict::Blocked && !auto && !waiting_for_checks;
 
         let (main_label, main_icon): (SharedString, LucideIcon) = if self.auto_merge {
             ("Disable auto-merge".into(), LucideIcon::GitMerge)
         } else if auto {
             ("Merge when ready".into(), LucideIcon::GitMerge)
         } else if checks_running {
-            ("Waiting for checks".into(), LucideIcon::Clock)
+            (
+                merge_action_label(Verdict::Waiting, method).into(),
+                LucideIcon::Clock,
+            )
         } else {
-            (merge_method_label(method).into(), LucideIcon::GitMerge)
+            (
+                merge_action_label(verdict, method).into(),
+                LucideIcon::GitMerge,
+            )
         };
 
         let entity_merge = cx.entity();
