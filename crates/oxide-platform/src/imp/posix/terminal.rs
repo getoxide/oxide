@@ -181,7 +181,7 @@ _oxide_rearm() {
   _oxide_quiet_prompt
 }
 _oxide_rearm
-stty isig -echo
+stty isig echo
 trap ':' INT
 "#
 );
