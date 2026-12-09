@@ -2405,13 +2405,7 @@ impl SettingsView {
                             "Restart to apply",
                             ButtonKind::Primary,
                             false,
-                            Box::new(|_, _, cx| {
-                                oxide_core::diag::best_effort(
-                                    "relaunch app",
-                                    oxide_platform::system::relaunch_current_app(),
-                                );
-                                cx.quit();
-                            }),
+                            Box::new(|_, _, cx| updates::restart_to_apply(cx)),
                         )))
                     }),
             ));

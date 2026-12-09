@@ -78,21 +78,44 @@ pub fn install_update_package(payload: &[u8], relaunch: bool) -> std::io::Result
         return Err(err);
     }
     if relaunch {
-        let _child = crate::command::os_command("open")
-            .arg("-n")
-            .arg(&app_bundle)
-            .spawn()?;
+        relaunch_after_exit(&app_bundle, std::process::id())?;
     }
     Ok(())
 }
 
+/// Shell loop run by [`relaunch_after_exit`]: waits for process `$1` to end, then opens bundle `$2`.
+const RELAUNCH_SCRIPT: &str =
+    r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open "$2""#;
+
+/// The detached helper that opens `bundle` once process `pid` has exited.
+///
+/// It must not use `open -n`, and must not open the bundle while `pid` still runs: LaunchServices
+/// would then see a second instance next to the running one, and when the old one quits the Dock
+/// keeps the pinned tile closed and shows the new instance as an extra, unpinned icon.
+fn relaunch_after_exit_command(bundle: &Path, pid: u32) -> std::process::Command {
+    let mut command = crate::command::os_command("sh");
+    command
+        .arg("-c")
+        .arg(RELAUNCH_SCRIPT)
+        .arg("oxide-relaunch")
+        .arg(pid.to_string())
+        .arg(bundle)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    crate::process::spawn_in_own_group(&mut command);
+    command
+}
+
+fn relaunch_after_exit(bundle: &Path, pid: u32) -> std::io::Result<()> {
+    let _child = relaunch_after_exit_command(bundle, pid).spawn()?;
+    Ok(())
+}
+
+/// Reopens the app once this process has exited, so the Dock keeps showing one icon.
 pub fn relaunch_current_app() -> std::io::Result<()> {
     if let Some(bundle) = current_app_bundle() {
-        let _child = crate::command::os_command("open")
-            .arg("-n")
-            .arg(bundle)
-            .spawn()?;
-        return Ok(());
+        return relaunch_after_exit(&bundle, std::process::id());
     }
     let exe = std::env::current_exe()?;
     let _child = crate::command::resolved_command(exe).spawn()?;
@@ -701,4 +724,53 @@ pub fn flash_menu_bar_title(title: &str) {
         }
         submenu.removeItem(&dummy);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relaunch_waits_for_the_old_process_and_never_forces_a_new_instance() {
+        let command = relaunch_after_exit_command(Path::new("/Applications/Oxide.app"), 4242);
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "-c",
+                RELAUNCH_SCRIPT,
+                "oxide-relaunch",
+                "4242",
+                "/Applications/Oxide.app"
+            ]
+        );
+        assert!(RELAUNCH_SCRIPT.contains("kill -0"));
+        assert!(!RELAUNCH_SCRIPT.contains(" -n"));
+    }
+
+    /// End to end: the helper opens the target only after the watched process is gone.
+    #[test]
+    fn relaunch_script_runs_the_open_step_after_the_watched_process_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("opened");
+        let mut watched = std::process::Command::new("/bin/sleep")
+            .arg("1")
+            .spawn()
+            .unwrap();
+        let script = RELAUNCH_SCRIPT.replace("exec /usr/bin/open", "exec /usr/bin/touch");
+        let mut helper = std::process::Command::new("/bin/sh")
+            .args(["-c", &script, "oxide-relaunch"])
+            .arg(watched.id().to_string())
+            .arg(&marker)
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!marker.exists(), "opened while the old process still ran");
+        watched.wait().unwrap();
+        helper.wait().unwrap();
+        assert!(marker.exists(), "never opened after the old process exited");
+    }
 }

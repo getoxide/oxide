@@ -272,7 +272,16 @@ pub fn run() {
             cx.on_app_quit(move |cx| {
                 CoreGlobal::read(cx).storage.flush_sync();
                 core_on_quit.quit();
+                let restart = core_on_quit.take_update_restart_request();
                 updates::run_staged_install(&core_on_quit, cx);
+                // Windows relaunches through its installer; elsewhere Oxide reopens itself once
+                // this process is gone, so the Dock shows a single icon.
+                if restart && !cfg!(windows) {
+                    diag::best_effort(
+                        "relaunch app",
+                        oxide_platform::system::relaunch_current_app(),
+                    );
+                }
                 async {}
             })
             .detach();
