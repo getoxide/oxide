@@ -48,6 +48,12 @@ fn synthetic_raster_bytes(format: image::ImageFormat) -> Vec<u8> {
     bytes.into_inner()
 }
 
+fn synthetic_svg(fill: &str) -> String {
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80" viewBox="0 0 120 80"><rect width="120" height="80" fill="{fill}" /></svg>"#
+    )
+}
+
 fn synthetic_ico_bytes() -> Vec<u8> {
     let pixels = image::RgbaImage::from_pixel(2, 3, image::Rgba([40, 80, 120, 200]));
     let mut bytes = std::io::Cursor::new(Vec::new());
@@ -442,6 +448,352 @@ fn code_workbench_raster_preview_supports_native_inspection_controls(cx: &mut Te
         assert_eq!(
             window.find("raster-image-status").label(),
             Some(format!("PNG · 1 × 1 px · {expected_size} B · 100%").as_str())
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn code_workbench_svg_defaults_to_native_preview(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("svg-preview");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let source = synthetic_svg("#336699");
+    std::fs::write(repo_dir.join("vector.svg"), &source).expect("write SVG");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("vector.svg".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Preview));
+        assert!(window.try_find("svg-image-preview").is_some());
+        assert!(window.try_find("svg-image-error").is_none());
+        assert!(window.try_find("code-editor-view").is_none());
+        assert!(window.try_find("file-view-mode-toggle").is_some());
+        assert_eq!(
+            window.find("svg-image-status").label(),
+            Some(format!("SVG · 120 × 80 px · {} B · 100%", source.len()).as_str())
+        );
+        assert_eq!(
+            window.find("image-inspection-content").bounds().size,
+            size(px(120.), px(80.))
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn code_workbench_svg_supports_modes_and_native_inspection_controls(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("svg-controls");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let source = synthetic_svg("#336699");
+    std::fs::write(repo_dir.join("vector.svg"), &source).expect("write SVG");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("vector.svg".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let expected_size = source.len();
+        let status = |zoom| format!("SVG · 120 × 80 px · {expected_size} B · {zoom}%");
+        window.click("image-zoom-in", cx);
+        assert_eq!(
+            window.find("svg-image-status").label(),
+            Some(status(125).as_str())
+        );
+        window.click("image-zoom-100", cx);
+        assert_eq!(
+            window.find("svg-image-status").label(),
+            Some(status(100).as_str())
+        );
+        window.click("image-zoom-in", cx);
+        let before = window.find("image-inspection-content").bounds().center();
+        let viewport_center = window.find("image-inspection-viewport").bounds().center();
+        window.drag(
+            viewport_center,
+            viewport_center + point(px(30.), px(20.)),
+            cx,
+        );
+        let after = window.find("image-inspection-content").bounds().center();
+        assert!((f32::from(after.x - before.x) - 30.).abs() < 1.);
+        assert!((f32::from(after.y - before.y) - 20.).abs() < 1.);
+        window.click("image-fit", cx);
+        assert_eq!(
+            window.find("svg-image-status").label(),
+            Some(status(100).as_str())
+        );
+        window.click("image-backdrop-light", cx);
+        assert_eq!(
+            window.find("image-inspection-viewport").label(),
+            Some("Image viewport · Light backdrop")
+        );
+        window.click("image-backdrop-dark", cx);
+        assert_eq!(
+            window.find("image-inspection-viewport").label(),
+            Some("Image viewport · Dark backdrop")
+        );
+        window.click("image-backdrop-checkerboard", cx);
+        assert_eq!(
+            window.find("image-inspection-viewport").label(),
+            Some("Image viewport · Checkerboard backdrop")
+        );
+        window.scroll(
+            "image-inspection-viewport",
+            ScrollDelta::Pixels(point(px(0.), px(40.))),
+            cx,
+        );
+        assert_ne!(
+            window.find("svg-image-status").label(),
+            Some(status(100).as_str())
+        );
+        window.click("image-zoom-out", cx);
+        window.click("image-zoom-100", cx);
+
+        window.click("code-view-mode", cx);
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Code));
+        assert!(window.try_find("code-editor-view").is_some());
+        assert!(window.try_find("svg-image-preview").is_none());
+        window.click("preview-view-mode", cx);
+        assert!(window.try_find("svg-image-preview").is_some());
+        wb.update(cx, |view, cx| view.set_maximized_code(true, cx));
+        window.render_frame(cx);
+        window.click("split-view-mode", cx);
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Split));
+        assert!(window.try_find("svg-split").is_some());
+        assert!(window.try_find("code-editor-view").is_some());
+        assert!(window.try_find("svg-image-preview").is_some());
+        wb.update(cx, |view, cx| view.set_maximized_code(false, cx));
+        window.render_frame(cx);
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Preview));
+        assert!(window.try_find("svg-split").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn code_workbench_svg_live_edits_refresh_dirty_state_and_save(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("svg-live");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let file_path = repo_dir.join("vector.svg");
+    let source = synthetic_svg("#336699");
+    std::fs::write(&file_path, &source).expect("write SVG");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("vector.svg".to_string(), false, window, cx);
+            view.set_maximized_code(true, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let updated = source
+        .replace(
+            "width=\"120\" height=\"80\"",
+            "width=\"200\" height=\"100\"",
+        )
+        .replace("#336699", "#993366");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("split-view-mode", cx);
+        assert!(!wb.read(cx).active_tab_is_pinned());
+        let editor = wb.read(cx).active_editor_state().expect("editor").clone();
+        editor.update(cx, |state, cx| {
+            state.replace_all(updated.clone(), window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(wb.read(cx).is_active_dirty());
+        assert!(wb.read(cx).active_tab_is_pinned());
+        assert!(window.try_find("code-save-btn").is_some());
+        assert_eq!(wb.read(cx).active_preview_source(), Some(source.as_str()));
+        assert_eq!(
+            window.find("image-inspection-content").bounds().size,
+            size(px(120.), px(80.))
+        );
+    })
+    .unwrap();
+
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(wb.read(cx).active_preview_source(), Some(updated.as_str()));
+        assert_eq!(
+            window.find("image-inspection-content").bounds().size,
+            size(px(200.), px(100.))
+        );
+        assert_eq!(
+            window.find("svg-image-status").label(),
+            Some(format!("SVG · 200 × 100 px · {} B · 100%", updated.len()).as_str())
+        );
+        window.click("code-save-btn", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        std::fs::read_to_string(&file_path).expect("read saved SVG"),
+        updated
+    );
+
+    let immediate = updated.replace(
+        "width=\"200\" height=\"100\"",
+        "width=\"160\" height=\"90\"",
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!wb.read(cx).is_active_dirty());
+        let editor = wb.read(cx).active_editor_state().expect("editor").clone();
+        editor.update(cx, |state, cx| {
+            state.replace_all(immediate.clone(), window, cx);
+        });
+        window.click("preview-view-mode", cx);
+        assert_eq!(
+            wb.read(cx).active_preview_source(),
+            Some(immediate.as_str())
+        );
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Preview));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("image-inspection-content").bounds().size,
+            size(px(160.), px(90.))
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn code_workbench_svg_malformed_xml_shows_nonblocking_error_and_recovers(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("svg-recovery");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let source = synthetic_svg("#336699");
+    std::fs::write(repo_dir.join("vector.svg"), &source).expect("write SVG");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("vector.svg".to_string(), true, window, cx);
+            view.set_maximized_code(true, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let malformed = source.replace("</svg>", "");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("split-view-mode", cx);
+        let editor = wb.read(cx).active_editor_state().expect("editor").clone();
+        editor.update(cx, |state, cx| {
+            state.replace_all(malformed.clone(), window, cx);
+        });
+    })
+    .unwrap();
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let error = window.find("svg-image-error");
+        assert!(
+            error
+                .label()
+                .unwrap_or("")
+                .contains("The SVG XML is invalid")
+        );
+        assert!(window.try_find("svg-image-preview").is_some());
+        assert!(window.try_find("code-editor-view").is_some());
+        assert_eq!(
+            wb.read(cx)
+                .active_editor_state()
+                .expect("editor")
+                .read(cx)
+                .value()
+                .to_string(),
+            malformed
+        );
+        assert!(wb.read(cx).is_active_dirty());
+        let editor = wb.read(cx).active_editor_state().expect("editor").clone();
+        editor.update(cx, |state, cx| {
+            state.replace_all(
+                source.replace("width=\"120\" height=\"80\"", "width=\"180\" height=\"90\""),
+                window,
+                cx,
+            );
+        });
+    })
+    .unwrap();
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("svg-image-error").is_none());
+        assert!(window.try_find("svg-image-preview").is_some());
+        assert_eq!(
+            window.find("image-inspection-content").bounds().size,
+            size(px(180.), px(90.))
         );
     })
     .unwrap();

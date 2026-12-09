@@ -203,6 +203,7 @@ pub(crate) enum PreviewCapability {
 pub(crate) enum PreviewKind {
     Markdown,
     Delimited(DelimitedKind),
+    Svg,
 }
 
 impl PreviewCapability {
@@ -219,6 +220,10 @@ impl PreviewCapability {
 
     pub(crate) fn is_markdown(self) -> bool {
         matches!(self, Self::DualMode(PreviewKind::Markdown))
+    }
+
+    pub(crate) fn is_svg(self) -> bool {
+        matches!(self, Self::DualMode(PreviewKind::Svg))
     }
 
     pub(crate) fn is_preview_only(self) -> bool {
@@ -280,6 +285,11 @@ pub(crate) fn preview_capability(path: &str, language_override: Option<&str>) ->
         });
         if let Some(kind) = delimited {
             PreviewCapability::DualMode(PreviewKind::Delimited(kind))
+        } else if path
+            .rsplit_once('.')
+            .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("svg"))
+        {
+            PreviewCapability::DualMode(PreviewKind::Svg)
         } else {
             raster_image_format(path)
                 .map_or(PreviewCapability::None, PreviewCapability::PreviewOnly)
@@ -287,6 +297,47 @@ pub(crate) fn preview_capability(path: &str, language_override: Option<&str>) ->
     } else {
         PreviewCapability::None
     }
+}
+
+fn svg_length(value: &str) -> Option<f64> {
+    let value = value.trim();
+    let number = value.strip_suffix("px").unwrap_or(value);
+    let length = number.parse::<f64>().ok()?;
+    (length.is_finite() && length > 0.0).then_some(length)
+}
+
+fn rounded_svg_dimension(value: f64) -> Option<u32> {
+    (value.is_finite() && value > 0.0 && value <= f64::from(u32::MAX))
+        .then(|| value.round().max(1.0) as u32)
+}
+
+/// Validates an SVG XML document and extracts its natural dimensions from absolute root lengths,
+/// falling back to the root `viewBox` when lengths are absent or relative.
+pub fn svg_dimensions(source: &str) -> Result<Option<(u32, u32)>, String> {
+    let document = roxmltree::Document::parse(source).map_err(|error| error.to_string())?;
+    let root = document.root_element();
+    if root.tag_name().name() != "svg" {
+        return Err("The XML root element is not SVG.".to_string());
+    }
+    if let Some((width, height)) = root.attribute("width").zip(root.attribute("height"))
+        && let Some((width, height)) = svg_length(width).zip(svg_length(height))
+        && let Some(dimensions) = rounded_svg_dimension(width).zip(rounded_svg_dimension(height))
+    {
+        return Ok(Some(dimensions));
+    }
+    let Some(view_box) = root.attribute("viewBox") else {
+        return Ok(None);
+    };
+    let values = view_box
+        .split(|character: char| character.is_ascii_whitespace() || character == ',')
+        .filter(|value| !value.is_empty())
+        .map(str::parse::<f64>)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    let [_, _, width, height] = values.as_slice() else {
+        return Ok(None);
+    };
+    Ok(rounded_svg_dimension(*width).zip(rounded_svg_dimension(*height)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -462,6 +513,7 @@ mod tests {
     use super::{
         DelimitedBounds, DelimitedKind, MarkdownLink, extract_frontmatter,
         normalize_markdown_image, normalize_markdown_link, parse_delimited, preview_capability,
+        svg_dimensions,
     };
     use gpui_kit::ImageFormat;
 
@@ -480,9 +532,15 @@ mod tests {
             assert!(capability.is_dual_mode(), "{path}");
             assert_eq!(capability.delimited_kind(), Some(kind), "{path}");
         }
-        for path in ["main.rs", "image.svg", "diagram.mmd"] {
+        for path in ["image.svg", "image.SVG"] {
+            let capability = preview_capability(path, None);
+            assert!(capability.is_dual_mode(), "{path}");
+            assert!(capability.is_svg(), "{path}");
+        }
+        for path in ["main.rs", "diagram.mmd"] {
             assert!(!preview_capability(path, None).is_dual_mode(), "{path}");
         }
+        assert!(!preview_capability("image.svg", Some("plaintext")).is_dual_mode());
         assert!(preview_capability("notes.txt", Some("markdown")).is_dual_mode());
         assert!(!preview_capability("README.md", Some("plaintext")).is_dual_mode());
         assert!(!preview_capability("table.csv", Some("plaintext")).is_dual_mode());
@@ -508,6 +566,36 @@ mod tests {
         }
         assert!(!preview_capability("archive.zip", None).is_preview_only());
         assert!(!preview_capability("pixel.png", Some("plaintext")).is_preview_only());
+    }
+
+    #[test]
+    fn extracts_svg_dimensions_from_root_lengths_or_view_box() {
+        for (source, expected) in [
+            (
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80.4px" />"#,
+                Some((120, 80)),
+            ),
+            (
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 480" />"#,
+                Some((640, 480)),
+            ),
+            (
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="10, 20, 300.6, 200.4" />"#,
+                Some((301, 200)),
+            ),
+            (
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="50%" viewBox="0 0 32 16" />"#,
+                Some((32, 16)),
+            ),
+            (
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="120" />"#,
+                None,
+            ),
+        ] {
+            assert_eq!(svg_dimensions(source).ok().flatten(), expected, "{source}");
+        }
+        assert!(svg_dimensions("<svg><path></svg>").is_err());
+        assert!(svg_dimensions("<html width=\"10\" height=\"10\" />").is_err());
     }
 
     #[test]

@@ -13,8 +13,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Bounds, Context, FocusHandle, Image, ImageSource, InteractiveElement as _, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _,
-    Pixels, Point, Render, ScrollEvent, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, TestSupportExt as _, Window, canvas, div, fill, img, point, px, size,
+    Pixels, Point, Render, RenderImage, ScrollEvent, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, TestSupportExt as _, Window, canvas, div, fill, img, point, px,
+    size,
 };
 
 use crate::theme::{OxidePalette, OxideTheme};
@@ -68,7 +69,7 @@ pub fn zoom_around_cursor(
 /// recreating zoom, pan, focus or backdrop state.
 pub struct ImageInspectionState {
     id: SharedString,
-    image: Arc<Image>,
+    source: ImageSource,
     natural_size: Option<(u32, u32)>,
     zoom_mode: ImageZoomMode,
     pan: Point<Pixels>,
@@ -86,9 +87,28 @@ impl ImageInspectionState {
         natural_size: Option<(u32, u32)>,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with_source(id, ImageSource::Image(image), natural_size, cx)
+    }
+
+    /// Creates an inspection surface for an image already rasterized off the UI thread.
+    pub fn new_rendered(
+        id: impl Into<SharedString>,
+        image: Arc<RenderImage>,
+        natural_size: Option<(u32, u32)>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::with_source(id, ImageSource::Render(image), natural_size, cx)
+    }
+
+    fn with_source(
+        id: impl Into<SharedString>,
+        source: ImageSource,
+        natural_size: Option<(u32, u32)>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             id: id.into(),
-            image,
+            source,
             natural_size,
             zoom_mode: ImageZoomMode::Fit,
             pan: point(px(0.0), px(0.0)),
@@ -106,7 +126,19 @@ impl ImageInspectionState {
         natural_size: Option<(u32, u32)>,
         cx: &mut Context<Self>,
     ) {
-        self.image = image;
+        self.source = ImageSource::Image(image);
+        self.natural_size = natural_size;
+        self.reset_to_fit(cx);
+    }
+
+    /// Replaces the rasterized image while retaining this inspection surface's identity.
+    pub fn set_rendered_image(
+        &mut self,
+        image: Arc<RenderImage>,
+        natural_size: Option<(u32, u32)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.source = ImageSource::Render(image);
         self.natural_size = natural_size;
         self.reset_to_fit(cx);
     }
@@ -522,7 +554,7 @@ impl Render for ImageInspectionState {
                             .w(px(display_w))
                             .h(px(display_h))
                             .child(
-                                img(ImageSource::Image(self.image.clone()))
+                                img(self.source.clone())
                                     .w_full()
                                     .h_full()
                                     .object_fit(ObjectFit::Contain),
