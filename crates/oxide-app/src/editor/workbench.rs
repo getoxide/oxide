@@ -78,6 +78,7 @@ use super::preview::{
     DELIMITED_PREVIEW_COLUMN_LIMIT, DELIMITED_PREVIEW_ROW_LIMIT, DelimitedBounds, DelimitedTable,
     FileViewMode, MarkdownLink, PreviewCapability, extract_frontmatter, markdown_image_format,
     normalize_markdown_image, normalize_markdown_link, parse_delimited, preview_capability,
+    svg_dimensions,
 };
 use super::settings::{
     AutoIndentOption, CodeEditorSettings, LineNumbersOption, RenderWhitespaceOption,
@@ -157,6 +158,9 @@ struct EditorTab {
     preview_generation: u64,
     _preview_task: Option<Task<()>>,
     raster_error: Option<RasterPreviewError>,
+    svg_error: Option<String>,
+    svg_generation: u64,
+    _svg_task: Option<Task<()>>,
     image_inspection: Option<Entity<ImageInspectionState>>,
     editor_state: Entity<EditorState>,
     gutter_decorations: GutterDecorationCollection,
@@ -1176,9 +1180,13 @@ impl CodeWorkbenchView {
             editor.update(cx, |state, cx| state.focus(window, cx));
         }
         tab.view_mode = mode;
+        let is_svg = tab.preview_capability.is_svg();
         let rel_path = tab.path.clone();
         if matches!(mode, FileViewMode::Preview | FileViewMode::Split) {
             self.reconcile_markdown_images(&rel_path, cx);
+            if is_svg {
+                self.refresh_svg_preview(&rel_path, cx);
+            }
         }
         cx.notify();
     }
@@ -1632,6 +1640,9 @@ impl CodeWorkbenchView {
             preview_generation: 0,
             _preview_task: None,
             raster_error: None,
+            svg_error: None,
+            svg_generation: 0,
+            _svg_task: None,
             image_inspection: None,
             editor_state,
             gutter_decorations,
@@ -1766,6 +1777,7 @@ impl CodeWorkbenchView {
                     }
                 }
                 this.reconcile_markdown_images(&rel_path, cx);
+                this.refresh_svg_preview(&rel_path, cx);
                 cx.notify();
             },
         )
@@ -1831,6 +1843,59 @@ impl CodeWorkbenchView {
             },
         )
         .detach();
+    }
+
+    fn refresh_svg_preview(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) else {
+            return;
+        };
+        if !tab.preview_capability.is_svg() {
+            return;
+        }
+        tab.svg_generation = tab.svg_generation.wrapping_add(1);
+        let generation = tab.svg_generation;
+        let source = tab.preview_content.clone();
+        let renderer = cx.svg_renderer();
+        let path = rel_path.to_string();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let natural_size = svg_dimensions(&source)?;
+                    let image = renderer
+                        .render_single_frame(source.as_bytes(), 1.0)
+                        .map_err(|error| error.to_string())?;
+                    Ok::<_, String>((image, natural_size))
+                })
+                .await;
+            let _updated = this.update(cx, |this, cx| {
+                let Some(tab) = this.tabs.iter_mut().find(|tab| tab.path == path) else {
+                    return;
+                };
+                if tab.svg_generation != generation {
+                    return;
+                }
+                tab._svg_task = None;
+                match result {
+                    Ok((image, natural_size)) => {
+                        tab.svg_error = None;
+                        if let Some(inspection) = &tab.image_inspection {
+                            inspection.update(cx, |inspection, cx| {
+                                inspection.set_rendered_image(image, natural_size, cx);
+                            });
+                        } else {
+                            tab.image_inspection = Some(cx.new(|cx| {
+                                ImageInspectionState::new_rendered("image", image, natural_size, cx)
+                            }));
+                        }
+                    }
+                    Err(error) => tab.svg_error = Some(error),
+                }
+                cx.notify();
+            });
+        });
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) {
+            tab._svg_task = Some(task);
+        }
     }
 
     fn reconcile_markdown_images(&mut self, rel_path: &str, cx: &mut Context<Self>) {
@@ -2193,6 +2258,7 @@ impl CodeWorkbenchView {
                     tab.preview_content = content;
                     tab.refresh_delimited_table();
                     this.reconcile_markdown_images(&path, cx);
+                    this.refresh_svg_preview(&path, cx);
                     cx.notify();
                 }
             });
@@ -3104,6 +3170,13 @@ impl CodeWorkbenchView {
                 "delimited-code-pane",
                 "delimited-preview-pane",
             )
+        } else if tab.preview_capability.is_svg() {
+            (
+                "svg-split",
+                "svg-split-resizable",
+                "svg-code-pane",
+                "svg-preview-pane",
+            )
         } else {
             (
                 "markdown-split",
@@ -3150,6 +3223,8 @@ impl CodeWorkbenchView {
         let tab = self.active_tab()?;
         if tab.preview_capability.delimited_kind().is_some() {
             Self::render_delimited_preview(tab, cx)
+        } else if tab.preview_capability.is_svg() {
+            Some(Self::render_svg_preview(tab, cx))
         } else {
             self.render_active_markdown_preview(view, cx)
         }
@@ -3574,6 +3649,80 @@ impl CodeWorkbenchView {
                 )
                 .into_any_element(),
         )
+    }
+
+    fn render_svg_preview(tab: &EditorTab, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let error = tab.svg_error.as_ref().map(|details| {
+            h_flex()
+                .id("svg-image-error")
+                .test_support()
+                .aria_label(format!(
+                    "The SVG XML is invalid. Fix the source to restore the preview. {details}"
+                ))
+                .w_full()
+                .flex_shrink_0()
+                .px_3()
+                .py_2()
+                .gap_2()
+                .items_center()
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(theme.muted)
+                .child(Icon::new(IconName::TriangleAlert).text_color(theme.warning))
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(theme.foreground)
+                                .child("The SVG XML is invalid"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Fix the source to restore the preview."),
+                        ),
+                )
+                .into_any_element()
+        });
+        if let Some(inspection) = &tab.image_inspection {
+            return v_flex()
+                .id("svg-image-preview")
+                .test_support()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .when_some(error, |element, banner| element.child(banner))
+                .child(div().flex_1().min_w_0().min_h_0().child(inspection.clone()))
+                .into_any_element();
+        }
+        if let Some(error) = error {
+            return v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .child(error)
+                .into_any_element();
+        }
+        v_flex()
+            .id("svg-image-loading")
+            .test_support()
+            .aria_label("Rendering SVG…")
+            .size_full()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("Rendering SVG…"),
+            )
+            .into_any_element()
     }
 
     fn render_raster_preview(tab: &EditorTab, cx: &App) -> AnyElement {
@@ -5357,6 +5506,24 @@ impl Render for CodeWorkbenchView {
             }
             Some(status)
         });
+        let active_svg_status = active_tab.and_then(|tab| {
+            if !tab.preview_capability.is_svg() || tab.view_mode == FileViewMode::Code {
+                return None;
+            }
+            let mut status = "SVG · ".to_string();
+            if let Some((width, height)) = tab
+                .image_inspection
+                .as_ref()
+                .and_then(|inspection| inspection.read(cx).natural_size())
+            {
+                status.push_str(&format!("{width} × {height} px · "));
+            }
+            status.push_str(&human_readable_size(tab.preview_content.len() as u64));
+            if let Some(inspection) = &tab.image_inspection {
+                status.push_str(&format!(" · {}%", inspection.read(cx).zoom_percentage()));
+            }
+            Some(status)
+        });
         let active_delimited_status = active_tab.and_then(|tab| {
             if tab.view_mode == FileViewMode::Code {
                 return None;
@@ -6380,6 +6547,18 @@ impl Render for CodeWorkbenchView {
                                 el.child(
                                     div()
                                         .id("raster-image-status")
+                                        .test_support()
+                                        .aria_label(status.clone())
+                                        .whitespace_nowrap()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(status),
+                                )
+                            })
+                            .when_some(active_svg_status, |el, status| {
+                                el.child(
+                                    div()
+                                        .id("svg-image-status")
                                         .test_support()
                                         .aria_label(status.clone())
                                         .whitespace_nowrap()
