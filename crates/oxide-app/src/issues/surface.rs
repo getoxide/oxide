@@ -12,7 +12,7 @@ use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, Size,
     StyledExt as _, h_flex,
     scroll::{ScrollableElement as _, Scrollbar},
     v_flex,
@@ -39,8 +39,9 @@ use crate::shared::avatar::render_avatar;
 use crate::shared::github_cache::GithubProjectCache;
 use crate::shared::images::GithubImageCache;
 use crate::shared::loading::{
-    GithubListSkeletonKind, render_compact_spinner, render_github_list_skeleton,
-    render_issue_detail_skeleton, render_templates_skeleton, render_title_skeleton,
+    ButtonLoadingExt as _, GithubListSkeletonKind, render_compact_spinner,
+    render_github_list_skeleton, render_issue_detail_skeleton, render_templates_skeleton,
+    render_title_skeleton,
 };
 use crate::shared::markdown::{
     MarkdownBlock, MarkdownContext, MarkdownViewCache, cached_markdown_blocks, format_opened_ago,
@@ -1796,9 +1797,14 @@ impl Render for IssuesSurface {
                     Button::new("issues-retry-auth")
                         .outline()
                         .small()
-                        .loading(self.loading)
                         .disabled(self.loading)
-                        .label("Refresh")
+                        .material_loading(
+                            "issues-retry-auth-spinner",
+                            self.loading,
+                            None,
+                            "Refresh",
+                            Size::Small,
+                        )
                         .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                 )
                 .into_any_element();
@@ -2667,13 +2673,18 @@ impl IssuesSurface {
                                 Button::new("issue-create-submit")
                                     .primary()
                                     .small()
-                                    .loading(self.submitting)
                                     .disabled(self.submitting)
-                                    .label(if self.submitting {
-                                        "Creating…"
-                                    } else {
-                                        "Create issue"
-                                    })
+                                    .material_loading(
+                                        "issue-create-submit-spinner",
+                                        self.submitting,
+                                        None,
+                                        if self.submitting {
+                                            "Creating…"
+                                        } else {
+                                            "Create issue"
+                                        },
+                                        Size::Small,
+                                    )
                                     .on_click(cx.listener(|this, _, _, cx| this.submit_create(cx))),
                             ),
                     ),
@@ -3129,9 +3140,14 @@ impl IssuesSurface {
                         Button::new("issue-title-save")
                             .primary()
                             .xsmall()
-                            .loading(self.submitting)
                             .disabled(self.submitting)
-                            .label(if self.submitting { "Saving…" } else { "Save" })
+                            .material_loading(
+                                "issue-title-save-spinner",
+                                self.submitting,
+                                None,
+                                if self.submitting { "Saving…" } else { "Save" },
+                                Size::XSmall,
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.save_title_edit(number, cx);
                             })),
@@ -3425,13 +3441,18 @@ impl IssuesSurface {
                             .outline()
                             .small()
                             .w_full()
-                            .loading(self.submitting)
                             .disabled(self.submitting)
-                            .label(if self.submitting {
-                                "Reopening…"
-                            } else {
-                                "Reopen issue"
-                            })
+                            .material_loading(
+                                "issue-reopen-btn-spinner",
+                                self.submitting,
+                                None,
+                                if self.submitting {
+                                    "Reopening…"
+                                } else {
+                                    "Reopen issue"
+                                },
+                                Size::Small,
+                            )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.close_or_reopen(
                                     number,
@@ -3728,13 +3749,14 @@ impl IssuesSurface {
                                         Button::new("issue-body-save")
                                             .primary()
                                             .xsmall()
-                                            .loading(self.submitting)
                                             .disabled(self.submitting)
-                                            .label(if self.submitting {
-                                                "Saving…"
-                                            } else {
-                                                "Save"
-                                            })
+                                            .material_loading(
+                                                "issue-body-save-spinner",
+                                                self.submitting,
+                                                None,
+                                                if self.submitting { "Saving…" } else { "Save" },
+                                                Size::XSmall,
+                                            )
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.save_body_edit(number, cx);
                                             })),
@@ -4117,13 +4139,18 @@ impl IssuesSurface {
                         Button::new("issue-comment-submit")
                             .outline()
                             .small()
-                            .loading(self.submitting)
                             .disabled(self.submitting || !has_comment_draft)
-                            .label(if self.submitting {
-                                "Commenting…"
-                            } else {
-                                "Comment"
-                            })
+                            .material_loading(
+                                "issue-comment-submit-spinner",
+                                self.submitting,
+                                None,
+                                if self.submitting {
+                                    "Commenting…"
+                                } else {
+                                    "Comment"
+                                },
+                                Size::Small,
+                            )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.submit_comment(number, window, cx);
                             })),

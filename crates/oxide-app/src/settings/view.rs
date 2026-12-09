@@ -7,7 +7,6 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
     Icon, IconName, IndexPath, Sizable as _, h_flex, scroll::ScrollableElement as _, v_flex,
 };
@@ -35,6 +34,7 @@ use crate::editor::settings::{
     AutoIndentOption, CodeEditorSettings, LINE_HEIGHT_OPTIONS, LineNumbersOption,
     RenderWhitespaceOption, TAB_SIZE_OPTIONS, WordWrapOption,
 };
+use crate::shared::loading::MaterialSpinner;
 use crate::shortcuts::{
     ParsedShortcut, SHORTCUT_SPECS, ShortcutActionId, ShortcutCategory, ShortcutScope,
     ShortcutsGlobal, format_shortcut, format_shortcut_parts,
@@ -1309,8 +1309,12 @@ impl SettingsView {
             ),
             controls()
                 .when(self.system_fonts_loading, |el| {
-                    el.child(Spinner::new().xsmall())
-                        .child(note_text(p, "Loading fonts…", 200.0))
+                    el.child(
+                        MaterialSpinner::new("settings-fonts-spinner")
+                            .xsmall()
+                            .color(p.text_muted),
+                    )
+                    .child(note_text(p, "Loading fonts…", 200.0))
                 })
                 .when(self.show_all_fonts && self.fonts_error.is_some(), |el| {
                     el.child(note_text(p, self.fonts_error.clone().unwrap_or_default(), 260.0))

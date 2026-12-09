@@ -8,9 +8,8 @@ use std::time::Duration;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogId;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, Size, StyledExt as _, WindowExt as _, h_flex,
     scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::{
@@ -26,6 +25,7 @@ use super::picker_search::{
 };
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core};
+use crate::shared::loading::{ButtonLoadingExt as _, MaterialSpinner};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PickerStep {
@@ -534,7 +534,11 @@ impl Render for NewTerminalPicker {
                             h_flex()
                                 .gap_2()
                                 .items_center()
-                                .child(Spinner::new().small())
+                                .child(
+                                    MaterialSpinner::new("picker-adding-spinner")
+                                        .small()
+                                        .color(cx.theme().muted_foreground),
+                                )
                                 .child(
                                     div()
                                         .text_xs()
@@ -730,8 +734,13 @@ impl Render for NewTerminalPicker {
                             Button::new("picker-create-submit")
                                 .primary()
                                 .small()
-                                .loading(self.busy)
-                                .label("Create")
+                                .material_loading(
+                                    "picker-create-submit-spinner",
+                                    self.busy,
+                                    None,
+                                    "Create",
+                                    Size::Small,
+                                )
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.submit_new_project(window, cx);
                                 })),
@@ -793,8 +802,13 @@ impl Render for NewTerminalPicker {
                             Button::new("picker-clone-submit")
                                 .primary()
                                 .small()
-                                .loading(self.busy)
-                                .label("Clone")
+                                .material_loading(
+                                    "picker-clone-submit-spinner",
+                                    self.busy,
+                                    None,
+                                    "Clone",
+                                    Size::Small,
+                                )
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.submit_clone_url(window, cx);
                                 })),
@@ -866,7 +880,11 @@ impl Render for NewTerminalPicker {
                                     h_flex()
                                         .gap_2()
                                         .items_center()
-                                        .child(Spinner::new().small())
+                                        .child(
+                                            MaterialSpinner::new("picker-cloning-spinner")
+                                                .small()
+                                                .color(cx.theme().muted_foreground),
+                                        )
                                         .child(
                                             div()
                                                 .text_xs()
@@ -880,7 +898,11 @@ impl Render for NewTerminalPicker {
                                     h_flex()
                                         .gap_2()
                                         .items_center()
-                                        .child(Spinner::new().small())
+                                        .child(
+                                            MaterialSpinner::new("picker-github-spinner")
+                                                .small()
+                                                .color(cx.theme().muted_foreground),
+                                        )
                                         .child(
                                             div()
                                                 .text_xs()

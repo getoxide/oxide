@@ -21,7 +21,7 @@ use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, Size,
     StyledExt as _, WindowExt as _, h_flex, scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -80,6 +80,7 @@ use super::visuals::{
 use super::workspace_edit;
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core, run_core_in};
+use crate::shared::loading::ButtonLoadingExt as _;
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
     CODE_CONTEXT, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine, DuplicateLineDown,
@@ -4782,9 +4783,14 @@ impl Render for CodeWorkbenchView {
                                     Button::new("lsp-install-notice-btn")
                                         .primary()
                                         .xsmall()
-                                        .loading(self.installing_language.is_some())
                                         .disabled(self.installing_language.is_some())
-                                        .label("Install support")
+                                        .material_loading(
+                                            "lsp-install-notice-spinner",
+                                            self.installing_language.is_some(),
+                                            None,
+                                            "Install support",
+                                            Size::XSmall,
+                                        )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.install_language_support(srv_install.clone(), cx);
                                         })),
@@ -5842,9 +5848,14 @@ impl Render for CodeWorkbenchView {
                                                                                     Button::new("lsp-pop-install")
                                                                                         .primary()
                                                                                         .xsmall()
-                                                                                        .loading(installing)
                                                                                         .disabled(installing)
-                                                                                        .label("Install support")
+                                                                                        .material_loading(
+                                                                                            "lsp-pop-install-spinner",
+                                                                                            installing,
+                                                                                            None,
+                                                                                            "Install support",
+                                                                                            Size::XSmall,
+                                                                                        )
                                                                                         .on_click(move |_, _, cx| {
                                                                                             v_inst.update(cx, |this, cx| {
                                                                                                 this.install_language_support(
