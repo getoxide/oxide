@@ -131,7 +131,10 @@ unset _oxide_zdotdir OXIDE_USER_ZDOTDIR
     ),
 ];
 
-const ZSH_CLEAN_STARTUP_FILES: [(&str, &str); 1] = [(".zshrc", zsh_block_hooks!())];
+const ZSH_CLEAN_STARTUP_FILES: [(&str, &str); 2] = [
+    (".zshrc", zsh_block_hooks!()),
+    (".zlogin", "unset ZDOTDIR\n"),
+];
 
 const BASH_USER_CONFIG_INIT: &str = r#"if [ -f "$HOME/.bash_profile" ]; then
   . "$HOME/.bash_profile"
@@ -169,13 +172,19 @@ _oxide_quiet_prompt() {
 }
 _oxide_rearm() {
   if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
-    if [[ "${PROMPT_COMMAND[0]-}" != _oxide_prompt_command || "${PROMPT_COMMAND[${#PROMPT_COMMAND[@]}-1]}" != _oxide_quiet_prompt ]]; then
-      PROMPT_COMMAND=(_oxide_prompt_command "${PROMPT_COMMAND[@]}" _oxide_quiet_prompt)
-    fi
+    local _oxide_filtered=() _oxide_entry
+    for _oxide_entry in "${PROMPT_COMMAND[@]}"; do
+      if [[ "$_oxide_entry" != _oxide_prompt_command && "$_oxide_entry" != _oxide_quiet_prompt ]]; then
+        _oxide_filtered+=("$_oxide_entry")
+      fi
+    done
+    PROMPT_COMMAND=(_oxide_prompt_command "${_oxide_filtered[@]}" _oxide_quiet_prompt)
   else
-    case "${PROMPT_COMMAND-}" in
-      "_oxide_prompt_command; "*"_oxide_quiet_prompt") ;;
-      *) PROMPT_COMMAND="_oxide_prompt_command; ${PROMPT_COMMAND:+$PROMPT_COMMAND; }_oxide_quiet_prompt" ;;
+    local _oxide_pc="${PROMPT_COMMAND-}"
+    while [[ "$_oxide_pc" == *[[:space:]\;] ]]; do _oxide_pc="${_oxide_pc%?}"; done
+    case "$_oxide_pc" in
+      "_oxide_prompt_command; "*"_oxide_quiet_prompt") PROMPT_COMMAND="$_oxide_pc" ;;
+      *) PROMPT_COMMAND="_oxide_prompt_command; ${_oxide_pc:+$_oxide_pc; }_oxide_quiet_prompt" ;;
     esac
   fi
   _oxide_quiet_prompt
@@ -321,7 +330,17 @@ pub fn shell_launch(
             .unwrap_or_else(|| PathBuf::from("/bin/bash"))
             .into()
     } else {
-        std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into())
+        match shell {
+            ShellKind::Zsh => resolve_zsh()
+                .unwrap_or_else(|| PathBuf::from("/bin/zsh"))
+                .into(),
+            ShellKind::Bash => resolve_bash()
+                .unwrap_or_else(|| PathBuf::from("/bin/bash"))
+                .into(),
+            _ => std::env::var_os("SHELL")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "/bin/sh".into()),
+        }
     };
     let mut launch = ShellLaunch {
         name: Path::new(&program)
@@ -389,7 +408,7 @@ pub fn block_script(token: &str, command: &str) -> io::Result<String> {
     };
     Ok(format!(
         concat!(
-            "{prelude}\x15 _oxide_token='{token}'; _oxide_exit=; {{ _oxide_rearm; }} 2>/dev/null; builtin printf '\\033]633;Oxide;%s;start\\007' \"$_oxide_token\"; eval {command}; _oxide_exit=$?; builtin printf ",
+            "{prelude}\x15 _oxide_token='{token}'; _oxide_exit=; {{ _oxide_rearm; }} 2>/dev/null; builtin printf '\\033]633;Oxide;%s;start\\007' \"$_oxide_token\"; eval -- {command}; _oxide_exit=$?; builtin printf ",
             end_marker!(),
             " \"$_oxide_token\" \"$_oxide_exit\" \"$PWD\"; _oxide_token=; _oxide_cmd=; {{ _oxide_rearm; }} 2>/dev/null\n"
         ),
@@ -488,10 +507,10 @@ fn create_zsh_startup_files(zdotdir: &Path, files: &[(&str, &str)]) -> io::Resul
     Ok(())
 }
 
-/// The process group to supervise for a shell: the PTY's own (the PTY child leads its session
-/// and its group), or the shell's pid. `None` where the OS has no groups.
-pub fn session_group(shell_pid: u32, master: &dyn MasterPty) -> Option<i32> {
-    Some(master.process_group_leader().unwrap_or(shell_pid as i32))
+/// The process group to supervise for a shell: the PTY child leads its session and its group,
+/// so its session/group ID is `shell_pid`. `None` where the OS has no groups.
+pub fn session_group(shell_pid: u32, _master: &dyn MasterPty) -> Option<i32> {
+    Some(shell_pid as i32)
 }
 
 /// Writes `input` to the shell. Ctrl+C (0x03) goes through the PTY like any key, so the line
@@ -864,6 +883,7 @@ mod tests {
                 r#"printf '[%s|%s|%s]' "$PROMPT_COMMAND" "$PS1" "$PS2""#,
             ])
             .env("HOME", home.path())
+            .stdin(Stdio::null())
             .output()
             .expect("run bash");
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -948,5 +968,70 @@ mod tests {
         // Ctrl+U clears the line editor; the line it then reads starts with a space.
         let script = block_script("token", "echo hi").expect("script");
         assert!(script.strip_prefix('\u{15}').unwrap().starts_with(' '));
+    }
+
+    #[test]
+    fn bash_trailing_semicolon_prompt_command_does_not_cause_syntax_error() {
+        let Some(bash) = resolve_bash() else { return };
+        let home = tempfile::tempdir().expect("temporary home");
+        std::fs::write(
+            home.path().join(".bashrc"),
+            "PROMPT_COMMAND='history -a;'\n",
+        )
+        .expect("user bashrc");
+        let rc = create_shell_init_file(home.path(), 6, ShellKind::Bash, true)
+            .expect("init")
+            .expect("rcfile");
+        let output = crate::command::resolved_command(&bash)
+            .args(["--noprofile", "--rcfile"])
+            .arg(&rc)
+            .args(["-i", "-c", r#"printf '[%s]' "$PROMPT_COMMAND""#])
+            .env("HOME", home.path())
+            .stdin(Stdio::null())
+            .output()
+            .expect("run bash");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stderr.contains("syntax error"),
+            "unexpected bash syntax error: {stderr}"
+        );
+        assert!(
+            stdout.contains("[_oxide_prompt_command; history -a; _oxide_quiet_prompt]"),
+            "{stdout}{stderr}"
+        );
+    }
+
+    #[test]
+    fn bash_array_prompt_command_rearm_does_not_duplicate_oxide_hooks() {
+        let Some(bash) = resolve_bash() else { return };
+        let home = tempfile::tempdir().expect("temporary home");
+        std::fs::write(
+            home.path().join(".bashrc"),
+            "if [[ ${BASH_VERSINFO[0]} -ge 5 ]]; then PROMPT_COMMAND=(my_hook); else PROMPT_COMMAND='my_hook'; fi\n",
+        )
+        .expect("user bashrc");
+        let rc = create_shell_init_file(home.path(), 7, ShellKind::Bash, true)
+            .expect("init")
+            .expect("rcfile");
+        let output = crate::command::resolved_command(&bash)
+            .args(["--noprofile", "--rcfile"])
+            .arg(&rc)
+            .args([
+                "-i",
+                "-c",
+                r#"_oxide_rearm; _oxide_rearm; printf '[%s]' "${PROMPT_COMMAND[*]}""#,
+            ])
+            .env("HOME", home.path())
+            .stdin(Stdio::null())
+            .output()
+            .expect("run bash");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            stdout.matches("_oxide_prompt_command").count(),
+            1,
+            "{stdout}"
+        );
+        assert_eq!(stdout.matches("_oxide_quiet_prompt").count(), 1, "{stdout}");
     }
 }

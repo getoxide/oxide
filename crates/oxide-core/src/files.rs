@@ -170,7 +170,9 @@ pub fn create_dir(root: &Path, relative: &str) -> Result<()> {
 pub fn rename_entry(root: &Path, from: &str, to: &str) -> Result<()> {
     let from_path = resolve_non_root(root, from)?;
     let to_path = resolve_new_target(root, to)?;
-    if to_path.exists() {
+    if to_path.exists()
+        && std::fs::canonicalize(&to_path).ok().as_deref() != Some(from_path.as_path())
+    {
         return Err(Error::Io {
             path: to_path,
             source: std::io::Error::new(
@@ -185,6 +187,24 @@ pub fn rename_entry(root: &Path, from: &str, to: &str) -> Result<()> {
     })
 }
 
+fn clear_readonly_recursive(path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            diag::best_effort("clear readonly", std::fs::set_permissions(path, perms));
+        }
+        if meta.file_type().is_dir()
+            && let Ok(entries) = std::fs::read_dir(path)
+        {
+            for entry in entries.flatten() {
+                clear_readonly_recursive(&entry.path());
+            }
+        }
+    }
+}
+
 /// Deletes a file, symlink, or directory tree inside `root`.
 pub fn delete_entry(root: &Path, relative: &str) -> Result<()> {
     let path = resolve_non_root(root, relative)?;
@@ -193,9 +213,29 @@ pub fn delete_entry(root: &Path, relative: &str) -> Result<()> {
         source,
     })?;
     if meta.file_type().is_dir() {
-        std::fs::remove_dir_all(&path).map_err(|source| Error::Io { path, source })
+        if let Err(err) = std::fs::remove_dir_all(&path) {
+            if cfg!(windows) && err.kind() == std::io::ErrorKind::PermissionDenied {
+                clear_readonly_recursive(&path);
+                std::fs::remove_dir_all(&path).map_err(|source| Error::Io { path, source })
+            } else {
+                Err(Error::Io { path, source: err })
+            }
+        } else {
+            Ok(())
+        }
+    } else if let Err(err) = std::fs::remove_file(&path) {
+        if cfg!(windows) && err.kind() == std::io::ErrorKind::PermissionDenied {
+            clear_readonly_recursive(&path);
+            std::fs::remove_file(&path)
+                .or_else(|_| std::fs::remove_dir(&path))
+                .map_err(|source| Error::Io { path, source })
+        } else if cfg!(windows) && meta.file_type().is_symlink() {
+            std::fs::remove_dir(&path).map_err(|source| Error::Io { path, source })
+        } else {
+            Err(Error::Io { path, source: err })
+        }
     } else {
-        std::fs::remove_file(&path).map_err(|source| Error::Io { path, source })
+        Ok(())
     }
 }
 
@@ -209,11 +249,14 @@ pub fn find_files(root: &Path, query: &str) -> Vec<String> {
         .flatten()
         .filter(|entry| entry.file_type().is_some_and(|t| t.is_file()))
         .filter_map(|entry| {
-            entry
-                .path()
-                .strip_prefix(root)
-                .ok()
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
+            entry.path().strip_prefix(root).ok().map(|p| {
+                let s = p.to_string_lossy();
+                if cfg!(windows) && s.contains('\\') {
+                    s.replace('\\', "/")
+                } else {
+                    s.into_owned()
+                }
+            })
         })
         .filter(|path| path.to_lowercase().contains(&query))
         .take(100)
@@ -410,6 +453,8 @@ mod tests {
         assert!(root.join("src/two.txt").is_file());
 
         assert!(rename_entry(root, "src/two.txt", "../escape.txt").is_err());
+        create_file(root, "src/existing.txt").unwrap();
+        assert!(rename_entry(root, "src/two.txt", "src/existing.txt").is_err());
         assert!(delete_entry(root, "").is_err());
         assert!(delete_entry(root, "..").is_err());
 

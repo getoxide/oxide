@@ -10,8 +10,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::storage::UiStorage;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{
-    Enter as InputEnter, Escape as InputEscape, IndentInline, Input, InputEvent, InputState,
-    MoveDown, MoveRight, MoveUp, OutdentInline, Position, Textarea, TextareaState,
+    Copy as InputCopy, Enter as InputEnter, Escape as InputEscape, IndentInline, Input, InputEvent,
+    InputState, MoveDown, MoveRight, MoveUp, OutdentInline, Paste as InputPaste, Position,
+    Textarea, TextareaState,
 };
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
@@ -2113,7 +2114,8 @@ impl TerminalSessionView {
 
         if (m.platform || (m.control && m.shift)) && !m.alt && key.eq_ignore_ascii_case("v") {
             let pty_active = self.running || alt_screen;
-            if self.paste_from_clipboard(window, cx, false) || pty_active {
+            let allow_composer_text = m.control && m.shift;
+            if self.paste_from_clipboard(window, cx, allow_composer_text) || pty_active {
                 cx.stop_propagation();
                 return;
             }
@@ -2158,15 +2160,37 @@ impl TerminalSessionView {
             return;
         }
 
-        // Let Cmd/Ctrl-+/-/0 reach GPUI's keybinding dispatcher instead of `translate_pty_key`
-        // (on Windows/Linux Ctrl+- would otherwise be swallowed as 0x1f).
-        let is_zoom_mod = if cfg!(target_os = "macos") {
-            m.platform && !m.control && !m.alt
-        } else {
-            m.control && !m.platform && !m.alt
-        };
-        if is_zoom_mod && (matches!(key, "+" | "=") || (!m.shift && matches!(key, "-" | "0"))) {
-            return;
+        // Let active Terminal zoom shortcuts reach GPUI's keybinding dispatcher instead of
+        // `translate_pty_key` (on Windows/Linux Ctrl+- would otherwise be swallowed as 0x1f).
+        if let Some(shortcuts) = cx.try_global::<ShortcutsGlobal>() {
+            let is_mac = cfg!(target_os = "macos");
+            let matches_zoom = [
+                ShortcutActionId::TerminalZoomIn,
+                ShortcutActionId::TerminalZoomOut,
+                ShortcutActionId::TerminalZoomReset,
+            ]
+            .into_iter()
+            .any(|id| {
+                ParsedShortcut::parse(shortcuts.binding(id)).is_some_and(|mut parsed| {
+                    if parsed.matches_keystroke(&event.keystroke, is_mac) {
+                        return true;
+                    }
+                    if id == ShortcutActionId::TerminalZoomIn && parsed.key == "+" && !parsed.shift
+                    {
+                        for (alt_key, alt_shift) in [("=", false), ("=", true), ("+", true)] {
+                            parsed.key = alt_key.to_string();
+                            parsed.shift = alt_shift;
+                            if parsed.matches_keystroke(&event.keystroke, is_mac) {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                })
+            });
+            if matches_zoom {
+                return;
+            }
         }
 
         // Let the New Terminal shortcut reach GPUI's keybinding dispatcher instead of
@@ -2917,6 +2941,16 @@ impl Render for TerminalSessionView {
             }))
             .on_action(cx.listener(|this, _: &TerminalTabPrev, window, cx| {
                 this.on_tab(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &InputCopy, _, cx| {
+                if this.copy_selection(cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &InputPaste, window, cx| {
+                if this.paste_from_clipboard(window, cx, true) {
+                    cx.stop_propagation();
+                }
             }))
             .on_action(cx.listener(|_, action: &InputEnter, _, cx| {
                 if !action.shift {

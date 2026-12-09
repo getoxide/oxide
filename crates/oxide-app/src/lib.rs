@@ -91,10 +91,13 @@ fn home_override() -> Option<std::ffi::OsString> {
 }
 
 fn oxide_home_dir() -> PathBuf {
-    let base = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let base = if cfg!(windows) {
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+    } else {
+        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    }
+    .map(PathBuf::from)
+    .unwrap_or_else(std::env::temp_dir);
     resolve_home(&base, cfg!(debug_assertions), home_override())
 }
 

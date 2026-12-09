@@ -35,8 +35,13 @@ const LOGIN_GUIDANCE: &str = "The GitHub CLI is not logged in. Run `gh auth logi
 /// Each costs a round trip to GitHub, and the Pull request Surface needs both on every load.
 const CACHE_TTL: Duration = Duration::from_secs(300);
 
-/// Where a GUI app, which inherits a minimal PATH, may find a Homebrew `gh`.
-const FALLBACK_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
+/// Where a GUI app, which inherits a minimal PATH, may find `gh`.
+const UNIX_FALLBACK_DIRS: [&str; 4] = [
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/snap/bin",
+    "/home/linuxbrew/.linuxbrew/bin",
+];
 
 /// Commits listed when prefilling a pull request.
 const MAX_PREFILL_COMMITS: usize = 50;
@@ -508,7 +513,12 @@ impl Gh {
                 let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
                     .map(|p| std::env::split_paths(&p).collect())
                     .unwrap_or_default();
-                dirs.extend(FALLBACK_DIRS.iter().map(PathBuf::from));
+                if !cfg!(windows) {
+                    dirs.extend(UNIX_FALLBACK_DIRS.iter().map(PathBuf::from));
+                    if let Some(home) = std::env::var_os("HOME") {
+                        dirs.push(PathBuf::from(home).join(".local/bin"));
+                    }
+                }
                 for tool in ["git", "gh"] {
                     if let Some(binary) = crate::desktop_tools::resolve(tool)
                         && let Some(parent) = binary.parent()

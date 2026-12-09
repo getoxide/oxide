@@ -30,6 +30,8 @@ pub struct TitlebarProps<'a> {
     pub error_text: Option<&'a str>,
     pub update_available_version: Option<&'a str>,
     pub update_installing: bool,
+    pub update_restart_ready: bool,
+    pub update_tooltip: Option<&'a str>,
     pub menu_bar: Option<Entity<AppMenuBar>>,
     pub on_toggle_sidebar: TitlebarAction,
     pub on_toggle_settings: TitlebarAction,
@@ -153,6 +155,16 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                     })
                     .when_some(props.update_available_version, |row, version| {
                         let on_update = on_click_update.clone();
+                        let label = if props.update_installing {
+                            "Installing…".to_string()
+                        } else if props.update_restart_ready {
+                            "Restart to update".to_string()
+                        } else {
+                            format!("Update {version}")
+                        };
+                        let tooltip = props
+                            .update_tooltip
+                            .unwrap_or("Download, verify, and install this update");
                         row.child(
                             Button::new("titlebar-update")
                                 .primary()
@@ -163,14 +175,10 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                                     "titlebar-update-spinner",
                                     props.update_installing,
                                     None,
-                                    if props.update_installing {
-                                        "Installing…".to_string()
-                                    } else {
-                                        format!("Update {version}")
-                                    },
+                                    label,
                                     Size::XSmall,
                                 )
-                                .tooltip("Download, verify, and install this update")
+                                .tooltip(tooltip)
                                 .on_click(move |_, window, cx| {
                                     on_update(window, cx);
                                 }),

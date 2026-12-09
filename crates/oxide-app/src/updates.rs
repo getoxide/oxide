@@ -66,7 +66,12 @@ fn install_location() -> oxide_core::InstallLocation {
     let Ok(exe) = std::env::current_exe() else {
         return oxide_core::InstallLocation::Allowed;
     };
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let home = if cfg!(windows) {
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+    } else {
+        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    }
+    .map(std::path::PathBuf::from);
     oxide_core::InstallLocation::detect(bundle_kind(), &exe, home.as_deref())
 }
 

@@ -850,6 +850,7 @@ impl WorkspaceShell {
     }
 
     fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        super::window_state::save(window, cx);
         self.model.update(cx, |m, cx| m.request_quit(window, cx));
     }
 
@@ -1952,6 +1953,21 @@ impl Render for WorkspaceShell {
             oxide_core::UpdateOperation::Downloading { .. }
                 | oxide_core::UpdateOperation::Installing
         );
+        let update_restart_ready = matches!(
+            update_state.operation,
+            oxide_core::UpdateOperation::Installed { .. }
+        );
+        let update_in_app_allowed = update_state.channel == oxide_core::InstallChannel::InApp
+            && update_state.install_location == oxide_core::InstallLocation::Allowed;
+        let update_tooltip = if update_restart_ready {
+            "Restart Oxide to apply the downloaded update"
+        } else if update_in_app_allowed {
+            "Download, verify, and install this update"
+        } else {
+            "View update instructions in Settings"
+        };
+        let settings_view_for_update = self.settings_view.clone();
+        let model_for_update = self.model.clone();
 
         let model_sidebar = self.model.clone();
         let model_settings = self.model.clone();
@@ -1997,6 +2013,8 @@ impl Render for WorkspaceShell {
                     error_text: error_text.as_deref(),
                     update_available_version: update_version.as_deref(),
                     update_installing,
+                    update_restart_ready,
+                    update_tooltip: Some(update_tooltip),
                     menu_bar: if cfg!(target_os = "macos") {
                         None
                     } else {
@@ -2011,13 +2029,27 @@ impl Render for WorkspaceShell {
                     on_toggle_dock: Box::new(move |_, cx| {
                         model_dock.update(cx, |m, cx| m.toggle_tools(cx));
                     }),
-                    on_click_update: Box::new(|_, cx| {
-                        updates::install_now(cx);
+                    on_click_update: Box::new(move |window, cx| {
+                        if update_restart_ready {
+                            updates::restart_to_apply(cx);
+                        } else if update_in_app_allowed {
+                            updates::install_now(cx);
+                        } else {
+                            settings_view_for_update.update(cx, |settings, cx| {
+                                settings.select_section(SettingsSectionId::Updates, window, cx);
+                            });
+                            model_for_update.update(cx, |m, cx| {
+                                if !m.show_settings {
+                                    m.toggle_settings(cx);
+                                }
+                            });
+                        }
                     }),
                     on_dismiss_error: Box::new(move |_, cx| {
                         model_dismiss.update(cx, |m, cx| m.dismiss_open_error(cx));
                     }),
                     on_close_window: Box::new(move |window, cx| {
+                        super::window_state::save(window, cx);
                         model_close.update(cx, |m, cx| m.request_quit(window, cx));
                     }),
                 },

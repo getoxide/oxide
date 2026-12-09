@@ -3842,13 +3842,13 @@ impl CodeWorkbenchView {
         cx: &mut Context<Self>,
     ) {
         let mods = &ev.keystroke.modifiers;
-        if mods.control || mods.platform || mods.alt || mods.function {
+        if mods.platform || mods.function || (mods.control && !mods.alt) {
             return;
         }
         let Some(key_char) = ev.keystroke.key_char.as_deref() else {
             return;
         };
-        if key_char.is_empty() {
+        if key_char.is_empty() || key_char.chars().any(char::is_control) {
             return;
         }
         let Some((lang, active_path)) = self

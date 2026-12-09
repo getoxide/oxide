@@ -58,9 +58,8 @@ impl GitState {
                 return Ok(false);
             }
             run(cwd, &["fetch", "--prune"])?;
-            self.last_fetch
-                .lock_recover()
-                .insert(cwd.to_path_buf(), now);
+            let key = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+            self.last_fetch.lock_recover().insert(key, now);
             Ok(true)
         })
     }
@@ -69,18 +68,20 @@ impl GitState {
     /// at `now`, or `false` under [`REMOTE_CHECK_INTERVAL`] after the last turn, however many
     /// Terminals ask.
     pub(crate) fn claim_remote_check(&self, cwd: &Path, now: Instant) -> bool {
+        let key = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
         let mut last = self.last_remote_check.lock_recover();
         let due = last
-            .get(cwd)
+            .get(&key)
             .is_none_or(|at| now.saturating_duration_since(*at) >= REMOTE_CHECK_INTERVAL);
         if due {
-            last.insert(cwd.to_path_buf(), now);
+            last.insert(key, now);
         }
         due
     }
 
     fn last(&self, cwd: &Path) -> Option<Instant> {
-        self.last_fetch.lock_recover().get(cwd).copied()
+        let key = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+        self.last_fetch.lock_recover().get(&key).copied()
     }
 }
 
@@ -268,7 +269,7 @@ pub(crate) fn uncommitted_lines(
         "HEAD".to_string()
     } else {
         // No commits yet: diff against the empty tree.
-        run(cwd, &["hash-object", "-t", "tree", "/dev/null"]).unwrap_or_default()
+        run(cwd, &["hash-object", "-t", "tree", "--stdin"]).unwrap_or_default()
     };
     if !base.trim().is_empty() {
         let numstat = run(
