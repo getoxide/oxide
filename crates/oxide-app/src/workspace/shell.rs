@@ -303,6 +303,11 @@ impl WorkspaceShell {
         }));
     }
 
+    /// Quits Oxide through the same prompt as Cmd-Q.
+    pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, cx| m.request_quit(window, cx));
+    }
+
     pub fn model(&self) -> &Entity<WorkspaceModel> {
         &self.model
     }

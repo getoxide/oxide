@@ -350,7 +350,7 @@ impl Core {
             .fail_install(&redact::redact_url_credentials(reason))
     }
 
-    /// Whether quitting must now run the staged installer (Windows, after "Later" or "Restart now").
+    /// Whether quitting must now run the staged installer (Windows, after the update's automatic restart or "Restart to apply").
     pub fn staged_update_due_at_quit(&self) -> bool {
         self.updates.staged_install_due_at_quit()
     }

@@ -20,6 +20,33 @@ pub fn spawn_in_own_group(command: &mut Command) -> &mut Command {
     command
 }
 
+/// Shell loop run by [`spawn_after_exit`]: waits for process `$1` to end, then runs the rest.
+const AFTER_EXIT_SCRIPT: &str =
+    r#"while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; shift; exec "$@""#;
+
+/// Starts `program args` in a detached helper once process `pid` has exited, so a relaunch never
+/// overlaps the instance that is quitting. The helper outlives the caller: it has its own process
+/// group and no stdio.
+pub(crate) fn spawn_after_exit(
+    pid: u32,
+    program: &Path,
+    args: &[&std::ffi::OsStr],
+) -> io::Result<()> {
+    let mut command = crate::command::os_command("sh");
+    command
+        .arg("-c")
+        .arg(AFTER_EXIT_SCRIPT)
+        .arg("oxide-after-exit")
+        .arg(pid.to_string())
+        .arg(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    spawn_in_own_group(&mut command);
+    command.spawn().map(drop)
+}
+
 /// Asks every process of group `pgid` to stop what it is doing (SIGINT).
 pub fn interrupt_group(pgid: i32) -> io::Result<()> {
     signal_group(pgid, libc::SIGINT)
@@ -135,4 +162,37 @@ fn base_name(token: &str) -> &str {
         .unwrap_or(token);
     // Login shells show up as `-zsh`.
     name.trim_start_matches('-')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_after_exit_runs_the_program_only_once_the_process_has_exited() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let mut watched = crate::command::os_command("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        spawn_after_exit(
+            watched.id(),
+            Path::new("/usr/bin/touch"),
+            &[marker.as_os_str()],
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!marker.exists(), "started while the old process still ran");
+        watched.kill().unwrap();
+        watched.wait().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            marker.exists(),
+            "never started after the old process exited"
+        );
+    }
 }

@@ -317,8 +317,22 @@ pub fn restart_to_apply(cx: &mut App) {
 }
 
 fn restart_with(core: &Core, cx: &mut App) {
-    if core.request_update_restart() {
-        cx.dispatch_action(&crate::shortcuts::Quit);
+    if !core.request_update_restart() {
+        return;
+    }
+    // Not `dispatch_action`: it needs a focused window and drops the quit when Oxide is in the
+    // background, which is where it usually is after a long download.
+    let shell = cx
+        .windows()
+        .into_iter()
+        .find_map(|window| window.downcast::<crate::workspace::shell::WorkspaceShell>());
+    let asked = shell.is_some_and(|shell| {
+        shell
+            .update(cx, |shell, window, cx| shell.request_quit(window, cx))
+            .is_ok()
+    });
+    if !asked {
+        core.cancel_update_restart_request();
     }
 }
 
