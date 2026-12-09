@@ -1637,6 +1637,32 @@ fn detail_respects_viewer_permission_for_merging() {
 }
 
 #[test]
+fn listed_pull_requests_carry_their_readiness_and_whether_the_viewer_administers() {
+    let mut pr = detailed_pr();
+    pr["mergeStateStatus"] = "CLEAN".into();
+    let mut state = state_with_prs(&[pr]);
+    state["repo"] = serde_json::json!({
+        "mergeCommitAllowed": false, "squashMergeAllowed": true,
+        "rebaseMergeAllowed": false, "deleteBranchOnMerge": false,
+        "viewerPermission": "WRITE",
+    });
+    let f = fixture();
+    install_gh(&f, &state);
+    let listed = f.core.list_pull_requests(f.project.id, false, "").unwrap();
+    let status = listed[0].status.as_ref().expect("list status");
+    assert!(!status.viewer_is_admin);
+
+    state["repo"]["viewerPermission"] = serde_json::json!("ADMIN");
+    let f2 = fixture();
+    install_gh(&f2, &state);
+    let listed = f2
+        .core
+        .list_pull_requests(f2.project.id, false, "")
+        .unwrap();
+    assert!(listed[0].status.as_ref().unwrap().viewer_is_admin);
+}
+
+#[test]
 fn comment_sends_the_body_and_shows_up_on_the_next_view() {
     let f = fixture();
     install_gh(&f, &state_with_prs(&[detailed_pr()]));

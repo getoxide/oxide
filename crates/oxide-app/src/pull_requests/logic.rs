@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use oxide_core::{
-    CheckState, MergeMethod, MergeState, PullRequestCheck, PullRequestPhase, PullRequestReviewer,
-    ReviewDecision, ReviewState,
+    CheckState, MergeMethod, MergeState, PullRequest, PullRequestCheck, PullRequestPhase,
+    PullRequestReviewer, ReviewDecision, ReviewState,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,8 +278,14 @@ fn conflicts_row(merge_state: MergeState) -> MergeRow {
     }
 }
 
-fn review_row(review_decision: Option<ReviewDecision>) -> MergeRow {
+fn review_row(review_decision: Option<ReviewDecision>, viewer_is_admin: bool) -> MergeRow {
     let (state, title, detail) = match review_decision {
+        // An admin merges without waiting for the review, so it is not a requirement for them.
+        Some(ReviewDecision::ReviewRequired) if viewer_is_admin => (
+            RowState::Done,
+            "Review not needed as admin",
+            Some("A review is still pending, but you can merge as an admin."),
+        ),
         Some(ReviewDecision::Approved) => (RowState::Done, "Changes approved", None),
         Some(ReviewDecision::ChangesRequested) => (
             RowState::Failed,
@@ -302,17 +308,76 @@ fn review_row(review_decision: Option<ReviewDecision>) -> MergeRow {
     }
 }
 
-/// Builds the merge box for a live (open or draft) pull request.
+/// Whether a pull request that was in `old` is gone from `new`: it was merged or closed, so the
+/// others have a new base to be compared with.
+pub fn any_pull_request_left(old: &[PullRequest], new: &[PullRequest]) -> bool {
+    old.iter()
+        .any(|o| !new.iter().any(|n| n.number == o.number))
+}
+
+/// Whether any listed pull request has its conflicts still being worked out by GitHub.
+pub fn conflicts_recomputing(prs: &[PullRequest]) -> bool {
+    prs.iter().any(|pr| {
+        pr.status
+            .as_ref()
+            .is_some_and(|s| s.merge_state == MergeState::Unknown)
+    })
+}
+
+/// Puts the conflicts of every pull request that was fine into the "being computed" state and
+/// returns what they were, so the list can go back to it if GitHub never answers.
+pub fn mark_conflicts_recomputing(prs: &mut [PullRequest]) -> HashMap<u32, MergeState> {
+    let mut before = HashMap::new();
+    for pr in prs {
+        if let Some(status) = pr.status.as_mut()
+            && !matches!(
+                status.merge_state,
+                MergeState::Unknown | MergeState::Conflicting
+            )
+        {
+            before.insert(pr.number, status.merge_state);
+            status.merge_state = MergeState::Unknown;
+        }
+    }
+    before
+}
+
+/// Puts back the state a pull request had before its conflicts were marked as being computed,
+/// for the ones still waiting for an answer.
+pub fn restore_conflicts(prs: &mut [PullRequest], before: &HashMap<u32, MergeState>) {
+    for pr in prs {
+        if let Some(status) = pr.status.as_mut()
+            && status.merge_state == MergeState::Unknown
+            && let Some(prev) = before.get(&pr.number)
+        {
+            status.merge_state = *prev;
+        }
+    }
+}
+
+/// Builds the merge box for a live (open or draft) pull request, for a viewer without admin rights.
 pub fn merge_box(
     phase: PullRequestPhase,
     checks: &[PullRequestCheck],
     merge_state: MergeState,
     review_decision: Option<ReviewDecision>,
 ) -> MergeBox {
+    merge_box_as(phase, checks, merge_state, review_decision, false)
+}
+
+/// Builds the merge box for a live (open or draft) pull request. A repository admin does not
+/// wait for a pending review, so that row is done for them.
+pub fn merge_box_as(
+    phase: PullRequestPhase,
+    checks: &[PullRequestCheck],
+    merge_state: MergeState,
+    review_decision: Option<ReviewDecision>,
+    viewer_is_admin: bool,
+) -> MergeBox {
     let rows = [
         ci_row(checks),
         conflicts_row(merge_state),
-        review_row(review_decision),
+        review_row(review_decision, viewer_is_admin),
     ];
     let to_fix = rows.iter().filter(|r| r.state == RowState::Failed).count();
     let pending = rows
@@ -494,6 +559,100 @@ mod tests {
         assert_eq!(waiting.rows[0].state, RowState::Progress);
         assert_eq!(waiting.rows[1].state, RowState::Progress);
         assert_eq!(waiting.summary, "2 pending");
+    }
+
+    #[test]
+    fn a_pending_review_does_not_hold_an_admin_back() {
+        let ok = [chk("ci", CheckState::Success, true)];
+        let review = Some(ReviewDecision::ReviewRequired);
+        let member = merge_box_as(
+            PullRequestPhase::Open,
+            &ok,
+            MergeState::Blocked,
+            review,
+            false,
+        );
+        assert_eq!(member.verdict, Verdict::Waiting);
+        assert_eq!(member.rows[2].state, RowState::Attention);
+
+        let admin = merge_box_as(
+            PullRequestPhase::Open,
+            &ok,
+            MergeState::Blocked,
+            review,
+            true,
+        );
+        assert_eq!(admin.verdict, Verdict::Ready);
+        assert_eq!(admin.rows[2].state, RowState::Done);
+
+        // Asked-for changes stay a problem, and so do failing checks and conflicts.
+        let changes = Some(ReviewDecision::ChangesRequested);
+        let blocked = merge_box_as(
+            PullRequestPhase::Open,
+            &ok,
+            MergeState::Clean,
+            changes,
+            true,
+        );
+        assert_eq!(blocked.verdict, Verdict::Blocked);
+        let conflicts = merge_box_as(
+            PullRequestPhase::Open,
+            &ok,
+            MergeState::Conflicting,
+            review,
+            true,
+        );
+        assert_eq!(conflicts.verdict, Verdict::Blocked);
+    }
+
+    fn listed(number: u32, merge_state: MergeState) -> PullRequest {
+        PullRequest {
+            number,
+            title: format!("PR {number}"),
+            url: String::new(),
+            draft: false,
+            base: "main".to_string(),
+            head: format!("b{number}"),
+            cross_repository: false,
+            author: "a".to_string(),
+            created_at: String::new(),
+            status: Some(oxide_core::PullRequestListStatus {
+                checks: vec![],
+                merge_state,
+                review_decision: None,
+                viewer_is_admin: false,
+            }),
+        }
+    }
+
+    fn state_of(pr: &PullRequest) -> MergeState {
+        pr.status.as_ref().unwrap().merge_state
+    }
+
+    #[test]
+    fn a_merged_pull_request_sends_the_others_back_to_computing_conflicts() {
+        let before = [listed(1, MergeState::Clean), listed(2, MergeState::Clean)];
+        let after = [listed(2, MergeState::Clean)];
+        assert!(any_pull_request_left(&before, &after));
+        assert!(!any_pull_request_left(&after, &after));
+
+        let mut list = vec![
+            listed(2, MergeState::Clean),
+            listed(3, MergeState::Behind),
+            listed(4, MergeState::Conflicting),
+        ];
+        let saved = mark_conflicts_recomputing(&mut list);
+        assert_eq!(state_of(&list[0]), MergeState::Unknown);
+        assert_eq!(state_of(&list[1]), MergeState::Unknown);
+        assert_eq!(state_of(&list[2]), MergeState::Conflicting);
+        assert!(conflicts_recomputing(&list));
+
+        // GitHub answered for #2 only: the other goes back to what it was.
+        list[0] = listed(2, MergeState::Conflicting);
+        restore_conflicts(&mut list, &saved);
+        assert_eq!(state_of(&list[0]), MergeState::Conflicting);
+        assert_eq!(state_of(&list[1]), MergeState::Behind);
+        assert!(!conflicts_recomputing(&list));
     }
 
     #[test]

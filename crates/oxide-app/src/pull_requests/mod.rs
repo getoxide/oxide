@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use crate::storage::{UiStorage, keys};
 
+mod card_status;
 pub mod logic;
 pub mod surface;
 

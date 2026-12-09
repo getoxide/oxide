@@ -1,6 +1,7 @@
 //! Retained [`PullRequestsSurface`] entity for browsing, creating, reviewing, and merging PRs.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,10 +31,12 @@ use oxide_core::{
     PullRequestPhase, ReactionContent,
 };
 
+use super::card_status;
 use super::logic::{
-    MergeBox, MergeRowKind, RowState, Tone, Verdict, count_deciding_checks, dedupe_checks,
-    default_merge_method, format_create_pr_error, merge_action_label, merge_box, merge_method_help,
-    merge_method_label,
+    MergeBox, MergeRowKind, RowState, Tone, Verdict, any_pull_request_left, conflicts_recomputing,
+    count_deciding_checks, dedupe_checks, default_merge_method, format_create_pr_error,
+    mark_conflicts_recomputing, merge_action_label, merge_box_as, merge_method_help,
+    merge_method_label, restore_conflicts,
 };
 use super::merged_pr_linger_duration;
 use crate::assets::LucideIcon;
@@ -63,6 +66,8 @@ const SEARCH_DELAY_MS: u64 = 350;
 const AUTO_REFRESH_SECS: u64 = 60;
 const CHECKS_FAST_POLL_SECS: u64 = 6;
 const UNKNOWN_MERGE_STATE_MAX_POLLS: u32 = 10;
+/// How long the list keeps polling quickly for conflicts GitHub is still computing.
+const CONFLICTS_RECOMPUTE_WINDOW_SECS: u64 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrMode {
@@ -100,7 +105,7 @@ fn phase_label(phase: PullRequestPhase) -> &'static str {
     }
 }
 
-fn tone_color(tone: Tone, palette: &crate::theme::OxidePalette) -> Hsla {
+pub(super) fn tone_color(tone: Tone, palette: &crate::theme::OxidePalette) -> Hsla {
     match tone {
         Tone::Ok => palette.success,
         Tone::Warn => palette.warning,
@@ -251,8 +256,15 @@ impl PrDetailCache {
         let deduped_checks = dedupe_checks(&d.checks);
         let has_required_checks = d.checks.iter().any(|c| c.required);
         let live = matches!(d.phase, PullRequestPhase::Open | PullRequestPhase::Draft);
-        let merge_box = (live || !deduped_checks.is_empty())
-            .then(|| merge_box(d.phase, &d.checks, d.merge_state, d.review_decision));
+        let merge_box = (live || !deduped_checks.is_empty()).then(|| {
+            merge_box_as(
+                d.phase,
+                &d.checks,
+                d.merge_state,
+                d.review_decision,
+                d.viewer_is_admin,
+            )
+        });
         let conversation_count = d
             .timeline
             .iter()
@@ -346,6 +358,10 @@ pub struct PullRequestsSurface {
 
     on_open_issue: Option<OpenIssueCallback>,
     unknown_merge_polls: u32,
+    /// Since when the list waits for GitHub to recompute conflicts; `None` when it does not.
+    conflicts_recompute_since: Option<std::time::Instant>,
+    /// What the conflicts of each card were before they were marked as being recomputed.
+    conflicts_before: HashMap<u32, MergeState>,
     _poll_task: Option<Task<()>>,
     _fast_poll_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -467,6 +483,10 @@ impl PullRequestsSurface {
                     if !this.active || this.project_id.is_none() {
                         return;
                     }
+                    if this.mode == PrMode::List {
+                        this.fast_poll_conflicts(cx);
+                        return;
+                    }
                     if let (PrMode::Detail(_), Some(d)) = (this.mode, &this.detail)
                         && matches!(d.phase, PullRequestPhase::Open | PullRequestPhase::Draft)
                     {
@@ -552,6 +572,8 @@ impl PullRequestsSurface {
             create_body_preview: false,
             on_open_issue: None,
             unknown_merge_polls: 0,
+            conflicts_recompute_since: None,
+            conflicts_before: HashMap::new(),
             _poll_task: Some(poll_task),
             _fast_poll_task: Some(fast_poll_task),
             _subscriptions: subs,
@@ -720,7 +742,7 @@ impl PullRequestsSurface {
                                 });
                             }
                             if this.project_id == Some(pid) && this.mode == PrMode::List {
-                                this.prs = list;
+                                this.replace_list(list, cx);
                                 cx.notify();
                             }
                         }
@@ -750,6 +772,51 @@ impl PullRequestsSurface {
                 .detach();
             }
             PrMode::Create => {}
+        }
+    }
+
+    /// Swaps in a fresh list. When a pull request left it, the others are being compared with a
+    /// new base, so their conflicts show as being recomputed until GitHub answers.
+    fn replace_list(&mut self, list: Vec<PullRequest>, cx: &mut Context<Self>) {
+        let left = any_pull_request_left(&self.prs, &list);
+        self.prs = list;
+        self.track_conflicts(left, cx);
+    }
+
+    fn track_conflicts(&mut self, left: bool, cx: &mut Context<Self>) {
+        if left {
+            let marked = mark_conflicts_recomputing(&mut self.prs);
+            self.conflicts_before.extend(marked);
+            if self.conflicts_recompute_since.is_none() {
+                self.conflicts_recompute_since = Some(cx.background_executor().now());
+            }
+        }
+        if conflicts_recomputing(&self.prs) {
+            if self.conflicts_recompute_since.is_none() {
+                self.conflicts_recompute_since = Some(cx.background_executor().now());
+            }
+        } else {
+            self.conflicts_recompute_since = None;
+            self.conflicts_before.clear();
+        }
+        self.pr_list_generation = self.pr_list_generation.wrapping_add(1);
+    }
+
+    /// One tick of the fast refresh of the list: poll while GitHub recomputes conflicts, and give
+    /// up after a minute, showing the last known state.
+    fn fast_poll_conflicts(&mut self, cx: &mut Context<Self>) {
+        let Some(since) = self.conflicts_recompute_since else {
+            return;
+        };
+        let waited = cx.background_executor().now().duration_since(since);
+        if waited >= Duration::from_secs(CONFLICTS_RECOMPUTE_WINDOW_SECS) {
+            let before = std::mem::take(&mut self.conflicts_before);
+            restore_conflicts(&mut self.prs, &before);
+            self.conflicts_recompute_since = None;
+            self.pr_list_generation = self.pr_list_generation.wrapping_add(1);
+            cx.notify();
+        } else {
+            self.silent_poll(cx);
         }
     }
 
@@ -843,7 +910,7 @@ impl PullRequestsSurface {
                 this.loading = false;
                 match result {
                     Ok(list) => {
-                        this.prs = list;
+                        this.replace_list(list, cx);
                         this.pr_list_generation = this.pr_list_generation.wrapping_add(1);
                     }
                     Err(err) => this.error = Some(err.to_string()),
@@ -1042,6 +1109,7 @@ impl PullRequestsSurface {
             .or_else(|| existing_index.and_then(|idx| self.prs.get(idx).cloned()));
 
         self.prs.retain(|pr| pr.number != number);
+        self.track_conflicts(true, cx);
         self.recently_merged.retain(|m| m.pr.number != number);
 
         let linger_duration = merged_pr_linger_duration(&CoreGlobal::read(cx).storage);
@@ -2100,6 +2168,7 @@ impl PullRequestsSurface {
         } else {
             (LucideIcon::GitPullRequest, palette.success)
         };
+        let status = card_status::status_box(pr).filter(|_| !is_merged);
         let card_border = if is_merged {
             palette.tint(palette.hint, 0.35)
         } else {
@@ -2112,6 +2181,9 @@ impl PullRequestsSurface {
             .py_2p5()
             .gap_2p5()
             .items_start()
+            .when_some(status.as_ref(), |row, mb| {
+                row.child(card_status::accent_bar(mb, &palette))
+            })
             .child(
                 div().pt(px(2.0)).child(
                     Icon::new(pr_icon)
@@ -2175,7 +2247,10 @@ impl PullRequestsSurface {
                             }),
                     )
                     .child(render_branch_pair(&pr.head, &pr.base, cx)),
-            );
+            )
+            .when_some(status.as_ref(), |row, mb| {
+                row.child(card_status::glyph_strip(number, mb, &palette))
+            });
 
         div()
             .id(("pr-list-slot", number as usize))
@@ -3998,6 +4073,7 @@ mod tests {
             cross_repository: false,
             author: format!("author-{number}"),
             created_at: "2026-01-01T00:00:00Z".to_string(),
+            status: None,
         }
     }
 
@@ -4020,6 +4096,7 @@ mod tests {
             default_merge_method: Some(MergeMethod::Squash),
             delete_branch_on_merge: false,
             viewer_can_merge: true,
+            viewer_is_admin: false,
             changed_files: 1,
             node_id: format!("PR_node_{number}"),
             participants: vec![],
