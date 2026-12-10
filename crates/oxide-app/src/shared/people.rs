@@ -203,7 +203,7 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
             Arc::clone(cand),
             selected,
             props.label_filter.clone(),
-            Rc::clone(&props.on_toggle_label),
+            props.on_toggle_label,
             cx,
         ))
     } else {
