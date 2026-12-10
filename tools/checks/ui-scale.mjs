@@ -12,7 +12,13 @@ import { fileURLToPath } from "node:url";
 /** The scale, in pixels at the default UI font. 0 is "none" and always allowed. */
 export const SCALE = {
   spacing: [0, 2, 4, 8, 12, 16, 24, 32],
+  text: [12, 14, 16, 18, 20],
+  radius: [0, 4, 6, 8, 9999],
 };
+
+const TEXT_SHORTHAND = { xs: 12, sm: 14, base: 16, lg: 18, xl: 20, "2xl": 24, "3xl": 30, "4xl": 36, "5xl": 48, "6xl": 60 };
+const RADIUS_SHORTHAND = { none: 0, xs: 2, sm: 4, md: 6, lg: 8, xl: 12, "2xl": 16, "3xl": 24, full: 9999 };
+const CORNER = String.raw`(?:_(?:t|b|l|r|tl|tr|bl|br))?`;
 
 const SPACING_METHOD = String.raw`(?:p|px|py|pt|pb|pl|pr|m|mx|my|mt|mb|ml|mr|gap|gap_x|gap_y)`;
 const LENGTH = String.raw`(px|rems)\(\s*(-?\d+(?:\.\d*)?)\s*\)`;
@@ -44,6 +50,18 @@ export function findOffScale(source) {
   }
   for (const match of text.matchAll(new RegExp(String.raw`\.${SPACING_METHOD}_${SHORTHAND}\(\)`, "g"))) {
     check("spacing", match.index, shorthandPixels(match[1]));
+  }
+  for (const match of text.matchAll(new RegExp(String.raw`\.text_size\(\s*${LENGTH}\s*\)`, "g"))) {
+    check("text", match.index, toPixels(match[1], match[2]));
+  }
+  for (const match of text.matchAll(/\.text_(xs|sm|base|lg|xl|[2-6]xl)\(\)/g)) {
+    check("text", match.index, TEXT_SHORTHAND[match[1]]);
+  }
+  for (const match of text.matchAll(new RegExp(String.raw`\.rounded${CORNER}\(\s*${LENGTH}\s*\)`, "g"))) {
+    check("radius", match.index, toPixels(match[1], match[2]));
+  }
+  for (const match of text.matchAll(new RegExp(String.raw`\.rounded${CORNER}_(none|xs|sm|md|lg|xl|2xl|3xl|full)\(\)`, "g"))) {
+    check("radius", match.index, RADIUS_SHORTHAND[match[1]]);
   }
   return found.sort((a, b) => a.index - b.index).map(({ line, kind, value }) => ({ line, kind, value }));
 }
