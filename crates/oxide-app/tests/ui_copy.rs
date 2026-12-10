@@ -203,3 +203,37 @@ fn no_tooltip_says_click_to() {
             .collect(),
     );
 }
+
+/// Whether `needle` starts somewhere other than the start of `text` or of one of its sentences.
+fn appears_mid_sentence(text: &str, needle: &str) -> bool {
+    text.match_indices(needle).any(|(at, _)| {
+        let before = text[..at].trim_end_matches(' ');
+        !(before.is_empty() || before.ends_with(['.', '\n', '?', '!', '·', '←', ':']))
+    })
+}
+
+#[test]
+fn pull_requests_and_the_right_panel_have_one_name_each() {
+    let offenders = user_text()
+        .iter()
+        .filter(|lit| {
+            let text = &lit.text;
+            text.contains("Pull Request")
+                || contains_word(text, "PR")
+                || contains_word(text, "PRs")
+                // "Pull requests" names the tab and the list; a sentence writes "pull request".
+                || appears_mid_sentence(text, "Pull request ")
+                || text.ends_with(" Pull request")
+                || text.contains("Issues & ")
+                || text.contains("Issues and Pull")
+                || text.contains("Issues and PR")
+                || text.to_lowercase().contains("right dock")
+                || contains_word(text, "Surfaces")
+        })
+        .map(Literal::at)
+        .collect();
+    assert_none(
+        "write \"Pull requests\" for the tab, \"pull request\" in sentences and \"Issues and pull requests\" for the right panel",
+        offenders,
+    );
+}

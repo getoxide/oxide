@@ -208,7 +208,7 @@ impl SettingsSectionId {
             Self::Shortcuts => Some(
                 "Click a shortcut and press a new key combination. Bare Ctrl+letter keys stay reserved for the Terminal unless explicitly bound here.",
             ),
-            Self::Github => Some("Issues and Pull request work through Git and the GitHub CLI."),
+            Self::Github => Some("Issues and pull requests work through Git and the GitHub CLI."),
             Self::Updates => Some(
                 "Oxide checks at launch and every few hours. A check that fails stays silent outside this page.",
             ),
@@ -1474,7 +1474,7 @@ impl SettingsView {
             ("Code editor", "const answer = 42;", 1, FontRole::Code),
             ("Terminal", "~/project $ git status", 2, FontRole::Terminal),
             (
-                "Issues & Pull requests",
+                "Issues and pull requests",
                 "Reviewing #544 · ready for merge",
                 3,
                 FontRole::Surfaces,
@@ -2373,7 +2373,7 @@ impl SettingsView {
                         .w_full()
                         .child(Self::select_row(
                             p,
-                            "Keep merged PR in list",
+                            "Keep merged pull requests",
                             Some("How long a merged pull request stays visible in the list before disappearing."),
                             &self.merged_pr_linger_select,
                             148.0,

@@ -174,8 +174,8 @@ impl ShortcutCategory {
     pub fn label(self) -> &'static str {
         match self {
             Self::Navigation => "Navigation",
-            Self::ProjectsAndTerminals => "Projects & Terminals",
-            Self::SurfacesAndPanels => "Surfaces & Panels",
+            Self::ProjectsAndTerminals => "Projects and Terminals",
+            Self::SurfacesAndPanels => "Panels",
             Self::Code => "Code",
         }
     }
@@ -215,7 +215,7 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
     ShortcutSpec {
         id: ShortcutActionId::ToggleTools,
         category: ShortcutCategory::Navigation,
-        label: "Toggle right dock",
+        label: "Toggle Issues and pull requests",
         default_binding: "Mod+\\",
         scope: ShortcutScope::Global,
     },
@@ -1356,7 +1356,7 @@ fn build_menus(is_mac: bool) -> Vec<Menu> {
             name: "View".into(),
             items: vec![
                 MenuItem::action("Toggle Sidebar", ToggleSidebar),
-                MenuItem::action("Toggle Right Dock", ToggleTools),
+                MenuItem::action("Toggle Issues and pull requests", ToggleTools),
                 MenuItem::separator(),
                 MenuItem::action("Terminals", FocusTerminals),
                 MenuItem::action("Files", OpenFiles),
