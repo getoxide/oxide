@@ -5,15 +5,27 @@
 use gpui_kit::component::{h_flex, scroll::Scrollbar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, Div, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, ListState,
-    ParentElement as _, Pixels, Rems, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, div, px, rems, transparent_black,
+    AnyElement, App, Div, FocusHandle, InteractiveElement as _, IntoElement, KeyBinding,
+    KeyDownEvent, ListState, ParentElement as _, Pixels, Rems, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, actions, div, px, rems,
+    transparent_black,
 };
 
 use gpui_kit::base::ObservedElement;
 
 use crate::theme::OxidePalette;
 use crate::theme::scale::{radius, space};
+
+/// The key context of an issue or pull request opened from a list.
+pub const DETAIL_CONTEXT: &str = "GithubDetail";
+
+actions!(github_list, [BackToList]);
+
+/// Binds Esc to go back from an issue or pull request to its list. A deeper context (a text
+/// field, a menu, a popover) handles Esc first.
+pub fn init(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("escape", BackToList, Some(DETAIL_CONTEXT))]);
+}
 
 /// Width of a written status column, wide enough for its longest word ("Changes requested").
 pub const STATUS_COLUMN_WIDTH: Rems = rems(7.5);

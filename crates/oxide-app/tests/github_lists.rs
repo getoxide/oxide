@@ -162,3 +162,75 @@ fn the_readiness_column_follows_live_updates(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(word(&f, cx).as_deref(), Some("Conflicts"));
 }
+
+/// Moves focus with `key` (Tab or Shift-Tab) until the element `id` has keyboard focus.
+fn tab_to(f: &Fixture, cx: &mut TestAppContext, key: &str, id: &str) {
+    for _ in 0..60 {
+        let focused = f.update(cx, |window, _| {
+            window.try_find(id.to_string()).and_then(|e| e.focused()) == Some(true)
+        });
+        if focused {
+            return;
+        }
+        f.update(cx, |window, cx| window.press(key, cx));
+        cx.run_until_parked();
+    }
+    panic!("{key} never reached {id}");
+}
+
+fn focused(f: &Fixture, cx: &mut TestAppContext, id: &str) -> bool {
+    f.update(cx, |window, _| {
+        window.try_find(id.to_string()).and_then(|e| e.focused()) == Some(true)
+    })
+}
+
+/// Tab reaches the second row, Enter opens it and Esc comes back to it.
+fn open_and_return_from_the_keyboard(
+    f: &Fixture,
+    cx: &mut TestAppContext,
+    prefix: &str,
+    loaded: &str,
+) {
+    // The Terminal composer keeps Tab for the shell, so the panel after it is reached
+    // backwards from the titlebar.
+    f.update(cx, |window, cx| window.press("tab", cx));
+    tab_to(f, cx, "shift-tab", &format!("{prefix}1"));
+    f.update(cx, |window, cx| window.press("tab", cx));
+    cx.run_until_parked();
+    assert!(
+        focused(f, cx, &format!("{prefix}2")),
+        "Tab moves to the next row"
+    );
+
+    f.update(cx, |window, cx| window.press("enter", cx));
+    cx.run_until_parked();
+    f.update(cx, |window, _| {
+        assert!(
+            window.try_find(loaded.to_string()).is_some(),
+            "Enter opens the row"
+        );
+    });
+
+    f.update(cx, |window, cx| window.press("escape", cx));
+    cx.run_until_parked();
+    assert!(
+        focused(f, cx, &format!("{prefix}2")),
+        "Esc returns to the list with the same row focused"
+    );
+}
+
+#[gpui_kit::test]
+fn pull_request_rows_open_and_return_from_the_keyboard(cx: &mut TestAppContext) {
+    let f = open_panel(cx, &prs_state(&many_prs(3)));
+    f.update(cx, |window, cx| window.click("dock-tab-prs", cx));
+    cx.run_until_parked();
+    open_and_return_from_the_keyboard(&f, cx, "pr-row-", "pr-detail-loaded");
+}
+
+#[gpui_kit::test]
+fn issue_rows_open_and_return_from_the_keyboard(cx: &mut TestAppContext) {
+    let f = open_panel(cx, &issues_state(&many_issues(3)));
+    f.update(cx, |window, cx| window.click("dock-tab-issues", cx));
+    cx.run_until_parked();
+    open_and_return_from_the_keyboard(&f, cx, "issue-row-", "issue-detail-loaded");
+}

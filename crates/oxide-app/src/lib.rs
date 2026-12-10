@@ -164,6 +164,7 @@ pub fn init_app(core: &Arc<Core>, storage: UiStorage, cx: &mut App) {
 
     apply_theme(appearance, cx);
     settings::view::init(cx);
+    shared::list_row::init(cx);
     apply_keybindings_and_menus(cx);
     install_menu_flash_observer(cx);
     updates::init(core, cx);

@@ -43,7 +43,8 @@ use crate::shared::gh_setup::{gh_setup, render_gh_setup};
 use crate::shared::github_cache::GithubProjectCache;
 use crate::shared::images::GithubImageCache;
 use crate::shared::list_row::{
-    ROW_HEIGHT_ESTIMATE, list_row, list_with_scrollbar_gutter, opens_row, row_slot,
+    BackToList, DETAIL_CONTEXT, ROW_HEIGHT_ESTIMATE, list_row, list_with_scrollbar_gutter,
+    opens_row, row_slot,
 };
 use crate::shared::loading::{
     ButtonLoadingExt as _, GithubListSkeletonKind, render_compact_spinner,
@@ -2294,6 +2295,16 @@ impl IssuesSurface {
         .into_any_element()
     }
 
+    /// Back one issue, or to the list focusing the row the first issue was opened from.
+    fn back_to_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate_back_from_detail(cx);
+        if self.mode == IssuesMode::List
+            && let Some(focus) = self.return_row.and_then(|n| self.row_focus.get(&n))
+        {
+            focus.focus(window, cx);
+        }
+    }
+
     /// Opens an issue from its list row, remembering the row so Esc can return to it.
     fn open_from_list(&mut self, number: u32, window: &mut Window, cx: &mut Context<Self>) {
         self.issue_stack.clear();
@@ -3556,6 +3567,11 @@ impl IssuesSurface {
         v_flex()
             .id("issues-surface")
             .test_support()
+            .track_focus(&self.focus_handle)
+            .key_context(DETAIL_CONTEXT)
+            .on_action(cx.listener(|this, _: &BackToList, window, cx| {
+                this.back_to_list(window, cx);
+            }))
             .size_full()
             .bg(palette.background)
             .child(nav)
