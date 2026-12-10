@@ -50,8 +50,8 @@ pub struct SplitButtonProps {
     pub menu: SplitButtonMenu,
 }
 
-/// Renders a split button: the main action on the left, a 1px divider, and the menu toggle
-/// on the right.
+/// Renders a split button at its natural width: the main action on the left, a 1px divider,
+/// and the menu toggle on the right.
 pub fn render_split_button(props: SplitButtonProps, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let palette = OxideTheme::read(cx).palette;
@@ -90,7 +90,6 @@ pub fn render_split_button(props: SplitButtonProps, cx: &App) -> AnyElement {
     let label = props.label;
     let main_btn = with_tone(
         Button::new(SharedString::from(format!("{prefix}-main")))
-            .w_full()
             .h(px(32.0))
             .rounded(ButtonRounded::Size(inner_radius))
             .disabled(props.disabled || props.loading),
@@ -145,13 +144,12 @@ pub fn render_split_button(props: SplitButtonProps, cx: &App) -> AnyElement {
     };
 
     h_flex()
-        .w_full()
         .min_w_0()
         .items_stretch()
         .rounded(theme.radius)
         .border_1()
         .border_color(border_col)
-        .child(div().flex_1().min_w_0().child(main_btn))
+        .child(div().min_w_0().child(main_btn))
         .child(div().w(px(1.0)).h(px(32.0)).bg(divider_col).flex_shrink_0())
         .child(right_part)
         .into_any_element()

@@ -8,13 +8,14 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex,
+    Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex,
     scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
+    Anchor, AnyElement, App, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, div, px, rems,
 };
 use oxide_core::{PullRequestCandidates, PullRequestLabel, PullRequestReviewer, ReviewState};
 
@@ -23,6 +24,7 @@ use super::loading::render_compact_spinner;
 use super::markdown::{parse_hex_label_color, render_label_badge};
 use crate::assets::LucideIcon;
 use crate::theme::OxideTheme;
+use crate::theme::scale::space;
 
 /// Renders the upstream review-state icon (`Approved`, `ChangesRequested`, `Commented`, `Dismissed`, `Requested`).
 pub fn render_review_state_icon(
@@ -55,7 +57,6 @@ pub fn render_review_state_icon(
 }
 
 pub type ToggleCandidateCallback = Rc<dyn Fn(String, bool, &mut App)>;
-pub type SimpleActionCallback = Rc<dyn Fn(&mut App)>;
 
 pub struct PeopleCardProps<'a> {
     pub id_prefix: &'a str,
@@ -68,7 +69,6 @@ pub struct PeopleCardProps<'a> {
     pub labels: &'a [PullRequestLabel],
     /// Present for Pull Requests (`Some(...)`), `None` for Issues.
     pub reviewers: Option<&'a [PullRequestReviewer]>,
-    pub show_convert_to_draft: bool,
     pub candidates: Option<&'a Arc<PullRequestCandidates>>,
     pub reviewer_filter: Option<&'a Entity<InputState>>,
     pub assignee_filter: &'a Entity<InputState>,
@@ -76,23 +76,27 @@ pub struct PeopleCardProps<'a> {
     pub on_toggle_reviewer: Option<ToggleCandidateCallback>,
     pub on_toggle_assignee: ToggleCandidateCallback,
     pub on_toggle_label: ToggleCandidateCallback,
-    pub on_convert_to_draft: Option<SimpleActionCallback>,
 }
 
-/// Renders the upstream `.pr-details` bordered card with Reviewers (PRs), Assignees, and Labels.
+/// Reviewers (pull requests only), Assignees and Labels as compact property rows of about 28 px:
+/// a label column, the values, and the picker that edits them on the trailing side.
 pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElement {
-    let radius_lg = cx.theme().radius_lg;
     let palette = OxideTheme::read(cx).palette;
     let id_prefix = props.id_prefix;
     let pid = props.project_id;
     let editable = props.editable;
     let busy = props.busy;
+    let none = |text: &'static str| {
+        div()
+            .text_color(palette.text_muted)
+            .child(text)
+            .into_any_element()
+    };
 
-    let mut sections: Vec<AnyElement> = Vec::new();
+    let mut rows: Vec<AnyElement> = Vec::new();
 
-    // 1. Reviewers (PRs only)
     if let Some(reviewers) = props.reviewers {
-        let picker_el = if editable
+        let picker = if editable
             && let (Some(cand), Some(filter), Some(on_toggle)) = (
                 props.candidates,
                 props.reviewer_filter,
@@ -114,89 +118,33 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
         } else {
             None
         };
-
-        let mut body = v_flex().gap_1p5();
-        if reviewers.is_empty() {
-            body = body.child(
-                div()
-                    .text_xs()
-                    .text_color(palette.text_muted)
-                    .child("No reviews"),
-            );
+        let values = if reviewers.is_empty() {
+            vec![none("No reviews")]
         } else {
-            body = body.children(reviewers.iter().enumerate().map(|(idx, r)| {
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .items_center()
-                    .child(render_avatar(&r.login, 18.0, pid, cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(palette.text)
-                            .child(r.login.clone()),
-                    )
-                    .child(
-                        div()
-                            .size_5()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .child(render_review_state_icon(
-                                SharedString::from(format!("{id_prefix}-rev-icon-{idx}")),
-                                r.state,
-                                cx,
-                            )),
-                    )
-            }));
-        }
-        if props.show_convert_to_draft
-            && editable
-            && let Some(on_draft) = props.on_convert_to_draft
-        {
-            body = body.child(
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .text_xs()
-                    .text_color(palette.text_muted)
-                    .child("Still in progress?")
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("{id_prefix}-convert-draft")))
-                            .text_color(palette.text_accent)
-                            .when(busy, |el| el.opacity(0.55))
-                            .when(!busy, |el| {
-                                el.cursor_pointer()
-                                    .hover(|s| s.underline())
-                                    .active(|s| s.opacity(0.7))
-                                    .on_click(move |_, _, cx| on_draft(cx))
-                            })
-                            .child(if busy {
-                                "Converting…"
-                            } else {
-                                "Convert to draft"
-                            }),
-                    ),
-            );
-        }
-
-        sections.push(render_field_section(
+            reviewers
+                .iter()
+                .enumerate()
+                .map(|(idx, r)| {
+                    render_person(&r.login, pid, cx)
+                        .child(render_review_state_icon(
+                            SharedString::from(format!("{id_prefix}-rev-icon-{idx}")),
+                            r.state,
+                            cx,
+                        ))
+                        .into_any_element()
+                })
+                .collect()
+        };
+        rows.push(render_property_row(
+            SharedString::from(format!("{id_prefix}-prop-reviewers")),
             "Reviewers",
-            picker_el,
-            body.into_any_element(),
-            false,
-            cx,
+            palette.text_muted,
+            values,
+            picker,
         ));
     }
 
-    // 2. Assignees
     let assignees_picker = if editable && let Some(cand) = props.candidates {
-        let selected = props.assignees.to_vec();
         Some(render_user_picker_popover(
             format!("{id_prefix}-assignees"),
             "Assign up to 10 people",
@@ -204,7 +152,7 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
             busy,
             Arc::clone(cand),
             None,
-            selected,
+            props.assignees.to_vec(),
             props.assignee_filter.clone(),
             Rc::clone(&props.on_toggle_assignee),
             cx,
@@ -212,69 +160,41 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
     } else {
         None
     };
-
-    let assignees_body = if props.assignees.is_empty() {
-        let viewer = props.viewer.to_string();
-        let on_assign_self = Rc::clone(&props.on_toggle_assignee);
-        h_flex()
-            .flex_wrap()
-            .gap_1()
-            .items_center()
-            .text_xs()
-            .text_color(palette.text_muted)
-            .child("No one")
-            .when(editable && !viewer.is_empty(), |row| {
-                let v = viewer.clone();
-                row.child("–").child(
-                    div()
-                        .id(SharedString::from(format!("{id_prefix}-assign-self")))
-                        .text_color(palette.text_accent)
-                        .when(busy, |el| el.opacity(0.55))
-                        .when(!busy, |el| {
-                            el.cursor_pointer()
-                                .hover(|s| s.underline())
-                                .active(|s| s.opacity(0.7))
-                                .on_click(move |_, _, cx| on_assign_self(v.clone(), true, cx))
-                        })
-                        .child(if busy {
-                            "Assigning…"
-                        } else {
-                            "assign yourself"
-                        }),
-                )
-            })
-            .into_any_element()
+    let assignees = if props.assignees.is_empty() {
+        let mut values = vec![none("No one")];
+        if editable && !props.viewer.is_empty() {
+            let viewer = props.viewer.to_string();
+            let on_assign_self = Rc::clone(&props.on_toggle_assignee);
+            values.push(
+                Button::new(SharedString::from(format!("{id_prefix}-assign-self")))
+                    .ghost()
+                    .xsmall()
+                    .label(if busy {
+                        "Assigning…"
+                    } else {
+                        "Assign yourself"
+                    })
+                    .disabled(busy)
+                    .on_click(move |_, _, cx| on_assign_self(viewer.clone(), true, cx))
+                    .into_any_element(),
+            );
+        }
+        values
     } else {
-        v_flex()
-            .gap_1p5()
-            .children(props.assignees.iter().map(|login| {
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .items_center()
-                    .child(render_avatar(login, 18.0, pid, cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(palette.text)
-                            .child(login.clone()),
-                    )
-            }))
-            .into_any_element()
+        props
+            .assignees
+            .iter()
+            .map(|login| render_person(login, pid, cx).into_any_element())
+            .collect()
     };
-
-    sections.push(render_field_section(
+    rows.push(render_property_row(
+        SharedString::from(format!("{id_prefix}-prop-assignees")),
         "Assignees",
+        palette.text_muted,
+        assignees,
         assignees_picker,
-        assignees_body,
-        !sections.is_empty(),
-        cx,
     ));
 
-    // 3. Labels
     let labels_picker = if editable && let Some(cand) = props.candidates {
         let selected: Vec<String> = props.labels.iter().map(|l| l.name.clone()).collect();
         Some(render_label_picker_popover(
@@ -283,77 +203,76 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
             Arc::clone(cand),
             selected,
             props.label_filter.clone(),
-            Rc::clone(&props.on_toggle_label),
+            props.on_toggle_label,
             cx,
         ))
     } else {
         None
     };
-
-    let labels_body = if props.labels.is_empty() {
-        div()
-            .text_xs()
-            .text_color(palette.text_muted)
-            .child("None yet")
-            .into_any_element()
+    let labels = if props.labels.is_empty() {
+        vec![none("None yet")]
     } else {
-        h_flex()
-            .flex_wrap()
-            .gap(px(5.0))
-            .children(props.labels.iter().map(|l| render_label_badge(l, cx)))
-            .into_any_element()
+        props
+            .labels
+            .iter()
+            .map(|l| render_label_badge(l, cx))
+            .collect()
     };
-
-    sections.push(render_field_section(
+    rows.push(render_property_row(
+        SharedString::from(format!("{id_prefix}-prop-labels")),
         "Labels",
+        palette.text_muted,
+        labels,
         labels_picker,
-        labels_body,
-        true,
-        cx,
     ));
 
-    v_flex()
-        .w_full()
-        .rounded(radius_lg)
-        .border_1()
-        .border_color(palette.border)
-        .bg(palette.surface)
-        .children(sections)
-        .into_any_element()
+    v_flex().w_full().children(rows).into_any_element()
 }
 
-fn render_field_section(
+fn render_person(login: &str, project_id: Option<u32>, cx: &mut App) -> gpui_kit::Div {
+    let color = OxideTheme::read(cx).palette.text;
+    h_flex()
+        .gap(space::XS)
+        .items_center()
+        .min_w_0()
+        .child(render_avatar(login, 16.0, project_id, cx))
+        .child(div().truncate().text_color(color).child(login.to_string()))
+}
+
+/// One property: its name in a fixed column, the values wrapping beside it, the picker last.
+fn render_property_row(
+    id: SharedString,
     title: &'static str,
+    title_color: Hsla,
+    values: Vec<AnyElement>,
     picker: Option<AnyElement>,
-    body: AnyElement,
-    top_border: bool,
-    cx: &App,
 ) -> AnyElement {
-    let palette = OxideTheme::read(cx).palette;
-    v_flex()
+    h_flex()
+        .id(id)
+        .test_support()
         .w_full()
-        .px_3()
-        .py_2p5()
-        .gap_1p5()
-        .when(top_border, |el| {
-            el.border_t_1().border_color(palette.border)
-        })
+        .min_h(rems(1.75))
+        .gap(space::SM)
+        .items_center()
+        .text_xs()
+        .child(
+            div()
+                .w(rems(5.5))
+                .flex_shrink_0()
+                .text_color(title_color)
+                .child(title),
+        )
         .child(
             h_flex()
-                .w_full()
-                .min_h(px(22.0))
-                .justify_between()
+                .flex_1()
+                .min_w_0()
+                .flex_wrap()
+                .gap_x(space::SM)
+                .gap_y(space::XS)
                 .items_center()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(palette.text_muted)
-                        .child(title),
-                )
-                .when_some(picker, |row, p| row.child(p)),
+                .children(values),
         )
-        .child(body)
+        .when_some(picker, |row, p| row.child(p))
         .into_any_element()
 }
 
