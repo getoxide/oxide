@@ -28,7 +28,7 @@ use crate::assets::LucideIcon;
 use crate::bridge::run_core;
 use crate::editor::entry_name::entry_name_problem;
 use crate::editor::file_icons::{file_icon_path, folder_icon_path};
-use crate::shared::menu::{context_menu_item, context_menu_item_lucide, reveal_label};
+use crate::shared::menu::{context_menu_item, context_menu_item_lucide, copied_path, reveal_label};
 use crate::terminal::sidebar_entries::readable_path;
 use crate::theme::OxideTheme;
 use crate::theme::scale::{space, text};
@@ -748,7 +748,7 @@ impl FilesView {
     }
 
     fn copy_entry_path(&mut self, rel_path: &str, cx: &mut Context<Self>) {
-        let full = self.full_path(rel_path).to_string_lossy().into_owned();
+        let full = copied_path(self.folder.as_deref().unwrap_or_default(), rel_path);
         cx.write_to_clipboard(ClipboardItem::new_string(full));
         self.copied_path = Some(rel_path.to_string());
         cx.notify();

@@ -86,7 +86,7 @@ use super::workspace_edit;
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core, run_core_in};
 use crate::shared::loading::ButtonLoadingExt as _;
-use crate::shared::menu::context_menu_item;
+use crate::shared::menu::{context_menu_item, copied_path};
 use crate::shortcuts::{
     CODE_CONTEXT, CloseTab, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine, DuplicateLineDown,
     DuplicateLineUp, FindAndReplace, FindInFile, Fold, FoldAll, FormatDocument, GoToDefinition,
@@ -4710,6 +4710,7 @@ impl Render for CodeWorkbenchView {
                                 let p_select = path.clone();
                                 let p_close = path.clone();
                                 let p_ctx = path;
+                                let copy_target = copied_path(&self.root_path, &tab.path);
                                 let close_label = format!("Close tab \"{name}\"");
                                 let tab_tooltip: SharedString = tab.path.clone().into();
                                 let ent_ctx = entity.clone();
@@ -4744,7 +4745,7 @@ impl Render for CodeWorkbenchView {
                                     .context_menu(move |menu, _, _| {
                                         let pc1 = p_ctx.clone();
                                         let pc2 = p_ctx.clone();
-                                        let pc3 = p_ctx.clone();
+                                        let pc3 = copy_target.clone();
                                         let e1 = ent_ctx.clone();
                                         let e2 = ent_ctx.clone();
                                         let e3 = ent_ctx.clone();
