@@ -262,12 +262,8 @@ impl FilesView {
                     // The shell moved on before Core listed it: the new folder loads on its own.
                     Ok(listing) if listing.folder != folder => {}
                     Ok(listing) => {
-                        let mut items = listing.entries;
-                        items.sort_by(|a, b| {
-                            b.is_dir
-                                .cmp(&a.is_dir)
-                                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                        });
+                        // Core lists folders first, then names in natural order.
+                        let items = listing.entries;
                         if dir.is_empty() {
                             this.error = None;
                         }
@@ -1614,6 +1610,19 @@ mod tests {
             );
         })
         .unwrap();
+        s.core.close_terminal(s.terminal).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn lists_numbered_names_in_natural_order(cx: &mut TestAppContext) {
+        if cfg!(windows) {
+            return;
+        }
+        let s = setup(cx, &["note-10.md", "Note-3.md", "note-2.md"]);
+        assert_eq!(
+            listed(cx, &s.view),
+            ["note-2.md", "Note-3.md", "note-10.md"]
+        );
         s.core.close_terminal(s.terminal).unwrap();
     }
 

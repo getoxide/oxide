@@ -284,8 +284,47 @@ pub fn list_dir(root: &Path, relative: &str) -> Result<Vec<FileEntry>> {
         let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
         entries.push(FileEntry { name, path, is_dir });
     }
-    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| natural_cmp(&a.name, &b.name))
+    });
     Ok(entries)
+}
+
+/// Orders names the way people read them: runs of digits by their value (`note-2` before
+/// `note-10`), letters without regard to case, and the exact text only to break a tie.
+fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut left, mut right) = (a, b);
+    loop {
+        let (Some(l), Some(r)) = (left.chars().next(), right.chars().next()) else {
+            break;
+        };
+        let order = if l.is_ascii_digit() && r.is_ascii_digit() {
+            let l_len = left.len() - left.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            let r_len = right.len() - right.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            let (l_num, r_num) = (&left[..l_len], &right[..r_len]);
+            left = &left[l_len..];
+            right = &right[r_len..];
+            let l_value = l_num.trim_start_matches('0');
+            let r_value = r_num.trim_start_matches('0');
+            l_value
+                .len()
+                .cmp(&r_value.len())
+                .then_with(|| l_value.cmp(r_value))
+        } else {
+            left = &left[l.len_utf8()..];
+            right = &right[r.len_utf8()..];
+            l.to_lowercase().cmp(r.to_lowercase())
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    left.len()
+        .cmp(&right.len())
+        .then_with(|| a.cmp(b))
 }
 
 /// Up to [`MAX_FILE_BYTES`] of a file, as text. Binary files return no content.
@@ -401,6 +440,23 @@ mod tests {
             assert!(Instant::now() < deadline, "a new file is never reported");
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    #[test]
+    fn lists_folders_first_then_names_in_natural_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for name in ["note-10.md", "Note-3.md", "note-2.md", "alpha.txt", "note-1.md"] {
+            create_file(root, name).unwrap();
+        }
+        create_dir(root, "v10").unwrap();
+        create_dir(root, "v9").unwrap();
+
+        let names: Vec<String> = list_dir(root, "").unwrap().into_iter().map(|e| e.name).collect();
+        assert_eq!(
+            names,
+            ["v9", "v10", "alpha.txt", "note-1.md", "note-2.md", "Note-3.md", "note-10.md"]
+        );
     }
 
     #[test]
