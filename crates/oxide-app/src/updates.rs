@@ -222,6 +222,13 @@ pub fn init(core: &Arc<Core>, cx: &mut App) {
     });
 }
 
+/// Debug builds only: the in-process form of the feed override, so UI tests point the updater
+/// at a synthetic feed. Like the override, it does not exist in a release build (ADR-0016).
+#[cfg(debug_assertions)]
+pub fn use_feed(feed: String, cx: &mut App) {
+    cx.global_mut::<UpdatesGlobal>().feed = feed;
+}
+
 /// Triggers an on-demand update check from Settings.
 pub fn check_now(cx: &mut App) {
     let global = UpdatesGlobal::read(cx).clone();

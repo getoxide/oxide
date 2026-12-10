@@ -35,7 +35,7 @@ use crate::issues::surface::IssuesSurface;
 use crate::platform_ui::{TitlebarLocation, TitlebarProps, render_titlebar, window_title};
 use crate::projects::picker_dialog::{NewTerminalPicker, PickerCallbacks};
 use crate::pull_requests::surface::PullRequestsSurface;
-use crate::settings::view::{SettingsSectionId, SettingsView};
+use crate::settings::view::{SettingsEvent, SettingsSectionId, SettingsView};
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
     AboutOxide, CheckForUpdates, CloseTerminal, FocusTerminals, MinimizeWindow, NewTerminal,
@@ -57,6 +57,7 @@ use crate::terminal::status::TerminalStatus;
 use crate::terminal::status_mark::status_mark;
 use crate::theme::scale::{ButtonRole, icon, radius, space, text};
 use crate::theme::{OxidePalette, OxideTheme};
+use crate::update_status;
 use crate::updates::{self, UpdatesGlobal};
 
 #[derive(Clone)]
@@ -239,6 +240,20 @@ impl WorkspaceShell {
                 cx.notify();
             }),
             cx.observe(&update_model, |_, _, cx| cx.notify()),
+            cx.subscribe(
+                &settings_view,
+                |this, _, event: &SettingsEvent, cx| match event {
+                    SettingsEvent::TypeInTerminal(command) => {
+                        let command = command.clone();
+                        this.model.update(cx, |m, cx| {
+                            if m.show_settings {
+                                m.toggle_settings(cx);
+                            }
+                            m.open_terminal_with_typed_command(None, command, cx);
+                        });
+                    }
+                },
+            ),
             cx.observe_global::<OxideTheme>(|_, cx| cx.notify()),
             cx.observe_global::<ShortcutsGlobal>(move |_, cx| {
                 menu_bar_for_sub.update(cx, |bar, cx| bar.reload(cx));
@@ -2213,11 +2228,9 @@ impl Render for WorkspaceShell {
         let error_text = m.open_error.clone();
         let update_state = UpdatesGlobal::read(cx).model.read(cx).state();
         let update_version = update_state.available.as_ref().map(|u| u.version.clone());
-        let update_installing = matches!(
-            update_state.operation,
-            oxide_core::UpdateOperation::Downloading { .. }
-                | oxide_core::UpdateOperation::Installing
-        );
+        let update_progress = update_status::progress_label(update_state.operation);
+        let update_failed = update_state.error.is_some()
+            && update_state.operation == oxide_core::UpdateOperation::Idle;
         let update_restart_ready = matches!(
             update_state.operation,
             oxide_core::UpdateOperation::Installed { .. }
@@ -2226,6 +2239,8 @@ impl Render for WorkspaceShell {
             && update_state.install_location == oxide_core::InstallLocation::Allowed;
         let update_tooltip = if update_restart_ready {
             "Restart Oxide to apply the downloaded update"
+        } else if update_failed {
+            "See why the update failed and retry it"
         } else if update_in_app_allowed {
             "Download, verify, and install this update"
         } else {
@@ -2285,8 +2300,9 @@ impl Render for WorkspaceShell {
                     dock_visible,
                     error_text: error_text.as_deref(),
                     update_available_version: update_version.as_deref(),
-                    update_installing,
+                    update_progress: update_progress.as_deref(),
                     update_restart_ready,
+                    update_failed,
                     update_tooltip: Some(update_tooltip),
                     menu_bar: if cfg!(target_os = "macos") {
                         None
@@ -2305,7 +2321,7 @@ impl Render for WorkspaceShell {
                     on_click_update: Box::new(move |window, cx| {
                         if update_restart_ready {
                             updates::restart_to_apply(cx);
-                        } else if update_in_app_allowed {
+                        } else if update_in_app_allowed && !update_failed {
                             updates::install_now(cx);
                         } else {
                             settings_view_for_update.update(cx, |settings, cx| {

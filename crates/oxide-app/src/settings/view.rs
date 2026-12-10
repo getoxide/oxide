@@ -9,15 +9,15 @@ use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::{
-    Icon, IconName, IndexPath, Selectable as _, Sizable as _, h_flex,
+    Disableable as _, Icon, IconName, IndexPath, Selectable as _, Sizable as _, Size, h_flex,
     scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, FocusHandle,
-    FontWeight, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, ParentElement as _,
-    Rems, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
-    Task, TestSupportExt as _, Window, actions, div, px, relative, rems,
+    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, EventEmitter,
+    FocusHandle, FontWeight, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent,
+    ParentElement as _, Rems, Render, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, TestSupportExt as _, Window, actions, div, px, relative, rems,
 };
 use oxide_core::{
     AvailableShell, GithubAccountStatus, InstallChannel, InstallLocation, LanguageServerConfig,
@@ -39,7 +39,7 @@ use crate::editor::settings::{
 use crate::pull_requests::{
     MERGED_PR_LINGER_OPTIONS, merged_pr_linger_secs, set_merged_pr_linger_secs,
 };
-use crate::shared::loading::MaterialSpinner;
+use crate::shared::loading::{ButtonLoadingExt as _, MaterialSpinner};
 use crate::shortcuts::{
     ParsedShortcut, SHORTCUT_RECORDER_CONTEXT, SHORTCUT_SPECS, ShortcutActionId, ShortcutCategory,
     ShortcutScope, ShortcutsGlobal, format_shortcut, format_shortcut_parts, shortcut_refusal,
@@ -49,6 +49,7 @@ use crate::theme::{
     Appearance, FontRole, OxidePalette, OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT,
     THEME_SYSTEM, apply_theme,
 };
+use crate::update_status;
 use crate::updates::{self, UpdatesGlobal};
 use crate::workspace::session::{restore_session_enabled, set_restore_session};
 
@@ -237,14 +238,14 @@ impl SettingsSectionId {
     }
 }
 
-/// The command that updates a Package install (deb via APT, rpm via DNF); `None` for in-app updates.
-pub fn package_manager_command(channel: InstallChannel) -> Option<&'static str> {
-    match channel {
-        InstallChannel::Apt => Some("sudo apt update && sudo apt upgrade"),
-        InstallChannel::Dnf => Some("sudo dnf upgrade"),
-        InstallChannel::InApp | InstallChannel::Development => None,
-    }
+/// What Settings asks of the window around it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsEvent {
+    /// Open a Terminal with this command typed and not run (a Package install's update command).
+    TypeInTerminal(String),
 }
+
+impl EventEmitter<SettingsEvent> for SettingsView {}
 
 /// A CLI tool row of the GitHub section (a plain copy of Core's developer tool).
 #[derive(Clone)]
@@ -2409,6 +2410,7 @@ impl SettingsView {
         } else {
             state.current_version.clone()
         };
+        let check_failed = state.last_check.is_some_and(|check| !check.succeeded);
 
         let status = if development {
             "This is a development build: it does not check for updates.".to_string()
@@ -2418,7 +2420,7 @@ impl SettingsView {
             match (state.last_check, &state.available) {
                 (None, _) => "Not checked yet".to_string(),
                 (Some(check), _) if !check.succeeded => format!(
-                    "Last check failed on {}. Oxide could not reach the update server.",
+                    "Last check failed on {}: Oxide could not reach the update server. Check your connection and retry.",
                     format_utc(check.at)
                 ),
                 (Some(check), Some(avail)) => format!(
@@ -2436,62 +2438,101 @@ impl SettingsView {
             _ => None,
         };
 
+        let check_label = if state.checking {
+            "Checking…"
+        } else if check_failed {
+            "Retry"
+        } else {
+            "Check for updates"
+        };
         let mut rows = vec![row(
-            label(
-                p,
-                format!("Oxide {version}"),
-                Some(status.into()),
-                SECTION_NOTE_WIDTH,
-            )
-            .when_some(last_success_note, |col, text| {
-                col.child(note_text(p, text, SECTION_NOTE_WIDTH))
-            }),
+            label(p, format!("Oxide {version}"), None, SECTION_NOTE_WIDTH)
+                .child(
+                    note_text(p, status.clone(), SECTION_NOTE_WIDTH)
+                        .id("updates-status")
+                        .test_support()
+                        .aria_label(status),
+                )
+                .when_some(last_success_note, |col, text| {
+                    col.child(note_text(p, text, SECTION_NOTE_WIDTH))
+                }),
             controls().when(!development, |el| {
-                el.child(button(
-                    "updates-check-now",
-                    if state.checking {
-                        "Checking…"
-                    } else {
-                        "Check for updates"
-                    },
-                    ButtonKind::Normal,
-                    busy || !state.channel.checks(),
-                    Self::click(cx, |_, _, cx| updates::check_now(cx)),
-                ))
+                el.child(
+                    Button::new("updates-check-now")
+                        .outline()
+                        .with_size(ButtonRole::Command.size())
+                        .flex_none()
+                        .disabled(busy || !state.channel.checks())
+                        .material_loading(
+                            "updates-check-spinner",
+                            state.checking,
+                            None,
+                            check_label,
+                            Size::XSmall,
+                        )
+                        .on_click(|_, _, cx| updates::check_now(cx)),
+                )
             }),
         )];
 
-        if !development && state.available.is_some() {
-            let pkg_cmd = package_manager_command(state.channel);
+        if let Some(available) = state.available.clone().filter(|_| !development) {
+            let package = update_status::package_install(state.channel);
+            let progress = update_status::progress_label(state.operation);
             let pct: Option<f32> = match state.operation {
                 UpdateOperation::Downloading { downloaded, total } => total
                     .filter(|t| *t > 0)
                     .map(|t| (downloaded as f64 / t as f64 * 100.0) as f32),
                 _ => None,
             };
-            let operation_text = match state.operation {
-                UpdateOperation::Idle => None,
-                UpdateOperation::Downloading { .. } => Some(match pct {
-                    Some(pct) => format!("Downloading update ({pct:.0}%)…"),
-                    None => "Downloading update…".to_string(),
-                }),
-                UpdateOperation::Installing => Some("Installing update…".to_string()),
+            let installed_text = match state.operation {
                 UpdateOperation::Installed { staged: true } => {
-                    Some("Update staged. Restart Oxide to apply.".to_string())
+                    Some("Update staged. Restart Oxide to apply.")
                 }
                 UpdateOperation::Installed { staged: false } => {
-                    Some("Update installed. Restart Oxide to apply.".to_string())
+                    Some("Update installed. Restart Oxide to apply.")
                 }
+                _ => None,
             };
             let installed = matches!(state.operation, UpdateOperation::Installed { .. });
+            let installing = progress.is_some();
+            let failure = state.error.clone().filter(|_| !installing).map(|reason| {
+                format!(
+                    "The update failed: {}. Oxide {version} keeps running.",
+                    reason.trim_end_matches('.')
+                )
+            });
             let can_install = state.channel == InstallChannel::InApp
                 && state.install_location != InstallLocation::MoveToApplications
-                && !installed
-                && matches!(state.operation, UpdateOperation::Idle);
+                && !installed;
+            let install_label = if let Some(progress) = &progress {
+                progress.clone()
+            } else if failure.is_some() {
+                "Retry".to_string()
+            } else {
+                "Install update".to_string()
+            };
+            let notes_url = available.release_notes_url.clone();
             rows.push(block(
                 v_flex()
-                    .gap(px(10.0))
-                    .when_some(operation_text, |col, text| {
+                    .gap(space::SM)
+                    .child(
+                        h_flex().child(
+                            Button::new("updates-release-notes")
+                                .link()
+                                .with_size(ButtonRole::Command.size())
+                                .icon(Icon::new(IconName::ExternalLink).size(icon::SM))
+                                .label(format!("Release notes for {}", available.version))
+                                .tooltip(notes_url.clone())
+                                .on_click(move |_, _, cx| {
+                                    let core = std::sync::Arc::clone(&CoreGlobal::read(cx).core);
+                                    oxide_core::diag::best_effort(
+                                        "open release notes",
+                                        core.open_link(&notes_url),
+                                    );
+                                }),
+                        ),
+                    )
+                    .when_some(installed_text, |col, text| {
                         col.child(note_text(p, text, SECTION_NOTE_WIDTH))
                     })
                     .when_some(pct, |col, pct| {
@@ -2507,60 +2548,34 @@ impl SettingsView {
                             )
                         },
                     )
-                    .when_some(state.error, |col, err| {
-                        col.child(error_text(p, format!("Update failed: {err}")))
-                    })
-                    .when_some(pkg_cmd, |col, cmd| {
+                    .when_some(failure, |col, text| {
                         col.child(
-                            h_flex()
-                                .items_center()
-                                .gap(space::SM)
-                                .child(
-                                    div()
-                                        .text_size(text::XS)
-                                        .font_family(SharedString::from(
-                                            crate::theme::DEFAULT_MONO_FONT,
-                                        ))
-                                        .text_color(p.text)
-                                        .child(cmd),
-                                )
-                                .child(button(
-                                    "updates-copy-cmd",
-                                    if self.copied_update_cmd {
-                                        "Copied"
-                                    } else {
-                                        "Copy"
-                                    },
-                                    ButtonKind::Normal,
-                                    false,
-                                    Self::click(cx, move |this, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            cmd.to_string(),
-                                        ));
-                                        this.copied_update_cmd = true;
-                                        cx.notify();
-                                        this._copy_reset_task =
-                                            Some(cx.spawn(async move |weak, cx| {
-                                                cx.background_executor()
-                                                    .timer(std::time::Duration::from_millis(1500))
-                                                    .await;
-                                                let _updated = weak.update(cx, |this, cx| {
-                                                    this.copied_update_cmd = false;
-                                                    cx.notify();
-                                                });
-                                            }));
-                                    }),
-                                )),
+                            error_text(p, text.clone())
+                                .id("updates-install-error")
+                                .test_support()
+                                .aria_label(text),
                         )
                     })
+                    .when_some(package, |col, package| {
+                        col.child(self.render_package_install(p, package, cx))
+                    })
                     .when(can_install, |col| {
-                        col.child(h_flex().child(button(
-                            "updates-install-now",
-                            "Install update",
-                            ButtonKind::Primary,
-                            false,
-                            Box::new(|_, _, cx| updates::install_now(cx)),
-                        )))
+                        col.child(
+                            h_flex().child(
+                                Button::new("updates-install-now")
+                                    .primary()
+                                    .with_size(ButtonRole::Command.size())
+                                    .flex_none()
+                                    .material_loading(
+                                        "updates-install-spinner",
+                                        installing,
+                                        None,
+                                        install_label,
+                                        Size::XSmall,
+                                    )
+                                    .on_click(|_, _, cx| updates::install_now(cx)),
+                            ),
+                        )
                     })
                     .when(installed, |col| {
                         col.child(h_flex().child(button(
@@ -2574,6 +2589,73 @@ impl SettingsView {
             ));
         }
         card(p, rows)
+    }
+
+    /// A Package install: the sentence that explains the package-manager command, the command,
+    /// and the action that types it in a new Terminal without running it (like the `gh` fix).
+    fn render_package_install(
+        &mut self,
+        p: OxidePalette,
+        package: update_status::PackageInstall,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let command = package.command;
+        v_flex()
+            .gap(space::SM)
+            .child(
+                note_text(p, package.sentence, SECTION_NOTE_WIDTH)
+                    .id("updates-package-note")
+                    .test_support()
+                    .aria_label(package.sentence),
+            )
+            .child(
+                div()
+                    .text_size(text::XS)
+                    .font_family(SharedString::from(crate::theme::DEFAULT_MONO_FONT))
+                    .text_color(p.text)
+                    .child(command),
+            )
+            .child(
+                h_flex()
+                    .gap(space::SM)
+                    .child(button(
+                        "updates-type-command",
+                        "Open in Terminal",
+                        ButtonKind::Normal,
+                        false,
+                        Self::click(cx, move |_, _, cx| {
+                            cx.emit(SettingsEvent::TypeInTerminal(command.to_string()));
+                        }),
+                    ))
+                    .child(
+                        Button::new("updates-copy-cmd")
+                            .ghost()
+                            .with_size(ButtonRole::Command.size())
+                            .flex_none()
+                            .label(if self.copied_update_cmd {
+                                "Copied"
+                            } else {
+                                "Copy"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    command.to_string(),
+                                ));
+                                this.copied_update_cmd = true;
+                                cx.notify();
+                                this._copy_reset_task = Some(cx.spawn(async move |weak, cx| {
+                                    cx.background_executor()
+                                        .timer(std::time::Duration::from_millis(1500))
+                                        .await;
+                                    let _updated = weak.update(cx, |this, cx| {
+                                        this.copied_update_cmd = false;
+                                        cx.notify();
+                                    });
+                                }));
+                            })),
+                    ),
+            )
+            .into_any_element()
     }
 }
 
@@ -2725,20 +2807,6 @@ mod tests {
                 "GitHub"
             ]
         );
-    }
-
-    #[test]
-    fn maps_package_manager_commands_by_channel() {
-        assert_eq!(
-            package_manager_command(InstallChannel::Apt),
-            Some("sudo apt update && sudo apt upgrade")
-        );
-        assert_eq!(
-            package_manager_command(InstallChannel::Dnf),
-            Some("sudo dnf upgrade")
-        );
-        assert_eq!(package_manager_command(InstallChannel::InApp), None);
-        assert_eq!(package_manager_command(InstallChannel::Development), None);
     }
 
     #[test]

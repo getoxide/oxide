@@ -68,5 +68,5 @@ The file an **In-app update** downloads and verifies for one platform: the `.app
 _Avoid_: update bundle, updater artifact
 
 **Package install**:
-Oxide installed from its `.deb` or `.rpm`, through APT or DNF. It never updates itself: the Update button and the Updates section show the package-manager command instead.
+Oxide installed from its `.deb` or `.rpm`, through APT or DNF. It never updates itself: the Update button and the Updates section explain the package-manager command and offer to type it in a Terminal, without running it.
 _Avoid_: System install, distro install
