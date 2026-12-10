@@ -7449,6 +7449,69 @@ fn settings_work_from_the_keyboard_and_esc_returns_to_the_terminal(cx: &mut Test
 }
 
 #[gpui_kit::test]
+fn settings_page_heading_leads_and_content_uses_a_wide_window(cx: &mut TestAppContext) {
+    use oxide_app_lib::shortcuts::OpenSettings;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, _) = open_test_window(cx, 1920., 1080., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(OpenSettings), cx);
+    })
+    .expect("open settings");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let page = window.find("settings-view").bounds();
+        let nav = window.find("settings-nav").bounds();
+        let heading = window.find("settings-section-title").bounds();
+        let scroll_area = window.find("settings-scroll-area").bounds();
+        // The header row spans the content width, its close button at the trailing edge.
+        let trailing = window.find("settings-close").bounds();
+
+        // The section title is the page heading: first on the page, no "Settings" band above it,
+        // and larger than every row label.
+        assert!(
+            heading.top() - page.top() <= px(40.),
+            "the section title must open the page, found {heading:?} in {page:?}"
+        );
+        assert!(heading.size.height >= px(18.), "heading {heading:?}");
+        let labels = window.find_all("settings-row-label");
+        assert!(!labels.is_empty());
+        for label in labels {
+            assert!(
+                heading.size.height > label.bounds().size.height,
+                "the heading must be larger than the row label {:?}",
+                label.bounds()
+            );
+        }
+
+        // Content starts next to the navigation and leaves no wide empty band on either side.
+        assert!(
+            heading.left() - nav.right() <= px(48.),
+            "{nav:?} {heading:?}"
+        );
+        assert!(nav.left() - page.left() <= px(200.), "{page:?} {nav:?}");
+        assert!(
+            page.right() - trailing.right() <= px(200.),
+            "{page:?} {trailing:?}"
+        );
+
+        // The scrollbar runs at the edge of the scroll area, clear of the content.
+        assert!(
+            scroll_area.right() - trailing.right() >= px(12.),
+            "{scroll_area:?} {trailing:?}"
+        );
+    })
+    .expect("settings layout");
+}
+
+#[gpui_kit::test]
 fn menu_update_check_opens_visible_update_status(cx: &mut TestAppContext) {
     use oxide_app_lib::settings::view::SettingsSectionId;
     use oxide_app_lib::shortcuts::CheckForUpdates;

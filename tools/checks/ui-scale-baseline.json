@@ -5,7 +5,7 @@
   "crates/oxide-app/src/pull_requests/card_status.rs": 1,
   "crates/oxide-app/src/pull_requests/surface.rs": 42,
   "crates/oxide-app/src/settings/components.rs": 6,
-  "crates/oxide-app/src/settings/view.rs": 35,
+  "crates/oxide-app/src/settings/view.rs": 25,
   "crates/oxide-app/src/shared/images.rs": 2,
   "crates/oxide-app/src/shared/loading.rs": 33,
   "crates/oxide-app/src/shared/markdown.rs": 4,

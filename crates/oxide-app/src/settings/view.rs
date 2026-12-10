@@ -16,8 +16,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, FocusHandle,
     FontWeight, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, ParentElement as _,
-    Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    TestSupportExt as _, Window, actions, div, px, relative,
+    Rems, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Task, TestSupportExt as _, Window, actions, div, px, relative, rems,
 };
 use oxide_core::{
     AvailableShell, GithubAccountStatus, InstallChannel, InstallLocation, LanguageServerConfig,
@@ -44,6 +44,7 @@ use crate::shortcuts::{
     ParsedShortcut, SHORTCUT_SPECS, ShortcutActionId, ShortcutCategory, ShortcutScope,
     ShortcutsGlobal, format_shortcut, format_shortcut_parts,
 };
+use crate::theme::scale::{ButtonRole, icon, space, text};
 use crate::theme::{
     Appearance, FontRole, OxidePalette, OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT,
     THEME_SYSTEM, apply_theme,
@@ -71,6 +72,8 @@ pub fn init(cx: &mut App) {
 type SelectEntity = Entity<SelectState<SearchableVec<SelectOption>>>;
 type SelectEv = SelectEvent<SearchableVec<SelectOption>>;
 
+/// Width of the section navigation column.
+const NAV_WIDTH: Rems = rems(11.25);
 /// Widest a toggle's note may grow (60ch of the 12 px note font).
 const TOGGLE_NOTE_WIDTH: f32 = 440.0;
 /// Widest a section description may grow (75ch).
@@ -2578,8 +2581,16 @@ impl Render for SettingsView {
         let on_close = Rc::clone(&self.on_close);
         let section = self.active_section;
 
-        let nav = v_flex().w(px(180.0)).flex_none().gap(px(2.0)).children(
-            SettingsSectionId::ALL.into_iter().map(|sec| {
+        let nav = v_flex()
+            .id("settings-nav")
+            .test_support()
+            .w(NAV_WIDTH)
+            .flex_none()
+            .h_full()
+            .pt(space::XL)
+            .pl(space::XL)
+            .gap(space::XXS)
+            .children(SettingsSectionId::ALL.into_iter().map(|sec| {
                 let active = sec == section;
                 Button::new(sec.test_id())
                     .ghost()
@@ -2591,18 +2602,17 @@ impl Render for SettingsView {
                     .child(
                         h_flex()
                             .w_full()
-                            .gap(px(8.0))
+                            .gap(space::SM)
                             .items_center()
                             .font_weight(if active {
                                 FontWeight::SEMIBOLD
                             } else {
                                 FontWeight::MEDIUM
                             })
-                            .child(Icon::new(sec.icon()).size(px(15.0)).flex_shrink_0())
+                            .child(Icon::new(sec.icon()).size(icon::SM).flex_shrink_0())
                             .child(sec.label()),
                     )
-            }),
-        );
+            }));
 
         let body = match section {
             SettingsSectionId::Appearance => self.render_appearance(p, cx),
@@ -2613,30 +2623,47 @@ impl Render for SettingsView {
             SettingsSectionId::Updates => self.render_updates(p, cx),
         };
 
-        let content = v_flex()
-            .id(("settings-active-section", section as usize))
-            .test_support()
+        // The section title is the page heading; Settings itself needs no title band.
+        let header = h_flex()
             .w_full()
-            .gap(px(6.0))
-            .pb(px(40.0))
+            .items_center()
+            .justify_between()
+            .gap(space::LG)
             .child(
                 div()
-                    .text_size(px(13.0))
+                    .id("settings-section-title")
+                    .test_support()
+                    .min_w_0()
+                    .text_size(text::LG)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_bright)
                     .child(section.label()),
             )
-            .when_some(section.description(), |col, text| {
-                col.child(
-                    div()
-                        .mb(px(6.0))
-                        .child(note_text(p, text, SECTION_NOTE_WIDTH)),
-                )
-            })
-            .child(body);
+            .child(
+                Button::new("settings-close")
+                    .ghost()
+                    .with_size(ButtonRole::Toolbar.size())
+                    .icon(Icon::new(IconName::Close).size(icon::SM))
+                    .accessibility_label("Close Settings")
+                    .tooltip("Close Settings (Esc)")
+                    .on_click(move |_, window, cx| on_close(window, cx)),
+            );
 
-        // The id lives on a wrapper: `overflow_y_scrollbar()` replaces the id of
-        // the element it wraps, so "settings-view" would vanish from the tree.
+        let content = v_flex()
+            .id(("settings-active-section", section as usize))
+            .test_support()
+            .w_full()
+            .gap(space::SM)
+            .pt(space::XL)
+            .pl(space::XL)
+            .pr(space::XL)
+            .pb(space::XXL)
+            .child(header)
+            .when_some(section.description(), |col, text| {
+                col.child(note_text(p, text, SECTION_NOTE_WIDTH))
+            })
+            .child(div().pt(space::SM).child(body));
+
         v_flex()
             .id("settings-view")
             .test_support()
@@ -2651,7 +2678,6 @@ impl Render for SettingsView {
             }))
             .size_full()
             .bg(p.background)
-            .px(px(24.0))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if this.recording_shortcut.is_some() {
                     this.capture_shortcut_key(ev, cx);
@@ -2659,68 +2685,21 @@ impl Render for SettingsView {
                 }
             }))
             .child(
-                v_flex()
+                h_flex()
                     .size_full()
-                    .max_w(px(920.0))
-                    .mx_auto()
-                    .gap(px(20.0))
+                    .items_start()
+                    .child(nav)
+                    // The id lives on a wrapper: `overflow_y_scrollbar()` replaces the id of the
+                    // element it wraps. The scrollbar runs at this area's edge, past the content's
+                    // right padding.
                     .child(
-                        h_flex()
-                            .w_full()
-                            .flex_none()
-                            .items_center()
-                            .justify_between()
-                            .pt(px(20.0))
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        Icon::new(LucideIcon::Settings)
-                                            .size(px(18.0))
-                                            .flex_shrink_0()
-                                            .text_color(p.text_muted),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(18.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text_bright)
-                                            .child("Settings"),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .id("settings-close")
-                                    .test_support()
-                                    .size(px(32.0))
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(p.element_hover))
-                                    .active(move |s| s.bg(p.element_active))
-                                    .on_click(move |_, window, cx| on_close(window, cx))
-                                    .child(
-                                        Icon::new(IconName::Close)
-                                            .size(px(14.0))
-                                            .text_color(p.text_muted),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
+                        div()
+                            .id("settings-scroll-area")
+                            .test_support()
                             .flex_1()
-                            .min_h_0()
-                            .items_start()
-                            .gap(px(28.0))
-                            .child(nav)
-                            .child(
-                                div().flex_1().min_w_0().h_full().child(
-                                    v_flex().size_full().overflow_y_scrollbar().child(content),
-                                ),
-                            ),
+                            .min_w_0()
+                            .h_full()
+                            .child(v_flex().size_full().overflow_y_scrollbar().child(content)),
                     ),
             )
     }

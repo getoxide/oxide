@@ -75,6 +75,8 @@ pub fn label(
         .gap(px(4.0))
         .child(
             div()
+                .id("settings-row-label")
+                .test_support()
                 .text_size(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.text)
