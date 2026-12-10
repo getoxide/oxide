@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::shared::menu::context_menu_item;
+use crate::shared::menu::{context_menu_item, context_menu_item_lucide};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
@@ -2747,8 +2747,13 @@ impl PullRequestsSurface {
             matches!(d.phase, PullRequestPhase::Open | PullRequestPhase::Draft)
                 && viewer_can_close(d)
         });
+        let can_convert_to_draft = closable
+            && detail
+                .as_ref()
+                .is_some_and(|d| d.phase == PullRequestPhase::Open);
         let more_menu = closable.then(|| {
             let surface = cx.entity().downgrade();
+            let draft_surface = surface.clone();
             Button::new("pr-detail-more")
                 .ghost()
                 .xsmall()
@@ -2757,7 +2762,20 @@ impl PullRequestsSurface {
                 .disabled(self.submitting)
                 .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, _| {
                     let surface = surface.clone();
-                    menu.item(context_menu_item(
+                    let draft_surface = draft_surface.clone();
+                    menu.when(can_convert_to_draft, |menu| {
+                        menu.item(context_menu_item_lucide(
+                            "pr-detail-convert-draft",
+                            "Convert to draft",
+                            LucideIcon::GitPullRequestDraft,
+                            move |_, _, cx| {
+                                let _converted = draft_surface.update(cx, |this, cx| {
+                                    this.set_draft_flag(number, true, cx);
+                                });
+                            },
+                        ))
+                    })
+                    .item(context_menu_item(
                         "pr-detail-close",
                         "Close pull request",
                         Some(IconName::CircleX),
@@ -3151,16 +3169,14 @@ impl PullRequestsSurface {
 
             PrDetailSlot::People => {
                 let live = matches!(d.phase, PullRequestPhase::Open | PullRequestPhase::Draft);
-                let is_draft = d.phase == PullRequestPhase::Draft;
                 let entity_rev = cx.entity();
                 let entity_asg = cx.entity();
                 let entity_lbl = cx.entity();
-                let entity_draft = cx.entity();
                 div()
                     .id(("pr-slot-people", number as usize))
                     .w_full()
-                    .px_3()
-                    .pb_3()
+                    .px(space::LG)
+                    .pb(space::MD)
                     .child(render_people_card(
                         PeopleCardProps {
                             id_prefix: "pr-detail",
@@ -3172,7 +3188,6 @@ impl PullRequestsSurface {
                             assignees: &d.assignees,
                             labels: &d.labels,
                             reviewers: Some(&d.reviewers),
-                            show_convert_to_draft: live && !is_draft,
                             candidates: self.candidates.as_ref(),
                             reviewer_filter: Some(&self.reviewer_filter_input),
                             assignee_filter: &self.assignee_filter_input,
@@ -3210,11 +3225,6 @@ impl PullRequestsSurface {
                                     this.edit_pr(number, edit, cx);
                                 });
                             }),
-                            on_convert_to_draft: Some(Rc::new(move |cx| {
-                                entity_draft.update(cx, |this, cx| {
-                                    this.set_draft_flag(number, true, cx);
-                                });
-                            })),
                         },
                         cx,
                     ))

@@ -2636,7 +2636,6 @@ impl IssuesSurface {
                             assignees: &self.create_assignees,
                             labels: &selected_labels_for_card,
                             reviewers: None,
-                            show_convert_to_draft: false,
                             candidates: self.candidates.as_ref(),
                             reviewer_filter: None,
                             assignee_filter: &self.assignee_filter_input,
@@ -2666,7 +2665,6 @@ impl IssuesSurface {
                                     cx.notify();
                                 });
                             }),
-                            on_convert_to_draft: None,
                         },
                         cx,
                     ))
@@ -3957,7 +3955,6 @@ impl IssuesSurface {
                             assignees: &d.assignees,
                             labels: &d.labels,
                             reviewers: None,
-                            show_convert_to_draft: false,
                             candidates: self.candidates.as_ref(),
                             reviewer_filter: None,
                             assignee_filter: &self.assignee_filter_input,
@@ -3973,7 +3970,6 @@ impl IssuesSurface {
                                     this.toggle_issue_label(number, lbl, add, cx);
                                 });
                             }),
-                            on_convert_to_draft: None,
                         },
                         cx,
                     ))
