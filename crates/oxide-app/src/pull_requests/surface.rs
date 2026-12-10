@@ -898,13 +898,13 @@ impl PullRequestsSurface {
             "prs",
             error,
             Box::new(move |_, _, cx| {
-                let _ = dismiss.update(cx, |this, cx| {
+                let _dismissed = dismiss.update(cx, |this, cx| {
                     this.error = None;
                     cx.notify();
                 });
             }),
             Box::new(move |_, _, cx| {
-                let _ = reload.update(cx, |this, cx| this.reload(cx));
+                let _reloaded = reload.update(cx, |this, cx| this.reload(cx));
             }),
             cx,
         ))
@@ -2043,7 +2043,7 @@ impl Render for PullRequestsSurface {
                     &setup,
                     self.loading,
                     Box::new(move |_, _, cx| {
-                        let _ = surface.update(cx, |this, cx| {
+                        let _opened = surface.update(cx, |this, cx| {
                             let project_id = this.project_id;
                             this.workspace_model.update(cx, |m, cx| {
                                 m.open_terminal_with_typed_command(project_id, command, cx)
@@ -2051,7 +2051,7 @@ impl Render for PullRequestsSurface {
                         });
                     }),
                     Box::new(move |_, _, cx| {
-                        let _ = recheck.update(cx, |this, cx| this.refresh(cx));
+                        let _rechecked = recheck.update(cx, |this, cx| this.refresh(cx));
                     }),
                     cx,
                 ))
