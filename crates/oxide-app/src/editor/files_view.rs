@@ -904,10 +904,11 @@ impl Render for FilesView {
                         .child(err),
                 )
             })
-            .child(if !has_folder || (row_count == 0 && self.error.is_none()) {
-                let (title, body) = if self.terminal_id.is_none() && self.folder.is_none() {
-                    ("No terminal selected", "Files shows the folder of the selected terminal.")
-                } else if !has_folder {
+            .child(if self.terminal_id.is_none() && self.folder.is_none() {
+                // With no Terminal the centre offers where to open one: no second empty message.
+                div().flex_1().into_any_element()
+            } else if !has_folder || (row_count == 0 && self.error.is_none()) {
+                let (title, body) = if !has_folder {
                     ("Waiting for the terminal", "Files appear once the shell is ready.")
                 } else if self.loading_dirs.contains("") {
                     ("Loading…", "")

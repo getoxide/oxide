@@ -89,6 +89,8 @@ const WINDOW_SAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(
 const SIDEBAR_PANE_MIN_HEIGHT: f32 = 96.0;
 /// The most of the sidebar's height the Terminals view takes for its rows before it scrolls.
 const MAX_TERMINALS_SHARE: f32 = 0.6;
+/// Width of the list of places offered in the centre when no Terminal is open.
+const CENTRE_EMPTY_WIDTH: f32 = 400.0;
 
 #[derive(Clone)]
 struct DragCentreSplit;
@@ -1612,44 +1614,19 @@ impl WorkspaceShell {
                                     })),
                             ),
                     )
-                    .child(if sidebar_items.is_empty() {
-                        v_flex()
-                            .flex_1()
-                            .min_h_0()
-                            .px_5()
-                            .py_6()
-                            .gap_2()
-                            .items_start()
-                            .child(
-                                Icon::new(IconName::SquareTerminal)
-                                    .size_5()
-                                    .text_color(palette.text_disabled),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(cx.theme().foreground)
-                                    .child("No terminals"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Open one with New terminal."),
-                            )
-                            .into_any_element()
-                    } else {
-                        v_flex()
-                            .id("sidebar-terminals-list")
-                            .flex_1()
-                            .min_h_0()
-                            .px_2()
-                            .pb_2()
-                            .gap_0p5()
-                            .overflow_y_scrollbar()
-                            .children(sidebar_items)
-                            .into_any_element()
+                    // With no Terminal the centre offers where to open one: the list stays empty.
+                    .when(!sidebar_items.is_empty(), |pane| {
+                        pane.child(
+                            v_flex()
+                                .id("sidebar-terminals-list")
+                                .flex_1()
+                                .min_h_0()
+                                .px_2()
+                                .pb_2()
+                                .gap_0p5()
+                                .overflow_y_scrollbar()
+                                .children(sidebar_items),
+                        )
                     }),
             )
             .child(
@@ -1823,17 +1800,7 @@ impl WorkspaceShell {
                             tv.cached(StyleRefinement::default().size_full())
                                 .into_any_element()
                         } else {
-                            v_flex()
-                                .size_full()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("No Terminal selected"),
-                                )
-                                .into_any_element()
+                            self.render_centre_empty(cx).into_any_element()
                         };
                         if show_code {
                             row.child(
@@ -1887,6 +1854,102 @@ impl WorkspaceShell {
                             row
                         }
                     }),
+            )
+    }
+
+    /// The centre with no Terminal open: the places to open one, Home and the known Projects.
+    /// It is the window's only empty message.
+    fn render_centre_empty(&self, cx: &App) -> impl IntoElement {
+        let projects = self.model.read(cx).projects.clone();
+        let muted = cx.theme().muted_foreground;
+        let model_home = self.model.clone();
+
+        let place =
+            |id: gpui_kit::ElementId, icon: LucideIcon, name: SharedString, path: SharedString| {
+                Button::new(id)
+                    .ghost()
+                    .w_full()
+                    .with_size(ButtonRole::Command.size())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap(space::SM)
+                            .child(Icon::new(icon).small().text_color(muted))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(text::SM)
+                                    .font_medium()
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_right()
+                                    .text_size(text::XS)
+                                    .text_color(muted)
+                                    .truncate()
+                                    .child(path),
+                            ),
+                    )
+            };
+
+        v_flex()
+            .id("centre-empty")
+            .test_support()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .p(space::XL)
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(CENTRE_EMPTY_WIDTH))
+                    .max_h_full()
+                    .gap(space::MD)
+                    .child(
+                        div()
+                            .text_size(text::MD)
+                            .font_semibold()
+                            .text_color(cx.theme().foreground)
+                            .child("Open a terminal"),
+                    )
+                    .child(
+                        v_flex()
+                            .id("centre-empty-places")
+                            .test_support()
+                            .min_h_0()
+                            .gap(space::XXS)
+                            .overflow_y_scroll()
+                            .child(
+                                place(
+                                    "centre-open-home".into(),
+                                    LucideIcon::House,
+                                    "Home".into(),
+                                    "~".into(),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    model_home.update(cx, |m, cx| m.open_terminal(None, cx));
+                                }),
+                            )
+                            .children(projects.into_iter().map(|project| {
+                                let model = self.model.clone();
+                                let project_id = project.id;
+                                place(
+                                    ("centre-open-project", project_id).into(),
+                                    LucideIcon::FolderGit2,
+                                    project.name.clone().into(),
+                                    readable_path(&project.path).into(),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    model.update(cx, |m, cx| {
+                                        m.open_terminal_for_project(project_id, cx)
+                                    });
+                                })
+                            })),
+                    ),
             )
     }
 

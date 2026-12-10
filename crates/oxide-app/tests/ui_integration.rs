@@ -8690,12 +8690,10 @@ fn small_window_shows_the_sidebar_or_the_right_panel_whichever_opened_last(
 #[gpui_kit::test]
 fn the_terminals_view_takes_the_height_its_rows_need(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().expect("tempdir");
-    let repo_dir = temp.path().join("repo");
-    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
-    let core = Arc::new(Core::open(temp.path().join("core").as_path()).expect("open core"));
-    let project = core
-        .add_project(repo_dir.to_str().expect("utf8 path"))
-        .expect("add project");
+    // A user home of its own, so the Projects discovered are only this test's.
+    let user_home = temp.path().join("home");
+    std::fs::create_dir_all(&user_home).expect("create user home");
+    let core = Arc::new(Core::open_with_user_home(temp.path(), user_home).expect("open core"));
     cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
     let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
         cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
@@ -8704,7 +8702,6 @@ fn the_terminals_view_takes_the_height_its_rows_need(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         let model = shell.read(cx).model().clone();
         model.update(cx, |m, cx| {
-            m.load_projects(cx);
             let existing: Vec<u32> = m.tabs.iter().map(|t| t.id).collect();
             // Projectless Terminals: the tallest rows, each with its folder under its name.
             for _ in 0..8 {
@@ -8756,6 +8753,90 @@ fn the_terminals_view_takes_the_height_its_rows_need(cx: &mut TestAppContext) {
             list.size.height,
             sidebar.size.height
         );
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn with_no_terminal_the_centre_offers_home_and_the_projects(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("synthetic-app");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    // A user home of its own, so the Projects discovered are only this test's.
+    let user_home = temp.path().join("home");
+    std::fs::create_dir_all(&user_home).expect("create user home");
+    let core = Arc::new(Core::open_with_user_home(temp.path(), user_home).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.load_projects(cx);
+            m.tabs.clear();
+            m.selected_tab_id = None;
+            cx.notify();
+        });
+        window.render_frame(cx);
+    })
+    .expect("update window");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("centre-empty").is_some());
+        assert!(window.try_find("centre-open-home").is_some());
+        assert!(
+            window
+                .try_find(("centre-open-project", project.id))
+                .is_some()
+        );
+
+        // One empty message in the window: the sidebar and the Files view stay quiet.
+        assert!(
+            window.try_find("files-empty").is_none(),
+            "the Files view repeats no empty message"
+        );
+        let terminals = window.find("sidebar-terminals").bounds();
+        assert!(
+            terminals.size.height <= px(96.),
+            "the Terminals view shows only New terminal, got {:?}",
+            terminals.size.height
+        );
+
+        window.click(("centre-open-project", project.id), cx);
+    })
+    .expect("update window");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let model = shell.read(cx).model().clone();
+        let tabs = &model.read(cx).tabs;
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].project_id, Some(project.id));
+        assert!(window.try_find("centre-empty").is_none());
+    })
+    .expect("update window");
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.tabs.clear();
+            m.selected_tab_id = None;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click("centre-open-home", cx);
+        window.render_frame(cx);
+        let tabs = &model.read(cx).tabs;
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].project_id, None);
     })
     .expect("update window");
 }
