@@ -2461,7 +2461,7 @@ impl TerminalSessionView {
                                 .h(px(20.))
                                 .px(px(7.))
                                 .border_color(border)
-                                .tooltip(format!("{}\nClick to switch branch", chip.summary))
+                                .tooltip(format!("{}\nSwitch branch", chip.summary))
                                 .child(
                                     h_flex()
                                         .min_w_0()

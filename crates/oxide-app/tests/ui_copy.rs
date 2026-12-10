@@ -191,3 +191,15 @@ fn the_ui_says_language_server_not_lsp() {
             .collect(),
     );
 }
+
+#[test]
+fn no_tooltip_says_click_to() {
+    assert_none(
+        "describe the result, not the gesture: no \"Click to…\"",
+        user_text()
+            .iter()
+            .filter(|lit| lit.text.contains("Click to"))
+            .map(Literal::at)
+            .collect(),
+    );
+}

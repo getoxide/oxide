@@ -1087,7 +1087,7 @@ fn render_markdown_image(
                 .cursor_pointer()
                 .hover(|s| s.border_color(palette.border_focused))
                 .active(|s| s.opacity(0.88).border_color(palette.accent))
-                .tooltip(|window, cx| Tooltip::new("Click to view full size").build(window, cx))
+                .tooltip(|window, cx| Tooltip::new("View full size").build(window, cx))
                 .on_click(move |_, window, cx| {
                     open_image_lightbox(
                         Arc::clone(&img_for_click),
