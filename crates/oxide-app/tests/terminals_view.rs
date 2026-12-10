@@ -174,3 +174,118 @@ fn row_close_and_group_new_are_named_24_px_targets_without_hover(cx: &mut TestAp
     })
     .unwrap();
 }
+
+/// Starts a bash Terminal in Core and waits for its prompt.
+fn start_shell(core: &Core) -> u32 {
+    let terminal = core.start_block_terminal(None).expect("start terminal");
+    let places = core
+        .subscribe_terminal_place(terminal.id)
+        .expect("subscribe place");
+    places
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("shell ready");
+    terminal.id
+}
+
+#[gpui_kit::test]
+fn close_all_terminals_asks_only_when_a_command_runs(cx: &mut TestAppContext) {
+    // PowerShell's sleep is a cmdlet, not a program the platform layer can see.
+    if cfg!(windows) {
+        return;
+    }
+    let temp = tempfile::tempdir().expect("tempdir");
+    let home = temp.path().join("user");
+    let busy_repo = temp.path().join("busy");
+    let idle_repo = temp.path().join("idle");
+    for dir in [&home, &busy_repo, &idle_repo] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let core =
+        Arc::new(Core::open_with_user_home(temp.path().join("oxide"), &home).expect("open core"));
+    core.set_terminal_settings(oxide_core::TerminalSettings {
+        shell: oxide_core::ShellKind::Bash,
+        load_user_config: false,
+    })
+    .unwrap();
+    let busy = core.add_project(busy_repo.to_str().unwrap()).unwrap();
+    let idle = core.add_project(idle_repo.to_str().unwrap()).unwrap();
+    let shells: Vec<u32> = (0..4).map(|_| start_shell(&core)).collect();
+    core.run_terminal_block(shells[0], "sleep 60", "sleeper")
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !core
+        .terminal_running_programs(&[shells[0]])
+        .iter()
+        .any(|p| p == "sleep")
+    {
+        assert!(std::time::Instant::now() < deadline, "sleep never started");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    let (handle, shell) = open_window(cx, &core);
+    let model = cx
+        .update_window(handle, |_, _, cx| shell.read(cx).model().clone())
+        .unwrap();
+    cx.update(|cx| {
+        model.update(cx, |m, cx| {
+            m.load_projects(cx);
+            for (project, shell_ids) in [(busy.id, &shells[0..2]), (idle.id, &shells[2..4])] {
+                for shell_id in shell_ids {
+                    m.open_terminal(Some(project), cx);
+                    let tab_id = m.tabs.last().unwrap().id;
+                    m.set_terminal_shell_id(tab_id, *shell_id, cx);
+                }
+            }
+        });
+    });
+    let count_in = |project: u32, cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            model
+                .read(cx)
+                .tabs
+                .iter()
+                .filter(|t| t.project_id == Some(project))
+                .count()
+        })
+    };
+
+    // Idle shells only: they close at once.
+    cx.update_window(handle, |_, window, cx| {
+        model.update(cx, |m, cx| {
+            m.request_close_project_terminals(idle.id, window, cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!cx.has_pending_prompt(), "nothing runs, so nothing to ask");
+    assert_eq!(count_in(idle.id, cx), 0);
+
+    // One of the two runs `sleep`: the question says how many run a command.
+    cx.update_window(handle, |_, window, cx| {
+        model.update(cx, |m, cx| {
+            m.request_close_project_terminals(busy.id, window, cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let (message, detail) = cx.pending_prompt().expect("asks before closing");
+    assert_eq!(message, "Close 2 terminals?");
+    assert!(
+        detail.starts_with("1 of 2 terminals is running a command: sleep."),
+        "{detail}"
+    );
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    assert_eq!(count_in(busy.id, cx), 2, "Cancel keeps them");
+
+    cx.update_window(handle, |_, window, cx| {
+        model.update(cx, |m, cx| {
+            m.request_close_project_terminals(busy.id, window, cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.simulate_prompt_answer("Close");
+    cx.run_until_parked();
+    assert_eq!(count_in(busy.id, cx), 0, "Close closes both");
+}
