@@ -95,6 +95,8 @@ pub struct WorkspaceModel {
     quit_prompt_open: bool,
     /// Tabs whose "Close terminal?" check or dialog is still open, so a repeated request waits.
     closing_tabs: BTreeSet<u32>,
+    /// Commands to type, not run, in a Terminal's command line once its view exists.
+    typed_commands: BTreeMap<u32, String>,
     _layout_save_task: Option<Task<()>>,
 }
 
@@ -181,6 +183,7 @@ impl WorkspaceModel {
             drawn_terminal: None,
             quit_prompt_open: false,
             closing_tabs: BTreeSet::new(),
+            typed_commands: BTreeMap::new(),
             _layout_save_task: None,
         };
 
@@ -307,6 +310,23 @@ impl WorkspaceModel {
 
     pub fn open_terminal(&mut self, project_id: Option<u32>, cx: &mut Context<Self>) {
         self.open_terminal_with_folder(project_id, None, cx);
+    }
+
+    /// Opens a Terminal with `command` typed in its command line and not run, so the user reads
+    /// it and presses Enter: how Oxide offers a fix it should not run on its own.
+    pub fn open_terminal_with_typed_command(
+        &mut self,
+        project_id: Option<u32>,
+        command: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.typed_commands.insert(self.next_tab_id, command.into());
+        self.open_terminal(project_id, cx);
+    }
+
+    /// The command to type in Terminal `tab_id`, once: the view that asks types it.
+    pub fn take_typed_command(&mut self, tab_id: u32) -> Option<String> {
+        self.typed_commands.remove(&tab_id)
     }
 
     pub fn open_terminal_at_folder(&mut self, folder: String, cx: &mut Context<Self>) {

@@ -45,6 +45,7 @@ use super::merged_pr_linger_duration;
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core};
 use crate::shared::avatar::render_avatar;
+use crate::shared::gh_setup::{gh_setup, render_gh_setup};
 use crate::shared::github_cache::GithubProjectCache;
 use crate::shared::images::GithubImageCache;
 use crate::shared::loading::{
@@ -1984,46 +1985,32 @@ impl Render for PullRequestsSurface {
                 .into_any_element();
         }
 
-        if let Some(st) = &self.state
-            && st.availability != GithubAvailability::Ready
-        {
-            let guidance = st.guidance.clone().unwrap_or_else(|| {
-                "Sign in with `gh auth login` to use Pull Requests.".to_string()
-            });
-            return v_flex()
+        if let Some(setup) = self.state.as_ref().and_then(|st| gh_setup(st.availability)) {
+            let surface = cx.entity().downgrade();
+            let recheck = cx.entity().downgrade();
+            let command = setup.command;
+            return div()
                 .id("prs-surface")
                 .test_support()
                 .size_full()
                 .font_family(surfaces_font)
-                .p_4()
-                .gap_3()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_semibold()
-                        .text_color(palette.text_bright)
-                        .child("GitHub CLI required"),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(palette.text_muted)
-                        .child(guidance),
-                )
-                .child(
-                    Button::new("prs-retry-auth")
-                        .outline()
-                        .small()
-                        .disabled(self.loading)
-                        .material_loading(
-                            "prs-retry-auth-spinner",
-                            self.loading,
-                            None,
-                            "Refresh",
-                            Size::Small,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-                )
+                .child(render_gh_setup(
+                    "prs",
+                    &setup,
+                    self.loading,
+                    Box::new(move |_, _, cx| {
+                        let _ = surface.update(cx, |this, cx| {
+                            let project_id = this.project_id;
+                            this.workspace_model.update(cx, |m, cx| {
+                                m.open_terminal_with_typed_command(project_id, command, cx)
+                            });
+                        });
+                    }),
+                    Box::new(move |_, _, cx| {
+                        let _ = recheck.update(cx, |this, cx| this.refresh(cx));
+                    }),
+                    cx,
+                ))
                 .into_any_element();
         }
 

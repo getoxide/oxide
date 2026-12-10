@@ -2,6 +2,7 @@
 //! split button, people/labels card, and Activity Timeline.
 
 pub mod avatar;
+pub mod gh_setup;
 pub mod github_cache;
 pub mod images;
 pub mod loading;

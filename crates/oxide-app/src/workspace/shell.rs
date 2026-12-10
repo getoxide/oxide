@@ -510,6 +510,10 @@ impl WorkspaceShell {
             },
         )
         .detach();
+        let typed = self.model.update(cx, |m, _| m.take_typed_command(tab_id));
+        if let Some(command) = typed {
+            entity.update(cx, |view, cx| view.type_command(&command, window, cx));
+        }
         self.terminal_views.insert(tab_id, entity.clone());
         entity
     }
