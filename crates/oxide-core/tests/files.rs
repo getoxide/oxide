@@ -36,11 +36,11 @@ fn names(entries: &[FileEntry]) -> Vec<&str> {
 fn lists_checkout_including_ignored_entries_but_not_dot_git() {
     let (_dir, core, project) = setup();
     let entries = core.list_dir(project, "").unwrap();
-    // Directories first, then files, each sorted; `.gitignore`d `target/` and `a.log` still
+    // Directories first, then files, each in natural order regardless of case; `.gitignore`d `target/` and `a.log` still
     // exist on disk, so they are listed (a lecture recording ignored by git is still a file).
     assert_eq!(
         names(&entries),
-        vec!["src", "target", ".gitignore", "README.md", "a.log"]
+        vec!["src", "target", ".gitignore", "a.log", "README.md"]
     );
     assert!(entries[0].is_dir);
     assert_eq!(entries[0].path, "src");

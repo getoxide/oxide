@@ -18,7 +18,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollStrategy, SharedString,
+    IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render, ScrollStrategy, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
     UniformListScrollHandle, Window, div, img, px, uniform_list,
 };
@@ -26,17 +26,28 @@ use oxide_core::{FileEntry, FolderWatcher, TrashedItem};
 
 use crate::assets::LucideIcon;
 use crate::bridge::run_core;
+use crate::editor::entry_name::entry_name_problem;
 use crate::editor::file_icons::{file_icon_path, folder_icon_path};
-use crate::shared::menu::{context_menu_item, context_menu_item_lucide, reveal_label};
+use crate::shared::menu::{context_menu_item, context_menu_item_lucide, copied_path, reveal_label};
 use crate::terminal::sidebar_entries::readable_path;
 use crate::theme::OxideTheme;
+use crate::theme::scale::{space, text};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowKind {
+    /// A file or folder on disk.
+    Entry,
+    /// The row where the name of a new file is typed; it exists on disk only once named.
+    PendingName,
+    /// The sentence under a name field saying why the typed name cannot be used.
+    NameProblem,
+}
 
 #[derive(Clone)]
 struct FlattenedRow {
     entry: FileEntry,
     depth: usize,
-    /// The row where the name of a new file is typed; it exists on disk only once named.
-    pending: bool,
+    kind: RowKind,
 }
 
 /// Drag payload emitted when dragging a file or folder row from [`FilesView`] into a terminal.
@@ -106,6 +117,8 @@ pub struct FilesView {
     rename_target: Option<String>,
     rename_input: Option<Entity<InputState>>,
     _rename_sub: Option<Subscription>,
+    /// Why the name typed in the new-entry or rename field cannot be used, shown under it.
+    name_problem: Option<String>,
     /// Watches the folder and its open subfolders, so the list follows the disk on its own.
     watcher: Option<FolderWatcher>,
     /// Bumped on each new watch, so a watcher that arrives late does not replace a newer one.
@@ -137,6 +150,7 @@ impl FilesView {
             rename_target: None,
             rename_input: None,
             _rename_sub: None,
+            name_problem: None,
             watcher: None,
             watch_generation: 0,
             _watch_poll: cx.spawn(async move |weak, cx| {
@@ -262,12 +276,8 @@ impl FilesView {
                     // The shell moved on before Core listed it: the new folder loads on its own.
                     Ok(listing) if listing.folder != folder => {}
                     Ok(listing) => {
-                        let mut items = listing.entries;
-                        items.sort_by(|a, b| {
-                            b.is_dir
-                                .cmp(&a.is_dir)
-                                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                        });
+                        // Core lists folders first, then names in natural order.
+                        let items = listing.entries;
                         if dir.is_empty() {
                             this.error = None;
                         }
@@ -349,6 +359,7 @@ impl FilesView {
             &input,
             window,
             |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => this.check_typed_name(cx),
                 InputEvent::PressEnter { .. } => this.commit_new_file(window, cx),
                 InputEvent::Blur => this.cancel_new_file(cx),
                 _ => {}
@@ -361,7 +372,11 @@ impl FilesView {
         self._new_file_sub = Some(sub);
         self.error = None;
         self.rebuild_flattened_rows();
-        if let Some(ix) = self.cached_rows.iter().position(|row| row.pending) {
+        if let Some(ix) = self
+            .cached_rows
+            .iter()
+            .position(|row| row.kind == RowKind::PendingName)
+        {
             self.scroll_handle
                 .scroll_to_item(ix, ScrollStrategy::Nearest);
         }
@@ -376,6 +391,7 @@ impl FilesView {
         self.new_file_is_dir = false;
         self.new_file_input = None;
         self._new_file_sub = None;
+        self.name_problem = None;
         self.rebuild_flattened_rows();
         cx.notify();
     }
@@ -388,7 +404,7 @@ impl FilesView {
             return;
         };
         let raw = input.read(cx).value().trim().to_string();
-        if raw.is_empty() {
+        if raw.is_empty() || self.name_problem.is_some() {
             return;
         }
         let rel = match self.new_file_parent.as_deref() {
@@ -441,6 +457,31 @@ impl FilesView {
         .detach();
     }
 
+    /// Says under the open name field why the typed name cannot be used, and clears the
+    /// sentence once it can.
+    fn check_typed_name(&mut self, cx: &mut Context<Self>) {
+        let (input, parent, renaming) = if let Some(input) = &self.new_file_input {
+            (
+                input,
+                self.new_file_parent.clone().unwrap_or_default(),
+                None,
+            )
+        } else if let (Some(input), Some(target)) = (&self.rename_input, &self.rename_target) {
+            let name = target.rsplit_once('/').map_or(target.as_str(), |(_, n)| n);
+            (input, parent_of(target), Some(name.to_string()))
+        } else {
+            return;
+        };
+        let typed = input.read(cx).value().trim().to_string();
+        let siblings = self.entries.get(&parent).map(Vec::as_slice).unwrap_or(&[]);
+        let problem = entry_name_problem(&typed, siblings, renaming.as_deref());
+        if problem != self.name_problem {
+            self.name_problem = problem;
+            self.rebuild_flattened_rows();
+            cx.notify();
+        }
+    }
+
     fn start_rename(&mut self, rel_path: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.terminal_id.is_none() || self.folder.is_none() {
             return;
@@ -460,6 +501,7 @@ impl FilesView {
             &input,
             window,
             |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => this.check_typed_name(cx),
                 InputEvent::PressEnter { .. } => this.commit_rename(window, cx),
                 InputEvent::Blur => this.cancel_rename(cx),
                 _ => {}
@@ -469,6 +511,7 @@ impl FilesView {
         self.rename_target = Some(rel_path);
         self.rename_input = Some(input);
         self._rename_sub = Some(sub);
+        self.name_problem = None;
         self.error = None;
         cx.notify();
     }
@@ -480,6 +523,8 @@ impl FilesView {
         self.rename_target = None;
         self.rename_input = None;
         self._rename_sub = None;
+        self.name_problem = None;
+        self.rebuild_flattened_rows();
         cx.notify();
     }
 
@@ -492,6 +537,9 @@ impl FilesView {
             return;
         };
         let raw = input.read(cx).value().trim().to_string();
+        if self.name_problem.is_some() {
+            return;
+        }
         self.cancel_rename(cx);
         if raw.is_empty() {
             return;
@@ -700,7 +748,7 @@ impl FilesView {
     }
 
     fn copy_entry_path(&mut self, rel_path: &str, cx: &mut Context<Self>) {
-        let full = self.full_path(rel_path).to_string_lossy().into_owned();
+        let full = copied_path(self.folder.as_deref().unwrap_or_default(), rel_path);
         cx.write_to_clipboard(ClipboardItem::new_string(full));
         self.copied_path = Some(rel_path.to_string());
         cx.notify();
@@ -734,8 +782,9 @@ impl FilesView {
                     is_dir: false,
                 },
                 depth,
-                pending: true,
+                kind: RowKind::PendingName,
             });
+            self.push_name_problem_row(depth, out);
         }
         let Some(items) = self.entries.get(dir) else {
             return;
@@ -746,11 +795,28 @@ impl FilesView {
             out.push(FlattenedRow {
                 entry: entry.clone(),
                 depth,
-                pending: false,
+                kind: RowKind::Entry,
             });
+            if self.rename_input.is_some() && self.rename_target.as_deref() == Some(&path) {
+                self.push_name_problem_row(depth, out);
+            }
             if is_dir && self.expanded.contains(&path) {
                 self.collect_rows(&path, depth + 1, out);
             }
+        }
+    }
+
+    fn push_name_problem_row(&self, depth: usize, out: &mut Vec<FlattenedRow>) {
+        if self.name_problem.is_some() {
+            out.push(FlattenedRow {
+                entry: FileEntry {
+                    name: String::new(),
+                    path: String::new(),
+                    is_dir: false,
+                },
+                depth,
+                kind: RowKind::NameProblem,
+            });
         }
     }
 
@@ -770,6 +836,8 @@ impl FilesView {
             (current_idx + delta as usize).min(rows.len() - 1)
         };
         self.selected_path = Some(rows[next_idx].entry.path.clone());
+        self.scroll_handle
+            .scroll_to_item(next_idx, ScrollStrategy::Nearest);
         cx.notify();
     }
 
@@ -980,6 +1048,8 @@ impl Render for FilesView {
             } else {
                 let entity = cx.entity();
                 div()
+                    .id("files-tree")
+                    .test_support()
                     .relative()
                     .flex_1()
                     .min_h_0()
@@ -994,7 +1064,14 @@ impl Render for FilesView {
                                 range
                                     .filter_map(|ix| this.cached_rows.get(ix).cloned())
                                     .map(|row| {
-                                        if row.pending {
+                                        if row.kind == RowKind::NameProblem {
+                                            return name_problem_row(
+                                                this.name_problem.clone().unwrap_or_default(),
+                                                row.depth,
+                                                theme,
+                                            );
+                                        }
+                                        if row.kind == RowKind::PendingName {
                                             let input = this.new_file_input.as_ref();
                                             let typed_name = input
                                                 .map(|input| input.read(cx).value().to_string())
@@ -1065,6 +1142,7 @@ impl Render for FilesView {
 
                                         h_flex()
                                             .id(row_id)
+                                            .test_support()
                                             .w_full()
                                             .h_8()
                                             .pl(indent)
@@ -1387,6 +1465,37 @@ fn inline_name_row(
         .into_any_element()
 }
 
+/// The sentence under a name field saying why the typed name cannot be used, aligned with the
+/// field's text.
+fn name_problem_row(
+    problem: String,
+    depth: usize,
+    theme: &gpui_kit::component::Theme,
+) -> gpui_kit::AnyElement {
+    h_flex()
+        .id("files-name-problem")
+        .test_support()
+        .w_full()
+        .h_8()
+        .pl(px(8.0 + (depth as f32) * 14.0) + NAME_FIELD_TEXT_INSET)
+        .pr(space::SM)
+        .items_start()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(text::XS)
+                .line_height(text::XS)
+                .line_clamp(2)
+                .text_color(theme.danger)
+                .child(problem),
+        )
+        .into_any_element()
+}
+
+/// From a row's indent to the text of its name field: the chevron slot, the icon and their gaps.
+const NAME_FIELD_TEXT_INSET: Pixels = px(12.0 + 6.0 + 16.0 + 6.0 + 4.0);
+
 fn parent_of(rel_path: &str) -> String {
     rel_path
         .rsplit_once('/')
@@ -1564,6 +1673,111 @@ mod tests {
             .unwrap()
             .as_nanos();
         format!("oxide-files-test-{}-{nanos}-{name}", std::process::id())
+    }
+
+    #[gpui_kit::test]
+    fn moving_down_past_the_last_visible_row_keeps_the_selection_in_view(cx: &mut TestAppContext) {
+        if cfg!(windows) {
+            return;
+        }
+        let names: Vec<String> = (0..40).map(|i| format!("item-{i:02}.txt")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let s = setup(cx, &refs);
+        let last = names.last().unwrap().clone();
+
+        cx.update_window(s.handle, |_, window, cx| {
+            s.view.update(cx, |v, cx| v.focus(window, cx));
+            window.render_frame(cx);
+            assert!(
+                window.try_find(format!("file-row-{last}")).is_none(),
+                "the last row starts out of view"
+            );
+            for _ in 0..names.len() {
+                window.press("down", cx);
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(s.handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                s.view.read(cx).selected_path.as_deref(),
+                Some(last.as_str())
+            );
+            let tree = window.find("files-tree").bounds();
+            let row = window
+                .try_find(format!("file-row-{last}"))
+                .expect("the selected row is rendered")
+                .bounds();
+            assert!(
+                row.top() >= tree.top() && row.bottom() <= tree.bottom(),
+                "the selected row {row:?} is fully inside the tree {tree:?}"
+            );
+        })
+        .unwrap();
+        s.core.close_terminal(s.terminal).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn an_existing_name_is_explained_under_the_field_until_it_is_fixed(cx: &mut TestAppContext) {
+        if cfg!(windows) {
+            return;
+        }
+        let s = setup(cx, &["todo.md"]);
+        let problem = |cx: &mut TestAppContext| {
+            cx.update_window(s.handle, |_, window, cx| {
+                window.render_frame(cx);
+                window
+                    .try_find("files-name-problem")
+                    .map(|_| s.view.read(cx).name_problem.clone().unwrap_or_default())
+            })
+            .unwrap()
+        };
+
+        cx.update_window(s.handle, |_, window, cx| {
+            s.view.update(cx, |v, cx| v.start_new_file(window, cx));
+            window.render_frame(cx);
+            window.input("todo.md", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            problem(cx).as_deref(),
+            Some("\u{201c}todo.md\u{201d} already exists in this folder.")
+        );
+
+        cx.update_window(s.handle, |_, window, cx| window.press("enter", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            cx.update(|cx| s.view.read(cx).new_file_input.is_some()),
+            "Enter keeps the field open while the name cannot be used"
+        );
+
+        cx.update_window(s.handle, |_, window, cx| window.input("x", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(problem(cx), None, "the message goes once the name is fixed");
+
+        cx.update_window(s.handle, |_, window, cx| window.press("enter", cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert!(s.home.join("todo.mdx").is_file());
+        s.core.close_terminal(s.terminal).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn lists_numbered_names_in_natural_order(cx: &mut TestAppContext) {
+        if cfg!(windows) {
+            return;
+        }
+        let s = setup(cx, &["note-10.md", "Note-3.md", "note-2.md"]);
+        assert_eq!(
+            listed(cx, &s.view),
+            ["note-2.md", "Note-3.md", "note-10.md"]
+        );
+        s.core.close_terminal(s.terminal).unwrap();
     }
 
     #[gpui_kit::test]

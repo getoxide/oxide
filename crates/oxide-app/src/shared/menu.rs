@@ -74,6 +74,16 @@ pub fn reveal_label() -> SharedString {
     format!("Reveal in {}", oxide_platform::system::file_manager_name()).into()
 }
 
+/// What "Copy path" copies, from the Files view and from a Code tab alike: the entry's full path
+/// in the OS's own form, built from the folder shown and the entry's `/`-separated path in it.
+pub fn copied_path(folder: &str, relative: &str) -> String {
+    let mut path = std::path::PathBuf::from(folder);
+    for part in relative.split(['/', '\\']).filter(|part| !part.is_empty()) {
+        path.push(part);
+    }
+    path.to_string_lossy().into_owned()
+}
+
 /// Builds a [`PopupMenuItem`] with pointer cursor, hover highlight, and pressed
 /// (`active`) visual feedback matching the rest of Oxide.
 pub fn context_menu_item(
@@ -106,4 +116,28 @@ pub fn context_menu_item_lucide(
         true,
         on_click,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_path_gives_the_full_path_in_the_os_form() {
+        if cfg!(windows) {
+            assert_eq!(
+                copied_path("C:\\work\\demo", "src/main.rs"),
+                "C:\\work\\demo\\src\\main.rs"
+            );
+        } else {
+            assert_eq!(
+                copied_path("/work/demo", "src/main.rs"),
+                "/work/demo/src/main.rs"
+            );
+            assert_eq!(
+                copied_path("/work/demo/", "notes.md"),
+                "/work/demo/notes.md"
+            );
+        }
+    }
 }
