@@ -6,7 +6,7 @@
   "crates/oxide-app/src/settings/components.rs": 3,
   "crates/oxide-app/src/settings/view.rs": 15,
   "crates/oxide-app/src/shared/images.rs": 2,
-  "crates/oxide-app/src/shared/loading.rs": 33,
+  "crates/oxide-app/src/shared/loading.rs": 29,
   "crates/oxide-app/src/shared/markdown.rs": 4,
   "crates/oxide-app/src/shared/markdown_editor.rs": 2,
   "crates/oxide-app/src/shared/people.rs": 4,
