@@ -9340,3 +9340,53 @@ fn close_all_tabs_reports_the_unsaved_tabs_it_kept_open(cx: &mut TestAppContext)
         );
     });
 }
+
+#[gpui_kit::test]
+fn closing_an_unsaved_tab_asks_by_file_name_with_save_dont_save_and_cancel(
+    cx: &mut TestAppContext,
+) {
+    let (temp, wb, mut window) = open_twelve_tabs(cx);
+    let window = &mut window;
+    make_tab_dirty(window, &wb, "lima_module.rs");
+    settle_frames(window);
+
+    window.update(|win, cx| {
+        let close = win.find_by_label("Close tab \"lima_module.rs\"");
+        let id = close.path().last().cloned().expect("close button id");
+        win.click(id, cx);
+    });
+    settle_frames(window);
+
+    window.update(|win, _| {
+        assert!(
+            win.try_find_by_label("Close \"lima_module.rs\"?").is_some(),
+            "the dialog is titled with the file name"
+        );
+        for (id, label) in [
+            ("tab-close-save", "Save"),
+            ("tab-close-discard", "Don't save"),
+            ("tab-close-cancel", "Cancel"),
+        ] {
+            assert_eq!(
+                win.find(id).label(),
+                Some(label),
+                "the dialog offers {label}"
+            );
+        }
+    });
+
+    window.update(|win, cx| {
+        win.click("tab-close-discard", cx);
+    });
+    settle_frames(window);
+    window.read_entity(&wb, |view, _| {
+        assert_eq!(view.dirty_count(), 0, "Don't save closes the tab");
+        assert_ne!(view.active_path(), Some("lima_module.rs"));
+    });
+    let on_disk = std::fs::read_to_string(temp.path().join("tab-overflow/lima_module.rs"))
+        .expect("read file");
+    assert_eq!(
+        on_disk, "fn main() {}\n",
+        "Don't save leaves the file as it was"
+    );
+}

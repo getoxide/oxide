@@ -2525,14 +2525,22 @@ impl CodeWorkbenchView {
             let id_discard = Rc::clone(&dialog_id_build);
             let id_save = Rc::clone(&dialog_id_build);
             dialog
-                .title("Unsaved changes")
-                .description(format!(
-                    "\"{file_name}\" has unsaved changes. Save before closing?"
-                ))
+                .title(format!("Close \"{file_name}\"?"))
+                .description("Your changes will be lost if you don't save them.")
                 .footer(
                     h_flex()
-                        .gap(px(8.0))
-                        .justify_end()
+                        .w_full()
+                        .gap(space::SM)
+                        .child(
+                            Button::new("tab-close-discard")
+                                .outline()
+                                .label("Don't save")
+                                .on_click(move |_, window, cx| {
+                                    ed.update(cx, |this, cx| this.force_close_tab(&pd, cx));
+                                    close_dialog_slot(&id_discard, window, cx);
+                                }),
+                        )
+                        .child(div().flex_1())
                         .child(
                             Button::new("tab-close-cancel")
                                 .ghost()
@@ -2542,18 +2550,9 @@ impl CodeWorkbenchView {
                                 }),
                         )
                         .child(
-                            Button::new("tab-close-discard")
-                                .danger()
-                                .label("Discard")
-                                .on_click(move |_, window, cx| {
-                                    ed.update(cx, |this, cx| this.force_close_tab(&pd, cx));
-                                    close_dialog_slot(&id_discard, window, cx);
-                                }),
-                        )
-                        .child(
                             Button::new("tab-close-save")
                                 .primary()
-                                .label("Save & Close")
+                                .label("Save")
                                 .on_click(move |_, window, cx| {
                                     es.update(cx, |this, cx| {
                                         this.save_file(&ps, true, window, cx);
