@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, TestAppContext, WindowBounds, WindowOptions, px, size,
 };
@@ -99,6 +99,16 @@ pub fn pr_json(number: u32, title: &str, head: &str, merge_state: &str) -> serde
 }
 
 pub fn open_panel(cx: &mut TestAppContext, state: &serde_json::Value) -> Fixture {
+    open_panel_sized(cx, state, 1280.0, 800.0)
+}
+
+/// [`open_panel`] in a window of `width`×`height`.
+pub fn open_panel_sized(
+    cx: &mut TestAppContext,
+    state: &serde_json::Value,
+    width: f32,
+    height: f32,
+) -> Fixture {
     use std::future::Future as _;
 
     let temp = tempfile::tempdir().expect("tempdir");
@@ -124,7 +134,7 @@ pub fn open_panel(cx: &mut TestAppContext, state: &serde_json::Value) -> Fixture
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                     Default::default(),
-                    size(px(1280.), px(800.)),
+                    size(px(width), px(height)),
                 ))),
                 ..Default::default()
             },
@@ -181,4 +191,61 @@ pub fn open_pr(f: &Fixture, cx: &mut TestAppContext, number: u32) {
             "detail loads"
         );
     });
+}
+
+/// An open issue as `gh issue view` returns it.
+pub fn issue_json(number: u32, title: &str) -> serde_json::Value {
+    serde_json::json!({
+        "number": number,
+        "title": title,
+        "body": "Body.",
+        "state": "OPEN",
+        "stateReason": "",
+        "author": {"login": "me"},
+        "url": format!("https://github.com/fake/repo/issues/{number}"),
+        "createdAt": "2026-01-01T00:00:00Z",
+        "comments": [],
+        "assignees": [],
+        "labels": [],
+    })
+}
+
+pub fn issues_state(issues: &[serde_json::Value]) -> serde_json::Value {
+    serde_json::json!({"auth": "ok", "default_branch": "main", "prs": {}, "issues": issues})
+}
+
+/// Opens the issue detail of `number` from the Issues tab.
+pub fn open_issue(f: &Fixture, cx: &mut TestAppContext, number: u32) {
+    f.update(cx, |window, cx| {
+        window.click(format!("issue-row-{number}"), cx)
+    });
+    cx.run_until_parked();
+    f.update(cx, |window, _| {
+        assert!(
+            window.try_find("issue-detail-loaded").is_some(),
+            "detail loads"
+        );
+    });
+}
+
+pub fn painted_text(window: &gpui_kit::Window) -> String {
+    window
+        .elements()
+        .iter()
+        .flat_map(|e| {
+            [
+                e.label().map(str::to_string),
+                e.description().map(str::to_string),
+            ]
+        })
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Lets timers that run for a second (notifications, debounces) fire.
+pub fn settle(cx: &mut TestAppContext) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
 }
