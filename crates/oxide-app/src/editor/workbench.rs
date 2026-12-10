@@ -18,25 +18,23 @@ use gpui_kit::component::input::{
     RangeDecorationCollection, RangeDecorationStyle, Rope, TabSize, TextDecoration,
     TextDecorationCollection, ToggleCodeActions,
 };
-use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::text::TextView;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
     StyledExt as _, WindowExt as _, h_flex, scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, EntityInputHandler as _,
-    FocusHandle, Focusable as _, FontWeight, HighlightStyle, Hsla, ImageFormat, ImageSource,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ObjectFit, ParentElement as _, Pixels,
-    Render, RenderImage, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Subscription, SvgRenderer, Task, TestSupportExt as _, WeakEntity, Window,
-    deferred, div, img, px, relative, rems,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, ElementId, Entity,
+    EntityInputHandler as _, FocusHandle, Focusable as _, FontWeight, HighlightStyle, Hsla,
+    ImageFormat, ImageSource, InteractiveElement as _, IntoElement, KeyDownEvent, ObjectFit,
+    ParentElement as _, Pixels, Render, RenderImage, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Subscription, SvgRenderer, Task, TestSupportExt as _,
+    WeakEntity, Window, deferred, div, img, px, relative, rems,
 };
 use lsp_types::{
     DiagnosticSeverity as LspSeverity, Documentation, SignatureHelp, SignatureHelpTriggerKind,
@@ -77,10 +75,12 @@ use super::navigation::{
     parse_line_col_input, path_segments, symbol_kind_label,
 };
 use super::preview::{
-    DELIMITED_PREVIEW_COLUMN_LIMIT, DELIMITED_PREVIEW_ROW_LIMIT, DelimitedBounds, DelimitedTable,
     FileViewMode, MarkdownLink, PreviewCapability, extract_frontmatter, markdown_image_format,
-    normalize_markdown_image, normalize_markdown_link, parse_delimited, preview_capability,
-    svg_dimensions,
+    normalize_markdown_image, normalize_markdown_link, preview_capability, svg_dimensions,
+};
+use super::preview_render::human_readable_size;
+use super::preview_state::{
+    LocalMarkdownImage, LocalMermaidDiagram, PreviewState, RasterLoad, RasterPreviewError,
 };
 use super::settings::{
     AutoIndentOption, CodeEditorSettings, LineNumbersOption, RenderWhitespaceOption,
@@ -99,7 +99,9 @@ use crate::shared::images::{
     open_local_rendered_image_lightbox,
 };
 use crate::shared::markdown::{
-    MarkdownSegment, MarkdownViewCache, cached_local_markdown_segments, markdown_text_view_style,
+    MarkdownImageContext, MarkdownSegment, MarkdownSegmentId, MarkdownViewCache,
+    cached_local_markdown_segments, markdown_segment_ids, markdown_text_view_style,
+    render_markdown_image,
 };
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
@@ -114,61 +116,19 @@ use crate::shortcuts::{
 use crate::storage::keys;
 use crate::theme::OxideTheme;
 
-#[derive(Clone, Debug)]
-enum RasterPreviewError {
-    TooLarge { size: u64, limit: u64 },
-    Decode(String),
-    Read(String),
-}
-
-enum RasterLoad {
-    Loaded {
-        image: std::sync::Arc<gpui_kit::Image>,
-        natural_size: Option<(u32, u32)>,
-        size: u64,
-    },
-    TooLarge {
-        size: u64,
-        limit: u64,
-    },
-}
-
-enum LocalMarkdownImage {
-    Loading(u64),
-    Loaded {
-        image: std::sync::Arc<gpui_kit::Image>,
-        natural_size: Option<(u32, u32)>,
-    },
-    Failed(RasterPreviewError),
-}
-
-enum LocalMermaidDiagram {
-    Loading {
-        key: MermaidCacheKey,
-        generation: u64,
-    },
-    Loaded {
-        key: MermaidCacheKey,
-        image: std::sync::Arc<RenderImage>,
-        natural_size: Option<(u32, u32)>,
-    },
-    Failed {
-        key: MermaidCacheKey,
-        error: String,
-    },
-}
-
-impl LocalMermaidDiagram {
-    fn key(&self) -> MermaidCacheKey {
-        match self {
-            Self::Loading { key, .. } | Self::Loaded { key, .. } | Self::Failed { key, .. } => *key,
-        }
-    }
+struct MermaidDiagramRequest {
+    markdown_path: String,
+    segment_id: MarkdownSegmentId,
+    source: String,
+    palette: crate::theme::OxidePalette,
+    key: MermaidCacheKey,
+    generation: u64,
+    renderer: SvgRenderer,
 }
 
 struct EditorTab {
     path: String,
-    preview: bool,
+    unpinned: bool,
     loading: bool,
     saved_content: String,
     dirty: bool,
@@ -180,22 +140,7 @@ struct EditorTab {
     preview_capability: PreviewCapability,
     view_mode: FileViewMode,
     split_requested: bool,
-    preview_content: String,
-    delimited_table: Option<DelimitedTable>,
-    markdown_images: HashMap<String, LocalMarkdownImage>,
-    markdown_image_generation: u64,
-    mermaid_diagrams: HashMap<usize, LocalMermaidDiagram>,
-    mermaid_generation: u64,
-    preview_generation: u64,
-    _preview_task: Option<Task<()>>,
-    raster_error: Option<RasterPreviewError>,
-    svg_error: Option<String>,
-    svg_generation: u64,
-    _svg_task: Option<Task<()>>,
-    mermaid_error: Option<String>,
-    mermaid_preview_generation: u64,
-    _mermaid_preview_task: Option<Task<()>>,
-    image_inspection: Option<Entity<ImageInspectionState>>,
+    preview_state: PreviewState,
     editor_state: Entity<EditorState>,
     gutter_decorations: GutterDecorationCollection,
     overview_decorations: OverviewRulerDecorationCollection,
@@ -255,6 +200,14 @@ fn documentation_text(doc: &Documentation) -> &str {
 }
 
 impl EditorTab {
+    fn has_text_buffer(&self) -> bool {
+        !self.binary && !self.preview_capability.is_preview_only()
+    }
+
+    fn editor_text(&self, cx: &App) -> String {
+        self.editor_state.read(cx).value().to_string()
+    }
+
     fn effective_language(&self) -> String {
         self.language_override
             .clone()
@@ -262,13 +215,8 @@ impl EditorTab {
     }
 
     fn refresh_delimited_table(&mut self) {
-        self.delimited_table = self.preview_capability.delimited_kind().map(|kind| {
-            parse_delimited(
-                &self.preview_content,
-                kind,
-                DelimitedBounds::new(DELIMITED_PREVIEW_ROW_LIMIT, DELIMITED_PREVIEW_COLUMN_LIMIT),
-            )
-        });
+        self.preview_state
+            .refresh_delimited_table(self.preview_capability.delimited_kind());
     }
 }
 
@@ -281,20 +229,6 @@ const QUICK_OPEN_MAX_RESULTS: usize = 40;
 const QUICK_OPEN_DEBOUNCE_MS: u64 = 50;
 const SYNTAX_DIAG_DEBOUNCE_MS: u64 = 400;
 const PREVIEW_DEBOUNCE_MS: u64 = 200;
-
-fn raster_format_label(format: ImageFormat) -> &'static str {
-    match format {
-        ImageFormat::Png => "PNG",
-        ImageFormat::Jpeg => "JPEG",
-        ImageFormat::Gif => "GIF",
-        ImageFormat::Webp => "WebP",
-        ImageFormat::Bmp => "BMP",
-        ImageFormat::Ico => "ICO",
-        ImageFormat::Tiff => "TIFF",
-        ImageFormat::Svg => "SVG",
-        ImageFormat::Pnm => "PNM",
-    }
-}
 
 fn decode_local_markdown_image(
     format: ImageFormat,
@@ -326,18 +260,6 @@ fn render_mermaid_frame(
         .render_single_frame(rendered.svg.as_bytes(), 1.0)
         .map_err(|error| error.to_string())?;
     Ok((image, rendered.natural_size))
-}
-
-fn human_readable_size(size: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = KIB * 1024.0;
-    if size < 1024 {
-        format!("{size} B")
-    } else if (size as f64) < MIB {
-        format!("{:.1} KiB", size as f64 / KIB)
-    } else {
-        format!("{:.1} MiB", size as f64 / MIB)
-    }
 }
 
 fn filter_cached_files(files: &[(String, String)], query: &str, limit: usize) -> Vec<String> {
@@ -1125,7 +1047,7 @@ impl CodeWorkbenchView {
             let paths: Vec<String> = this.tabs.iter().map(|tab| tab.path.clone()).collect();
             for path in paths {
                 this.reconcile_mermaid_diagrams(&path, cx);
-                this.refresh_mermaid_preview(&path, cx);
+                this.refresh_vector_preview(&path, cx);
             }
             cx.notify();
         });
@@ -1198,11 +1120,11 @@ impl CodeWorkbenchView {
     pub fn active_preview_source(&self) -> Option<&str> {
         self.active_tab()
             .filter(|tab| tab.preview_capability.is_dual_mode())
-            .map(|tab| tab.preview_content.as_str())
+            .map(|tab| tab.preview_state.content.as_str())
     }
 
     pub fn active_tab_is_pinned(&self) -> bool {
-        self.active_tab().is_some_and(|tab| !tab.preview)
+        self.active_tab().is_some_and(|tab| !tab.unpinned)
     }
 
     pub fn set_active_view_mode(
@@ -1223,7 +1145,7 @@ impl CodeWorkbenchView {
         }
         tab.split_requested = mode == FileViewMode::Split;
         if matches!(mode, FileViewMode::Preview | FileViewMode::Split) {
-            tab.preview_content = tab.editor_state.read(cx).value().to_string();
+            tab.preview_state.content = tab.editor_text(cx);
             tab.refresh_delimited_table();
         }
         if mode == FileViewMode::Preview {
@@ -1240,19 +1162,22 @@ impl CodeWorkbenchView {
             self.reconcile_markdown_images(&rel_path, cx);
             self.reconcile_mermaid_diagrams(&rel_path, cx);
             if is_svg {
-                self.refresh_svg_preview(&rel_path, cx);
+                self.refresh_vector_preview(&rel_path, cx);
             }
             if is_mermaid {
-                self.refresh_mermaid_preview(&rel_path, cx);
+                self.refresh_vector_preview(&rel_path, cx);
             }
         }
         cx.notify();
     }
 
-    fn reveal_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn reveal_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(tab) = self.active_tab_mut() else {
-            return;
+            return false;
         };
+        if !tab.has_text_buffer() {
+            return false;
+        }
         if tab.view_mode == FileViewMode::Preview {
             tab.view_mode = FileViewMode::Code;
             tab.split_requested = false;
@@ -1260,6 +1185,7 @@ impl CodeWorkbenchView {
         let editor = tab.editor_state.clone();
         editor.update(cx, |state, cx| state.focus(window, cx));
         cx.notify();
+        true
     }
 
     pub fn active_bracket_match_ranges(&self, cx: &App) -> Vec<Range<usize>> {
@@ -1600,7 +1526,7 @@ impl CodeWorkbenchView {
     ) {
         if let Some(existing) = self.tabs.iter_mut().find(|t| t.path == rel_path) {
             if pin {
-                existing.preview = false;
+                existing.unpinned = false;
             }
             let needs_symbols = existing.symbols_dirty || existing.symbols.is_empty();
             self.active_path = Some(rel_path.clone());
@@ -1679,7 +1605,7 @@ impl CodeWorkbenchView {
 
         let new_tab = EditorTab {
             path: rel_path.clone(),
-            preview: !pin,
+            unpinned: !pin,
             loading: true,
             saved_content: String::new(),
             dirty: false,
@@ -1691,22 +1617,7 @@ impl CodeWorkbenchView {
             preview_capability: capability,
             view_mode,
             split_requested: false,
-            preview_content: String::new(),
-            delimited_table: None,
-            markdown_images: HashMap::new(),
-            markdown_image_generation: 0,
-            mermaid_diagrams: HashMap::new(),
-            mermaid_generation: 0,
-            preview_generation: 0,
-            _preview_task: None,
-            raster_error: None,
-            svg_error: None,
-            svg_generation: 0,
-            _svg_task: None,
-            mermaid_error: None,
-            mermaid_preview_generation: 0,
-            _mermaid_preview_task: None,
-            image_inspection: None,
+            preview_state: PreviewState::default(),
             editor_state,
             gutter_decorations,
             overview_decorations,
@@ -1730,11 +1641,11 @@ impl CodeWorkbenchView {
             _edits_sub: edits_sub,
         };
 
-        if !pin && let Some(preview_idx) = self.tabs.iter().position(|t| t.preview && !t.dirty) {
-            let removed = self.tabs.remove(preview_idx);
+        if !pin && let Some(unpinned_ix) = self.tabs.iter().position(|t| t.unpinned && !t.dirty) {
+            let removed = self.tabs.remove(unpinned_ix);
             let srv = self.server_language_for(&removed.effective_language());
             self.lsp.did_close(&removed.path, srv.as_deref(), cx);
-            self.tabs.insert(preview_idx, new_tab);
+            self.tabs.insert(unpinned_ix, new_tab);
         } else {
             self.tabs.push(new_tab);
         }
@@ -1772,7 +1683,7 @@ impl CodeWorkbenchView {
                         tab.line_ending = LineEnding::detect(&fc.content);
                         tab.saved_content = fc.content.clone();
                         tab.last_text = fc.content.clone();
-                        tab.preview_content = fc.content.clone();
+                        tab.preview_state.content = fc.content.clone();
                         tab.refresh_delimited_table();
                         tab.dirty = false;
                         let editor_state = tab.editor_state.clone();
@@ -1841,8 +1752,7 @@ impl CodeWorkbenchView {
                 }
                 this.reconcile_markdown_images(&rel_path, cx);
                 this.reconcile_mermaid_diagrams(&rel_path, cx);
-                this.refresh_svg_preview(&rel_path, cx);
-                this.refresh_mermaid_preview(&rel_path, cx);
+                this.refresh_vector_preview(&rel_path, cx);
                 cx.notify();
             },
         )
@@ -1862,11 +1772,12 @@ impl CodeWorkbenchView {
                 };
                 match read {
                     Ok(BinaryFileRead::Loaded(content)) => {
-                        decode_raster_image(format, content.bytes)
+                        let size = content.size();
+                        decode_raster_image(format, content.into_bytes())
                             .map(|(image, natural_size)| RasterLoad::Loaded {
                                 image,
                                 natural_size,
-                                size: content.size,
+                                size,
                             })
                             .map_err(RasterPreviewError::Decode)
                     }
@@ -1882,8 +1793,8 @@ impl CodeWorkbenchView {
                 };
                 tab.loading = false;
                 tab.binary = true;
-                tab.raster_error = None;
-                tab.image_inspection = None;
+                tab.preview_state.raster_error = None;
+                tab.preview_state.image_inspection = None;
                 match result {
                     Ok(RasterLoad::Loaded {
                         image,
@@ -1891,17 +1802,18 @@ impl CodeWorkbenchView {
                         size,
                     }) => {
                         tab.size = size;
-                        tab.image_inspection =
+                        tab.preview_state.image_inspection =
                             Some(cx.new(|cx| {
                                 ImageInspectionState::new("image", image, natural_size, cx)
                             }));
                     }
                     Ok(RasterLoad::TooLarge { size, limit }) => {
                         tab.size = size;
-                        tab.raster_error = Some(RasterPreviewError::TooLarge { size, limit });
+                        tab.preview_state.raster_error =
+                            Some(RasterPreviewError::TooLarge { size, limit });
                     }
                     Err(error) => {
-                        tab.raster_error = Some(error);
+                        tab.preview_state.raster_error = Some(error);
                     }
                 }
                 cx.notify();
@@ -1910,104 +1822,64 @@ impl CodeWorkbenchView {
         .detach();
     }
 
-    fn refresh_svg_preview(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+    fn refresh_vector_preview(&mut self, rel_path: &str, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) else {
             return;
         };
-        if !tab.preview_capability.is_svg() {
-            return;
-        }
-        tab.svg_generation = tab.svg_generation.wrapping_add(1);
-        let generation = tab.svg_generation;
-        let source = tab.preview_content.clone();
+        let kind = match tab.preview_capability {
+            PreviewCapability::DualMode(
+                kind @ (super::preview::PreviewKind::Svg | super::preview::PreviewKind::Mermaid),
+            ) => kind,
+            _ => return,
+        };
+        tab.preview_state.vector_generation = tab.preview_state.vector_generation.wrapping_add(1);
+        let generation = tab.preview_state.vector_generation;
+        let source = tab.preview_state.content.clone();
+        let palette = OxideTheme::read(cx).palette;
         let renderer = cx.svg_renderer();
         let path = rel_path.to_string();
         let task = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let natural_size = svg_dimensions(&source)?;
-                    let image = renderer
-                        .render_single_frame(source.as_bytes(), 1.0)
-                        .map_err(|error| error.to_string())?;
-                    Ok::<_, String>((image, natural_size))
+                    if kind == super::preview::PreviewKind::Svg {
+                        let natural_size = svg_dimensions(&source)?;
+                        let image = renderer
+                            .render_single_frame(source.as_bytes(), 1.0)
+                            .map_err(|error| error.to_string())?;
+                        Ok::<_, String>((image, natural_size))
+                    } else {
+                        render_mermaid_frame(&source, palette, &renderer)
+                    }
                 })
                 .await;
             let _updated = this.update(cx, |this, cx| {
                 let Some(tab) = this.tabs.iter_mut().find(|tab| tab.path == path) else {
                     return;
                 };
-                if tab.svg_generation != generation {
+                if tab.preview_state.vector_generation != generation {
                     return;
                 }
-                tab._svg_task = None;
+                tab.preview_state.vector_task = None;
                 match result {
                     Ok((image, natural_size)) => {
-                        tab.svg_error = None;
-                        if let Some(inspection) = &tab.image_inspection {
+                        tab.preview_state.vector_error = None;
+                        if let Some(inspection) = &tab.preview_state.image_inspection {
                             inspection.update(cx, |inspection, cx| {
                                 inspection.set_rendered_image(image, natural_size, cx);
                             });
                         } else {
-                            tab.image_inspection = Some(cx.new(|cx| {
+                            tab.preview_state.image_inspection = Some(cx.new(|cx| {
                                 ImageInspectionState::new_rendered("image", image, natural_size, cx)
                             }));
                         }
                     }
-                    Err(error) => tab.svg_error = Some(error),
+                    Err(error) => tab.preview_state.vector_error = Some(error),
                 }
                 cx.notify();
             });
         });
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) {
-            tab._svg_task = Some(task);
-        }
-    }
-
-    fn refresh_mermaid_preview(&mut self, rel_path: &str, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) else {
-            return;
-        };
-        if !tab.preview_capability.is_mermaid() {
-            return;
-        }
-        tab.mermaid_preview_generation = tab.mermaid_preview_generation.wrapping_add(1);
-        let generation = tab.mermaid_preview_generation;
-        let source = tab.preview_content.clone();
-        let palette = OxideTheme::read(cx).palette;
-        let renderer = cx.svg_renderer();
-        let path = rel_path.to_string();
-        let task = cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { render_mermaid_frame(&source, palette, &renderer) })
-                .await;
-            let _updated = this.update(cx, |this, cx| {
-                let Some(tab) = this.tabs.iter_mut().find(|tab| tab.path == path) else {
-                    return;
-                };
-                if tab.mermaid_preview_generation != generation {
-                    return;
-                }
-                tab._mermaid_preview_task = None;
-                match result {
-                    Ok((image, natural_size)) => {
-                        tab.mermaid_error = None;
-                        if let Some(inspection) = &tab.image_inspection {
-                            inspection.update(cx, |inspection, cx| {
-                                inspection.set_rendered_image(image, natural_size, cx);
-                            });
-                        } else {
-                            tab.image_inspection = Some(cx.new(|cx| {
-                                ImageInspectionState::new_rendered("image", image, natural_size, cx)
-                            }));
-                        }
-                    }
-                    Err(error) => tab.mermaid_error = Some(error),
-                }
-                cx.notify();
-            });
-        });
-        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) {
-            tab._mermaid_preview_task = Some(task);
+            tab.preview_state.vector_task = Some(task);
         }
     }
 
@@ -2019,68 +1891,69 @@ impl CodeWorkbenchView {
                 return;
             };
             if !tab.preview_capability.is_markdown() {
-                tab.mermaid_diagrams.clear();
+                tab.preview_state.mermaid_diagrams.clear();
                 return;
             }
-            let document = extract_frontmatter(&tab.preview_content);
+            let document = extract_frontmatter(&tab.preview_state.content);
             let segments = cached_local_markdown_segments(&document.markdown);
-            let requested: HashMap<usize, (String, MermaidCacheKey)> = segments
+            let requested: HashMap<MarkdownSegmentId, (String, MermaidCacheKey)> = segments
                 .iter()
-                .enumerate()
-                .filter_map(|(segment_ix, segment)| match segment {
+                .zip(markdown_segment_ids(&segments))
+                .filter_map(|(segment, segment_id)| match segment {
                     MarkdownSegment::Mermaid { source } => {
-                        Some((segment_ix, (source.clone(), cache_key(source, palette))))
+                        Some((segment_id, (source.clone(), cache_key(source, palette))))
                     }
                     _ => None,
                 })
                 .collect();
-            tab.mermaid_diagrams.retain(|segment_ix, diagram| {
-                requested
-                    .get(segment_ix)
-                    .is_some_and(|(_, key)| *key == diagram.key())
-            });
-            for (segment_ix, (source, key)) in requested {
-                if tab.mermaid_diagrams.contains_key(&segment_ix) {
+            tab.preview_state
+                .mermaid_diagrams
+                .retain(|segment_id, diagram| {
+                    requested
+                        .get(segment_id)
+                        .is_some_and(|(_, key)| *key == diagram.key())
+                });
+            for (segment_id, (source, key)) in requested {
+                if tab.preview_state.mermaid_diagrams.contains_key(&segment_id) {
                     continue;
                 }
-                tab.mermaid_generation = tab.mermaid_generation.wrapping_add(1);
-                let generation = tab.mermaid_generation;
-                tab.mermaid_diagrams
-                    .insert(segment_ix, LocalMermaidDiagram::Loading { key, generation });
-                loads.push((segment_ix, source, key, generation));
+                tab.preview_state.mermaid_generation =
+                    tab.preview_state.mermaid_generation.wrapping_add(1);
+                let generation = tab.preview_state.mermaid_generation;
+                tab.preview_state
+                    .mermaid_diagrams
+                    .insert(segment_id, LocalMermaidDiagram::Loading { key, generation });
+                loads.push((segment_id, source, key, generation));
             }
         }
 
         let renderer = cx.svg_renderer();
-        for (segment_ix, source, key, generation) in loads {
+        for (segment_id, source, key, generation) in loads {
             self.load_mermaid_diagram(
-                rel_path.to_string(),
-                segment_ix,
-                source,
-                palette,
-                key,
-                generation,
-                renderer.clone(),
+                MermaidDiagramRequest {
+                    markdown_path: rel_path.to_string(),
+                    segment_id,
+                    source,
+                    palette,
+                    key,
+                    generation,
+                    renderer: renderer.clone(),
+                },
                 cx,
             );
         }
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "one Mermaid render request and its stale-result identity"
-    )]
-    fn load_mermaid_diagram(
-        &mut self,
-        markdown_path: String,
-        segment_ix: usize,
-        source: String,
-        palette: crate::theme::OxidePalette,
-        key: MermaidCacheKey,
-        generation: u64,
-        renderer: SvgRenderer,
-        cx: &mut Context<Self>,
-    ) {
+    fn load_mermaid_diagram(&mut self, request: MermaidDiagramRequest, cx: &mut Context<Self>) {
+        let MermaidDiagramRequest {
+            markdown_path,
+            segment_id,
+            source,
+            palette,
+            key,
+            generation,
+            renderer,
+        } = request;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move { render_mermaid_frame(&source, palette, &renderer) })
@@ -2090,7 +1963,7 @@ impl CodeWorkbenchView {
                     return;
                 };
                 if !matches!(
-                    tab.mermaid_diagrams.get(&segment_ix),
+                    tab.preview_state.mermaid_diagrams.get(&segment_id),
                     Some(LocalMermaidDiagram::Loading {
                         key: current_key,
                         generation: current_generation,
@@ -2106,7 +1979,7 @@ impl CodeWorkbenchView {
                     },
                     Err(error) => LocalMermaidDiagram::Failed { key, error },
                 };
-                tab.mermaid_diagrams.insert(segment_ix, state);
+                tab.preview_state.mermaid_diagrams.insert(segment_id, state);
                 cx.notify();
             });
         })
@@ -2119,10 +1992,10 @@ impl CodeWorkbenchView {
             return;
         };
         if !tab.preview_capability.is_markdown() {
-            tab.markdown_images.clear();
+            tab.preview_state.markdown_images.clear();
             return;
         }
-        let document = extract_frontmatter(&tab.preview_content);
+        let document = extract_frontmatter(&tab.preview_state.content);
         let segments = cached_local_markdown_segments(&document.markdown);
         let mut referenced = BTreeSet::new();
         for segment in segments.iter() {
@@ -2136,16 +2009,19 @@ impl CodeWorkbenchView {
                 referenced.insert(path);
             }
         }
-        tab.markdown_images
+        tab.preview_state
+            .markdown_images
             .retain(|path, _| referenced.contains(path));
         for path in referenced {
-            if tab.markdown_images.contains_key(&path) {
+            if tab.preview_state.markdown_images.contains_key(&path) {
                 continue;
             }
-            tab.markdown_image_generation = tab.markdown_image_generation.wrapping_add(1);
-            let generation = tab.markdown_image_generation;
+            tab.preview_state.markdown_image_generation =
+                tab.preview_state.markdown_image_generation.wrapping_add(1);
+            let generation = tab.preview_state.markdown_image_generation;
             let format = markdown_image_format(&path);
-            tab.markdown_images
+            tab.preview_state
+                .markdown_images
                 .insert(path.clone(), LocalMarkdownImage::Loading(generation));
             if let Some(format) = format {
                 loads.push((path, format, generation));
@@ -2177,7 +2053,7 @@ impl CodeWorkbenchView {
                 };
                 match read {
                     Ok(BinaryFileRead::Loaded(content)) => {
-                        decode_local_markdown_image(format, content.bytes)
+                        decode_local_markdown_image(format, content.into_bytes())
                             .map_err(RasterPreviewError::Decode)
                     }
                     Ok(BinaryFileRead::TooLarge { size, limit }) => {
@@ -2191,7 +2067,7 @@ impl CodeWorkbenchView {
                     return;
                 };
                 if !matches!(
-                    tab.markdown_images.get(&path),
+                    tab.preview_state.markdown_images.get(&path),
                     Some(LocalMarkdownImage::Loading(current)) if *current == generation
                 ) {
                     return;
@@ -2203,7 +2079,7 @@ impl CodeWorkbenchView {
                     },
                     Err(error) => LocalMarkdownImage::Failed(error),
                 };
-                tab.markdown_images.insert(path, state);
+                tab.preview_state.markdown_images.insert(path, state);
                 cx.notify();
             },
         )
@@ -2223,7 +2099,7 @@ impl CodeWorkbenchView {
                 }
                 let effective_lang = tab.effective_language();
                 let srv = self.server_language_for(&effective_lang)?;
-                let content = tab.editor_state.read(cx).value().to_string();
+                let content = tab.editor_text(cx);
                 Some((tab.path.clone(), effective_lang, srv, content))
             })
             .collect();
@@ -2335,6 +2211,9 @@ impl CodeWorkbenchView {
 
     fn current_nav_location(&self, cx: &App) -> Option<NavLocation> {
         let tab = self.active_tab()?;
+        if !tab.has_text_buffer() {
+            return None;
+        }
         let pos = tab.editor_state.read(cx).cursor_position();
         Some(NavLocation {
             path: tab.path.clone(),
@@ -2424,6 +2303,14 @@ impl CodeWorkbenchView {
         cx: &mut Context<Self>,
     ) {
         self.open_file(rel_path.to_string(), true, window, cx);
+        if self
+            .tabs
+            .iter()
+            .find(|tab| tab.path == rel_path)
+            .is_none_or(|tab| !tab.has_text_buffer())
+        {
+            return;
+        }
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path)
             && tab.view_mode == FileViewMode::Preview
         {
@@ -2456,10 +2343,10 @@ impl CodeWorkbenchView {
         if tab.view_mode != FileViewMode::Split {
             return;
         }
-        tab.preview_generation = tab.preview_generation.wrapping_add(1);
-        let generation = tab.preview_generation;
-        let content = tab.editor_state.read(cx).value().to_string();
-        tab._preview_task = None;
+        tab.preview_state.update_generation = tab.preview_state.update_generation.wrapping_add(1);
+        let generation = tab.preview_state.update_generation;
+        let content = tab.editor_text(cx);
+        tab.preview_state.update_task = None;
         let path = rel_path.to_string();
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -2469,19 +2356,20 @@ impl CodeWorkbenchView {
                 let Some(tab) = this.tabs.iter_mut().find(|tab| tab.path == path) else {
                     return;
                 };
-                if tab.preview_generation == generation && tab.view_mode == FileViewMode::Split {
-                    tab.preview_content = content;
+                if tab.preview_state.update_generation == generation
+                    && tab.view_mode == FileViewMode::Split
+                {
+                    tab.preview_state.content = content;
                     tab.refresh_delimited_table();
                     this.reconcile_markdown_images(&path, cx);
                     this.reconcile_mermaid_diagrams(&path, cx);
-                    this.refresh_svg_preview(&path, cx);
-                    this.refresh_mermaid_preview(&path, cx);
+                    this.refresh_vector_preview(&path, cx);
                     cx.notify();
                 }
             });
         });
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) {
-            tab._preview_task = Some(task);
+            tab.preview_state.update_task = Some(task);
         }
     }
 
@@ -2516,9 +2404,9 @@ impl CodeWorkbenchView {
         }
 
         let dirty = current != tab.saved_content;
-        let was_preview = tab.preview;
-        if dirty && tab.preview {
-            tab.preview = false;
+        let was_unpinned = tab.unpinned;
+        if dirty && tab.unpinned {
+            tab.unpinned = false;
         }
         let dirty_changed = tab.dirty != dirty;
         tab.dirty = dirty;
@@ -2534,7 +2422,7 @@ impl CodeWorkbenchView {
         self.refresh_tab_symbols_debounced(rel_path, cx);
         self.schedule_syntax_diagnostics(rel_path, cx);
         self.schedule_dual_mode_preview(rel_path, cx);
-        if dirty_changed || (dirty && was_preview) {
+        if dirty_changed || (dirty && was_unpinned) {
             cx.notify();
         }
     }
@@ -2719,7 +2607,7 @@ impl CodeWorkbenchView {
         }
 
         let lang = self.tabs[idx].effective_language();
-        let text = self.tabs[idx].editor_state.read(cx).value().to_string();
+        let text = self.tabs[idx].editor_text(cx);
         let path_owned = rel_path.to_string();
 
         let task = cx.spawn(async move |view, cx| {
@@ -2858,7 +2746,7 @@ impl CodeWorkbenchView {
         if !self.lsp.supports_document_symbols(&srv) {
             return;
         }
-        let current_text = self.tabs[tab_idx].editor_state.read(cx).value().to_string();
+        let current_text = self.tabs[tab_idx].editor_text(cx);
         let req = self
             .lsp
             .request_document_symbols(&srv, rel_path, Some(&current_text), cx);
@@ -2980,7 +2868,7 @@ impl CodeWorkbenchView {
 
                 for (rel_path, edits) in validated {
                     if let Some(tab) = this.tabs.iter().find(|t| t.path == rel_path) {
-                        let current_text = tab.editor_state.read(cx).value().to_string();
+                        let current_text = tab.editor_text(cx);
                         let single_edit =
                             workspace_edit::coalesce_edits_for_editor(&current_text, &edits)?;
                         open_plans.push(OpenTabPlan {
@@ -3056,6 +2944,9 @@ impl CodeWorkbenchView {
     }
 
     pub fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_tab().is_none_or(|tab| !tab.has_text_buffer()) {
+            return;
+        }
         let Some(active) = self.active_path.clone() else {
             return;
         };
@@ -3091,7 +2982,7 @@ impl CodeWorkbenchView {
             return;
         }
         let expected = tab.saved_content.clone();
-        let current = tab.editor_state.read(cx).value().to_string();
+        let current = tab.editor_text(cx);
         let editor_state = tab.editor_state.clone();
         let srv = self.server_language_for(&tab.effective_language());
 
@@ -3162,7 +3053,7 @@ impl CodeWorkbenchView {
                     CoreGlobal::read(cx).core.set_editor_dirty(key, false);
                     if let Some(tab) = this.tabs.iter_mut().find(|t| t.path == path_owned) {
                         tab.saved_content = current.clone();
-                        let now_value = tab.editor_state.read(cx).value().to_string();
+                        let now_value = tab.editor_text(cx);
                         tab.dirty = now_value != tab.saved_content;
                         let effective_lang = tab.effective_language();
                         let srv = this.server_language_for(&effective_lang);
@@ -3374,41 +3265,21 @@ impl CodeWorkbenchView {
     fn render_active_dual_mode_split(
         &self,
         view: &WeakEntity<Self>,
+        window: &Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
         let tab = self.active_tab()?;
-        let is_delimited = tab.preview_capability.delimited_kind().is_some();
+        let min_pane_width = rems(15.).to_pixels(window.rem_size());
+        let PreviewCapability::DualMode(kind) = tab.preview_capability else {
+            return None;
+        };
         let preview = self.render_active_dual_mode_preview(view, cx)?;
         let editor = Self::render_editor(tab, &self.settings, cx);
-        let (split_id, resizable_id, code_pane_id, preview_pane_id) = if is_delimited {
-            (
-                "delimited-split",
-                "delimited-split-resizable",
-                "delimited-code-pane",
-                "delimited-preview-pane",
-            )
-        } else if tab.preview_capability.is_svg() {
-            (
-                "svg-split",
-                "svg-split-resizable",
-                "svg-code-pane",
-                "svg-preview-pane",
-            )
-        } else if tab.preview_capability.is_mermaid() {
-            (
-                "mermaid-split",
-                "mermaid-split-resizable",
-                "mermaid-code-pane",
-                "mermaid-preview-pane",
-            )
-        } else {
-            (
-                "markdown-split",
-                "markdown-split-resizable",
-                "markdown-code-pane",
-                "markdown-preview-pane",
-            )
-        };
+        let prefix = kind.element_prefix();
+        let split_id = format!("{prefix}-split");
+        let resizable_id = format!("{prefix}-split-resizable");
+        let code_pane_id = format!("{prefix}-code-pane");
+        let preview_pane_id = format!("{prefix}-preview-pane");
         Some(
             div()
                 .id(split_id)
@@ -3417,22 +3288,26 @@ impl CodeWorkbenchView {
                 .child(
                     h_resizable(resizable_id)
                         .child(
-                            resizable_panel().size_range(px(240.)..Pixels::MAX).child(
-                                div()
-                                    .id(code_pane_id)
-                                    .test_support()
-                                    .size_full()
-                                    .child(editor),
-                            ),
+                            resizable_panel()
+                                .size_range(min_pane_width..Pixels::MAX)
+                                .child(
+                                    div()
+                                        .id(code_pane_id)
+                                        .test_support()
+                                        .size_full()
+                                        .child(editor),
+                                ),
                         )
                         .child(
-                            resizable_panel().size_range(px(240.)..Pixels::MAX).child(
-                                div()
-                                    .id(preview_pane_id)
-                                    .test_support()
-                                    .size_full()
-                                    .child(preview),
-                            ),
+                            resizable_panel()
+                                .size_range(min_pane_width..Pixels::MAX)
+                                .child(
+                                    div()
+                                        .id(preview_pane_id)
+                                        .test_support()
+                                        .size_full()
+                                        .child(preview),
+                                ),
                         ),
                 )
                 .into_any_element(),
@@ -3446,11 +3321,17 @@ impl CodeWorkbenchView {
     ) -> Option<AnyElement> {
         let tab = self.active_tab()?;
         if tab.preview_capability.delimited_kind().is_some() {
-            Self::render_delimited_preview(tab, cx)
+            super::preview_render::render_delimited_preview(&tab.preview_state, cx)
         } else if tab.preview_capability.is_svg() {
-            Some(Self::render_svg_preview(tab, cx))
+            Some(super::preview_render::render_svg_preview(
+                &tab.preview_state,
+                cx,
+            ))
         } else if tab.preview_capability.is_mermaid() {
-            Some(Self::render_mermaid_preview(tab, cx))
+            Some(super::preview_render::render_mermaid_preview(
+                &tab.preview_state,
+                cx,
+            ))
         } else {
             self.render_active_markdown_preview(view, cx)
         }
@@ -3465,47 +3346,43 @@ impl CodeWorkbenchView {
         if !tab.preview_capability.is_markdown() {
             return None;
         }
-        let document = extract_frontmatter(&tab.preview_content);
+        let document = extract_frontmatter(&tab.preview_state.content);
         let segments = cached_local_markdown_segments(&document.markdown);
-        let content =
-            v_flex()
-                .w_full()
-                .min_w_0()
-                .gap_2()
-                .children(
-                    segments
-                        .iter()
-                        .enumerate()
-                        .map(|(segment_ix, segment)| match segment {
-                            MarkdownSegment::Text(markdown) => {
-                                let key = SharedString::from(format!(
-                                    "code-markdown-preview:{}:text:{segment_ix}",
-                                    tab.path
-                                ));
-                                let state = self
-                                    .markdown_views
-                                    .borrow_mut()
-                                    .get_or_create(key, markdown, cx);
-                                let view = view.clone();
-                                TextView::new(&state)
-                                    .style(markdown_text_view_style())
-                                    .selectable(true)
-                                    .w_full()
-                                    .on_link_click(move |url, _, window, cx| {
-                                        let _updated = view.update(cx, |this, cx| {
-                                            this.open_markdown_link(url.as_ref(), window, cx);
-                                        });
-                                    })
-                                    .into_any_element()
-                            }
-                            MarkdownSegment::Image { alt, url } => {
-                                self.render_local_markdown_image(tab, segment_ix, alt, url, cx)
-                            }
-                            MarkdownSegment::Mermaid { source } => {
-                                Self::render_local_mermaid_diagram(tab, segment_ix, source, cx)
-                            }
-                        }),
-                );
+        let content = v_flex().w_full().min_w_0().gap_2().children(
+            segments
+                .iter()
+                .zip(markdown_segment_ids(&segments))
+                .map(|(segment, segment_id)| match segment {
+                    MarkdownSegment::Text(markdown) => {
+                        let key = SharedString::from(format!(
+                            "code-markdown-preview:{}:{}",
+                            tab.path,
+                            segment_id.key()
+                        ));
+                        let state = self
+                            .markdown_views
+                            .borrow_mut()
+                            .get_or_create(key, markdown, cx);
+                        let view = view.clone();
+                        TextView::new(&state)
+                            .style(markdown_text_view_style())
+                            .selectable(true)
+                            .w_full()
+                            .on_link_click(move |url, _, window, cx| {
+                                let _updated = view.update(cx, |this, cx| {
+                                    this.open_markdown_link(url.as_ref(), window, cx);
+                                });
+                            })
+                            .into_any_element()
+                    }
+                    MarkdownSegment::Image { alt, url } => {
+                        self.render_local_markdown_image(tab, segment_id, alt, url, cx)
+                    }
+                    MarkdownSegment::Mermaid { source } => {
+                        Self::render_local_mermaid_diagram(tab, segment_id, source, cx)
+                    }
+                }),
+        );
         let theme = cx.theme();
         let metadata = (!document.metadata.is_empty()).then(|| {
             let label = document
@@ -3564,13 +3441,14 @@ impl CodeWorkbenchView {
 
     fn render_local_mermaid_diagram(
         tab: &EditorTab,
-        segment_ix: usize,
+        segment_id: MarkdownSegmentId,
         source: &str,
         cx: &App,
     ) -> AnyElement {
         let theme = cx.theme();
         let palette = OxideTheme::read(cx).palette;
-        match tab.mermaid_diagrams.get(&segment_ix) {
+        let segment_key = segment_id.key();
+        match tab.preview_state.mermaid_diagrams.get(&segment_id) {
             Some(LocalMermaidDiagram::Loaded {
                 image,
                 natural_size,
@@ -3578,25 +3456,23 @@ impl CodeWorkbenchView {
             }) => {
                 let image_for_click = std::sync::Arc::clone(image);
                 let natural_size = *natural_size;
-                let lightbox_path = format!("{} · diagram {}", tab.path, segment_ix + 1);
-                div()
-                    .id(format!("markdown-mermaid:{segment_ix}"))
-                    .test_support()
-                    .aria_label(if palette.is_dark {
+                let lightbox_path = format!("{} · diagram {segment_key}", tab.path);
+                Button::new(format!("markdown-mermaid:{segment_key}"))
+                    .ghost()
+                    .accessibility_label(if palette.is_dark {
                         "Mermaid diagram · Dark theme"
                     } else {
                         "Mermaid diagram · Light theme"
                     })
+                    .tooltip("View full size")
+                    .p_0()
+                    .h_auto()
                     .w_full()
                     .rounded(theme.radius)
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.background)
                     .overflow_hidden()
-                    .cursor_pointer()
-                    .hover(|style| style.border_color(palette.border_focused))
-                    .active(|style| style.opacity(0.88).border_color(palette.accent))
-                    .tooltip(|window, cx| Tooltip::new("Click to view full size").build(window, cx))
                     .on_click(move |_, window, cx| {
                         open_local_rendered_image_lightbox(
                             std::sync::Arc::clone(&image_for_click),
@@ -3610,7 +3486,7 @@ impl CodeWorkbenchView {
                     .child(
                         img(ImageSource::Render(std::sync::Arc::clone(image)))
                             .w_full()
-                            .max_h(px(360.0))
+                            .max_h(rems(22.5))
                             .object_fit(ObjectFit::Contain),
                     )
                     .into_any_element()
@@ -3620,7 +3496,7 @@ impl CodeWorkbenchView {
                 .gap_2()
                 .child(
                     div()
-                        .id(format!("markdown-mermaid-error:{segment_ix}"))
+                        .id(format!("markdown-mermaid-error:{segment_key}"))
                         .test_support()
                         .aria_label(format!("Mermaid preview unavailable. {error}"))
                         .w_full()
@@ -3637,7 +3513,7 @@ impl CodeWorkbenchView {
                 .child(
                     div()
                         .font_family(theme.mono_font_family.clone())
-                        .id(format!("markdown-mermaid-source:{segment_ix}"))
+                        .id(format!("markdown-mermaid-source:{segment_key}"))
                         .test_support()
                         .aria_label(format!("Mermaid source\n{source}"))
                         .w_full()
@@ -3653,7 +3529,7 @@ impl CodeWorkbenchView {
                 )
                 .into_any_element(),
             _ => div()
-                .id(format!("markdown-mermaid-loading:{segment_ix}"))
+                .id(format!("markdown-mermaid-loading:{segment_key}"))
                 .test_support()
                 .aria_label("Rendering Mermaid diagram…")
                 .w_full()
@@ -3709,52 +3585,36 @@ impl CodeWorkbenchView {
     fn render_local_markdown_image(
         &self,
         tab: &EditorTab,
-        segment_ix: usize,
+        segment_id: MarkdownSegmentId,
         alt: &str,
         url: &str,
         cx: &mut App,
     ) -> AnyElement {
+        let occurrence = segment_id.occurrence();
         let label = if alt.trim().is_empty() {
             url.to_string()
         } else {
             alt.to_string()
         };
         if url::Url::parse(url).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https")) {
-            let open_url = url.to_string();
-            let on_open_external_link = Rc::clone(&self.on_open_external_link);
-            let theme = cx.theme();
-            return h_flex()
-                .id(SharedString::from(format!(
-                    "markdown-remote-image:{url}:{segment_ix}"
-                )))
-                .test_support()
-                .aria_label(format!("Remote image: {label}"))
-                .items_center()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .rounded(theme.radius)
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.muted)
-                .child(div().text_sm().text_color(theme.foreground).child(label))
-                .child(
-                    Button::new(SharedString::from(format!(
-                        "markdown-remote-image-open:{url}:{segment_ix}"
-                    )))
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::ExternalLink)
-                    .label("Open image")
-                    .on_click(move |_, window, cx| {
-                        on_open_external_link(open_url.clone(), window, cx);
-                    }),
-                )
-                .into_any_element();
+            let base_id = ElementId::from(format!("markdown-remote-image:{url}"));
+            return render_markdown_image(
+                &base_id,
+                occurrence,
+                alt,
+                url,
+                &MarkdownImageContext::local(
+                    self.project_id,
+                    Rc::clone(&self.on_open_external_link),
+                ),
+                cx,
+            );
         }
 
         let path = normalize_markdown_image(&tab.path, url);
-        let entry = path.as_ref().and_then(|path| tab.markdown_images.get(path));
+        let entry = path
+            .as_ref()
+            .and_then(|path| tab.preview_state.markdown_images.get(path));
         match entry {
             Some(LocalMarkdownImage::Loaded {
                 image,
@@ -3766,44 +3626,42 @@ impl CodeWorkbenchView {
                 let title = label.clone();
                 let source = path.clone().unwrap_or_else(|| url.to_string());
                 let theme = cx.theme();
-                let palette = OxideTheme::read(cx).palette;
-                div()
-                    .id(SharedString::from(format!(
-                        "markdown-local-image:{url}:{segment_ix}"
-                    )))
-                    .test_support()
-                    .aria_label(format!("Local image: {label}"))
-                    .relative()
-                    .w_full()
-                    .rounded(theme.radius)
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
-                    .overflow_hidden()
-                    .cursor_pointer()
-                    .hover(|style| style.border_color(palette.border_focused))
-                    .active(|style| style.opacity(0.88).border_color(palette.accent))
-                    .tooltip(|window, cx| Tooltip::new("Click to view full size").build(window, cx))
-                    .on_click(move |_, window, cx| {
-                        open_local_image_lightbox(
-                            std::sync::Arc::clone(&image_for_click),
-                            natural_size,
-                            title.clone(),
-                            source.clone(),
-                            window,
-                            cx,
-                        );
-                    })
-                    .child(
-                        img(ImageSource::Image(image))
-                            .w_full()
-                            .max_h(px(260.0))
-                            .object_fit(ObjectFit::Contain),
-                    )
-                    .into_any_element()
+                Button::new(SharedString::from(format!(
+                    "markdown-local-image:{url}:{occurrence}"
+                )))
+                .ghost()
+                .accessibility_label(format!("View {label} full size"))
+                .tooltip("View full size")
+                .p_0()
+                .h_auto()
+                .relative()
+                .w_full()
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .overflow_hidden()
+                .on_click(move |_, window, cx| {
+                    open_local_image_lightbox(
+                        std::sync::Arc::clone(&image_for_click),
+                        natural_size,
+                        title.clone(),
+                        source.clone(),
+                        window,
+                        cx,
+                    );
+                })
+                .child(
+                    img(ImageSource::Image(image))
+                        .id(format!("markdown-local-image-content:{url}:{occurrence}"))
+                        .w_full()
+                        .max_h(rems(16.25))
+                        .object_fit(ObjectFit::Contain),
+                )
+                .into_any_element()
             }
             Some(LocalMarkdownImage::Loading(_)) => Self::render_markdown_image_status(
-                format!("markdown-local-image-loading:{url}:{segment_ix}"),
+                format!("markdown-local-image-loading:{url}:{occurrence}"),
                 label,
                 "Loading image…".to_string(),
                 cx,
@@ -3823,7 +3681,7 @@ impl CodeWorkbenchView {
                     }
                 };
                 Self::render_markdown_image_status(
-                    format!("markdown-local-image-fallback:{url}:{segment_ix}"),
+                    format!("markdown-local-image-fallback:{url}:{occurrence}"),
                     label,
                     status,
                     cx,
@@ -3837,420 +3695,13 @@ impl CodeWorkbenchView {
                     "This image format is not supported.".to_string()
                 };
                 Self::render_markdown_image_status(
-                    format!("markdown-local-image-fallback:{url}:{segment_ix}"),
+                    format!("markdown-local-image-fallback:{url}:{occurrence}"),
                     label,
                     status,
                     cx,
                 )
             }
         }
-    }
-
-    fn render_delimited_row(
-        row: &[String],
-        row_ix: usize,
-        column_count: usize,
-        cx: &App,
-    ) -> AnyElement {
-        let theme = cx.theme();
-        let is_header = row_ix == 0;
-        let row_element = h_flex()
-            .w_full()
-            .flex_none()
-            .border_b_1()
-            .border_color(theme.border)
-            .when(is_header, |row| row.bg(theme.muted).font_semibold())
-            .when(!is_header && row_ix.is_multiple_of(2), |row| {
-                row.bg(theme.muted.opacity(0.35))
-            })
-            .children((0..column_count).map(|column_ix| {
-                let value = row.get(column_ix).map_or("", String::as_str);
-                let label = if is_header && value.is_empty() {
-                    format!("Column {}", column_ix + 1)
-                } else {
-                    value.replace('\n', " ↵ ")
-                };
-                div()
-                    .w_48()
-                    .flex_none()
-                    .overflow_hidden()
-                    .px_3()
-                    .py_1p5()
-                    .border_r_1()
-                    .border_color(theme.border)
-                    .whitespace_nowrap()
-                    .truncate()
-                    .text_sm()
-                    .text_color(theme.foreground)
-                    .child(
-                        Label::new(label)
-                            .id(("delimited-cell", row_ix * column_count + column_ix))
-                            .w_full()
-                            .truncate(),
-                    )
-            }));
-        if is_header {
-            row_element
-                .id("delimited-table-header")
-                .test_support()
-                .into_any_element()
-        } else {
-            row_element.into_any_element()
-        }
-    }
-
-    fn render_delimited_preview(tab: &EditorTab, cx: &App) -> Option<AnyElement> {
-        let table = tab.delimited_table.as_ref()?;
-        let theme = cx.theme();
-        let rows_truncated = table.total_rows() > table.rows().len();
-        let columns_truncated = table.total_columns() > table.displayed_columns();
-        let truncation = match (rows_truncated, columns_truncated) {
-            (true, true) => Some(format!(
-                "Showing {} of {} rows and {} of {} columns. Remaining data is available in Code.",
-                table.rows().len(),
-                table.total_rows(),
-                table.displayed_columns(),
-                table.total_columns()
-            )),
-            (true, false) => Some(format!(
-                "Showing {} of {} rows. Remaining data is available in Code.",
-                table.rows().len(),
-                table.total_rows()
-            )),
-            (false, true) => Some(format!(
-                "Showing {} of {} columns. Remaining data is available in Code.",
-                table.displayed_columns(),
-                table.total_columns()
-            )),
-            (false, false) => None,
-        };
-        let content = if table.rows().is_empty() {
-            v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child("No rows to preview"),
-                )
-                .into_any_element()
-        } else {
-            v_flex()
-                .id("delimited-table-content")
-                .test_support()
-                .w(rems(table.displayed_columns() as f32 * 12.))
-                .flex_none()
-                .children(table.rows().iter().enumerate().map(|(row_ix, row)| {
-                    Self::render_delimited_row(row, row_ix, table.displayed_columns(), cx)
-                }))
-                .into_any_element()
-        };
-        Some(
-            v_flex()
-                .id("delimited-table-preview")
-                .test_support()
-                .size_full()
-                .min_w_0()
-                .min_h_0()
-                .bg(theme.background)
-                .text_color(theme.foreground)
-                .when_some(truncation, |preview, message| {
-                    preview.child(
-                        h_flex()
-                            .id("delimited-truncation-notice")
-                            .test_support()
-                            .aria_label(message.clone())
-                            .w_full()
-                            .flex_none()
-                            .px_3()
-                            .py_2()
-                            .gap_2()
-                            .items_center()
-                            .bg(theme.warning)
-                            .text_color(theme.warning_foreground)
-                            .text_xs()
-                            .child(Icon::new(IconName::TriangleAlert).xsmall())
-                            .child(message),
-                    )
-                })
-                .child(
-                    div()
-                        .id("delimited-table-viewport")
-                        .test_support()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .child(div().size_full().overflow_scrollbar().child(content)),
-                )
-                .into_any_element(),
-        )
-    }
-
-    fn render_svg_preview(tab: &EditorTab, cx: &App) -> AnyElement {
-        let theme = cx.theme();
-        let error = tab.svg_error.as_ref().map(|details| {
-            h_flex()
-                .id("svg-image-error")
-                .test_support()
-                .aria_label(format!(
-                    "The SVG XML is invalid. Fix the source to restore the preview. {details}"
-                ))
-                .w_full()
-                .flex_shrink_0()
-                .px_3()
-                .py_2()
-                .gap_2()
-                .items_center()
-                .border_b_1()
-                .border_color(theme.border)
-                .bg(theme.muted)
-                .child(Icon::new(IconName::TriangleAlert).text_color(theme.warning))
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .gap_0p5()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(theme.foreground)
-                                .child("The SVG XML is invalid"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("Fix the source to restore the preview."),
-                        ),
-                )
-                .into_any_element()
-        });
-        if let Some(inspection) = &tab.image_inspection {
-            return v_flex()
-                .id("svg-image-preview")
-                .test_support()
-                .size_full()
-                .min_w_0()
-                .min_h_0()
-                .when_some(error, |element, banner| element.child(banner))
-                .child(div().flex_1().min_w_0().min_h_0().child(inspection.clone()))
-                .into_any_element();
-        }
-        if let Some(error) = error {
-            return v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .child(error)
-                .into_any_element();
-        }
-        v_flex()
-            .id("svg-image-loading")
-            .test_support()
-            .aria_label("Rendering SVG…")
-            .size_full()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("Rendering SVG…"),
-            )
-            .into_any_element()
-    }
-
-    fn render_mermaid_preview(tab: &EditorTab, cx: &App) -> AnyElement {
-        let theme = cx.theme();
-        if let Some(details) = &tab.mermaid_error {
-            return v_flex()
-                .size_full()
-                .min_w_0()
-                .min_h_0()
-                .gap_2()
-                .p_4()
-                .child(
-                    h_flex()
-                        .id("mermaid-image-error")
-                        .test_support()
-                        .aria_label(format!("Mermaid preview unavailable. {details}"))
-                        .w_full()
-                        .flex_shrink_0()
-                        .px_3()
-                        .py_2()
-                        .gap_2()
-                        .items_center()
-                        .rounded(theme.radius)
-                        .border_1()
-                        .border_color(theme.warning)
-                        .bg(theme.muted)
-                        .child(Icon::new(IconName::TriangleAlert).text_color(theme.warning))
-                        .child(
-                            v_flex()
-                                .min_w_0()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .text_color(theme.foreground)
-                                        .child("Couldn’t render the Mermaid diagram"),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(details.clone()),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .font_family(theme.mono_font_family.clone())
-                        .id("mermaid-source")
-                        .test_support()
-                        .aria_label(format!("Mermaid source\n{}", tab.preview_content))
-                        .w_full()
-                        .px_3()
-                        .py_2()
-                        .rounded(theme.radius)
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.muted)
-                        .text_xs()
-                        .text_color(theme.foreground)
-                        .child(tab.preview_content.clone()),
-                )
-                .into_any_element();
-        }
-        if let Some(inspection) = &tab.image_inspection {
-            return v_flex()
-                .id("mermaid-image-preview")
-                .test_support()
-                .aria_label(if OxideTheme::read(cx).palette.is_dark {
-                    "Mermaid preview · Dark theme"
-                } else {
-                    "Mermaid preview · Light theme"
-                })
-                .size_full()
-                .min_w_0()
-                .min_h_0()
-                .child(inspection.clone())
-                .into_any_element();
-        }
-        v_flex()
-            .id("mermaid-image-loading")
-            .test_support()
-            .aria_label("Rendering Mermaid diagram…")
-            .size_full()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("Rendering Mermaid diagram…"),
-            )
-            .into_any_element()
-    }
-
-    fn render_raster_preview(tab: &EditorTab, cx: &App) -> AnyElement {
-        let theme = cx.theme();
-        if tab.loading {
-            return v_flex()
-                .id("raster-image-loading")
-                .test_support()
-                .aria_label("Loading image…")
-                .size_full()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child("Loading image…"),
-                )
-                .into_any_element();
-        }
-        if let Some(error) = &tab.raster_error {
-            let (id, title, detail) = match error {
-                RasterPreviewError::TooLarge { size, limit } => (
-                    "raster-image-oversized",
-                    "Image is too large to preview".to_string(),
-                    format!(
-                        "{} exceeds the {} preview limit.",
-                        human_readable_size(*size),
-                        human_readable_size(*limit)
-                    ),
-                ),
-                RasterPreviewError::Decode(details) => (
-                    "raster-image-error",
-                    "Couldn’t decode this image".to_string(),
-                    format!("The file is corrupted or uses an unsupported encoding. {details}"),
-                ),
-                RasterPreviewError::Read(details) => (
-                    "raster-image-error",
-                    "Couldn’t open this image".to_string(),
-                    details.clone(),
-                ),
-            };
-            return v_flex()
-                .id(id)
-                .test_support()
-                .aria_label(format!("{title}. {detail}"))
-                .size_full()
-                .items_center()
-                .justify_center()
-                .child(
-                    v_flex()
-                        .max_w(px(420.))
-                        .p_4()
-                        .gap_2()
-                        .items_center()
-                        .child(Icon::new(IconName::TriangleAlert).text_color(theme.warning))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_semibold()
-                                .text_color(theme.foreground)
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_center()
-                                .text_color(theme.muted_foreground)
-                                .child(detail),
-                        ),
-                )
-                .into_any_element();
-        }
-        if let Some(inspection) = &tab.image_inspection {
-            return div()
-                .id("raster-image-preview")
-                .test_support()
-                .size_full()
-                .min_w_0()
-                .min_h_0()
-                .child(inspection.clone())
-                .into_any_element();
-        }
-        v_flex()
-            .id("raster-image-error")
-            .test_support()
-            .aria_label("Image preview unavailable.")
-            .size_full()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("Image preview unavailable."),
-            )
-            .into_any_element()
     }
 
     fn take_or_toggle_modal(
@@ -4331,7 +3782,7 @@ impl CodeWorkbenchView {
             return;
         }
         let path = tab.path.clone();
-        let text = tab.editor_state.read(cx).value().to_string();
+        let text = tab.editor_text(cx);
         let (line, col) = clamp_line_col(&text, line_1based, col_1based);
         self.jump_to(&path, line, col, window, cx);
     }
@@ -4340,7 +3791,9 @@ impl CodeWorkbenchView {
         if self.take_or_toggle_modal(EditorModalKind::GoToLine, window, cx) {
             return;
         }
-        self.reveal_active_editor(window, cx);
+        if !self.reveal_active_editor(window, cx) {
+            return;
+        }
         let Some(tab) = self.active_tab() else {
             return;
         };
@@ -4395,7 +3848,9 @@ impl CodeWorkbenchView {
         if self.take_or_toggle_modal(EditorModalKind::GoToSymbol, window, cx) {
             return;
         }
-        self.reveal_active_editor(window, cx);
+        if !self.reveal_active_editor(window, cx) {
+            return;
+        }
         let Some(tab) = self.active_tab() else {
             return;
         };
@@ -4404,7 +3859,7 @@ impl CodeWorkbenchView {
         }
         let path = tab.path.clone();
         let effective_lang = tab.effective_language();
-        let current_text = tab.editor_state.read(cx).value().to_string();
+        let current_text = tab.editor_text(cx);
         let fetch = match self.server_language_for(&effective_lang) {
             Some(srv) => self
                 .lsp
@@ -4531,7 +3986,9 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.reveal_active_editor(window, cx);
+        if !self.reveal_active_editor(window, cx) {
+            return;
+        }
         if let Some(tab) = self.active_tab() {
             tab.editor_state
                 .update(cx, |s, cx| s.open_search(false, cx));
@@ -4544,7 +4001,9 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.reveal_active_editor(window, cx);
+        if !self.reveal_active_editor(window, cx) {
+            return;
+        }
         if let Some(tab) = self.active_tab() {
             tab.editor_state.update(cx, |s, cx| s.open_search(true, cx));
         }
@@ -4556,14 +4015,17 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(tab) = self.active_tab() {
-            tab.editor_state
-                .update(cx, |s, cx| s.show_completions(window, cx));
-        }
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        editor_state.update(cx, |state, cx| state.show_completions(window, cx));
     }
 
     fn navigate_problem(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.reveal_active_editor(window, cx);
+        if !self.reveal_active_editor(window, cx) {
+            return;
+        }
         let Some(tab) = self.active_tab() else {
             return;
         };
@@ -4598,10 +4060,12 @@ impl CodeWorkbenchView {
     }
 
     fn on_quick_fix_action(&mut self, _: &QuickFix, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.active_tab() {
-            tab.editor_state.update(cx, |s, cx| s.focus(window, cx));
-            window.dispatch_action(Box::new(ToggleCodeActions), cx);
-        }
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        editor_state.update(cx, |state, cx| state.focus(window, cx));
+        window.dispatch_action(Box::new(ToggleCodeActions), cx);
     }
 
     fn on_jump_to_matching_bracket_action(
@@ -4629,7 +4093,9 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.reveal_active_editor(window, cx);
+        if !self.reveal_active_editor(window, cx) {
+            return;
+        }
         let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
             cx.propagate();
             return;
@@ -4661,6 +4127,10 @@ impl CodeWorkbenchView {
             cx.propagate();
             return;
         }
+        if self.active_tab().is_none_or(|tab| !tab.has_text_buffer()) {
+            cx.propagate();
+            return;
+        }
         let Some(target) = self.nav_back.pop_back() else {
             return;
         };
@@ -4678,6 +4148,10 @@ impl CodeWorkbenchView {
     ) {
         if self.active_focused_editor(window, cx).is_none() && !self.focus_handle.is_focused(window)
         {
+            cx.propagate();
+            return;
+        }
+        if self.active_tab().is_none_or(|tab| !tab.has_text_buffer()) {
             cx.propagate();
             return;
         }
@@ -4848,7 +4322,7 @@ impl CodeWorkbenchView {
             cx.notify();
             return;
         };
-        let current_text = tab.editor_state.read(cx).value().to_string();
+        let current_text = tab.editor_text(cx);
         let Some(task) = self.lsp.rename(
             &srv,
             &prompt.rel_path,
@@ -5308,6 +4782,9 @@ impl CodeWorkbenchView {
         cx: &App,
     ) -> Option<(Entity<EditorState>, bool)> {
         let tab = self.active_tab()?;
+        if !tab.has_text_buffer() || tab.view_mode == FileViewMode::Preview {
+            return None;
+        }
         if !tab
             .editor_state
             .read(cx)
@@ -5903,11 +5380,56 @@ impl Drop for CodeWorkbenchView {
     }
 }
 
+fn image_preview_status(tab: &EditorTab, cx: &App) -> Option<(&'static str, String)> {
+    let (status_id, label, byte_size) = match tab.preview_capability {
+        PreviewCapability::PreviewOnly(format) => (
+            "raster-image-status",
+            PreviewState::image_format_label(format),
+            tab.size,
+        ),
+        PreviewCapability::DualMode(super::preview::PreviewKind::Svg)
+            if tab.view_mode != FileViewMode::Code =>
+        {
+            (
+                "svg-image-status",
+                "SVG",
+                tab.preview_state.content.len() as u64,
+            )
+        }
+        PreviewCapability::DualMode(super::preview::PreviewKind::Mermaid)
+            if tab.view_mode != FileViewMode::Code =>
+        {
+            (
+                "mermaid-image-status",
+                "Mermaid",
+                tab.preview_state.content.len() as u64,
+            )
+        }
+        _ => return None,
+    };
+    let mut status = format!("{label} · ");
+    if let Some((width, height)) = tab
+        .preview_state
+        .image_inspection
+        .as_ref()
+        .and_then(|inspection| inspection.read(cx).natural_size())
+    {
+        status.push_str(&format!("{width} × {height} px · "));
+    }
+    status.push_str(&human_readable_size(byte_size));
+    if let Some(inspection) = &tab.preview_state.image_inspection {
+        status.push_str(&format!(" · {}%", inspection.read(cx).zoom_percentage()));
+    }
+    Some((status_id, status))
+}
+
 impl Render for CodeWorkbenchView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity().downgrade();
         let (dual_mode_preview, dual_mode_split) = match self.active_view_mode() {
-            Some(FileViewMode::Split) => (None, self.render_active_dual_mode_split(&view, cx)),
+            Some(FileViewMode::Split) => {
+                (None, self.render_active_dual_mode_split(&view, window, cx))
+            }
             Some(FileViewMode::Preview) => (self.render_active_dual_mode_preview(&view, cx), None),
             _ => (None, None),
         };
@@ -5921,63 +5443,12 @@ impl Render for CodeWorkbenchView {
             .map(|tab| tab.line_ending);
         let active_preview_capability = active_tab.map(|tab| tab.preview_capability);
         let active_view_mode = active_tab.map(|tab| tab.view_mode);
-        let active_raster_status = active_tab.and_then(|tab| {
-            let format = tab.preview_capability.image_format()?;
-            let mut status = format!("{} · ", raster_format_label(format));
-            if let Some((width, height)) = tab
-                .image_inspection
-                .as_ref()
-                .and_then(|inspection| inspection.read(cx).natural_size())
-            {
-                status.push_str(&format!("{width} × {height} px · "));
-            }
-            status.push_str(&human_readable_size(tab.size));
-            if let Some(inspection) = &tab.image_inspection {
-                status.push_str(&format!(" · {}%", inspection.read(cx).zoom_percentage()));
-            }
-            Some(status)
-        });
-        let active_svg_status = active_tab.and_then(|tab| {
-            if !tab.preview_capability.is_svg() || tab.view_mode == FileViewMode::Code {
-                return None;
-            }
-            let mut status = "SVG · ".to_string();
-            if let Some((width, height)) = tab
-                .image_inspection
-                .as_ref()
-                .and_then(|inspection| inspection.read(cx).natural_size())
-            {
-                status.push_str(&format!("{width} × {height} px · "));
-            }
-            status.push_str(&human_readable_size(tab.preview_content.len() as u64));
-            if let Some(inspection) = &tab.image_inspection {
-                status.push_str(&format!(" · {}%", inspection.read(cx).zoom_percentage()));
-            }
-            Some(status)
-        });
-        let active_mermaid_status = active_tab.and_then(|tab| {
-            if !tab.preview_capability.is_mermaid() || tab.view_mode == FileViewMode::Code {
-                return None;
-            }
-            let mut status = "Mermaid · ".to_string();
-            if let Some((width, height)) = tab
-                .image_inspection
-                .as_ref()
-                .and_then(|inspection| inspection.read(cx).natural_size())
-            {
-                status.push_str(&format!("{width} × {height} px · "));
-            }
-            status.push_str(&human_readable_size(tab.preview_content.len() as u64));
-            if let Some(inspection) = &tab.image_inspection {
-                status.push_str(&format!(" · {}%", inspection.read(cx).zoom_percentage()));
-            }
-            Some(status)
-        });
+        let active_image_status = active_tab.and_then(|tab| image_preview_status(tab, cx));
         let active_delimited_status = active_tab.and_then(|tab| {
             if tab.view_mode == FileViewMode::Code {
                 return None;
             }
-            let table = tab.delimited_table.as_ref()?;
+            let table = tab.preview_state.delimited_table.as_ref()?;
             Some(format!(
                 "{} rows · {} columns",
                 table.total_rows(),
@@ -6109,7 +5580,7 @@ impl Render for CodeWorkbenchView {
                                     tab.path.rsplit('/').next().unwrap_or(&tab.path).to_string();
                                 let is_active = self.active_path.as_deref() == Some(path.as_str());
                                 let is_dirty = tab.dirty;
-                                let is_preview = tab.preview;
+                                let is_unpinned = tab.unpinned;
                                 let p_select = path.clone();
                                 let p_close = path.clone();
                                 let p_ctx = path;
@@ -6207,7 +5678,7 @@ impl Render for CodeWorkbenchView {
                                             .text_xs()
                                             .max_w(px(180.))
                                             .truncate()
-                                            .when(is_preview, |el| el.italic())
+                                            .when(is_unpinned, |el| el.italic())
                                             .text_color(if is_active {
                                                 theme.tab_active_foreground
                                             } else {
@@ -6549,7 +6020,11 @@ impl Render for CodeWorkbenchView {
                     })
                     .child(if let Some(tab) = self.active_tab() {
                         if tab.preview_capability.is_preview_only() {
-                            Self::render_raster_preview(tab, cx)
+                            super::preview_render::render_raster_preview(
+                                &tab.preview_state,
+                                tab.loading,
+                                cx,
+                            )
                         } else if tab.binary {
                             v_flex()
                                 .id("binary-file-card")
@@ -6992,34 +6467,10 @@ impl Render for CodeWorkbenchView {
                                         .child(status),
                                 )
                             })
-                            .when_some(active_raster_status, |el, status| {
+                            .when_some(active_image_status, |el, (id, status)| {
                                 el.child(
                                     div()
-                                        .id("raster-image-status")
-                                        .test_support()
-                                        .aria_label(status.clone())
-                                        .whitespace_nowrap()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(status),
-                                )
-                            })
-                            .when_some(active_svg_status, |el, status| {
-                                el.child(
-                                    div()
-                                        .id("svg-image-status")
-                                        .test_support()
-                                        .aria_label(status.clone())
-                                        .whitespace_nowrap()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(status),
-                                )
-                            })
-                            .when_some(active_mermaid_status, |el, status| {
-                                el.child(
-                                    div()
-                                        .id("mermaid-image-status")
+                                        .id(id)
                                         .test_support()
                                         .aria_label(status.clone())
                                         .whitespace_nowrap()

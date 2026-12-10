@@ -302,14 +302,14 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
     ShortcutSpec {
         id: ShortcutActionId::TogglePreview,
         category: ShortcutCategory::Code,
-        label: "Toggle Preview",
+        label: "Toggle preview",
         default_binding: "Mod+Shift+V",
         scope: ShortcutScope::Code,
     },
     ShortcutSpec {
         id: ShortcutActionId::ToggleSplitPreview,
         category: ShortcutCategory::Code,
-        label: "Toggle Split Preview",
+        label: "Toggle split preview",
         default_binding: "Mod+Alt+V",
         scope: ShortcutScope::Code,
     },
@@ -1342,6 +1342,20 @@ mod tests {
         assert_eq!(zoom_reset.to_gpui_keystroke(), "secondary-0");
         assert_eq!(format_shortcut("Mod+0", true), "⌘0");
         assert_eq!(format_shortcut("Mod+0", false), "Ctrl+0");
+    }
+
+    #[test]
+    fn preview_shortcut_labels_use_sentence_case() {
+        for (id, expected) in [
+            (ShortcutActionId::TogglePreview, "Toggle preview"),
+            (ShortcutActionId::ToggleSplitPreview, "Toggle split preview"),
+        ] {
+            let spec = SHORTCUT_SPECS
+                .iter()
+                .find(|spec| spec.id == id)
+                .expect("preview shortcut spec");
+            assert_eq!(spec.label, expected);
+        }
     }
 
     #[test]

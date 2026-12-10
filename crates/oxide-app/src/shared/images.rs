@@ -16,7 +16,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, Global, Image, ImageFormat, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, RenderImage, SharedString, Styled as _, Task,
-    TestSupportExt as _, Window, div, px,
+    TestSupportExt as _, Window, div, px, rems,
 };
 use oxide_core::SignedImage;
 
@@ -716,7 +716,9 @@ impl Render for ImageLightboxView {
         let theme = cx.theme();
         let palette = OxideTheme::read(cx).palette;
         let viewport = window.viewport_size();
+        // Viewport-derived dialog geometry is physical; fixed chrome remains on the rem scale.
         let canvas_h = (f32::from(viewport.height) * 0.72).max(280.0);
+        let inspection_chrome = f32::from(rems(4.0).to_pixels(window.rem_size()));
         let natural_size = self.inspection.read(cx).natural_size();
         let url = self.url.clone();
         let workspace_model = self.workspace_model.clone();
@@ -731,7 +733,7 @@ impl Render for ImageLightboxView {
             .child(
                 h_flex()
                     .w_full()
-                    .h(px(44.0))
+                    .h_11()
                     .flex_shrink_0()
                     .px_3()
                     .gap_2()
@@ -796,7 +798,10 @@ impl Render for ImageLightboxView {
                                         }),
                                 )
                             })
-                            .child(div().w(px(1.0)).h(px(16.0)).bg(palette.border))
+                            .child(
+                                // One physical pixel is intentional for the toolbar hairline.
+                                div().w(px(1.0)).h_4().bg(palette.border),
+                            )
                             .child(
                                 Button::new("lightbox-close")
                                     .xsmall()
@@ -816,7 +821,7 @@ impl Render for ImageLightboxView {
             .child(
                 div()
                     .w_full()
-                    .h(px(canvas_h + 64.0))
+                    .h(px(canvas_h + inspection_chrome))
                     .child(self.inspection.clone()),
             )
     }
@@ -898,6 +903,7 @@ fn open_image_lightbox_inner(
     cx: &mut App,
 ) {
     let vp = window.viewport_size();
+    // Physical exception: the dialog is clamped against the measured native window, not rem zoom.
     let dialog_w = (f32::from(vp.width) * 0.88).clamp(480.0, 1200.0);
     let title: SharedString = if alt.trim().is_empty() {
         "Image preview".into()

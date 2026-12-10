@@ -1675,6 +1675,8 @@ impl WorkspaceShell {
                         if show_code {
                             row.child(
                                 div()
+                                    .id("workspace-terminal-half")
+                                    .test_support()
                                     .w(px(split_bounds.value))
                                     .min_w(px(split_bounds.min))
                                     .h_full()
@@ -1683,7 +1685,16 @@ impl WorkspaceShell {
                                     .child(term_el),
                             )
                         } else {
-                            row.child(div().flex_1().min_w_0().h_full().min_h_0().child(term_el))
+                            row.child(
+                                div()
+                                    .id("workspace-terminal-half")
+                                    .test_support()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .min_h_0()
+                                    .child(term_el),
+                            )
                         }
                     })
                     .when(show_code, |row| {
@@ -1691,6 +1702,8 @@ impl WorkspaceShell {
                             let m_reset_split = self.model.clone();
                             row.child(
                                 div()
+                                    .id("workspace-code-half")
+                                    .test_support()
                                     .relative()
                                     .flex_1()
                                     .min_w_0()

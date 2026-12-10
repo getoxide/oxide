@@ -22,7 +22,7 @@ use oxide_app_lib::editor::preview::{
     DELIMITED_PREVIEW_COLUMN_LIMIT, DELIMITED_PREVIEW_ROW_LIMIT, FileViewMode,
 };
 use oxide_app_lib::editor::workbench::CodeWorkbenchView;
-use oxide_app_lib::shared::images::open_image_lightbox;
+use oxide_app_lib::shared::images::{GithubImageCache, open_image_lightbox};
 use oxide_app_lib::shared::menu::context_menu_item;
 use oxide_app_lib::shortcuts::{
     SHORTCUT_SPECS, ShortcutActionId, ShortcutCategory, ShortcutsGlobal,
@@ -454,6 +454,86 @@ fn code_workbench_raster_preview_supports_native_inspection_controls(cx: &mut Te
 }
 
 #[gpui_kit::test]
+fn code_workbench_raster_rejects_text_editor_shortcuts(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("raster-shortcuts");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(
+        repo_dir.join("pixel.png"),
+        synthetic_raster_bytes(image::ImageFormat::Png),
+    )
+    .expect("write PNG");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("pixel.png".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "tab");
+
+    let (navigate_back, navigate_forward) = if cfg!(target_os = "macos") {
+        ("ctrl--", "shift-ctrl--")
+    } else {
+        ("alt-left", "alt-right")
+    };
+    for shortcut in [
+        "secondary-s",
+        "secondary-f",
+        "alt-secondary-f",
+        "ctrl-g",
+        "shift-secondary-o",
+        "f12",
+        "f8",
+        "shift-f8",
+        "f2",
+        "shift-alt-f",
+        "ctrl-space",
+        "secondary-.",
+        navigate_back,
+        navigate_forward,
+        "alt-secondary-i",
+        "shift-secondary-space",
+    ] {
+        cx.simulate_keystrokes(handle, shortcut);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                wb.read(cx).active_view_mode(),
+                Some(FileViewMode::Preview),
+                "{shortcut}"
+            );
+            assert!(window.try_find("code-editor-view").is_none(), "{shortcut}");
+            assert!(!window.has_active_dialog(cx), "{shortcut}");
+            let editor = wb
+                .read(cx)
+                .active_editor_state()
+                .expect("inert raster editor")
+                .clone();
+            assert_eq!(editor.read(cx).value().to_string(), "", "{shortcut}");
+            assert!(!editor.read(cx).search_session().open, "{shortcut}");
+            assert!(
+                !editor.read(cx).focus_handle(cx).is_focused(window),
+                "{shortcut}"
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
 fn code_workbench_svg_defaults_to_native_preview(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().expect("tempdir");
     let core = Arc::new(Core::open(temp.path()).expect("open core"));
@@ -598,6 +678,58 @@ fn code_workbench_svg_supports_modes_and_native_inspection_controls(cx: &mut Tes
         window.render_frame(cx);
         assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Preview));
         assert!(window.try_find("svg-split").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn code_workbench_narrow_split_zoom_matches_the_rendered_image(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("narrow-svg-split");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let source = r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"><rect width="400" height="300" fill="#336699"/></svg>"##;
+    std::fs::write(repo_dir.join("wide.svg"), source).expect("write SVG");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 480., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("wide.svg".to_string(), true, window, cx);
+            view.set_maximized_code(true, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("split-view-mode", cx);
+        // Flush the viewport measurement into the retained inspection state before reading status.
+        window.render_frame(cx);
+        assert!(window.find("svg-preview-pane").bounds().size.width < px(320.));
+        for action in ["initial-fit", "zoom-in"] {
+            if action == "zoom-in" {
+                window.click("image-zoom-in", cx);
+            }
+            let status_target = window.find("svg-image-status");
+            let status = status_target.label().unwrap_or("");
+            let percentage = status
+                .rsplit(" · ")
+                .next()
+                .and_then(|value| value.strip_suffix('%'))
+                .and_then(|value| value.parse::<u32>().ok())
+                .expect("status includes zoom percentage");
+            let rendered_width = window.find("image-inspection-content").bounds().size.width;
+            let rendered_percentage = (f32::from(rendered_width) * 100.0 / 400.0).round() as u32;
+            assert_eq!(percentage, rendered_percentage, "{action}: {status}");
+        }
     })
     .unwrap();
 }
@@ -925,6 +1057,90 @@ fn code_workbench_previews_every_raster_format_including_animated_sources(cx: &m
             assert!(
                 status.starts_with(&format!("{format} · 2 × 3 px · ")),
                 "{path}: {status}"
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn code_workbench_animated_rasters_schedule_and_paint_the_next_frame(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("animated-rasters");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let fixtures = [
+        (
+            "animated.gif",
+            GpuiImageFormat::Gif,
+            synthetic_animated_gif(),
+        ),
+        (
+            "animated.webp",
+            GpuiImageFormat::Webp,
+            synthetic_animated_webp(),
+        ),
+    ];
+    for (path, _, bytes) in &fixtures {
+        std::fs::write(repo_dir.join(path), bytes).expect("write animated fixture");
+    }
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+
+    for (path, format, bytes) in fixtures {
+        cx.update_window(handle, |_, window, cx| {
+            window.activate_window();
+            wb.update(cx, |view, cx| {
+                view.open_file(path.to_string(), true, window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let rendered = cx
+            .update_window(handle, |_, window, cx| {
+                assert!(window.is_window_active(), "{path} test window is active");
+                assert!(
+                    !cx.reduce_motion(),
+                    "animation must be enabled for this test"
+                );
+                window.render_frame(cx);
+                assert!(window.try_find("raster-image-preview").is_some(), "{path}");
+                let image = Arc::new(GpuiImage::from_bytes(format, bytes));
+                let rendered = image
+                    .get_render_image(window, cx)
+                    .expect("decode animated image through GPUI");
+                assert_eq!(rendered.frame_count(), 2, "{path}");
+                assert!(
+                    window.has_image_frame_atlas_entry(rendered.id, 0),
+                    "{path} must paint its first frame"
+                );
+                assert!(
+                    !window.has_image_frame_atlas_entry(rendered.id, 1),
+                    "{path} must not begin on its second frame"
+                );
+                assert!(
+                    window.simulate_next_frame(cx) > 0,
+                    "{path} must schedule animation-frame callbacks"
+                );
+                rendered
+            })
+            .unwrap();
+
+        // GPUI's animated-image scheduler uses wall-clock `Instant`, not the test executor clock.
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.has_image_frame_atlas_entry(rendered.id, 1),
+                "{path} must advance to and paint its second frame"
             );
         })
         .unwrap();
@@ -1613,9 +1829,22 @@ fn code_workbench_markdown_mermaid_renders_inline_opens_lightbox_and_recovers_er
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("markdown-preview").is_some());
-        assert!(window.try_find("markdown-mermaid:1").is_some());
-        assert!(window.try_find("markdown-mermaid:3").is_some());
-        let error = window.find("markdown-mermaid-error:4");
+        let diagrams = window.find_all_by_label("Mermaid diagram · Dark theme");
+        assert_eq!(diagrams.len(), 2);
+        assert!(
+            diagrams
+                .iter()
+                .all(|diagram| diagram.role() == Some(gpui_kit::Role::Button))
+        );
+        let error = window
+            .elements()
+            .into_iter()
+            .find(|target| {
+                target
+                    .label()
+                    .is_some_and(|label| label.starts_with("Mermaid preview unavailable."))
+            })
+            .expect("invalid Mermaid error");
         assert!(
             error
                 .label()
@@ -1624,13 +1853,14 @@ fn code_workbench_markdown_mermaid_renders_inline_opens_lightbox_and_recovers_er
         );
         assert!(
             window
-                .find("markdown-mermaid-source:4")
+                .find_by_label("Mermaid source\nflowchart LR\n  A[unterminated --> B")
                 .label()
                 .unwrap_or("")
                 .contains("A[unterminated --> B")
         );
 
-        window.click("markdown-mermaid:1", cx);
+        let first_diagram = diagrams[0].path().last().expect("diagram ID").clone();
+        window.click(first_diagram, cx);
         assert!(window.try_find("github-image-lightbox").is_some());
         window.click("lightbox-zoom-in", cx);
         assert_eq!(window.find("lightbox-zoom-readout").label(), Some("125%"));
@@ -1655,8 +1885,17 @@ fn code_workbench_markdown_mermaid_renders_inline_opens_lightbox_and_recovers_er
     cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.try_find("markdown-mermaid-error:4").is_none());
-        assert!(window.try_find("markdown-mermaid:4").is_some());
+        assert!(!window.elements().into_iter().any(|target| {
+            target
+                .label()
+                .is_some_and(|label| label.starts_with("Mermaid preview unavailable."))
+        }));
+        assert_eq!(
+            window
+                .find_all_by_label("Mermaid diagram · Dark theme")
+                .len(),
+            3
+        );
     })
     .unwrap();
 
@@ -1677,10 +1916,7 @@ fn code_workbench_markdown_mermaid_renders_inline_opens_lightbox_and_recovers_er
         cx.run_until_parked();
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            assert_eq!(
-                window.find("markdown-mermaid:1").label(),
-                Some(expected_label)
-            );
+            assert_eq!(window.find_all_by_label(expected_label).len(), 3);
         })
         .unwrap();
     }
@@ -1729,9 +1965,11 @@ fn code_workbench_markdown_loads_local_raster_and_svg_and_opens_lightbox(cx: &mu
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         let raster = "markdown-local-image:../assets/pixel%20one.png?raw=1#preview:0";
-        let vector = "markdown-local-image:./vector.svg:1";
+        let vector = "markdown-local-image:./vector.svg:0";
         assert!(window.find(raster).visible());
         assert!(window.find(vector).visible());
+        assert_eq!(window.find(raster).role(), Some(gpui_kit::Role::Button));
+        assert_eq!(window.find(vector).role(), Some(gpui_kit::Role::Button));
         window.click(raster, cx);
     })
     .unwrap();
@@ -1788,15 +2026,15 @@ fn code_workbench_markdown_local_image_failures_have_safe_fallbacks(cx: &mut Tes
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        for (source, segment_ix) in [
-            ("missing.png", 0),
-            ("corrupt.png", 1),
-            ("oversize.png", 2),
-            ("../outside.png", 3),
-            ("/etc/passwd", 4),
-            ("broken.svg", 5),
+        for source in [
+            "missing.png",
+            "corrupt.png",
+            "oversize.png",
+            "../outside.png",
+            "/etc/passwd",
+            "broken.svg",
         ] {
-            let fallback = format!("markdown-local-image-fallback:{source}:{segment_ix}");
+            let fallback = format!("markdown-local-image-fallback:{source}:0");
             assert!(
                 window
                     .find(gpui_kit::SharedString::from(fallback.clone()))
@@ -1806,7 +2044,7 @@ fn code_workbench_markdown_local_image_failures_have_safe_fallbacks(cx: &mut Tes
             assert!(
                 window
                     .try_find(gpui_kit::SharedString::from(format!(
-                        "markdown-local-image:{source}:{segment_ix}"
+                        "markdown-local-image:{source}:0"
                     )))
                     .is_none(),
                 "{source} must not render as loaded"
@@ -1814,13 +2052,13 @@ fn code_workbench_markdown_local_image_failures_have_safe_fallbacks(cx: &mut Tes
         }
         assert!(
             window
-                .find("markdown-local-image-fallback:oversize.png:2")
+                .find("markdown-local-image-fallback:oversize.png:0")
                 .label()
                 .is_some_and(|label| label.contains("too large"))
         );
         assert!(
             window
-                .find("markdown-local-image-fallback:broken.svg:5")
+                .find("markdown-local-image-fallback:broken.svg:0")
                 .label()
                 .is_some_and(|label| label.contains("corrupted"))
         );
@@ -1886,13 +2124,96 @@ fn code_workbench_folder_markdown_local_images_update_live_in_split(cx: &mut Tes
             wb.read(cx).active_preview_source(),
             Some("# Updated\n\n<img src=\"./after.svg\" alt=\"After\">\n")
         );
-        assert!(window.find("markdown-local-image:./after.svg:1").visible());
+        assert!(window.find("markdown-local-image:./after.svg:0").visible());
         assert!(
             window
                 .try_find("markdown-local-image:./before.png:0")
                 .is_none()
         );
         assert!(window.try_find("markdown-split").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn code_workbench_markdown_uses_github_cache_and_chips_other_remote_images(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-remote-images");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let github_url = "https://raw.githubusercontent.com/getoxide/oxide/main/assets/preview.png";
+    let external_url = "https://example.com/external.png";
+    std::fs::write(
+        repo_dir.join("README.md"),
+        format!("![Cached]({github_url})\n\n![External]({external_url})\n"),
+    )
+    .expect("write README");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let png = synthetic_raster_bytes(image::ImageFormat::Png);
+    cx.update(|cx| {
+        GithubImageCache::try_entity(cx)
+            .expect("GitHub image cache")
+            .update(cx, |cache, cx| {
+                cache.record_fetched_entry(
+                    github_url.to_string(),
+                    Some((
+                        Arc::new(GpuiImage::from_bytes(GpuiImageFormat::Png, png.clone())),
+                        png.len(),
+                        Some((2, 3)),
+                    )),
+                    cx,
+                );
+            });
+    });
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let opened_by_handler = Rc::clone(&opened);
+    let (handle, wb) = open_test_window(cx, 1000., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+                .with_external_link_handler(Rc::new(move |url, _, _| {
+                    opened_by_handler.borrow_mut().push(url);
+                }))
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("README.md".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cached_id = format!("markdown-remote-image:{github_url}-img-0");
+        assert_eq!(
+            window.find(cached_id.clone()).role(),
+            Some(gpui_kit::Role::Button)
+        );
+        window.click(cached_id.clone(), cx);
+        assert!(window.try_find("github-image-lightbox").is_some());
+        window.click("lightbox-close", cx);
+
+        for _ in 0..16 {
+            if window.find(cached_id.clone()).focused() == Some(true) {
+                break;
+            }
+            window.press("tab", cx);
+        }
+        assert_eq!(window.find(cached_id).focused(), Some(true));
+        window.press("enter", cx);
+        assert!(window.try_find("github-image-lightbox").is_some());
+        window.click("lightbox-close", cx);
+
+        let external_open = format!("markdown-remote-image:{external_url}-img-open-0");
+        window.click(external_open, cx);
+        assert_eq!(opened.borrow().as_slice(), &[external_url.to_string()]);
     })
     .unwrap();
 }
@@ -1935,6 +2256,8 @@ fn workspace_shell_markdown_split_resizes_and_collapses_on_restore(cx: &mut Test
     window.update(|window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("split-view-mode").is_none());
+        assert!(window.try_find("workspace-terminal-half").is_some());
+        assert!(window.try_find("workspace-code-half").is_some());
         model.update(cx, |model, cx| {
             model.toggle_maximize_half(Half::Code, cx);
         });
@@ -1947,6 +2270,11 @@ fn workspace_shell_markdown_split_resizes_and_collapses_on_restore(cx: &mut Test
         window.click("split-view-mode", cx);
         assert_eq!(code.read(cx).active_view_mode(), Some(FileViewMode::Split));
         assert!(window.try_find("markdown-split").is_some());
+        assert!(window.try_find("code-editor-view").is_some());
+        assert!(window.try_find("markdown-preview").is_some());
+        assert!(window.try_find("workspace-terminal-half").is_none());
+        assert!(window.try_find("workspace-code-half").is_some());
+        // The only two visible centre columns are the same file's Code and Preview.
         assert!(window.try_find("code-editor-view").is_some());
         assert!(window.try_find("markdown-preview").is_some());
 
@@ -1975,6 +2303,8 @@ fn workspace_shell_markdown_split_resizes_and_collapses_on_restore(cx: &mut Test
         );
         assert!(window.try_find("markdown-split").is_none());
         assert!(window.try_find("code-editor-view").is_none());
+        assert!(window.try_find("workspace-terminal-half").is_some());
+        assert!(window.try_find("workspace-code-half").is_some());
 
         model.update(cx, |model, cx| {
             model.toggle_maximize_half(Half::Code, cx);
@@ -2420,8 +2750,8 @@ fn workspace_shell_markdown_external_link_uses_confirmation_flow(cx: &mut TestAp
 #[gpui_kit::test]
 fn markdown_preview_shortcuts_respect_terminal_priority(cx: &mut TestAppContext) {
     for (id, label) in [
-        (ShortcutActionId::TogglePreview, "Toggle Preview"),
-        (ShortcutActionId::ToggleSplitPreview, "Toggle Split Preview"),
+        (ShortcutActionId::TogglePreview, "Toggle preview"),
+        (ShortcutActionId::ToggleSplitPreview, "Toggle split preview"),
     ] {
         let spec = SHORTCUT_SPECS
             .iter()

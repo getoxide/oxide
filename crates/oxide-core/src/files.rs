@@ -48,8 +48,29 @@ pub struct FileContent {
 /// A complete binary file and its on-disk size, loaded within [`MAX_MEDIA_BYTES`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BinaryFileContent {
-    pub bytes: Vec<u8>,
-    pub size: u64,
+    bytes: Vec<u8>,
+    size: u64,
+}
+
+impl BinaryFileContent {
+    pub(crate) fn new(bytes: Vec<u8>, size: u64) -> Self {
+        Self { bytes, size }
+    }
+
+    /// The complete file bytes, bounded by [`MAX_MEDIA_BYTES`].
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The on-disk size in bytes.
+    pub const fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Consumes the result and transfers the bounded byte buffer to its decoder.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
 }
 
 /// The bounded result of a media read. Oversized files return metadata without their bytes.
@@ -337,7 +358,7 @@ pub fn read_binary_file(root: &Path, relative: &str) -> Result<BinaryFileRead> {
             limit: MAX_MEDIA_BYTES,
         });
     }
-    Ok(BinaryFileRead::Loaded(BinaryFileContent { bytes, size }))
+    Ok(BinaryFileRead::Loaded(BinaryFileContent::new(bytes, size)))
 }
 
 /// Up to [`MAX_FILE_BYTES`] of a file, as text. Binary files return no content.

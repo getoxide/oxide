@@ -67,14 +67,14 @@ fn reads_complete_binary_files_in_projects_and_terminal_folders() {
 
     let project_read = core.read_binary_file(project, "blob.bin").unwrap();
     let loaded = project_read.loaded().expect("the small file is loaded");
-    assert_eq!(loaded.bytes, payload);
-    assert_eq!(loaded.size, payload.len() as u64);
+    assert_eq!(loaded.bytes(), payload);
+    assert_eq!(loaded.size(), payload.len() as u64);
 
     let folder = root.to_string_lossy().into_owned();
     let folder_read = core.read_folder_binary_file(&folder, "blob.bin").unwrap();
     let loaded = folder_read.loaded().expect("the small file is loaded");
-    assert_eq!(loaded.bytes, payload);
-    assert_eq!(loaded.size, payload.len() as u64);
+    assert_eq!(loaded.bytes(), payload);
+    assert_eq!(loaded.size(), payload.len() as u64);
 }
 
 #[test]
@@ -86,8 +86,8 @@ fn binary_reads_enforce_the_sixteen_mib_cap_without_returning_oversized_bytes() 
 
     let at_cap = core.read_binary_file(project, "at-cap.bin").unwrap();
     let loaded = at_cap.loaded().expect("a file at the cap is loaded");
-    assert_eq!(loaded.bytes.len(), 16 * 1_048_576);
-    assert_eq!(loaded.size, 16 * 1_048_576);
+    assert_eq!(loaded.bytes().len(), 16 * 1_048_576);
+    assert_eq!(loaded.size(), 16 * 1_048_576);
 
     let too_big = core.read_binary_file(project, "too-big.bin").unwrap();
     assert!(matches!(

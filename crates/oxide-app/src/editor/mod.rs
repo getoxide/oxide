@@ -12,6 +12,8 @@ pub mod lsp;
 mod mermaid;
 pub mod navigation;
 pub mod preview;
+mod preview_render;
+mod preview_state;
 pub mod settings;
 pub mod snippets;
 pub mod visuals;

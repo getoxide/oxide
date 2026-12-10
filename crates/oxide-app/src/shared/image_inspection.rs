@@ -1,4 +1,7 @@
 //! Reusable native image inspection with fit/actual-size zoom, cursor anchoring, pan and backdrops.
+//!
+//! Pixel geometry is limited to measured viewports, natural raster dimensions, cursor deltas and
+//! painted checker quads. Layout minima and inspection spacing are resolved from `rem`.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -15,14 +18,13 @@ use gpui_kit::{
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _,
     Pixels, Point, Render, RenderImage, ScrollEvent, SharedString, StatefulInteractiveElement as _,
     Styled as _, StyledImage as _, TestSupportExt as _, Window, canvas, div, fill, img, point, px,
-    size,
+    rems, size,
 };
 
 use crate::theme::{OxidePalette, OxideTheme};
 
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 8.0;
-const CHECKER_TILE_PX: f32 = 12.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ImageZoomMode {
@@ -76,6 +78,7 @@ pub struct ImageInspectionState {
     panning: Option<PanDrag>,
     backdrop: ImageBackdrop,
     canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
+    canvas_margin: Cell<Option<Pixels>>,
     focus_handle: FocusHandle,
     focus_on_next_render: Cell<bool>,
 }
@@ -115,20 +118,10 @@ impl ImageInspectionState {
             panning: None,
             backdrop: ImageBackdrop::Checkerboard,
             canvas_bounds: Rc::new(Cell::new(Bounds::default())),
+            canvas_margin: Cell::new(None),
             focus_handle: cx.focus_handle(),
             focus_on_next_render: Cell::new(false),
         }
-    }
-
-    pub fn set_image(
-        &mut self,
-        image: Arc<Image>,
-        natural_size: Option<(u32, u32)>,
-        cx: &mut Context<Self>,
-    ) {
-        self.source = ImageSource::Image(image);
-        self.natural_size = natural_size;
-        self.reset_to_fit(cx);
     }
 
     /// Replaces the rasterized image while retaining this inspection surface's identity.
@@ -147,34 +140,37 @@ impl ImageInspectionState {
         self.natural_size
     }
 
-    pub fn zoom_mode(&self) -> ImageZoomMode {
-        self.zoom_mode
-    }
-
-    pub fn backdrop(&self) -> ImageBackdrop {
-        self.backdrop
-    }
-
-    pub fn pan(&self) -> Point<Pixels> {
-        self.pan
-    }
-
     pub fn focus_on_next_render(&self) {
         self.focus_on_next_render.set(true);
     }
 
     pub fn zoom_percentage(&self) -> u32 {
-        let bounds = self.canvas_bounds.get();
-        let scale = self.effective_scale(
-            f32::from(bounds.size.width).max(320.0),
-            f32::from(bounds.size.height).max(240.0),
-        );
+        let (canvas_w, canvas_h) = self.measured_canvas_size();
+        let scale = self.effective_scale(canvas_w, canvas_h);
         (scale * 100.0).round() as u32
     }
 
+    /// Uses the exact measured viewport after layout; the fallback only covers the first frame.
+    fn measured_canvas_size(&self) -> (f32, f32) {
+        let bounds = self.canvas_bounds.get();
+        let width = f32::from(bounds.size.width);
+        let height = f32::from(bounds.size.height);
+        (
+            if width > 1.0 { width } else { 320.0 },
+            if height > 1.0 { height } else { 240.0 },
+        )
+    }
+
+    fn canvas_margin_px(&self) -> f32 {
+        // First-frame fallback: 1.5 rem at Oxide's standard 16 px base. Render replaces it with
+        // the actual rem-resolved margin before any measured viewport is used.
+        self.canvas_margin.get().map_or(24.0, f32::from)
+    }
+
     fn compute_fit_scale(&self, canvas_w: f32, canvas_h: f32) -> f32 {
-        let usable_w = (canvas_w - 24.0).max(120.0);
-        let usable_h = (canvas_h - 24.0).max(120.0);
+        let margin = self.canvas_margin_px();
+        let usable_w = (canvas_w - margin).max(1.0);
+        let usable_h = (canvas_h - margin).max(1.0);
         match self.natural_size {
             Some((width, height)) if width > 0 && height > 0 => (usable_w / width as f32)
                 .min(usable_h / height as f32)
@@ -208,11 +204,8 @@ impl ImageInspectionState {
     }
 
     fn step_zoom(&mut self, factor: f32, cx: &mut Context<Self>) {
-        let bounds = self.canvas_bounds.get();
-        let old_scale = self.effective_scale(
-            f32::from(bounds.size.width).max(320.0),
-            f32::from(bounds.size.height).max(240.0),
-        );
+        let (canvas_w, canvas_h) = self.measured_canvas_size();
+        let old_scale = self.effective_scale(canvas_w, canvas_h);
         let new_scale = (old_scale * factor).clamp(MIN_ZOOM, MAX_ZOOM);
         self.pan = zoom_around_cursor(old_scale, new_scale, self.pan, point(px(0.0), px(0.0)));
         self.zoom_mode = ImageZoomMode::Custom(new_scale);
@@ -233,6 +226,8 @@ impl Render for ImageInspectionState {
         let theme = cx.theme();
         let palette = OxideTheme::read(cx).palette;
         let viewport = window.viewport_size();
+        self.canvas_margin
+            .set(Some(rems(1.5).to_pixels(window.rem_size())));
         let stored_bounds = self.canvas_bounds.get();
         let canvas_w = if f32::from(stored_bounds.size.width) > 1.0 {
             f32::from(stored_bounds.size.width)
@@ -253,7 +248,10 @@ impl Render for ImageInspectionState {
         let zoom_pct = (effective_scale * 100.0).round() as u32;
         let (base_w, base_h) = match self.natural_size {
             Some((width, height)) if width > 0 && height > 0 => (width as f32, height as f32),
-            _ => ((canvas_w - 24.0).max(120.0), (canvas_h - 24.0).max(120.0)),
+            _ => {
+                let margin = self.canvas_margin_px();
+                ((canvas_w - margin).max(1.0), (canvas_h - margin).max(1.0))
+            }
         };
         let display_w = (base_w * effective_scale).max(1.0);
         let display_h = (base_h * effective_scale).max(1.0);
@@ -411,8 +409,7 @@ impl Render for ImageInspectionState {
                             return;
                         }
                         let bounds = this.canvas_bounds.get();
-                        let canvas_w = f32::from(bounds.size.width).max(320.0);
-                        let canvas_h = f32::from(bounds.size.height).max(240.0);
+                        let (canvas_w, canvas_h) = this.measured_canvas_size();
                         let old_scale = this.effective_scale(canvas_w, canvas_h);
                         let new_scale =
                             (old_scale * (delta_y * 0.0025).exp()).clamp(MIN_ZOOM, MAX_ZOOM);
@@ -439,9 +436,7 @@ impl Render for ImageInspectionState {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                            let bounds = this.canvas_bounds.get();
-                            let canvas_w = f32::from(bounds.size.width).max(320.0);
-                            let canvas_h = f32::from(bounds.size.height).max(240.0);
+                            let (canvas_w, canvas_h) = this.measured_canvas_size();
                             if event.click_count >= 2 {
                                 let fit = this.compute_fit_scale(canvas_w, canvas_h);
                                 if matches!(this.zoom_mode, ImageZoomMode::Fit) {
@@ -520,7 +515,7 @@ impl Render for ImageInspectionState {
                                 if backdrop != ImageBackdrop::Checkerboard {
                                     return;
                                 }
-                                let tile = px(CHECKER_TILE_PX);
+                                let tile = rems(0.75).to_pixels(window.rem_size());
                                 let mut row = 0usize;
                                 let mut y = bounds.origin.y;
                                 while y < bounds.bottom() {
@@ -555,6 +550,7 @@ impl Render for ImageInspectionState {
                             .h(px(display_h))
                             .child(
                                 img(self.source.clone())
+                                    .id(self.control_id("animated-image"))
                                     .w_full()
                                     .h_full()
                                     .object_fit(ObjectFit::Contain),

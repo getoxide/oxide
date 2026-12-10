@@ -31,12 +31,16 @@ The Sidebar switch spent the top of the sidebar on a choice that belongs to a Pr
 - **Project row.** No leading chevron and no `×`. A click on the name of another Project selects it and unfolds its Terminals; a click on the active Project's name folds or unfolds them. Close project lives only on the row's menu; each Terminal row keeps its own hover/focus `×`.
 - **Hierarchy.** The active Project row carries an accent tint and an accent bar on its leading edge; the selected Terminal keeps the neutral item fill, so the two never read alike. Terminal rows are indented under their Project on a guide rail, and their hover and selection fills stay inside that indent. A single stylesheet rule governs each fill.
 
+## Amendment: same-file preview inside a maximized Code half
+
+For a dual-mode file, the maximized Code half may show **Code | Preview** of that same file with a draggable divider (#742). This inner split exists only while maximizing the Code half has already hidden the Terminal half, so the centre still has at most two visible columns; it is not another editor group. Restoring the Terminal half collapses the inner split to one Code-or-Preview view before Terminal | Code becomes visible again.
+
 ## Consequences
 
 - **Surface** now means Issues or Pull request; **Code workspace** opens beside the Terminal. `GLOSSARY.md` gains **Terminals view** and **Files view**; the **Sidebar switch** it once held is gone.
 - At the minimum window width (`minWidth` 1064) with the dock open, Terminal and file are never visible together. Accepted.
 - ADR-0009's "Files is a navigator" amendment is superseded for placement: the navigator is the Files view, not a dock Surface.
-- The centre is at most Terminal | Code: no further splits, no top/bottom, no several editor groups.
+- The outer centre is at most Terminal | Code: no top/bottom and no several editor groups. The only nested exception is same-file Code | Preview while the Code half is maximized and Terminal is hidden, as amended above.
 
 ## Considered options
 

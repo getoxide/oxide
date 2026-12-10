@@ -207,6 +207,17 @@ pub(crate) enum PreviewKind {
     Mermaid,
 }
 
+impl PreviewKind {
+    pub(crate) fn element_prefix(self) -> &'static str {
+        match self {
+            Self::Markdown => "markdown",
+            Self::Delimited(_) => "delimited",
+            Self::Svg => "svg",
+            Self::Mermaid => "mermaid",
+        }
+    }
+}
+
 impl PreviewCapability {
     pub(crate) fn is_dual_mode(self) -> bool {
         matches!(self, Self::DualMode(_))

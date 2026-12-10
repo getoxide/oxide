@@ -2,14 +2,14 @@
 //! label pills, and compact ISO relative time formatting.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::DefaultHasher};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
@@ -17,13 +17,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ElementId, Entity, Hsla, ImageSource,
     InteractiveElement as _, IntoElement as _, ObjectFit, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, div, img, px, rems, rgb,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, TestSupportExt as _, Window,
+    div, img, px, rems, rgb,
 };
 use oxide_core::{LockExt as _, PullRequestLabel, SignedImage};
 
 use super::images::{
-    GithubImageCache, ImageEntry, is_github_image_url, open_image_lightbox, request_cached_image,
-    resolve_signed_url, retry_cached_image,
+    GithubImageCache, ImageEntry, is_github_image_url, open_image_lightbox,
+    open_local_image_lightbox, request_cached_image, resolve_signed_url, retry_cached_image,
 };
 use super::loading::render_image_loading_placeholder;
 use crate::assets::LucideIcon;
@@ -39,12 +40,101 @@ pub struct MarkdownContext<'a> {
     pub text_views: Option<Rc<RefCell<MarkdownViewCache>>>,
 }
 
+pub(crate) type ExternalLinkHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
+/// Image-loading and opening policy shared by GitHub Surfaces and local Code workspace previews.
+pub(crate) struct MarkdownImageContext<'a> {
+    project_id: Option<u32>,
+    signed_images: &'a [SignedImage],
+    workspace_model: Option<Entity<WorkspaceModel>>,
+    on_open_external_link: ExternalLinkHandler,
+}
+
+impl<'a> MarkdownImageContext<'a> {
+    fn github(context: &MarkdownContext<'a>) -> Self {
+        let workspace_model = context.workspace_model.clone();
+        let on_open_external_link = {
+            let workspace_model = workspace_model.clone();
+            Rc::new(move |url: String, window: &mut Window, cx: &mut App| {
+                workspace_model.update(cx, |model, cx| model.open_external_link(&url, window, cx));
+            })
+        };
+        Self {
+            project_id: context.project_id,
+            signed_images: context.signed_images,
+            workspace_model: Some(workspace_model),
+            on_open_external_link,
+        }
+    }
+
+    pub(crate) fn local(
+        project_id: Option<u32>,
+        on_open_external_link: ExternalLinkHandler,
+    ) -> Self {
+        Self {
+            project_id,
+            signed_images: &[],
+            workspace_model: None,
+            on_open_external_link,
+        }
+    }
+}
+
 /// A cleaned Markdown segment: prose/blocks, an embedded image, or a local Mermaid fence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MarkdownSegment {
     Text(SharedString),
     Image { alt: String, url: String },
     Mermaid { source: String },
+}
+
+/// Content-derived identity for a retained Markdown segment.
+///
+/// The occurrence distinguishes repeated identical segments without coupling unrelated segments
+/// to their mutable positions in the document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct MarkdownSegmentId {
+    kind: &'static str,
+    content_hash: u64,
+    occurrence: usize,
+}
+
+impl MarkdownSegmentId {
+    pub(crate) fn key(self) -> String {
+        format!(
+            "{}:{:016x}:{}",
+            self.kind, self.content_hash, self.occurrence
+        )
+    }
+
+    pub(crate) fn occurrence(self) -> usize {
+        self.occurrence
+    }
+}
+
+pub(crate) fn markdown_segment_ids(segments: &[MarkdownSegment]) -> Vec<MarkdownSegmentId> {
+    let mut occurrences = HashMap::new();
+    segments
+        .iter()
+        .map(|segment| {
+            let (kind, content) = match segment {
+                MarkdownSegment::Text(markdown) => ("text", markdown.to_string()),
+                MarkdownSegment::Image { alt, url } => ("image", format!("{alt}\0{url}")),
+                MarkdownSegment::Mermaid { source } => ("mermaid", source.clone()),
+            };
+            let mut hasher = DefaultHasher::new();
+            content.hash(&mut hasher);
+            let content_hash = hasher.finish();
+            let occurrence = occurrences.entry((kind, content_hash)).or_insert(0);
+            let id = MarkdownSegmentId {
+                kind,
+                content_hash,
+                occurrence: *occurrence,
+            };
+            *occurrence += 1;
+            id
+        })
+        .collect()
 }
 
 /// A virtualizable top-level block of GitHub Markdown for `list(...)` rendering.
@@ -563,21 +653,32 @@ impl MarkdownSegmentCache {
     }
 }
 
+fn cached_segments_with(
+    cache: &Mutex<MarkdownSegmentCache>,
+    source: &str,
+    split: fn(&str) -> Vec<MarkdownSegment>,
+) -> Arc<[MarkdownSegment]> {
+    if let Some(hit) = cache.lock_recover().get(source) {
+        return hit;
+    }
+    let segments: Arc<[MarkdownSegment]> = Arc::from(split(source));
+    cache
+        .lock_recover()
+        .insert(source.to_string(), Arc::clone(&segments));
+    segments
+}
+
 fn cached_markdown_segments(trimmed: &str) -> Arc<[MarkdownSegment]> {
     // `<relative-time>` renders relative to wall-clock `now`, so bypass the static segment cache.
     if contains_ascii_ignore_case(trimmed, "<relative-time") {
         return Arc::from(split_markdown_segments(trimmed));
     }
     static CACHE: OnceLock<Mutex<MarkdownSegmentCache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(MarkdownSegmentCache::new()));
-    if let Some(hit) = cache.lock_recover().get(trimmed) {
-        return hit;
-    }
-    let segments: Arc<[MarkdownSegment]> = Arc::from(split_markdown_segments(trimmed));
-    cache
-        .lock_recover()
-        .insert(trimmed.to_string(), Arc::clone(&segments));
-    segments
+    cached_segments_with(
+        CACHE.get_or_init(|| Mutex::new(MarkdownSegmentCache::new())),
+        trimmed,
+        split_markdown_segments,
+    )
 }
 
 /// Returns cached Code workspace segments; local paths remain unresolved until Core reads them.
@@ -587,15 +688,11 @@ pub fn cached_local_markdown_segments(source: &str) -> Arc<[MarkdownSegment]> {
         return Arc::from([]);
     }
     static CACHE: OnceLock<Mutex<MarkdownSegmentCache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(MarkdownSegmentCache::new()));
-    if let Some(hit) = cache.lock_recover().get(trimmed) {
-        return hit;
-    }
-    let segments: Arc<[MarkdownSegment]> = Arc::from(split_local_markdown_segments(trimmed));
-    cache
-        .lock_recover()
-        .insert(trimmed.to_string(), Arc::clone(&segments));
-    segments
+    cached_segments_with(
+        CACHE.get_or_init(|| Mutex::new(MarkdownSegmentCache::new())),
+        trimmed,
+        split_local_markdown_segments,
+    )
 }
 
 fn parse_fence_open(line: &str) -> Option<(u8, usize)> {
@@ -1125,12 +1222,12 @@ fn render_markdown_text_chunk(
         .into_any_element()
 }
 
-fn render_markdown_image(
+pub(crate) fn render_markdown_image(
     base_id: &ElementId,
     seg_idx: usize,
     alt: &str,
     url: &str,
-    md: &MarkdownContext<'_>,
+    md: &MarkdownImageContext<'_>,
     cx: &mut App,
 ) -> AnyElement {
     let palette = OxideTheme::read(cx).palette;
@@ -1163,8 +1260,17 @@ fn render_markdown_image(
             let url_for_click = url;
             let wm_for_click = md.workspace_model.clone();
             let img_id = SharedString::from(format!("{base_id}-img-{seg_idx}"));
-            div()
-                .id(img_id)
+            let image_element_id = format!("{img_id}-content");
+            Button::new(img_id)
+                .ghost()
+                .accessibility_label(if alt_for_click.trim().is_empty() {
+                    "View image full size".to_string()
+                } else {
+                    format!("View {} full size", alt_for_click)
+                })
+                .tooltip("View full size")
+                .p_0()
+                .h_auto()
                 .relative()
                 .w_full()
                 .rounded(radius)
@@ -1172,35 +1278,43 @@ fn render_markdown_image(
                 .border_color(palette.border)
                 .bg(palette.background)
                 .overflow_hidden()
-                .cursor_pointer()
-                .hover(|s| s.border_color(palette.border_focused))
-                .active(|s| s.opacity(0.88).border_color(palette.accent))
-                .tooltip(|window, cx| Tooltip::new("Click to view full size").build(window, cx))
                 .on_click(move |_, window, cx| {
-                    open_image_lightbox(
-                        Arc::clone(&img_for_click),
-                        natural_size,
-                        alt_for_click.clone(),
-                        url_for_click.clone(),
-                        wm_for_click.clone(),
-                        window,
-                        cx,
-                    );
+                    if let Some(workspace_model) = &wm_for_click {
+                        open_image_lightbox(
+                            Arc::clone(&img_for_click),
+                            natural_size,
+                            alt_for_click.clone(),
+                            url_for_click.clone(),
+                            workspace_model.clone(),
+                            window,
+                            cx,
+                        );
+                    } else {
+                        open_local_image_lightbox(
+                            Arc::clone(&img_for_click),
+                            natural_size,
+                            alt_for_click.clone(),
+                            url_for_click.clone(),
+                            window,
+                            cx,
+                        );
+                    }
                 })
                 .child(
                     img(ImageSource::Image(image))
+                        .id(image_element_id)
                         .w_full()
-                        .max_h(px(260.0))
+                        .max_h(rems(16.25))
                         .object_fit(ObjectFit::Contain),
                 )
                 .child(
                     div()
                         .absolute()
-                        .right(px(6.0))
-                        .bottom(px(6.0))
-                        .px(px(5.0))
-                        .py(px(3.0))
-                        .rounded(px(4.0))
+                        .right_2()
+                        .bottom_2()
+                        .px_1()
+                        .py_0p5()
+                        .rounded(radius)
                         .bg(palette.tint(palette.background, 0.82))
                         .border_1()
                         .border_color(palette.border)
@@ -1215,12 +1329,17 @@ fn render_markdown_image(
         None if loadable => render_image_loading_placeholder(&alt, radius, cx),
         Some(ImageEntry::Loading) => render_image_loading_placeholder(&alt, radius, cx),
         _ => {
-            let wm = md.workspace_model.clone();
+            let on_open_external_link = Rc::clone(&md.on_open_external_link);
             let open_url = url.clone();
             let retry_url = url;
             let retry_fetch = fetch_url;
             let pid_opt = md.project_id;
             h_flex()
+                .id(SharedString::from(format!(
+                    "{base_id}-img-fallback-{seg_idx}"
+                )))
+                .test_support()
+                .aria_label(format!("Remote image: {alt}"))
                 .flex_wrap()
                 .gap_2()
                 .items_center()
@@ -1247,7 +1366,7 @@ fn render_markdown_image(
                         .icon(IconName::ExternalLink)
                         .label("Open image")
                         .on_click(move |_, window, cx| {
-                            wm.update(cx, |m, cx| m.open_external_link(&open_url, window, cx));
+                            on_open_external_link(open_url.clone(), window, cx);
                         }),
                 )
                 .when(loadable && pid_opt.is_some(), |row| {
@@ -1280,7 +1399,9 @@ pub fn render_markdown_block(
             let seg_id = SharedString::from(format!("{base_id}-txt"));
             render_markdown_text_chunk(seg_id, markdown, md, markdown_text_view_style(), cx)
         }
-        MarkdownBlock::Image { alt, url } => render_markdown_image(&base_id, 0, alt, url, md, cx),
+        MarkdownBlock::Image { alt, url } => {
+            render_markdown_image(&base_id, 0, alt, url, &MarkdownImageContext::github(md), cx)
+        }
     }
 }
 
@@ -1328,7 +1449,14 @@ pub fn render_markdown(
                 ));
             }
             MarkdownSegment::Image { alt, url } => {
-                children.push(render_markdown_image(&base_id, seg_idx, alt, url, md, cx));
+                children.push(render_markdown_image(
+                    &base_id,
+                    seg_idx,
+                    alt,
+                    url,
+                    &MarkdownImageContext::github(md),
+                    cx,
+                ));
             }
             MarkdownSegment::Mermaid { source } => {
                 let seg_id = SharedString::from(format!("{base_id}-mermaid-{seg_idx}"));
@@ -1481,6 +1609,32 @@ pub fn format_opened_ago(iso: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_segment_identity_survives_unrelated_insertions() {
+        let before = split_local_markdown_segments(
+            "# Guide\n\n```mermaid\nflowchart LR\nA --> B\n```\n\n![Diagram](./diagram.png)\n",
+        );
+        let before_ids = markdown_segment_ids(&before);
+        let after = split_local_markdown_segments(
+            "![New](./new.png)\n\n# Guide\n\n```mermaid\nflowchart LR\nA --> B\n```\n\n![Diagram](./diagram.png)\n",
+        );
+        let after_ids = markdown_segment_ids(&after);
+
+        for segment_ix in 0..before.len() {
+            let after_ix = after
+                .iter()
+                .position(|segment| segment == &before[segment_ix])
+                .expect("the original segment remains after the insertion");
+            assert_eq!(before_ids[segment_ix], after_ids[after_ix]);
+        }
+
+        let duplicates = split_local_markdown_segments(
+            "```mermaid\nflowchart LR\nA --> B\n```\n\n```mermaid\nflowchart LR\nA --> B\n```\n",
+        );
+        let duplicate_ids = markdown_segment_ids(&duplicates);
+        assert_ne!(duplicate_ids[0], duplicate_ids[1]);
+    }
 
     #[test]
     fn parses_valid_and_invalid_label_hex_colors() {
