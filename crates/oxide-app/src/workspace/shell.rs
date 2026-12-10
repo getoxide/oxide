@@ -40,8 +40,8 @@ use crate::shortcuts::{
     NewTerminalPicker as NewTerminalPickerAction, NextTerminal, OpenFiles, OpenIssues,
     OpenPullRequests, OpenSettings, PreviousTerminal, QuickOpen, Quit, REPORT_ISSUE_URL,
     ReportIssue, SaveAllFiles, SaveFile, ShortcutActionId, ShortcutsGlobal, ShowShortcuts,
-    TerminalZoomIn, TerminalZoomOut, TerminalZoomReset, ToggleMaximizeHalf, ToggleSidebar,
-    ToggleTools, WORKSPACE_CONTEXT, ZoomWindow,
+    SwitchHalf, TerminalZoomIn, TerminalZoomOut, TerminalZoomReset, ToggleMaximizeHalf,
+    ToggleSidebar, ToggleTools, WORKSPACE_CONTEXT, ZoomWindow,
 };
 use crate::terminal::session_view::{
     TerminalBranchChanged, TerminalSessionView, TerminalStatusChanged,
@@ -1001,6 +1001,39 @@ impl WorkspaceShell {
                 .unwrap_or(Half::Terminal);
             m.toggle_maximize_half(target, cx);
         });
+    }
+
+    /// Moves focus from the Code half to the Terminal half and back, restoring a maximized half.
+    fn on_switch_half(&mut self, _: &SwitchHalf, window: &mut Window, cx: &mut Context<Self>) {
+        let code_view = self
+            .model
+            .read(cx)
+            .active_code_target()
+            .and_then(|target| self.code_views.get(&target).cloned())
+            .filter(|cv| cv.read(cx).has_open_tabs());
+        let to_code = code_view
+            .as_ref()
+            .is_some_and(|cv| !cv.read(cx).has_focus(window, cx));
+        let (half, other) = if to_code {
+            (Half::Code, Half::Terminal)
+        } else {
+            (Half::Terminal, Half::Code)
+        };
+        self.model.update(cx, |m, cx| {
+            let maximized = m
+                .active_code_target()
+                .and_then(|t| m.layout_for_target(&t).maximized);
+            if maximized == Some(other) {
+                m.toggle_maximize_half(other, cx);
+            }
+            m.set_last_half(half, cx);
+        });
+        match code_view.filter(|_| to_code) {
+            Some(cv) => cv.update(cx, |cv, cx| cv.focus_active_editor(window, cx)),
+            None => {
+                self.focus_active_terminal(window, cx);
+            }
+        }
     }
 
     fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
@@ -2227,6 +2260,7 @@ impl Render for WorkspaceShell {
             .on_action(cx.listener(Self::on_save_file))
             .on_action(cx.listener(Self::on_save_all_files))
             .on_action(cx.listener(Self::on_toggle_maximize_half))
+            .on_action(cx.listener(Self::on_switch_half))
             .on_action(cx.listener(Self::on_quit))
             .on_action(cx.listener(Self::on_terminal_zoom_in))
             .on_action(cx.listener(Self::on_terminal_zoom_out))

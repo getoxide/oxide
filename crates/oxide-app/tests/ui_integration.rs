@@ -7843,6 +7843,121 @@ fn shortcut_recording_records_keys_and_refuses_taken_ones_on_the_row(cx: &mut Te
 }
 
 #[gpui_kit::test]
+fn shortcuts_switch_and_close_code_tabs_and_move_between_halves(cx: &mut TestAppContext) {
+    use oxide_app_lib::shortcuts::{SHORTCUT_SPECS, ShortcutCategory};
+
+    // Listed in Settings › Shortcuts.
+    for (id, category) in [
+        (ShortcutActionId::NextTab, ShortcutCategory::Code),
+        (ShortcutActionId::PreviousTab, ShortcutCategory::Code),
+        (ShortcutActionId::CloseTab, ShortcutCategory::Code),
+        (
+            ShortcutActionId::SwitchHalf,
+            ShortcutCategory::SurfacesAndPanels,
+        ),
+    ] {
+        let spec = SHORTCUT_SPECS
+            .iter()
+            .find(|spec| spec.id == id)
+            .expect("shortcut listed");
+        assert_eq!(spec.category, category);
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let user_home = temp.path().join("user-home");
+    std::fs::create_dir_all(&user_home).expect("user home");
+    let core = Arc::new(
+        Core::open_with_user_home(temp.path().join("oxide"), user_home).expect("open core"),
+    );
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    for name in ["a.rs", "b.rs", "c.rs"] {
+        std::fs::write(repo_dir.join(name), format!("// {name}\n")).expect("write file");
+    }
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, shell) = open_test_window(cx, 1600., 900., |win, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(win, cx))
+    });
+    let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let window = &mut window;
+
+    shell.update(window, |s, cx| {
+        s.model()
+            .update(cx, |m, cx| m.open_terminal(Some(project.id), cx));
+    });
+    window.run_until_parked();
+    window.update(|win, cx| {
+        shell.update(cx, |s, cx| {
+            for name in ["a.rs", "b.rs", "c.rs"] {
+                s.open_file_in_project(project.id, name.to_string(), true, win, cx);
+            }
+        });
+    });
+    window.run_until_parked();
+
+    let code = window.read_entity(&shell, |s, _| {
+        s.code_view_for_project(project.id)
+            .expect("code workbench")
+            .clone()
+    });
+    let active = |window: &mut gpui_kit::VisualTestContext| {
+        window.read_entity(&code, |c, _| c.active_path().map(str::to_string))
+    };
+    let code_focused = |window: &mut gpui_kit::VisualTestContext| {
+        window.update(|win, cx| code.read(cx).has_focus(win, cx))
+    };
+    let terminal_focused = |window: &mut gpui_kit::VisualTestContext| {
+        window.update(|win, cx| {
+            let tv = shell.read(cx).active_terminal_view(cx).expect("terminal");
+            tv.read(cx).has_input_focus(win, cx)
+        })
+    };
+    assert_eq!(active(window).as_deref(), Some("c.rs"));
+
+    // From the Terminal, the switch shortcut moves to the Code half and back.
+    window.update(|win, cx| {
+        let tv = shell.read(cx).active_terminal_view(cx).expect("terminal");
+        tv.update(cx, |tv, cx| tv.focus_for_input(win, cx));
+    });
+    window.run_until_parked();
+    assert!(terminal_focused(window));
+    window.simulate_keystrokes("ctrl-`");
+    window.run_until_parked();
+    assert!(code_focused(window), "switch moves focus to the Code half");
+
+    // Next and previous tab wrap around; close tab closes the active one.
+    window.simulate_keystrokes("ctrl-tab");
+    assert_eq!(active(window).as_deref(), Some("a.rs"));
+    window.simulate_keystrokes("ctrl-shift-tab");
+    assert_eq!(active(window).as_deref(), Some("c.rs"));
+    window.simulate_keystrokes("ctrl-shift-tab");
+    assert_eq!(active(window).as_deref(), Some("b.rs"));
+    assert!(code_focused(window), "the newly active tab has focus");
+    let close_tab = if cfg!(target_os = "macos") {
+        "cmd-w"
+    } else {
+        "ctrl-w"
+    };
+    window.simulate_keystrokes(close_tab);
+    window.run_until_parked();
+    window.read_entity(&code, |c, _| {
+        assert_ne!(c.active_path(), Some("b.rs"));
+    });
+    assert!(code_focused(window), "focus stays in the Code half");
+
+    window.simulate_keystrokes("ctrl-`");
+    window.run_until_parked();
+    assert!(
+        terminal_focused(window),
+        "switch moves focus back to the Terminal"
+    );
+}
+
+#[gpui_kit::test]
 fn smooth_wheel_scrolling_animates_across_frames_and_settles(cx: &mut TestAppContext) {
     use gpui_kit::{
         InteractiveElement as _, PlatformInput, ScrollDelta, ScrollEvent, ScrollHandle,

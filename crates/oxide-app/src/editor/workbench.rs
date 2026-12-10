@@ -83,13 +83,13 @@ use crate::bridge::{CoreGlobal, run_core, run_core_in};
 use crate::shared::loading::ButtonLoadingExt as _;
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
-    CODE_CONTEXT, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine, DuplicateLineDown,
+    CODE_CONTEXT, CloseTab, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine, DuplicateLineDown,
     DuplicateLineUp, FindAndReplace, FindInFile, Fold, FoldAll, FormatDocument, GoToDefinition,
     GoToLine, GoToSymbol, InsertLineBelow, JumpToMatchingBracket, MoveLineDown, MoveLineUp,
-    NavigateBack, NavigateForward, NextProblem, PreviousProblem, QuickFix, QuickOpen, RenameSymbol,
-    SaveAllFiles, SaveFile, SelectAllOccurrences, SelectNextOccurrence, ShowHover,
-    ToggleBlockComment, ToggleLineComment, TriggerCompletions, TriggerSignatureHelp, Unfold,
-    UnfoldAll,
+    NavigateBack, NavigateForward, NextProblem, NextTab, PreviousProblem, PreviousTab, QuickFix,
+    QuickOpen, RenameSymbol, SaveAllFiles, SaveFile, SelectAllOccurrences, SelectNextOccurrence,
+    ShowHover, ToggleBlockComment, ToggleLineComment, TriggerCompletions, TriggerSignatureHelp,
+    Unfold, UnfoldAll,
 };
 use crate::storage::keys;
 use crate::theme::OxideTheme;
@@ -3004,6 +3004,63 @@ impl CodeWorkbenchView {
         self.save_active(window, cx);
     }
 
+    /// Makes the tab after (or before) the active one active, wrapping around, and focuses it.
+    fn activate_adjacent_tab(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count = self.tabs.len();
+        if count == 0 {
+            return;
+        }
+        let current = self
+            .active_path
+            .as_deref()
+            .and_then(|active| self.tabs.iter().position(|t| t.path == active))
+            .unwrap_or(0);
+        let next = if forward {
+            (current + 1) % count
+        } else {
+            (current + count - 1) % count
+        };
+        let path = self.tabs[next].path.clone();
+        self.open_file(path, false, window, cx);
+        self.focus_active_editor(window, cx);
+    }
+
+    /// Moves keyboard focus into the active tab's editor, if a tab is open.
+    pub fn focus_active_editor(&self, window: &mut Window, cx: &mut App) {
+        if let Some(tab) = self.active_tab() {
+            tab.editor_state.update(cx, |s, cx| s.focus(window, cx));
+        }
+    }
+
+    fn on_next_tab_action(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate_adjacent_tab(true, window, cx);
+    }
+
+    fn on_previous_tab_action(
+        &mut self,
+        _: &PreviousTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.activate_adjacent_tab(false, window, cx);
+    }
+
+    fn on_close_tab_action(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.active_path.clone() else {
+            return;
+        };
+        self.request_close_tab(&path, window, cx);
+        // A tab with unsaved changes stays open behind its dialog, which keeps the focus.
+        if self.active_path.as_deref() != Some(path.as_str()) {
+            self.focus_active_editor(window, cx);
+        }
+    }
+
     fn on_save_all_action(
         &mut self,
         _: &SaveAllFiles,
@@ -4441,6 +4498,9 @@ impl Render for CodeWorkbenchView {
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::on_editor_capture_key_down))
             .on_action(cx.listener(Self::on_save_file_action))
+            .on_action(cx.listener(Self::on_next_tab_action))
+            .on_action(cx.listener(Self::on_previous_tab_action))
+            .on_action(cx.listener(Self::on_close_tab_action))
             .on_action(cx.listener(Self::on_save_all_action))
             .on_action(cx.listener(Self::on_quick_open_action))
             .on_action(cx.listener(Self::on_find_in_file_action))
