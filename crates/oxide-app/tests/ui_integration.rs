@@ -20,7 +20,7 @@ use oxide_app_lib::shared::menu::context_menu_item;
 use oxide_app_lib::shortcuts::{ShortcutActionId, ShortcutsGlobal};
 use oxide_app_lib::storage::UiStorage;
 use oxide_app_lib::terminal::status::TerminalStatus;
-use oxide_app_lib::theme::{OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
+use oxide_app_lib::theme::{OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT, THEME_SYSTEM};
 use oxide_app_lib::workspace::model::RightTool;
 use oxide_app_lib::workspace::shell::WorkspaceShell;
 use oxide_app_lib::{init_app, schedule_startup_check};
@@ -143,8 +143,8 @@ fn workspace_shell_vertical_slice_flows(cx: &mut TestAppContext) {
         );
         window.click("theme-oxide-dark", cx);
         assert_eq!(OxideTheme::read(cx).appearance.theme_name, THEME_OXIDE_DARK);
-        window.click("appearance-restore-defaults", cx);
-        assert_eq!(OxideTheme::read(cx).appearance.theme_name, THEME_OXIDE_DARK);
+        window.click("appearance-restore-defaults-btn", cx);
+        assert_eq!(OxideTheme::read(cx).appearance.theme_name, THEME_SYSTEM);
         assert!(
             !cx.global::<ShortcutsGlobal>()
                 .binding(ShortcutActionId::SaveFile)

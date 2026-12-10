@@ -77,7 +77,7 @@ pub struct Appearance {
 impl Default for Appearance {
     fn default() -> Self {
         Self {
-            theme_name: THEME_OXIDE_DARK.to_string(),
+            theme_name: THEME_SYSTEM.to_string(),
             fonts: AppearanceFonts {
                 ui: DEFAULT_UI_FONT.to_string(),
                 code: DEFAULT_MONO_FONT.to_string(),
@@ -677,6 +677,12 @@ mod tests {
             ..Default::default()
         };
         assert!(bad_theme.validate().is_err());
+    }
+
+    #[test]
+    fn a_fresh_install_follows_the_system_theme() {
+        let fresh = Appearance::load(&UiStorage::in_memory());
+        assert_eq!(fresh.theme_name, "System");
     }
 
     #[test]

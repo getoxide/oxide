@@ -5,8 +5,8 @@ use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClickEvent, ElementId, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    px, relative,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Window, div, px, relative,
 };
 
 use crate::theme::{OxidePalette, with_alpha};
@@ -190,6 +190,7 @@ pub fn button(
     };
     let mut el = h_flex()
         .id(id)
+        .test_support()
         .flex_none()
         .h(px(24.0))
         .px(px(8.0))
