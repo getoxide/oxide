@@ -2049,6 +2049,8 @@ impl Render for PullRequestsSurface {
                             .border_color(palette.border)
                             .child(
                                 div()
+                                    .id("prs-search")
+                                    .test_support()
                                     .flex_1()
                                     .min_w_0()
                                     .on_key_down(cx.listener(
@@ -2097,11 +2099,14 @@ impl Render for PullRequestsSurface {
                             )
                             .child(
                                 div().id("prs-new-btn").test_support().child(
+                                    // Icon-only and not primary, so the search keeps its room
+                                    // at the panel's minimum width.
                                     Button::new("prs-new-btn-inner")
-                                        .primary()
+                                        .outline()
                                         .small()
-                                        .icon(LucideIcon::GitPullRequest)
-                                        .label("New pull request")
+                                        .icon(IconName::Plus)
+                                        .accessibility_label("New pull request")
+                                        .tooltip("New pull request")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.open_create(window, cx);
                                         })),

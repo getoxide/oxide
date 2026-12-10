@@ -2,6 +2,7 @@
 
 > Partly superseded by [ADR-0023](0023-terminals-follow-their-folder-into-projects.md): the Terminals view lists Terminals grouped by the Project their folder is in, not Open Projects, and the Project row with its Files button and folding name gives way to groups and two-line rows; Files follows the selected Terminal's Project. Superseded in turn by [ADR-0026](0026-files-follow-the-terminal-in-a-split-sidebar.md): the sidebar shows the Terminals and Files views together, and Files shows the Terminal's folder.
 > Amended by [ADR-0024](0024-native-gpui-frontend.md) (the webview is replaced by the native GPUI app).
+> Amended by [ADR-0030](0030-object-first-hierarchy-and-status-by-urgency.md) (opening a file splits the centre 40/60 in favour of code).
 
 Files leaves the right dock and becomes a view of the left sidebar. Opening a file splits the centre into the Terminal (left) and the Code workspace (right), instead of replacing the Terminals. This amends ADR-0018 (the dock no longer holds Files; the Code workspace no longer replaces the centre) and the Files parts of ADR-0009.
 

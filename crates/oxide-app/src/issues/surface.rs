@@ -1934,6 +1934,8 @@ impl Render for IssuesSurface {
                             .border_color(palette.border)
                             .child(
                                 div()
+                                    .id("issues-search")
+                                    .test_support()
                                     .flex_1()
                                     .min_w_0()
                                     .on_key_down(cx.listener(
@@ -2037,11 +2039,14 @@ impl Render for IssuesSurface {
                             )
                             .child(
                                 div().id("issues-new-btn").test_support().child(
+                                    // Icon-only and not primary, so the search keeps its room
+                                    // at the panel's minimum width.
                                     Button::new("issues-new-btn-inner")
-                                        .primary()
+                                        .outline()
                                         .small()
                                         .icon(IconName::Plus)
-                                        .label("New issue")
+                                        .accessibility_label("New issue")
+                                        .tooltip("New issue")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.open_create(window, cx);
                                         })),
