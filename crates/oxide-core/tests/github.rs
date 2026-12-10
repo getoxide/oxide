@@ -297,6 +297,42 @@ fn gh_errors_do_not_show_credentials_embedded_in_a_url() {
 }
 
 #[test]
+fn a_gh_crash_is_reported_in_one_sentence_without_its_traceback() {
+    let f = fixture();
+    let mut state = ok_state();
+    state["branches_error"] = serde_json::json!(
+        "Traceback (most recent call last):\n  File \"/opt/gh/extension.py\", line 3, in <module>\n    run()\nRuntimeError: synthetic crash"
+    );
+    install_gh(&f, &state);
+    let err = f.core.pull_request_base_branches(f.project.id).unwrap_err();
+    let message = err.to_string();
+    assert!(!message.contains("Traceback"), "{message}");
+    assert!(!message.contains("File \""), "{message}");
+    assert!(!message.contains('\n'), "{message}");
+    assert!(message.contains("try again"), "{message}");
+}
+
+#[test]
+fn a_gh_network_failure_is_transient_and_says_to_reload() {
+    let f = fixture();
+    for output in [
+        "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com",
+        "HTTP 502: Bad Gateway (https://api.github.com/graphql)",
+        "API rate limit exceeded for user ID 1.",
+    ] {
+        let mut state = ok_state();
+        state["branches_error"] = serde_json::json!(output);
+        install_gh(&f, &state);
+        let err = f.core.pull_request_base_branches(f.project.id).unwrap_err();
+        assert!(
+            matches!(err, oxide_core::Error::GithubTransient(_)),
+            "{output}: {err:?}"
+        );
+        assert!(err.to_string().contains("reload"), "{err}");
+    }
+}
+
+#[test]
 fn missing_gh_is_reported_with_install_guidance_and_git_still_works() {
     let f = fixture(); // nothing on the PATH
     let state = f.core.issues_state(f.project.id).unwrap();
