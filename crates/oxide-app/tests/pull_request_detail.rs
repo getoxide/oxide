@@ -177,3 +177,28 @@ fn the_scrollbar_has_its_own_gutter(cx: &mut TestAppContext) {
         );
     }
 }
+
+#[gpui_kit::test]
+fn the_pull_request_detail_follows_the_shared_skeleton(cx: &mut TestAppContext) {
+    let f = open_detail(cx, detailed_pr(5, "CLEAN", check("SUCCESS")));
+    let order = [
+        "pr-detail-back",
+        "pr-detail-title",
+        "pr-detail-header-meta",
+        "pr-readiness",
+        "pr-detail-prop-reviewers",
+        "pr-detail-description",
+        "pr-comment-submit",
+        "pr-merge-footer",
+    ];
+    for pair in order.windows(2) {
+        let above = bounds(&f, cx, pair[0]);
+        let below = bounds(&f, cx, pair[1]);
+        assert!(
+            below.top() >= above.bottom() - px(1.0),
+            "{} {below:?} comes after {} {above:?}",
+            pair[1],
+            pair[0]
+        );
+    }
+}

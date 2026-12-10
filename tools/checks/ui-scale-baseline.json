@@ -1,7 +1,7 @@
 {
   "crates/oxide-app/src/editor/files_view.rs": 12,
   "crates/oxide-app/src/editor/workbench.rs": 30,
-  "crates/oxide-app/src/issues/surface.rs": 57,
+  "crates/oxide-app/src/issues/surface.rs": 47,
   "crates/oxide-app/src/pull_requests/card_status.rs": 1,
   "crates/oxide-app/src/pull_requests/surface.rs": 24,
   "crates/oxide-app/src/settings/components.rs": 3,
