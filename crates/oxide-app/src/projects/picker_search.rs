@@ -73,8 +73,44 @@ fn by_recency(a: &ProjectSummary, b: &ProjectSummary) -> Ordering {
     }
 }
 
-/// Returns picker rows for `query`: Home first, then MRU visible/present Projects, then never-used alphabetically.
-pub fn picker_rows(projects: &[ProjectSummary], query: &str) -> Vec<PickerRow> {
+/// A group of picker rows under an optional heading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerSectionId {
+    /// The Project of the selected Terminal, alone, preselected.
+    Current,
+    /// Home and the other Projects, below the Current Project section.
+    Other,
+    /// Everything else: the whole list when there is no current Project, or the matches of a filter.
+    All,
+}
+
+impl PickerSectionId {
+    /// The heading shown above the section, if any.
+    pub fn title(self) -> Option<&'static str> {
+        match self {
+            Self::Current => Some("Current Project"),
+            Self::Other => Some("Other places"),
+            Self::All => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerSection {
+    pub id: PickerSectionId,
+    pub rows: Vec<PickerRow>,
+}
+
+/// The picker's places for `query`, in sections. With an empty filter and a `current_project`
+/// (the Project of the selected Terminal) that Project comes first in its own section, so the
+/// first row, which the picker preselects, opens a Terminal where the user already is. Then Home,
+/// the visible Projects from most to least recently used, and never-used ones alphabetically.
+/// A filter ranks matches in one section.
+pub fn picker_sections(
+    projects: &[ProjectSummary],
+    query: &str,
+    current_project: Option<u32>,
+) -> Vec<PickerSection> {
     let q = query.trim().to_ascii_lowercase();
     let mut candidates: Vec<&ProjectSummary> = projects
         .iter()
@@ -83,10 +119,28 @@ pub fn picker_rows(projects: &[ProjectSummary], query: &str) -> Vec<PickerRow> {
     candidates.sort_by(|a, b| by_recency(a, b));
 
     if q.is_empty() {
+        let current = current_project
+            .and_then(|id| candidates.iter().position(|p| p.id == id))
+            .map(|ix| candidates.remove(ix));
         let mut rows = Vec::with_capacity(1 + candidates.len());
         rows.push(PickerRow::Home);
         rows.extend(candidates.into_iter().cloned().map(PickerRow::Project));
-        return rows;
+        return match current {
+            Some(current) => vec![
+                PickerSection {
+                    id: PickerSectionId::Current,
+                    rows: vec![PickerRow::Project(current.clone())],
+                },
+                PickerSection {
+                    id: PickerSectionId::Other,
+                    rows,
+                },
+            ],
+            None => vec![PickerSection {
+                id: PickerSectionId::All,
+                rows,
+            }],
+        };
     }
 
     let home_match = score("home", &q).or_else(|| score("~", &q));
@@ -107,18 +161,22 @@ pub fn picker_rows(projects: &[ProjectSummary], query: &str) -> Vec<PickerRow> {
         rows.push(PickerRow::Home);
     }
     rows.extend(matched.into_iter().map(|(_, _, row)| row));
-    rows
+    vec![PickerSection {
+        id: PickerSectionId::All,
+        rows,
+    }]
 }
 
-/// The row highlighted when the picker opens: the Project of the selected Terminal, so a new
-/// Terminal there is one Enter away, else the first row (Home).
-pub fn initial_highlight(rows: &[PickerRow], current_project: Option<u32>) -> usize {
-    current_project
-        .and_then(|id| {
-            rows.iter()
-                .position(|row| matches!(row, PickerRow::Project(p) if p.id == id))
-        })
-        .unwrap_or(0)
+/// The rows of [`picker_sections`] in display order, as the highlight counts them.
+pub fn picker_rows(
+    projects: &[ProjectSummary],
+    query: &str,
+    current_project: Option<u32>,
+) -> Vec<PickerRow> {
+    picker_sections(projects, query, current_project)
+        .into_iter()
+        .flat_map(|section| section.rows)
+        .collect()
 }
 
 pub fn match_actions(query: &str) -> Vec<PaletteAction> {
@@ -163,7 +221,7 @@ mod tests {
             project(3, "beta", Some("2026-11-30T10:00:00Z")),
             project(4, "gamma", Some("2026-11-30T12:00:00Z")),
         ];
-        let rows = picker_rows(&projects, "");
+        let rows = picker_rows(&projects, "", None);
         assert_eq!(rows[0], PickerRow::Home);
         assert_eq!(rows[1], PickerRow::Project(projects[3].clone()));
         assert_eq!(rows[2], PickerRow::Project(projects[2].clone()));
@@ -172,23 +230,42 @@ mod tests {
     }
 
     #[test]
-    fn highlights_the_project_of_the_selected_terminal() {
+    fn puts_the_current_project_first_in_its_own_section() {
         let projects = vec![
             project(1, "alpha", Some("2026-11-30T12:00:00Z")),
             project(2, "oxide", Some("2026-11-30T10:00:00Z")),
         ];
-        let rows = picker_rows(&projects, "");
-        // Home, then alpha (used last), then oxide.
-        assert_eq!(rows[2], PickerRow::Project(projects[1].clone()));
-        assert_eq!(initial_highlight(&rows, Some(2)), 2);
-        assert_eq!(initial_highlight(&rows, None), 0);
-        assert_eq!(initial_highlight(&rows, Some(99)), 0);
+        let sections = picker_sections(&projects, "", Some(2));
+        assert_eq!(
+            sections,
+            vec![
+                PickerSection {
+                    id: PickerSectionId::Current,
+                    rows: vec![PickerRow::Project(projects[1].clone())],
+                },
+                PickerSection {
+                    id: PickerSectionId::Other,
+                    rows: vec![PickerRow::Home, PickerRow::Project(projects[0].clone())],
+                },
+            ]
+        );
+        assert_eq!(PickerSectionId::Current.title(), Some("Current Project"));
+    }
+
+    #[test]
+    fn has_no_current_section_without_a_known_current_project_or_with_a_filter() {
+        let projects = vec![project(1, "alpha", None), project(2, "oxide", None)];
+        for (query, current) in [("", None), ("", Some(99)), ("ox", Some(2))] {
+            let sections = picker_sections(&projects, query, current);
+            assert_eq!(sections.len(), 1, "{query:?} {current:?}");
+            assert_eq!(sections[0].id, PickerSectionId::All);
+        }
     }
 
     #[test]
     fn filters_by_name_before_path() {
         let projects = vec![project(1, "other", None), project(2, "oxide", None)];
-        let rows = picker_rows(&projects, "ox");
+        let rows = picker_rows(&projects, "ox", None);
         assert_eq!(rows, vec![PickerRow::Project(projects[1].clone())]);
     }
 }

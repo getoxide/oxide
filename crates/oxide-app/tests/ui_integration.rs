@@ -10126,3 +10126,68 @@ fn closing_an_unsaved_tab_asks_by_file_name_with_save_dont_save_and_cancel(
         "Don't save leaves the file as it was"
     );
 }
+
+/// #790: the New Terminal picker opens with the selected Terminal's Project in a Current Project
+/// section above Home, preselected, so New terminal then Enter opens another Terminal there.
+#[gpui_kit::test]
+fn new_terminal_picker_preselects_the_current_project_in_its_own_section(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let add = |name: &str| {
+        let dir = temp.path().join(name);
+        std::fs::create_dir_all(&dir).expect("create project dir");
+        core.add_project(dir.to_str().expect("utf8 path"))
+            .expect("add project")
+            .id
+    };
+    let alpha = add("alpha");
+    let beta = add("beta");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+    cx.run_until_parked();
+    let model = cx.update(|cx| shell.read(cx).model().clone());
+    model.update(cx, |m, cx| m.open_terminal_for_project(beta, cx));
+    cx.run_until_parked();
+    let tabs_before = cx.update(|cx| model.read(cx).tabs.len());
+
+    let new_terminal_keys = if cfg!(target_os = "macos") {
+        "cmd-n"
+    } else {
+        "ctrl-shift-n"
+    };
+    cx.simulate_keystrokes(handle, new_terminal_keys);
+    draw_frames(cx, handle);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let section = window
+            .try_find("picker-section-current")
+            .expect("a Current Project section")
+            .bounds();
+        let current = window.find(("picker-row-project", beta)).bounds();
+        let home = window.find("picker-row-home").bounds();
+        let other = window.find(("picker-row-project", alpha)).bounds();
+        assert!(section.top() < current.top(), "the section heads its row");
+        assert!(
+            current.top() < home.top(),
+            "the current Project comes first"
+        );
+        assert!(
+            home.top() < other.top(),
+            "then Home, then the other Projects"
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "enter");
+    draw_frames(cx, handle);
+    cx.update(|cx| {
+        let model = model.read(cx);
+        assert_eq!(model.tabs.len(), tabs_before + 1, "Enter opens a Terminal");
+        let selected = model.selected_tab_id.expect("selected");
+        let tab = model.tabs.iter().find(|t| t.id == selected).expect("tab");
+        assert_eq!(tab.project_id, Some(beta), "in the current Project");
+    });
+}

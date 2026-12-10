@@ -13,7 +13,7 @@ use gpui_kit::component::{
     scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::{
-    App, AppContext as _, AsyncApp, Context, Entity, FocusHandle, Focusable as _,
+    AnyElement, App, AppContext as _, AsyncApp, Context, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, PathPromptOptions,
     Render, StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
     Window, div, prelude::FluentBuilder as _, px,
@@ -21,11 +21,13 @@ use gpui_kit::{
 use oxide_core::{GithubRepository, ProjectSummary};
 
 use super::picker_search::{
-    PaletteActionId, PickerRow, initial_highlight, match_actions, move_highlight, picker_rows,
+    PaletteActionId, PickerRow, PickerSectionId, match_actions, move_highlight, picker_rows,
+    picker_sections,
 };
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core};
 use crate::shared::loading::{ButtonLoadingExt as _, MaterialSpinner};
+use crate::terminal::sidebar_entries::readable_path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PickerStep {
@@ -106,17 +108,11 @@ impl NewTerminalPicker {
             cx.subscribe_in(
                 &search_input,
                 window,
-                |this, state, event, window, cx| match event {
+                |this, _, event, window, cx| match event {
                     InputEvent::Change => {
-                        // An emptied filter shows the opening list again, highlighted as it opened.
-                        this.highlight_ix = if state.read(cx).value().trim().is_empty() {
-                            initial_highlight(
-                                &picker_rows(&this.projects, ""),
-                                this.current_project,
-                            )
-                        } else {
-                            0
-                        };
+                        // The first row is the best one: the current Project, else Home, else
+                        // the best match.
+                        this.highlight_ix = 0;
                         cx.notify();
                     }
                     InputEvent::PressEnter { .. } => {
@@ -161,13 +157,12 @@ impl NewTerminalPicker {
             ),
         ];
 
-        let highlight_ix = initial_highlight(&picker_rows(&projects, ""), current_project);
         Self {
             projects,
             current_project,
             callbacks,
             step: PickerStep::Browse,
-            highlight_ix,
+            highlight_ix: 0,
             busy: false,
             error: None,
             parent_dir: default_parent,
@@ -207,7 +202,7 @@ impl NewTerminalPicker {
 
     fn current_rows(&self, cx: &App) -> Vec<PickerRow> {
         let query = self.search_input.read(cx).value();
-        picker_rows(&self.projects, &query)
+        picker_rows(&self.projects, &query, self.current_project)
     }
 
     fn activate_highlighted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -465,6 +460,93 @@ impl NewTerminalPicker {
         .detach();
     }
 
+    /// One place in the list: its name as the main text and, for a Project, its short
+    /// home-relative path as the secondary text.
+    fn render_place_row(
+        &self,
+        row: &PickerRow,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match row {
+            PickerRow::Home => h_flex()
+                .id("picker-row-home")
+                .test_support()
+                .w_full()
+                .px_2()
+                .py_1()
+                .rounded(cx.theme().radius)
+                .justify_between()
+                .cursor_pointer()
+                .when(selected, |el| el.bg(cx.theme().list_active))
+                .when(!selected, |el| el.hover(|s| s.bg(cx.theme().list_hover)))
+                .active(|s| s.bg(cx.theme().list_active))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    let cb = Arc::clone(&this.callbacks.on_open_home);
+                    this.close_self(window, cx);
+                    cb(window, cx);
+                }))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Icon::new(LucideIcon::House)
+                                .small()
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(div().text_sm().child("Home")),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child("~"),
+                ),
+            PickerRow::Project(project) => {
+                let project_click = project.clone();
+                h_flex()
+                    .id(("picker-row-project", project.id))
+                    .test_support()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .rounded(cx.theme().radius)
+                    .justify_between()
+                    .gap_2()
+                    .cursor_pointer()
+                    .when(selected, |el| el.bg(cx.theme().list_active))
+                    .when(!selected, |el| el.hover(|s| s.bg(cx.theme().list_hover)))
+                    .active(|s| s.bg(cx.theme().list_active))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let cb = Arc::clone(&this.callbacks.on_open_project);
+                        this.close_self(window, cx);
+                        cb(project_click.clone(), window, cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .min_w_0()
+                            .child(
+                                Icon::new(LucideIcon::FolderGit2)
+                                    .small()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .child(div().text_sm().truncate().child(project.name.clone())),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .truncate()
+                            .child(readable_path(&project.path)),
+                    )
+            }
+        }
+        .into_any_element()
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.step != PickerStep::Browse {
             if event.keystroke.key == "escape" {
@@ -504,14 +586,41 @@ impl NewTerminalPicker {
 impl Render for NewTerminalPicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.search_input.read(cx).value();
-        let rows = picker_rows(&self.projects, &query);
+        let sections = picker_sections(&self.projects, &query, self.current_project);
+        let rows_len: usize = sections.iter().map(|section| section.rows.len()).sum();
         let actions = match_actions(&query);
-        let total = rows.len() + actions.len();
+        let total = rows_len + actions.len();
         let highlight = if total == 0 {
             0
         } else {
             self.highlight_ix.min(total - 1)
         };
+        let mut place_items: Vec<AnyElement> = Vec::with_capacity(rows_len + sections.len());
+        let mut row_ix = 0;
+        for section in &sections {
+            if let Some(title) = section.id.title() {
+                place_items.push(
+                    div()
+                        .id(match section.id {
+                            PickerSectionId::Current => "picker-section-current",
+                            PickerSectionId::Other => "picker-section-other",
+                            PickerSectionId::All => "picker-section-all",
+                        })
+                        .test_support()
+                        .px_2()
+                        .when(row_ix > 0, |el| el.pt_2())
+                        .text_xs()
+                        .font_medium()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(title)
+                        .into_any_element(),
+                );
+            }
+            for row in &section.rows {
+                place_items.push(self.render_place_row(row, row_ix == highlight, cx));
+                row_ix += 1;
+            }
+        }
 
         v_flex()
             .id("new-terminal-picker")
@@ -555,103 +664,12 @@ impl Render for NewTerminalPicker {
                             .max_h(px(320.))
                             .overflow_y_scrollbar()
                             .gap_1()
-                            .children(rows.iter().enumerate().map(|(ix, row)| {
-                                let selected = ix == highlight;
-                                match row {
-                                    PickerRow::Home => h_flex()
-                                        .id("picker-row-home")
-                                        .test_support()
-                                        .w_full()
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(cx.theme().radius)
-                                        .justify_between()
-                                        .cursor_pointer()
-                                        .when(selected, |el| el.bg(cx.theme().list_active))
-                                        .when(!selected, |el| {
-                                            el.hover(|s| s.bg(cx.theme().list_hover))
-                                        })
-                                        .active(|s| s.bg(cx.theme().list_active))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            let cb = Arc::clone(&this.callbacks.on_open_home);
-                                            this.close_self(window, cx);
-                                            cb(window, cx);
-                                        }))
-                                        .child(
-                                            h_flex()
-                                                .gap_2()
-                                                .items_center()
-                                                .child(
-                                                    Icon::new(LucideIcon::House)
-                                                        .small()
-                                                        .text_color(cx.theme().muted_foreground),
-                                                )
-                                                .child(div().text_sm().child("Home")),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().muted_foreground)
-                                                .child("~"),
-                                        ),
-                                    PickerRow::Project(project) => {
-                                        let project_click = project.clone();
-                                        h_flex()
-                                            .id(("picker-row-project", project.id))
-                                            .test_support()
-                                            .w_full()
-                                            .px_2()
-                                            .py_1()
-                                            .rounded(cx.theme().radius)
-                                            .justify_between()
-                                            .gap_2()
-                                            .cursor_pointer()
-                                            .when(selected, |el| el.bg(cx.theme().list_active))
-                                            .when(!selected, |el| {
-                                                el.hover(|s| s.bg(cx.theme().list_hover))
-                                            })
-                                            .active(|s| s.bg(cx.theme().list_active))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                let cb =
-                                                    Arc::clone(&this.callbacks.on_open_project);
-                                                this.close_self(window, cx);
-                                                cb(project_click.clone(), window, cx);
-                                            }))
-                                            .child(
-                                                h_flex()
-                                                    .gap_2()
-                                                    .items_center()
-                                                    .min_w_0()
-                                                    .child(
-                                                        Icon::new(LucideIcon::FolderGit2)
-                                                            .small()
-                                                            .text_color(
-                                                                cx.theme().muted_foreground,
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_sm()
-                                                            .truncate()
-                                                            .child(project.name.clone()),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .truncate()
-                                                    .child(project.path.clone()),
-                                            )
-                                    }
-                                }
-                            }))
+                            .children(place_items)
                             .when(!actions.is_empty(), |col| {
                                 col.child(div().border_t_1().border_color(cx.theme().border).my_1())
                             })
                             .children(actions.iter().enumerate().map(|(ix, action)| {
-                                let row_ix = rows.len() + ix;
-                                let selected = row_ix == highlight;
+                                let selected = rows_len + ix == highlight;
                                 let action_id = action.id;
                                 h_flex()
                                     .id(("picker-action", ix))
