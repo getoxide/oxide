@@ -8,11 +8,14 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, rems,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px, rems,
 };
 
+use super::preview::DelimitedTable;
 use super::preview_state::{PreviewState, RasterPreviewError};
 use crate::theme::OxideTheme;
+
+const DELIMITED_GUTTER_REMS: f32 = 3.5;
 
 pub(crate) fn human_readable_size(size: u64) -> String {
     const KIB: f64 = 1024.0;
@@ -26,42 +29,103 @@ pub(crate) fn human_readable_size(size: u64) -> String {
     }
 }
 
+fn compute_delimited_column_widths(table: &DelimitedTable) -> Vec<f32> {
+    let column_count = table.displayed_columns();
+    let mut max_chars = vec![0usize; column_count];
+    for (row_ix, row) in table.rows().iter().enumerate() {
+        for (col_ix, max) in max_chars.iter_mut().enumerate() {
+            let value = row.get(col_ix).map_or("", String::as_str);
+            let len = if row_ix == 0 && value.is_empty() {
+                format!("Column {}", col_ix + 1).chars().count()
+            } else {
+                value.chars().count()
+            };
+            *max = (*max).max(len);
+        }
+    }
+    max_chars
+        .into_iter()
+        .map(|chars| (chars as f32 * 0.52 + 2.0).clamp(6.0, 20.0))
+        .collect()
+}
+
 fn render_delimited_row(
     row: &[String],
     row_ix: usize,
-    column_count: usize,
+    column_widths: &[f32],
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
+    let palette = OxideTheme::read(cx).palette;
     let is_header = row_ix == 0;
+    let column_count = column_widths.len();
+    let gutter_label = if is_header {
+        "#".to_string()
+    } else {
+        row_ix.to_string()
+    };
     let row_element = h_flex()
         .w_full()
         .flex_none()
         .border_b_1()
-        .border_color(theme.border)
-        .when(is_header, |row| row.bg(theme.muted).font_semibold())
-        .when(!is_header && row_ix.is_multiple_of(2), |row| {
-            row.bg(theme.muted.opacity(0.35))
+        .border_color(if is_header {
+            palette.border_focused
+        } else {
+            palette.tint(palette.border, 0.65)
         })
-        .children((0..column_count).map(|column_ix| {
+        .when(is_header, |row| {
+            row.bg(palette.surface)
+                .font_semibold()
+                .text_color(palette.text_bright)
+        })
+        .when(!is_header, |row| {
+            row.text_color(palette.text)
+                .when(row_ix.is_multiple_of(2), |row| {
+                    row.bg(palette.tint(palette.surface, 0.40))
+                })
+                .hover(|style| style.bg(palette.tint(palette.element_hover, 0.50)))
+        })
+        .child(
+            div()
+                .w(rems(DELIMITED_GUTTER_REMS))
+                .flex_none()
+                .px_2p5()
+                .py_1p5()
+                .border_r_1()
+                .border_color(palette.border)
+                .bg(palette.surface)
+                .font_family(theme.mono_font_family.clone())
+                .text_xs()
+                .text_right()
+                .text_color(if is_header {
+                    palette.text_muted
+                } else {
+                    palette.editor_line_number
+                })
+                .child(gutter_label),
+        )
+        .children(column_widths.iter().enumerate().map(|(column_ix, &col_w)| {
             let value = row.get(column_ix).map_or("", String::as_str);
-            let label = if is_header && value.is_empty() {
+            let is_placeholder_header = is_header && value.is_empty();
+            let label = if is_placeholder_header {
                 format!("Column {}", column_ix + 1)
             } else {
                 value.replace('\n', " ↵ ")
             };
             div()
-                .w_48()
+                .w(rems(col_w))
                 .flex_none()
                 .overflow_hidden()
                 .px_3()
                 .py_1p5()
                 .border_r_1()
-                .border_color(theme.border)
+                .border_color(palette.tint(palette.border, 0.65))
                 .whitespace_nowrap()
                 .truncate()
-                .text_sm()
-                .text_color(theme.foreground)
+                .text_xs()
+                .when(is_placeholder_header, |cell| {
+                    cell.text_color(palette.text_muted)
+                })
                 .child(
                     Label::new(label)
                         .id(("delimited-cell", row_ix * column_count + column_ix))
@@ -81,7 +145,7 @@ fn render_delimited_row(
 
 pub(crate) fn render_delimited_preview(state: &PreviewState, cx: &App) -> Option<AnyElement> {
     let table = state.delimited_table.as_ref()?;
-    let theme = cx.theme();
+    let palette = OxideTheme::read(cx).palette;
     let rows_truncated = table.total_rows() > table.rows().len();
     let columns_truncated = table.total_columns() > table.displayed_columns();
     let truncation = match (rows_truncated, columns_truncated) {
@@ -104,6 +168,8 @@ pub(crate) fn render_delimited_preview(state: &PreviewState, cx: &App) -> Option
         )),
         (false, false) => None,
     };
+    let column_widths = compute_delimited_column_widths(table);
+    let total_width_rems = DELIMITED_GUTTER_REMS + column_widths.iter().sum::<f32>();
     let content = if table.rows().is_empty() {
         v_flex()
             .size_full()
@@ -112,7 +178,7 @@ pub(crate) fn render_delimited_preview(state: &PreviewState, cx: &App) -> Option
             .child(
                 div()
                     .text_sm()
-                    .text_color(theme.muted_foreground)
+                    .text_color(palette.text_muted)
                     .child("No rows to preview"),
             )
             .into_any_element()
@@ -120,11 +186,15 @@ pub(crate) fn render_delimited_preview(state: &PreviewState, cx: &App) -> Option
         v_flex()
             .id("delimited-table-content")
             .test_support()
-            .w(rems(table.displayed_columns() as f32 * 12.))
+            .w(rems(total_width_rems))
             .flex_none()
-            .children(table.rows().iter().enumerate().map(|(row_ix, row)| {
-                render_delimited_row(row, row_ix, table.displayed_columns(), cx)
-            }))
+            .children(
+                table
+                    .rows()
+                    .iter()
+                    .enumerate()
+                    .map(|(row_ix, row)| render_delimited_row(row, row_ix, &column_widths, cx)),
+            )
             .into_any_element()
     };
     Some(
@@ -134,8 +204,8 @@ pub(crate) fn render_delimited_preview(state: &PreviewState, cx: &App) -> Option
             .size_full()
             .min_w_0()
             .min_h_0()
-            .bg(theme.background)
-            .text_color(theme.foreground)
+            .bg(palette.background)
+            .text_color(palette.text)
             .when_some(truncation, |preview, message| {
                 preview.child(
                     h_flex()
@@ -145,13 +215,19 @@ pub(crate) fn render_delimited_preview(state: &PreviewState, cx: &App) -> Option
                         .w_full()
                         .flex_none()
                         .px_3()
-                        .py_2()
+                        .py_1p5()
                         .gap_2()
                         .items_center()
-                        .bg(theme.warning)
-                        .text_color(theme.warning_foreground)
+                        .border_b_1()
+                        .border_color(palette.tint(palette.warning, 0.30))
+                        .bg(palette.tint(palette.warning, 0.12))
                         .text_xs()
-                        .child(Icon::new(IconName::TriangleAlert).xsmall())
+                        .text_color(palette.text)
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .xsmall()
+                                .text_color(palette.warning),
+                        )
                         .child(message),
                 )
             })
@@ -170,6 +246,7 @@ pub(crate) fn render_delimited_preview(state: &PreviewState, cx: &App) -> Option
 
 pub(crate) fn render_svg_preview(state: &PreviewState, cx: &App) -> AnyElement {
     let theme = cx.theme();
+    let palette = OxideTheme::read(cx).palette;
     let error = state.vector_error.as_ref().map(|details| {
         h_flex()
             .id("svg-image-error")
@@ -184,9 +261,9 @@ pub(crate) fn render_svg_preview(state: &PreviewState, cx: &App) -> AnyElement {
             .gap_2()
             .items_center()
             .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.muted)
-            .child(Icon::new(IconName::TriangleAlert).text_color(theme.warning))
+            .border_color(palette.tint(palette.warning, 0.32))
+            .bg(palette.tint(palette.warning, 0.10))
+            .child(Icon::new(IconName::TriangleAlert).text_color(palette.warning))
             .child(
                 v_flex()
                     .min_w_0()
@@ -195,13 +272,13 @@ pub(crate) fn render_svg_preview(state: &PreviewState, cx: &App) -> AnyElement {
                         div()
                             .text_xs()
                             .font_semibold()
-                            .text_color(theme.foreground)
+                            .text_color(palette.text_bright)
                             .child("The SVG XML is invalid"),
                     )
                     .child(
                         div()
                             .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .text_color(palette.text_muted)
                             .child("Fix the source to restore the preview."),
                     ),
             )
@@ -223,7 +300,18 @@ pub(crate) fn render_svg_preview(state: &PreviewState, cx: &App) -> AnyElement {
             .size_full()
             .items_center()
             .justify_center()
-            .child(error)
+            .p_6()
+            .bg(palette.background)
+            .child(
+                div()
+                    .max_w(rems(28.0))
+                    .w_full()
+                    .rounded(theme.radius_lg)
+                    .border_1()
+                    .border_color(palette.border)
+                    .overflow_hidden()
+                    .child(error),
+            )
             .into_any_element();
     }
     v_flex()
@@ -233,10 +321,11 @@ pub(crate) fn render_svg_preview(state: &PreviewState, cx: &App) -> AnyElement {
         .size_full()
         .items_center()
         .justify_center()
+        .bg(palette.background)
         .child(
             div()
                 .text_sm()
-                .text_color(theme.muted_foreground)
+                .text_color(palette.text_muted)
                 .child("Rendering SVG…"),
         )
         .into_any_element()
@@ -244,64 +333,76 @@ pub(crate) fn render_svg_preview(state: &PreviewState, cx: &App) -> AnyElement {
 
 pub(crate) fn render_mermaid_preview(state: &PreviewState, cx: &App) -> AnyElement {
     let theme = cx.theme();
+    let palette = OxideTheme::read(cx).palette;
     if let Some(details) = &state.vector_error {
-        return v_flex()
+        return div()
             .size_full()
             .min_w_0()
             .min_h_0()
-            .gap_2()
-            .p_4()
+            .bg(palette.background)
+            .overflow_y_scrollbar()
             .child(
-                h_flex()
-                    .id("mermaid-image-error")
-                    .test_support()
-                    .aria_label(format!("Mermaid preview unavailable. {details}"))
-                    .w_full()
-                    .flex_shrink_0()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .items_center()
-                    .rounded(theme.radius)
-                    .border_1()
-                    .border_color(theme.warning)
-                    .bg(theme.muted)
-                    .child(Icon::new(IconName::TriangleAlert).text_color(theme.warning))
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(theme.foreground)
-                                    .child("Couldn’t render the Mermaid diagram"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(details.clone()),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .font_family(theme.mono_font_family.clone())
-                    .id("mermaid-source")
-                    .test_support()
-                    .aria_label(format!("Mermaid source\n{}", state.content))
-                    .w_full()
-                    .px_3()
-                    .py_2()
-                    .rounded(theme.radius)
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.muted)
-                    .text_xs()
-                    .text_color(theme.foreground)
-                    .child(state.content.clone()),
+                v_flex().w_full().items_center().p_6().child(
+                    v_flex()
+                        .w_full()
+                        .max_w(rems(48.0))
+                        .min_w_0()
+                        .gap_3()
+                        .child(
+                            h_flex()
+                                .id("mermaid-image-error")
+                                .test_support()
+                                .aria_label(format!("Mermaid preview unavailable. {details}"))
+                                .w_full()
+                                .flex_shrink_0()
+                                .px_3p5()
+                                .py_2p5()
+                                .gap_2p5()
+                                .items_center()
+                                .rounded_r(theme.radius)
+                                .border_l(px(3.0))
+                                .border_color(palette.warning)
+                                .bg(palette.tint(palette.warning, 0.10))
+                                .child(
+                                    Icon::new(IconName::TriangleAlert).text_color(palette.warning),
+                                )
+                                .child(
+                                    v_flex()
+                                        .min_w_0()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(palette.text_bright)
+                                                .child("Couldn’t render the Mermaid diagram"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.text_muted)
+                                                .child(details.clone()),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .font_family(theme.mono_font_family.clone())
+                                .id("mermaid-source")
+                                .test_support()
+                                .aria_label(format!("Mermaid source\n{}", state.content))
+                                .w_full()
+                                .px_3p5()
+                                .py_3()
+                                .rounded(theme.radius_lg)
+                                .border_1()
+                                .border_color(palette.border)
+                                .bg(palette.surface)
+                                .text_xs()
+                                .text_color(palette.text)
+                                .child(state.content.clone()),
+                        ),
+                ),
             )
             .into_any_element();
     }
@@ -309,7 +410,7 @@ pub(crate) fn render_mermaid_preview(state: &PreviewState, cx: &App) -> AnyEleme
         return v_flex()
             .id("mermaid-image-preview")
             .test_support()
-            .aria_label(if OxideTheme::read(cx).palette.is_dark {
+            .aria_label(if palette.is_dark {
                 "Mermaid preview · Dark theme"
             } else {
                 "Mermaid preview · Light theme"
@@ -327,10 +428,11 @@ pub(crate) fn render_mermaid_preview(state: &PreviewState, cx: &App) -> AnyEleme
         .size_full()
         .items_center()
         .justify_center()
+        .bg(palette.background)
         .child(
             div()
                 .text_sm()
-                .text_color(theme.muted_foreground)
+                .text_color(palette.text_muted)
                 .child("Rendering Mermaid diagram…"),
         )
         .into_any_element()
@@ -338,6 +440,7 @@ pub(crate) fn render_mermaid_preview(state: &PreviewState, cx: &App) -> AnyEleme
 
 pub(crate) fn render_raster_preview(state: &PreviewState, loading: bool, cx: &App) -> AnyElement {
     let theme = cx.theme();
+    let palette = OxideTheme::read(cx).palette;
     if loading {
         return v_flex()
             .id("raster-image-loading")
@@ -346,10 +449,11 @@ pub(crate) fn render_raster_preview(state: &PreviewState, loading: bool, cx: &Ap
             .size_full()
             .items_center()
             .justify_center()
+            .bg(palette.background)
             .child(
                 div()
                     .text_sm()
-                    .text_color(theme.muted_foreground)
+                    .text_color(palette.text_muted)
                     .child("Loading image…"),
             )
             .into_any_element();
@@ -383,25 +487,32 @@ pub(crate) fn render_raster_preview(state: &PreviewState, loading: bool, cx: &Ap
             .size_full()
             .items_center()
             .justify_center()
+            .p_6()
+            .bg(palette.background)
             .child(
                 v_flex()
                     .max_w(rems(26.25))
-                    .p_4()
+                    .w_full()
+                    .p_5()
                     .gap_2()
                     .items_center()
-                    .child(Icon::new(IconName::TriangleAlert).text_color(theme.warning))
+                    .rounded(theme.radius_lg)
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
+                    .child(Icon::new(IconName::TriangleAlert).text_color(palette.warning))
                     .child(
                         div()
                             .text_sm()
                             .font_semibold()
-                            .text_color(theme.foreground)
+                            .text_color(palette.text_bright)
                             .child(title),
                     )
                     .child(
                         div()
                             .text_xs()
                             .text_center()
-                            .text_color(theme.muted_foreground)
+                            .text_color(palette.text_muted)
                             .child(detail),
                     ),
             )
@@ -424,10 +535,11 @@ pub(crate) fn render_raster_preview(state: &PreviewState, loading: bool, cx: &Ap
         .size_full()
         .items_center()
         .justify_center()
+        .bg(palette.background)
         .child(
             div()
                 .text_sm()
-                .text_color(theme.muted_foreground)
+                .text_color(palette.text_muted)
                 .child("Image preview unavailable."),
         )
         .into_any_element()

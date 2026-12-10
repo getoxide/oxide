@@ -718,7 +718,7 @@ impl Render for ImageLightboxView {
         let viewport = window.viewport_size();
         // Viewport-derived dialog geometry is physical; fixed chrome remains on the rem scale.
         let canvas_h = (f32::from(viewport.height) * 0.72).max(280.0);
-        let inspection_chrome = f32::from(rems(4.0).to_pixels(window.rem_size()));
+        let inspection_chrome = f32::from(rems(3.75).to_pixels(window.rem_size()));
         let natural_size = self.inspection.read(cx).natural_size();
         let url = self.url.clone();
         let workspace_model = self.workspace_model.clone();
@@ -913,10 +913,11 @@ fn open_image_lightbox_inner(
     let dialog_id = Rc::new(Cell::new(None));
     let inspection = cx.new(|cx| match image {
         LightboxImage::Image(image) => {
-            ImageInspectionState::new("lightbox", image, natural_size, cx)
+            ImageInspectionState::new("lightbox", image, natural_size, cx).with_footer(true)
         }
         LightboxImage::Rendered(image) => {
             ImageInspectionState::new_rendered("lightbox", image, natural_size, cx)
+                .with_footer(true)
         }
     });
     inspection.update(cx, |state, _| state.focus_on_next_render());

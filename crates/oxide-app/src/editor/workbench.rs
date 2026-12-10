@@ -96,14 +96,15 @@ use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core, run_core_in};
 use crate::shared::image_inspection::ImageInspectionState;
 use crate::shared::images::{
-    DecodedRasterImage, decode_raster_image, open_local_image_lightbox,
+    DecodedRasterImage, decode_raster_image, is_github_image_url, open_local_image_lightbox,
     open_local_rendered_image_lightbox,
 };
 use crate::shared::loading::ButtonLoadingExt as _;
 use crate::shared::markdown::{
-    MarkdownImageContext, MarkdownSegment, MarkdownSegmentId, MarkdownViewCache,
-    cached_local_markdown_segments, markdown_segment_ids, markdown_text_view_style,
-    render_markdown_image,
+    MarkdownImageContext, MarkdownImageHints, MarkdownSegment, MarkdownSegmentId,
+    MarkdownViewCache, cached_local_markdown_items, markdown_segment_ids,
+    obsidian_blockquote_style, obsidian_inline_code_style, obsidian_list_style,
+    obsidian_markdown_extensions, obsidian_markdown_text_view_style, render_markdown_image,
 };
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
@@ -1928,7 +1929,9 @@ impl CodeWorkbenchView {
                 return;
             }
             let document = extract_frontmatter(&tab.preview_state.content);
-            let segments = cached_local_markdown_segments(&document.markdown);
+            let items = cached_local_markdown_items(&document.markdown);
+            let segments: Vec<MarkdownSegment> =
+                items.iter().map(|item| item.segment.clone()).collect();
             let requested: HashMap<MarkdownSegmentId, (String, MermaidCacheKey)> = segments
                 .iter()
                 .zip(markdown_segment_ids(&segments))
@@ -2029,10 +2032,10 @@ impl CodeWorkbenchView {
             return;
         }
         let document = extract_frontmatter(&tab.preview_state.content);
-        let segments = cached_local_markdown_segments(&document.markdown);
+        let items = cached_local_markdown_items(&document.markdown);
         let mut referenced = BTreeSet::new();
-        for segment in segments.iter() {
-            let MarkdownSegment::Image { url, .. } = segment else {
+        for item in items.iter() {
+            let MarkdownSegment::Image { url, .. } = &item.segment else {
                 continue;
             };
             let Some(path) = normalize_markdown_image(rel_path, url) else {
@@ -3428,6 +3431,7 @@ impl CodeWorkbenchView {
             .id("code-editor-view")
             .test_support()
             .flex_1()
+            .h_full()
             .min_h_0()
             .w_full()
             .child(CodeScrollFilterElement::new(
@@ -3487,6 +3491,7 @@ impl CodeWorkbenchView {
         };
         let preview = self.render_active_dual_mode_preview(view, cx)?;
         let editor = Self::render_editor(tab, &self.settings, &self.trackpad_scroll_filter, cx);
+        let palette = OxideTheme::read(cx).palette;
         let prefix = kind.element_prefix();
         let split_id = format!("{prefix}-split");
         let resizable_id = format!("{prefix}-split-resizable");
@@ -3497,16 +3502,44 @@ impl CodeWorkbenchView {
                 .id(split_id)
                 .test_support()
                 .size_full()
+                .min_w_0()
+                .min_h_0()
                 .child(
                     h_resizable(resizable_id)
                         .child(
                             resizable_panel()
                                 .size_range(min_pane_width..Pixels::MAX)
                                 .child(
-                                    div()
+                                    v_flex()
                                         .id(code_pane_id)
                                         .test_support()
                                         .size_full()
+                                        .min_w_0()
+                                        .min_h_0()
+                                        .when(tab.truncated, |pane| {
+                                            pane.child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .flex_none()
+                                                    .px_3()
+                                                    .py_1()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .border_b_1()
+                                                    .border_color(
+                                                        palette.tint(palette.warning, 0.30),
+                                                    )
+                                                    .bg(palette.tint(palette.warning, 0.12))
+                                                    .text_xs()
+                                                    .text_color(palette.text)
+                                                    .child(
+                                                        Icon::new(IconName::TriangleAlert)
+                                                            .xsmall()
+                                                            .text_color(palette.warning),
+                                                    )
+                                                    .child("File truncated at 1 MiB (read-only)."),
+                                            )
+                                        })
                                         .child(editor),
                                 ),
                         )
@@ -3514,10 +3547,12 @@ impl CodeWorkbenchView {
                             resizable_panel()
                                 .size_range(min_pane_width..Pixels::MAX)
                                 .child(
-                                    div()
+                                    v_flex()
                                         .id(preview_pane_id)
                                         .test_support()
                                         .size_full()
+                                        .min_w_0()
+                                        .min_h_0()
                                         .child(preview),
                                 ),
                         ),
@@ -3558,43 +3593,151 @@ impl CodeWorkbenchView {
         if !tab.preview_capability.is_markdown() {
             return None;
         }
+        let palette = OxideTheme::read(cx).palette;
         let document = extract_frontmatter(&tab.preview_state.content);
-        let segments = cached_local_markdown_segments(&document.markdown);
-        let content = v_flex().w_full().min_w_0().gap_2().children(
-            segments
-                .iter()
-                .zip(markdown_segment_ids(&segments))
-                .map(|(segment, segment_id)| match segment {
-                    MarkdownSegment::Text(markdown) => {
-                        let key = SharedString::from(format!(
-                            "code-markdown-preview:{}:{}",
-                            tab.path,
-                            segment_id.key()
-                        ));
-                        let state = self
-                            .markdown_views
-                            .borrow_mut()
-                            .get_or_create(key, markdown, cx);
-                        let view = view.clone();
-                        TextView::new(&state)
-                            .style(markdown_text_view_style())
-                            .selectable(true)
+        let items = cached_local_markdown_items(&document.markdown);
+        let segments: Vec<MarkdownSegment> =
+            items.iter().map(|item| item.segment.clone()).collect();
+        let segment_ids = markdown_segment_ids(&segments);
+
+        let is_remote_chip_image = |url: &str| {
+            url::Url::parse(url).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
+                && !(self.project_id.is_some() && is_github_image_url(url))
+        };
+
+        let md_style = obsidian_markdown_text_view_style(cx);
+        let inline_code_style = obsidian_inline_code_style(cx);
+        let blockquote_style = obsidian_blockquote_style(cx);
+        let list_style = obsidian_list_style(cx);
+        let extensions = obsidian_markdown_extensions();
+
+        let mut rendered_blocks: Vec<AnyElement> = Vec::with_capacity(items.len());
+        let mut idx = 0usize;
+        while idx < items.len() {
+            let item = &items[idx];
+            let segment_id = segment_ids[idx];
+            match &item.segment {
+                MarkdownSegment::Text(markdown) => {
+                    let key = SharedString::from(format!(
+                        "code-markdown-preview:{}:{}",
+                        tab.path,
+                        segment_id.key()
+                    ));
+                    let state = self
+                        .markdown_views
+                        .borrow_mut()
+                        .get_or_create(key, markdown, cx);
+                    let view = view.clone();
+                    let tv = TextView::new(&state)
+                        .style(md_style.clone())
+                        .inline_code_style(inline_code_style.clone())
+                        .blockquote_style(blockquote_style.clone())
+                        .list_style(list_style.clone())
+                        .markdown_extensions(extensions.clone())
+                        .code_block_actions(move |block, _, cx| {
+                            use std::hash::{Hash as _, Hasher as _};
+                            let palette = OxideTheme::read(cx).palette;
+                            let code = block.code();
+                            let lang = block.lang();
+                            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                            code.hash(&mut hasher);
+                            let code_hash = hasher.finish();
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .when_some(lang, |row, lang| {
+                                    row.child(
+                                        div().text_xs().text_color(palette.text_muted).child(lang),
+                                    )
+                                })
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "md-copy-code-{code_hash:016x}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Copy)
+                                    .tooltip("Copy code")
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                code.to_string(),
+                                            ));
+                                        },
+                                    ),
+                                )
+                        })
+                        .selectable(true)
+                        .w_full()
+                        .on_link_click(move |url, _, window, cx| {
+                            let _updated = view.update(cx, |this, cx| {
+                                this.open_markdown_link(url.as_ref(), window, cx);
+                            });
+                        });
+                    rendered_blocks.push(
+                        div()
                             .w_full()
-                            .on_link_click(move |url, _, window, cx| {
-                                let _updated = view.update(cx, |this, cx| {
-                                    this.open_markdown_link(url.as_ref(), window, cx);
-                                });
-                            })
-                            .into_any_element()
+                            .min_w_0()
+                            .text_size(px(15.0))
+                            .line_height(relative(1.65))
+                            .text_color(palette.text)
+                            .child(tv)
+                            .into_any_element(),
+                    );
+                    idx += 1;
+                }
+                MarkdownSegment::Image { url, .. } if is_remote_chip_image(url) => {
+                    let mut chips = Vec::new();
+                    let mut any_centered = false;
+                    while idx < items.len() {
+                        if let MarkdownSegment::Image { alt, url } = &items[idx].segment
+                            && is_remote_chip_image(url)
+                        {
+                            any_centered |= items[idx].image_hints.centered;
+                            chips.push(self.render_local_markdown_image(
+                                tab,
+                                segment_ids[idx],
+                                alt,
+                                url,
+                                items[idx].image_hints,
+                                cx,
+                            ));
+                            idx += 1;
+                        } else {
+                            break;
+                        }
                     }
-                    MarkdownSegment::Image { alt, url } => {
-                        self.render_local_markdown_image(tab, segment_id, alt, url, cx)
-                    }
-                    MarkdownSegment::Mermaid { source } => {
-                        Self::render_local_mermaid_diagram(tab, segment_id, source, cx)
-                    }
-                }),
-        );
+                    rendered_blocks.push(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .when(any_centered, |row| row.justify_center())
+                            .children(chips)
+                            .into_any_element(),
+                    );
+                }
+                MarkdownSegment::Image { alt, url } => {
+                    rendered_blocks.push(self.render_local_markdown_image(
+                        tab,
+                        segment_id,
+                        alt,
+                        url,
+                        item.image_hints,
+                        cx,
+                    ));
+                    idx += 1;
+                }
+                MarkdownSegment::Mermaid { source } => {
+                    rendered_blocks.push(Self::render_local_mermaid_diagram(
+                        tab, segment_id, source, cx,
+                    ));
+                    idx += 1;
+                }
+            }
+        }
+
         let theme = cx.theme();
         let metadata = (!document.metadata.is_empty()).then(|| {
             let label = document
@@ -3603,31 +3746,80 @@ impl CodeWorkbenchView {
                 .map(|(key, value)| format!("{key}: {value}"))
                 .collect::<Vec<_>>()
                 .join("\n");
+            let entry_count = document.metadata.len();
             v_flex()
                 .id("markdown-frontmatter")
                 .test_support()
                 .aria_label(label)
                 .w_full()
-                .px_3()
-                .py_2()
-                .gap_0p5()
-                .border_b_1()
-                .border_color(theme.border)
-                .bg(theme.muted)
-                .children(document.metadata.into_iter().map(|(key, value)| {
+                .rounded(theme.radius_lg)
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.surface)
+                .overflow_hidden()
+                .child(
                     h_flex()
-                        .gap_2()
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .gap_1p5()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(palette.border)
                         .text_xs()
+                        .font_medium()
+                        .text_color(palette.text_muted)
                         .child(
-                            div()
-                                .font_semibold()
-                                .text_color(theme.foreground)
-                                .child(key),
+                            Icon::new(LucideIcon::Tag)
+                                .xsmall()
+                                .text_color(palette.text_muted),
                         )
-                        .child(div().text_color(theme.muted_foreground).child(value))
-                }))
+                        .child("Properties"),
+                )
+                .children(document.metadata.into_iter().enumerate().map(
+                    |(row_ix, (key, value))| {
+                        h_flex()
+                            .w_full()
+                            .px_3()
+                            .py_1p5()
+                            .gap_3()
+                            .items_start()
+                            .text_xs()
+                            .when(row_ix + 1 < entry_count, |row| {
+                                row.border_b_1()
+                                    .border_color(palette.tint(palette.border, 0.55))
+                            })
+                            .child(
+                                div()
+                                    .w(rems(9.5))
+                                    .flex_shrink_0()
+                                    .truncate()
+                                    .font_medium()
+                                    .text_color(palette.text_muted)
+                                    .child(key),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(palette.text)
+                                    .child(value),
+                            )
+                    },
+                ))
                 .into_any_element()
         });
+
+        let reading_column = v_flex().w_full().items_center().px_6().py_7().child(
+            v_flex()
+                .w_full()
+                .max_w(rems(48.0))
+                .min_w_0()
+                .gap_3()
+                .when_some(metadata, |col, card| col.child(card))
+                .children(rendered_blocks),
+        );
+
         Some(
             v_flex()
                 .id("markdown-preview")
@@ -3635,17 +3827,15 @@ impl CodeWorkbenchView {
                 .size_full()
                 .min_w_0()
                 .min_h_0()
-                .bg(theme.background)
-                .text_color(theme.foreground)
-                .when_some(metadata, |this, metadata| this.child(metadata))
+                .bg(palette.background)
+                .text_color(palette.text)
                 .child(
                     div()
                         .flex_1()
                         .min_h_0()
                         .w_full()
                         .overflow_y_scrollbar()
-                        .p_4()
-                        .child(content),
+                        .child(reading_column),
                 )
                 .into_any_element(),
         )
@@ -3677,13 +3867,14 @@ impl CodeWorkbenchView {
                         "Mermaid diagram · Light theme"
                     })
                     .tooltip("View full size")
-                    .p_0()
+                    .p_4()
                     .h_auto()
+                    .relative()
                     .w_full()
-                    .rounded(theme.radius)
+                    .rounded(theme.radius_lg)
                     .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.background)
+                    .border_color(palette.border)
+                    .bg(palette.surface)
                     .overflow_hidden()
                     .on_click(move |_, window, cx| {
                         open_local_rendered_image_lightbox(
@@ -3701,25 +3892,49 @@ impl CodeWorkbenchView {
                             .max_h(rems(22.5))
                             .object_fit(ObjectFit::Contain),
                     )
+                    .child(
+                        div()
+                            .absolute()
+                            .right_2()
+                            .bottom_2()
+                            .px_1()
+                            .py_0p5()
+                            .rounded(theme.radius)
+                            .bg(palette.tint(palette.background, 0.85))
+                            .border_1()
+                            .border_color(palette.border)
+                            .child(
+                                Icon::new(LucideIcon::Maximize2)
+                                    .xsmall()
+                                    .text_color(palette.text_muted),
+                            ),
+                    )
                     .into_any_element()
             }
             Some(LocalMermaidDiagram::Failed { error, .. }) => v_flex()
                 .w_full()
                 .gap_2()
                 .child(
-                    div()
+                    h_flex()
                         .id(format!("markdown-mermaid-error:{segment_key}"))
                         .test_support()
                         .aria_label(format!("Mermaid preview unavailable. {error}"))
                         .w_full()
                         .px_3()
                         .py_2()
-                        .rounded(theme.radius)
-                        .border_1()
+                        .gap_2()
+                        .items_center()
+                        .rounded_r(theme.radius)
+                        .border_l(px(3.0))
                         .border_color(palette.warning)
-                        .bg(theme.muted)
-                        .text_sm()
-                        .text_color(theme.foreground)
+                        .bg(palette.tint(palette.warning, 0.10))
+                        .text_xs()
+                        .text_color(palette.text)
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .xsmall()
+                                .text_color(palette.warning),
+                        )
                         .child(format!("Couldn’t render the Mermaid diagram. {error}")),
                 )
                 .child(
@@ -3730,13 +3945,13 @@ impl CodeWorkbenchView {
                         .aria_label(format!("Mermaid source\n{source}"))
                         .w_full()
                         .px_3()
-                        .py_2()
-                        .rounded(theme.radius)
+                        .py_2p5()
+                        .rounded(theme.radius_lg)
                         .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.muted)
+                        .border_color(palette.border)
+                        .bg(palette.surface)
                         .text_xs()
-                        .text_color(theme.foreground)
+                        .text_color(palette.text)
                         .child(source.to_string()),
                 )
                 .into_any_element(),
@@ -3746,13 +3961,13 @@ impl CodeWorkbenchView {
                 .aria_label("Rendering Mermaid diagram…")
                 .w_full()
                 .px_3()
-                .py_2()
-                .rounded(theme.radius)
+                .py_2p5()
+                .rounded(theme.radius_lg)
                 .border_1()
-                .border_color(theme.border)
-                .bg(theme.muted)
-                .text_sm()
-                .text_color(theme.muted_foreground)
+                .border_color(palette.border)
+                .bg(palette.surface)
+                .text_xs()
+                .text_color(palette.text_muted)
                 .child("Rendering Mermaid diagram…")
                 .into_any_element(),
         }
@@ -3765,6 +3980,7 @@ impl CodeWorkbenchView {
         cx: &App,
     ) -> AnyElement {
         let theme = cx.theme();
+        let palette = OxideTheme::read(cx).palette;
         h_flex()
             .id(SharedString::from(id))
             .test_support()
@@ -3777,20 +3993,21 @@ impl CodeWorkbenchView {
             .py_2()
             .rounded(theme.radius)
             .border_1()
-            .border_color(theme.border)
-            .bg(theme.muted)
+            .border_color(palette.border)
+            .bg(palette.surface)
             .child(
                 Icon::new(LucideIcon::EyeOff)
                     .xsmall()
-                    .text_color(theme.muted_foreground),
+                    .text_color(palette.text_muted),
             )
-            .child(div().text_sm().text_color(theme.foreground).child(label))
             .child(
                 div()
                     .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(status),
+                    .font_medium()
+                    .text_color(palette.text)
+                    .child(label),
             )
+            .child(div().text_xs().text_color(palette.text_muted).child(status))
             .into_any_element()
     }
 
@@ -3800,6 +4017,7 @@ impl CodeWorkbenchView {
         segment_id: MarkdownSegmentId,
         alt: &str,
         url: &str,
+        hints: MarkdownImageHints,
         cx: &mut App,
     ) -> AnyElement {
         let occurrence = segment_id.occurrence();
@@ -3838,7 +4056,33 @@ impl CodeWorkbenchView {
                 let title = label.clone();
                 let source = path.clone().unwrap_or_else(|| url.to_string());
                 let theme = cx.theme();
-                Button::new(SharedString::from(format!(
+                let palette = OxideTheme::read(cx).palette;
+
+                let is_compact = hints.width.is_some_and(|w| w <= 192)
+                    || hints.height.is_some_and(|h| h <= 192)
+                    || (hints.width.is_none()
+                        && natural_size.is_some_and(|(w, h)| w <= 192 && h <= 192));
+
+                let img_el = img(ImageSource::Image(image))
+                    .id(format!("markdown-local-image-content:{url}:{occurrence}"))
+                    .max_w_full()
+                    .object_fit(ObjectFit::Contain)
+                    .map(|el| match (hints.width, hints.height) {
+                        (Some(w), Some(h)) => el.w(px(w as f32)).h(px(h as f32)),
+                        (Some(w), None) => el.w(px(w as f32)).max_h(rems(28.0)),
+                        (None, Some(h)) => el.h(px(h as f32)),
+                        (None, None) => {
+                            if let Some((nat_w, _)) = natural_size
+                                && nat_w <= 720
+                            {
+                                el.w(px(nat_w as f32)).max_h(rems(28.0))
+                            } else {
+                                el.w_full().max_h(rems(28.0))
+                            }
+                        }
+                    });
+
+                let button = Button::new(SharedString::from(format!(
                     "markdown-local-image:{url}:{occurrence}"
                 )))
                 .ghost()
@@ -3847,12 +4091,14 @@ impl CodeWorkbenchView {
                 .p_0()
                 .h_auto()
                 .relative()
-                .w_full()
-                .rounded(theme.radius)
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.background)
+                .max_w_full()
+                .rounded(theme.radius_lg)
                 .overflow_hidden()
+                .when(!is_compact, |btn| {
+                    btn.border_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface)
+                })
                 .on_click(move |_, window, cx| {
                     open_local_image_lightbox(
                         std::sync::Arc::clone(&image_for_click),
@@ -3863,14 +4109,32 @@ impl CodeWorkbenchView {
                         cx,
                     );
                 })
-                .child(
-                    img(ImageSource::Image(image))
-                        .id(format!("markdown-local-image-content:{url}:{occurrence}"))
-                        .w_full()
-                        .max_h(rems(16.25))
-                        .object_fit(ObjectFit::Contain),
-                )
-                .into_any_element()
+                .child(img_el)
+                .when(!is_compact, |btn| {
+                    btn.child(
+                        div()
+                            .absolute()
+                            .right_2()
+                            .bottom_2()
+                            .px_1()
+                            .py_0p5()
+                            .rounded(theme.radius)
+                            .bg(palette.tint(palette.background, 0.85))
+                            .border_1()
+                            .border_color(palette.border)
+                            .child(
+                                Icon::new(LucideIcon::Maximize2)
+                                    .xsmall()
+                                    .text_color(palette.text_muted),
+                            ),
+                    )
+                });
+
+                h_flex()
+                    .w_full()
+                    .when(hints.centered, |row| row.justify_center())
+                    .child(button)
+                    .into_any_element()
             }
             Some(LocalMarkdownImage::Loading(_)) => Self::render_markdown_image_status(
                 format!("markdown-local-image-loading:{url}:{occurrence}"),
@@ -5653,8 +5917,11 @@ impl Render for CodeWorkbenchView {
             .map(|tab| (tab.path.clone(), tab.dirty));
         let active_is_raster =
             active_tab.is_some_and(|tab| tab.preview_capability.is_preview_only());
+        let active_shows_editor = active_tab.is_some_and(|tab| {
+            !tab.preview_capability.is_preview_only() && tab.view_mode != FileViewMode::Preview
+        });
         let active_line_ending = active_tab
-            .filter(|_| !active_is_raster)
+            .filter(|_| active_shows_editor)
             .map(|tab| tab.line_ending);
         let active_preview_capability = active_tab.map(|tab| tab.preview_capability);
         let active_view_mode = active_tab.map(|tab| tab.view_mode);
@@ -5680,7 +5947,7 @@ impl Render for CodeWorkbenchView {
         };
         let server_state = active_server_lang.as_deref().map(|s| self.lsp.state_for(s));
         let cursor_pos = active_tab
-            .filter(|_| !active_is_raster)
+            .filter(|_| active_shows_editor)
             .map(|tab| tab.editor_state.read(cx).cursor_position());
         let all_diags = self.all_problems_diagnostics();
         let error_count = all_diags
@@ -5936,10 +6203,13 @@ impl Render for CodeWorkbenchView {
                                         h_flex()
                                             .id("file-view-mode-toggle")
                                             .test_support()
-                                            .p_0p5()
-                                            .gap_0p5()
+                                            .items_center()
+                                            .p(px(2.0))
+                                            .gap(px(2.0))
                                             .rounded(theme.radius)
-                                            .bg(theme.muted)
+                                            .bg(palette.background)
+                                            .border_1()
+                                            .border_color(palette.border)
                                             .child(
                                                 div().id("code-view-mode").test_support().child(
                                                     Button::new("code-view-mode-inner")
@@ -5991,6 +6261,7 @@ impl Render for CodeWorkbenchView {
                                                 )
                                             }),
                                     )
+                                    .child(div().w(px(1.0)).h_3p5().bg(palette.border).mx_0p5())
                                 },
                             )
                             .when(self.is_active_dirty(), |el| {
@@ -6777,7 +7048,7 @@ impl Render for CodeWorkbenchView {
                                         .child(format!("Ln {}, Col {}", pos.line + 1, pos.character + 1)),
                                 )
                             })
-                            .when(!active_is_raster, |el| {
+                            .when(active_shows_editor, |el| {
                                 el.child(
                                 div().flex_none().child(
                                     Popover::new("code-indentation-popover")

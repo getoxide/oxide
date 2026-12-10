@@ -2279,6 +2279,14 @@ fn workspace_shell_markdown_split_resizes_and_collapses_on_restore(cx: &mut Test
         assert!(window.try_find("markdown-preview").is_some());
 
         let code_bounds = window.find("markdown-code-pane").bounds();
+        let editor_bounds = window.find("code-editor-view").bounds();
+        assert!(
+            editor_bounds.size.height >= code_bounds.size.height - px(4.)
+                && editor_bounds.size.height > px(200.),
+            "split editor height {:?} must fill pane height {:?}",
+            editor_bounds.size.height,
+            code_bounds.size.height
+        );
         let preview_bounds = window.find("markdown-preview-pane").bounds();
         assert!((code_bounds.size.width - preview_bounds.size.width).abs() < px(2.));
         let start = code_bounds.right();
@@ -2526,7 +2534,7 @@ fn code_workbench_markdown_gfm_frontmatter_and_live_theme_changes(cx: &mut TestA
     std::fs::create_dir_all(&repo_dir).expect("create repo dir");
     std::fs::write(
         repo_dir.join("README.md"),
-        "---\ntitle: GFM guide\n---\n# Heading\n\n| Name | Value |\n| --- | --- |\n| Cell A | Cell B |\n\n```rust\nfn main() {}\n```\n\n- [x] Completed task\n\n> Quoted text\n\nFootnote.[^1]\n\n[^1]: Footnote text\n",
+        "---\ntitle: GFM guide\n---\n# Heading\n\n| Name | Value |\n| --- | --- |\n| Cell A | Cell B |\n\n```rust\nfn main() {}\n```\n\n- [x] Completed task\n\n> Quoted text\n\n> [!NOTE]\n> Callout body\n\nFootnote.[^1]\n\n[^1]: Footnote text\n",
     )
     .expect("write GFM README");
     let project = core
@@ -2574,6 +2582,7 @@ fn code_workbench_markdown_gfm_frontmatter_and_live_theme_changes(cx: &mut TestA
                 "fn main() {}",
                 "Completed task",
                 "Quoted text",
+                "Callout body",
                 "Footnote text",
             ] {
                 assert!(
@@ -2581,10 +2590,23 @@ fn code_workbench_markdown_gfm_frontmatter_and_live_theme_changes(cx: &mut TestA
                     "missing {expected:?} in {painted}"
                 );
             }
+            assert!(!painted.contains("[!NOTE]"));
             assert!(!painted.contains("title: GFM guide\n---"));
+            assert!(window.try_find("code-indentation-btn").is_none());
+            assert!(window.try_find("code-encoding-label").is_none());
+            assert!(window.try_find("code-line-ending-label").is_none());
         })
         .unwrap();
     }
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("code-view-mode", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("code-indentation-btn").is_some());
+        assert!(window.try_find("code-encoding-label").is_some());
+        assert!(window.try_find("code-line-ending-label").is_some());
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]

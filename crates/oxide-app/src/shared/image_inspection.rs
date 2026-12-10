@@ -77,6 +77,7 @@ pub struct ImageInspectionState {
     pan: Point<Pixels>,
     panning: Option<PanDrag>,
     backdrop: ImageBackdrop,
+    show_footer: bool,
     canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
     canvas_margin: Cell<Option<Pixels>>,
     focus_handle: FocusHandle,
@@ -117,11 +118,17 @@ impl ImageInspectionState {
             pan: point(px(0.0), px(0.0)),
             panning: None,
             backdrop: ImageBackdrop::Checkerboard,
+            show_footer: false,
             canvas_bounds: Rc::new(Cell::new(Bounds::default())),
             canvas_margin: Cell::new(None),
             focus_handle: cx.focus_handle(),
             focus_on_next_render: Cell::new(false),
         }
+    }
+
+    pub fn with_footer(mut self, show: bool) -> Self {
+        self.show_footer = show;
+        self
     }
 
     /// Replaces the rasterized image while retaining this inspection surface's identity.
@@ -259,8 +266,12 @@ impl Render for ImageInspectionState {
         let image_top = canvas_h * 0.5 + f32::from(self.pan.y) - display_h * 0.5;
         let bounds_cell = Rc::clone(&self.canvas_bounds);
         let backdrop = self.backdrop;
-        let checker_base = OxidePalette::light().background;
-        let checker_tile = OxidePalette::light().element;
+        let checker_base = palette.background;
+        let checker_tile = if palette.is_dark {
+            palette.surface
+        } else {
+            palette.elevated
+        };
         let canvas_background = match backdrop {
             ImageBackdrop::Checkerboard => checker_base,
             ImageBackdrop::Light => OxidePalette::light().background,
@@ -297,90 +308,126 @@ impl Render for ImageInspectionState {
             .child(
                 h_flex()
                     .w_full()
-                    .h_9()
+                    .h_8()
                     .flex_shrink_0()
-                    .px_2()
-                    .gap_1()
+                    .px_3()
+                    .justify_between()
                     .items_center()
+                    .gap_2()
                     .overflow_x_scrollbar()
                     .border_b_1()
-                    .border_color(theme.border)
-                    .bg(theme.muted)
+                    .border_color(palette.border)
+                    .bg(palette.surface)
                     .child(
-                        Button::new(self.control_id("zoom-out"))
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Minus)
-                            .tooltip("Zoom out (-)")
-                            .on_click(cx.listener(|this, _, _, cx| this.step_zoom(0.8, cx))),
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new(self.control_id("zoom-out"))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Minus)
+                                    .tooltip("Zoom out (-)")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.step_zoom(0.8, cx)),
+                                    ),
+                            )
+                            .child(
+                                Button::new(self.control_id("zoom-readout"))
+                                    .xsmall()
+                                    .ghost()
+                                    .label(format!("{zoom_pct}%"))
+                                    .tooltip("Fit to view (0)")
+                                    .on_click(cx.listener(|this, _, _, cx| this.reset_to_fit(cx))),
+                            )
+                            .child(
+                                Button::new(self.control_id("zoom-in"))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::Plus)
+                                    .tooltip("Zoom in (+)")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.step_zoom(1.25, cx)),
+                                    ),
+                            )
+                            .child(div().w(px(1.0)).h_3p5().bg(palette.border).mx_1())
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .p(px(2.0))
+                                    .gap(px(2.0))
+                                    .rounded(theme.radius)
+                                    .bg(palette.background)
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .child(
+                                        Button::new(self.control_id("fit"))
+                                            .xsmall()
+                                            .ghost()
+                                            .selected(is_fit)
+                                            .label("Fit")
+                                            .tooltip("Fit to view (0)")
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| this.reset_to_fit(cx)),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new(self.control_id("zoom-100"))
+                                            .xsmall()
+                                            .ghost()
+                                            .selected(is_100)
+                                            .label("1:1")
+                                            .tooltip("Actual size (100%) (1)")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_actual_size(cx)
+                                            })),
+                                    ),
+                            ),
                     )
                     .child(
-                        Button::new(self.control_id("zoom-readout"))
-                            .xsmall()
-                            .ghost()
-                            .label(format!("{zoom_pct}%"))
-                            .tooltip("Fit to view (0)")
-                            .on_click(cx.listener(|this, _, _, cx| this.reset_to_fit(cx))),
-                    )
-                    .child(
-                        Button::new(self.control_id("zoom-in"))
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::Plus)
-                            .tooltip("Zoom in (+)")
-                            .on_click(cx.listener(|this, _, _, cx| this.step_zoom(1.25, cx))),
-                    )
-                    .child(
-                        Button::new(self.control_id("fit"))
-                            .xsmall()
-                            .outline()
-                            .selected(is_fit)
-                            .label("Fit")
-                            .tooltip("Fit to view (0)")
-                            .on_click(cx.listener(|this, _, _, cx| this.reset_to_fit(cx))),
-                    )
-                    .child(
-                        Button::new(self.control_id("zoom-100"))
-                            .xsmall()
-                            .outline()
-                            .selected(is_100)
-                            .label("100%")
-                            .tooltip("Actual size (1)")
-                            .on_click(cx.listener(|this, _, _, cx| this.set_actual_size(cx))),
-                    )
-                    .child(div().w_2().h_4().flex_shrink_0())
-                    .child(
-                        Button::new(self.control_id("backdrop-checkerboard"))
-                            .xsmall()
-                            .ghost()
-                            .selected(backdrop == ImageBackdrop::Checkerboard)
-                            .label("Checkerboard")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.backdrop = ImageBackdrop::Checkerboard;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new(self.control_id("backdrop-light"))
-                            .xsmall()
-                            .ghost()
-                            .selected(backdrop == ImageBackdrop::Light)
-                            .label("Light")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.backdrop = ImageBackdrop::Light;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new(self.control_id("backdrop-dark"))
-                            .xsmall()
-                            .ghost()
-                            .selected(backdrop == ImageBackdrop::Dark)
-                            .label("Dark")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.backdrop = ImageBackdrop::Dark;
-                                cx.notify();
-                            })),
+                        h_flex()
+                            .items_center()
+                            .flex_shrink_0()
+                            .p(px(2.0))
+                            .gap(px(2.0))
+                            .rounded(theme.radius)
+                            .bg(palette.background)
+                            .border_1()
+                            .border_color(palette.border)
+                            .child(
+                                Button::new(self.control_id("backdrop-checkerboard"))
+                                    .xsmall()
+                                    .ghost()
+                                    .selected(backdrop == ImageBackdrop::Checkerboard)
+                                    .label("Checkerboard")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.backdrop = ImageBackdrop::Checkerboard;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(self.control_id("backdrop-light"))
+                                    .xsmall()
+                                    .ghost()
+                                    .selected(backdrop == ImageBackdrop::Light)
+                                    .label("Light")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.backdrop = ImageBackdrop::Light;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new(self.control_id("backdrop-dark"))
+                                    .xsmall()
+                                    .ghost()
+                                    .selected(backdrop == ImageBackdrop::Dark)
+                                    .label("Dark")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.backdrop = ImageBackdrop::Dark;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             .child(
@@ -557,26 +604,28 @@ impl Render for ImageInspectionState {
                             ),
                     ),
             )
-            .child(
-                h_flex()
-                    .w_full()
-                    .h_7()
-                    .flex_shrink_0()
-                    .px_3()
-                    .justify_between()
-                    .items_center()
-                    .border_t_1()
-                    .border_color(palette.border)
-                    .bg(palette.surface)
-                    .text_xs()
-                    .text_color(palette.text_muted)
-                    .child("Scroll to zoom · Drag to pan · Double-click to reset")
-                    .child(if is_fit {
-                        format!("Fit ({zoom_pct}%)")
-                    } else {
-                        format!("{zoom_pct}%")
-                    }),
-            )
+            .when(self.show_footer, |root| {
+                root.child(
+                    h_flex()
+                        .w_full()
+                        .h_7()
+                        .flex_shrink_0()
+                        .px_3()
+                        .justify_between()
+                        .items_center()
+                        .border_t_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface)
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child("Scroll to zoom · Drag to pan · Double-click to reset")
+                        .child(if is_fit {
+                            format!("Fit ({zoom_pct}%)")
+                        } else {
+                            format!("{zoom_pct}%")
+                        }),
+                )
+            })
     }
 }
 
