@@ -7,60 +7,14 @@
 )]
 
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{TestAppContext, px};
 
 mod common;
-use common::{Fixture, open_panel, open_pr, pr_json, prs_state};
-
-fn issue_json(number: u32, title: &str) -> serde_json::Value {
-    serde_json::json!({
-        "number": number,
-        "title": title,
-        "body": "Body.",
-        "state": "OPEN",
-        "stateReason": "",
-        "author": {"login": "me"},
-        "url": format!("https://github.com/fake/repo/issues/{number}"),
-        "createdAt": "2026-01-01T00:00:00Z",
-        "comments": [],
-        "assignees": [],
-        "labels": [],
-    })
-}
-
-fn issues_state(issues: &[serde_json::Value]) -> serde_json::Value {
-    serde_json::json!({"auth": "ok", "default_branch": "main", "prs": {}, "issues": issues})
-}
-
-/// Opens the issue detail of `number` from the Issues tab.
-fn open_issue(f: &Fixture, cx: &mut TestAppContext, number: u32) {
-    f.update(cx, |window, cx| {
-        window.click(format!("issue-row-{number}"), cx)
-    });
-    cx.run_until_parked();
-    f.update(cx, |window, _| {
-        assert!(
-            window.try_find("issue-detail-loaded").is_some(),
-            "detail loads"
-        );
-    });
-}
-
-fn painted_text(window: &gpui_kit::Window) -> String {
-    window
-        .elements()
-        .iter()
-        .flat_map(|e| {
-            [
-                e.label().map(str::to_string),
-                e.description().map(str::to_string),
-            ]
-        })
-        .flatten()
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+use common::{
+    Fixture, issue_json, issues_state, open_issue, open_panel, open_pr, painted_text, pr_json,
+    prs_state, settle,
+};
 
 /// Moves focus with `key` (Tab or Shift-Tab) until the element `id` has keyboard focus.
 fn tab_to(f: &Fixture, cx: &mut TestAppContext, key: &str, id: &'static str) {
@@ -178,12 +132,6 @@ fn a_disabled_merge_explains_why_on_hover_and_next_to_it(cx: &mut TestAppContext
 }
 
 /// Lets entrance and exit animations finish.
-fn settle(cx: &mut TestAppContext) {
-    cx.executor()
-        .advance_clock(std::time::Duration::from_secs(1));
-    cx.run_until_parked();
-}
-
 fn notification_count(f: &Fixture, cx: &mut TestAppContext) -> usize {
     f.update(cx, |window, cx| window.notifications(cx).len())
 }
