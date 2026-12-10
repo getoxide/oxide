@@ -235,6 +235,8 @@ pub struct IssuesSurface {
     form_inputs: HashMap<String, Entity<InputState>>,
     form_textareas: HashMap<String, Entity<TextareaState>>,
     form_subscriptions: Vec<Subscription>,
+    /// Create was pressed, so missing required fields show their error under the field.
+    create_attempted: bool,
 
     on_open_pr: Option<OpenPrCallback>,
     _poll_task: Option<Task<()>>,
@@ -293,6 +295,13 @@ impl IssuesSurface {
         });
 
         let mut subs = vec![sub];
+        subs.push(
+            cx.subscribe(&create_title_input, |this, _, ev: &InputEvent, cx| {
+                if this.create_attempted && matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+        );
         if let Some(cache) = GithubImageCache::try_entity(cx) {
             subs.push(cx.observe(&cache, |this, _, cx| {
                 if this.active {
@@ -387,6 +396,7 @@ impl IssuesSurface {
             form_inputs: HashMap::new(),
             form_textareas: HashMap::new(),
             form_subscriptions: Vec::new(),
+            create_attempted: false,
             on_open_pr: None,
             _poll_task: Some(poll_task),
             _subscriptions: subs,
@@ -857,6 +867,7 @@ impl IssuesSurface {
         self.form_inputs.clear();
         self.form_textareas.clear();
         self.form_subscriptions.clear();
+        self.create_attempted = false;
         self.create_title_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.create_body_input
@@ -1011,7 +1022,7 @@ impl IssuesSurface {
         };
         let title = self.create_title_input.read(cx).value().trim().to_string();
         if title.is_empty() {
-            self.error = Some("Enter an issue title.".to_string());
+            self.create_attempted = true;
             cx.notify();
             return;
         }
@@ -2502,6 +2513,8 @@ impl IssuesSurface {
             .map(|t| format!("New issue: {}", t.name))
             .unwrap_or_else(|| "New issue".to_string());
         let form_elements = chosen_opt.as_ref().and_then(|t| t.form.as_ref()).cloned();
+        let title_missing =
+            self.create_attempted && self.create_title_input.read(cx).value().trim().is_empty();
 
         let entity_preview = cx.entity();
         let entity_submit = cx.entity();
@@ -2584,7 +2597,22 @@ impl IssuesSurface {
                                     .text_color(palette.text_bright)
                                     .child("Title"),
                             )
-                            .child(Input::new(&self.create_title_input)),
+                            .child(
+                                div()
+                                    .id("issue-create-title-input")
+                                    .test_support()
+                                    .child(Input::new(&self.create_title_input)),
+                            )
+                            .when(title_missing, |col| {
+                                col.child(
+                                    div()
+                                        .id("issue-create-title-error")
+                                        .test_support()
+                                        .text_xs()
+                                        .text_color(palette.error)
+                                        .child("Enter a title."),
+                                )
+                            }),
                     )
                     .child(render_people_card(
                         PeopleCardProps {
@@ -2693,6 +2721,8 @@ impl IssuesSurface {
                                     .label("Cancel")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.mode = IssuesMode::List;
+                                        this.create_attempted = false;
+                                        this.error = None;
                                         cx.notify();
                                     })),
                             )

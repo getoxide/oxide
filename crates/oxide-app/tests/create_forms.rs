@@ -14,6 +14,13 @@ use gpui_kit::{Bounds, Pixels, TestAppContext, px};
 mod common;
 use common::{Fixture, issues_state, open_panel, open_panel_sized};
 
+/// Clicks a text field and types into it.
+fn type_into(f: &Fixture, cx: &mut TestAppContext, id: &'static str, text: &str) {
+    f.update(cx, |window, cx| window.click(id, cx));
+    f.update(cx, |window, cx| window.input(text, cx));
+    cx.run_until_parked();
+}
+
 fn bounds(f: &Fixture, cx: &mut TestAppContext, id: &'static str) -> Bounds<Pixels> {
     f.update(cx, |window, _| window.find(id).bounds())
 }
@@ -65,4 +72,50 @@ fn new_issue_create_is_visible_in_a_small_window(cx: &mut TestAppContext) {
         submit.bottom() <= px(560.0) && submit.top() >= footer.top(),
         "Create issue {submit:?} is in the footer {footer:?}, inside the window"
     );
+}
+
+#[gpui_kit::test]
+fn a_missing_title_is_explained_under_the_field_until_it_is_fixed(cx: &mut TestAppContext) {
+    let f = open_panel(cx, &issues_state(&[]));
+    open_new_issue(&f, cx);
+    f.update(cx, |window, cx| window.click("issue-create-submit", cx));
+    cx.run_until_parked();
+    assert_top_to_bottom(
+        &f,
+        cx,
+        &[
+            "issue-create-title-input",
+            "issue-create-title-error",
+            "issue-create-prop-assignees",
+        ],
+    );
+    assert!(f.calls_starting(&["issue", "create"]).is_empty());
+
+    type_into(&f, cx, "issue-create-title-input", "Parser drops comments");
+    f.update(cx, |window, _| {
+        assert!(
+            window.try_find("issue-create-title-error").is_none(),
+            "the error goes once the title is there"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn a_form_error_does_not_survive_cancel(cx: &mut TestAppContext) {
+    let f = open_panel(cx, &issues_state(&[]));
+    open_new_issue(&f, cx);
+    f.update(cx, |window, cx| window.click("issue-create-submit", cx));
+    cx.run_until_parked();
+    f.update(cx, |window, _| {
+        assert!(window.try_find("issue-create-title-error").is_some())
+    });
+    f.update(cx, |window, cx| window.click("issue-create-cancel", cx));
+    cx.run_until_parked();
+    open_new_issue(&f, cx);
+    f.update(cx, |window, _| {
+        assert!(
+            window.try_find("issue-create-title-error").is_none(),
+            "a new form starts without errors"
+        );
+    });
 }
