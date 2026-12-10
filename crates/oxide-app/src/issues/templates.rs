@@ -600,6 +600,11 @@ pub fn missing_required(form: &[FormElement], answers: &FormAnswers) -> Vec<Stri
     missing
 }
 
+/// Whether `element` asks for an answer it does not have yet.
+pub fn is_missing(element: &FormElement, answers: &FormAnswers) -> bool {
+    !missing_required(std::slice::from_ref(element), answers).is_empty()
+}
+
 /// Formats YAML form answers into the Markdown body GitHub produces on submission.
 pub fn render_form_body(form: &[FormElement], answers: &FormAnswers) -> String {
     let mut sections = Vec::new();

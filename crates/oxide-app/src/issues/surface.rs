@@ -33,7 +33,7 @@ use oxide_core::{
 
 use super::templates::{
     FormAnswer, FormAnswers, FormElement, IssueTemplateSet, ParsedIssueTemplate, initial_answers,
-    missing_required, parse_issue_templates, render_form_body,
+    is_missing, missing_required, parse_issue_templates, render_form_body,
 };
 use crate::assets::LucideIcon;
 use crate::bridge::run_core;
@@ -932,6 +932,7 @@ impl IssuesSurface {
         self.form_textareas.clear();
         self.form_subscriptions.clear();
         self.create_body_preview = false;
+        self.create_attempted = false;
 
         if let Some(ref t) = tpl {
             let title = t.title.clone();
@@ -1029,9 +1030,8 @@ impl IssuesSurface {
         let body = if let Some(Some(tpl)) = &self.chosen_template
             && let Some(form) = &tpl.form
         {
-            let missing = missing_required(form, &self.form_answers);
-            if !missing.is_empty() {
-                self.error = Some(format!("Fill in required fields: {}", missing.join(", ")));
+            if !missing_required(form, &self.form_answers).is_empty() {
+                self.create_attempted = true;
                 cx.notify();
                 return;
             }
@@ -2342,6 +2342,7 @@ impl IssuesSurface {
                             let tpl_pick = tpl.clone();
                             h_flex()
                                 .id(SharedString::from(format!("issue-tpl-{idx}")))
+                                .test_support()
                                 .w_full()
                                 .py_2p5()
                                 .px_2()
@@ -2796,7 +2797,14 @@ impl IssuesSurface {
                                         .child(description.clone()),
                                 )
                             })
-                            .when_some(input, |col, inp| col.child(Input::new(&inp).small()))
+                            .when_some(input, |col, inp| {
+                                col.child(
+                                    div()
+                                        .id(SharedString::from(format!("issue-form-input-{idx}")))
+                                        .test_support()
+                                        .child(Input::new(&inp).small()),
+                                )
+                            })
                             .into_any_element()
                     }
                     FormElement::Textarea {
@@ -2829,7 +2837,14 @@ impl IssuesSurface {
                                 )
                             })
                             .when_some(ta, |col, t| {
-                                col.child(gpui_kit::component::input::Textarea::new(&t).small())
+                                col.child(
+                                    div()
+                                        .id(SharedString::from(format!("issue-form-input-{idx}")))
+                                        .test_support()
+                                        .child(
+                                            gpui_kit::component::input::Textarea::new(&t).small(),
+                                        ),
+                                )
                             })
                             .into_any_element()
                     }
@@ -2975,10 +2990,31 @@ impl IssuesSurface {
                     }
                 })
                 .collect();
+        let children = elements
+            .iter()
+            .zip(children)
+            .enumerate()
+            .map(|(idx, (el, field))| {
+                if !(self.create_attempted && is_missing(el, &self.form_answers)) {
+                    return field;
+                }
+                v_flex()
+                    .gap(space::XS)
+                    .child(field)
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("issue-form-error-{idx}")))
+                            .test_support()
+                            .text_xs()
+                            .text_color(palette.error)
+                            .child(missing_field_message(el)),
+                    )
+                    .into_any_element()
+            });
 
         v_flex()
             .w_full()
-            .gap_3()
+            .gap(space::MD)
             .children(children)
             .into_any_element()
     }
@@ -4139,6 +4175,18 @@ impl IssuesSurface {
                     ),
             )
             .into_any_element()
+    }
+}
+
+/// What to do about a required template field that has no answer yet.
+fn missing_field_message(element: &FormElement) -> String {
+    match element {
+        FormElement::Dropdown { label, .. } => format!("Choose an option for {label}."),
+        FormElement::Checkboxes { .. } => "Check the required boxes.".to_string(),
+        FormElement::Input { label, .. } | FormElement::Textarea { label, .. } => {
+            format!("Fill in {label}.")
+        }
+        FormElement::Markdown { .. } => String::new(),
     }
 }
 

@@ -119,3 +119,46 @@ fn a_form_error_does_not_survive_cancel(cx: &mut TestAppContext) {
         );
     });
 }
+
+const BUG_FORM: &str = "name: Bug report
+description: Something does not work
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Version
+    validations:
+      required: true
+";
+
+fn templates_state() -> serde_json::Value {
+    let mut state = issues_state(&[]);
+    state["issue_templates"] = serde_json::json!({"bug.yml": BUG_FORM});
+    state
+}
+
+/// Opens New issue and picks the first template.
+fn open_bug_form(f: &Fixture, cx: &mut TestAppContext) {
+    open_new_issue(f, cx);
+    f.update(cx, |window, cx| window.click("issue-tpl-0", cx));
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_missing_required_field_is_explained_under_it_until_it_is_filled(cx: &mut TestAppContext) {
+    let f = open_panel(cx, &templates_state());
+    open_bug_form(&f, cx);
+    type_into(&f, cx, "issue-create-title-input", "Crash on start");
+    f.update(cx, |window, cx| window.click("issue-create-submit", cx));
+    cx.run_until_parked();
+    assert_top_to_bottom(&f, cx, &["issue-form-input-0", "issue-form-error-0"]);
+    assert!(f.calls_starting(&["issue", "create"]).is_empty());
+
+    type_into(&f, cx, "issue-form-input-0", "1.2.0");
+    f.update(cx, |window, _| {
+        assert!(
+            window.try_find("issue-form-error-0").is_none(),
+            "the error goes once the field is filled"
+        );
+    });
+}
