@@ -7992,6 +7992,190 @@ fn new_terminal_picker_escape_after_its_entrance_restores_terminal_focus(cx: &mu
     }
 }
 
+/// Esc on the command history picker gives the keyboard back to the command line that opened it.
+#[gpui_kit::test]
+fn history_picker_escape_returns_focus_to_the_command_line(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+    draw_frames(cx, handle);
+    let history_keys = if cfg!(target_os = "macos") {
+        "cmd-r"
+    } else {
+        "ctrl-r"
+    };
+    let composer_focused = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            let tv = shell.read(cx).active_terminal_view(cx).expect("terminal");
+            tv.read(cx).has_input_focus(window, cx)
+        })
+        .expect("update window")
+    };
+    assert!(
+        composer_focused(cx),
+        "the command line starts with the keyboard"
+    );
+
+    cx.simulate_keystrokes(handle, history_keys);
+    draw_frames(cx, handle);
+    assert!(
+        !composer_focused(cx),
+        "the history picker takes the keyboard while open"
+    );
+
+    cx.simulate_keystrokes(handle, "escape");
+    draw_frames(cx, handle);
+    assert!(
+        composer_focused(cx),
+        "Esc on the history picker must give the keyboard back to the command line"
+    );
+}
+
+/// Esc on the language popover closes it and leaves the keyboard in the Code half, on the
+/// editor or on the language button that opened it, not somewhere else in the window.
+#[gpui_kit::test]
+fn language_popover_escape_returns_focus_to_its_opener(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let user_home = temp.path().join("user-home");
+    std::fs::create_dir_all(&user_home).expect("user home");
+    let core = Arc::new(
+        Core::open_with_user_home(temp.path().join("oxide"), user_home).expect("open core"),
+    );
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("a.rs"), "// a\n").expect("write file");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let (handle, shell) = open_test_window(cx, 1600., 900., |win, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(win, cx))
+    });
+    cx.update(|cx| {
+        shell.update(cx, |s, cx| {
+            s.model()
+                .update(cx, |m, cx| m.open_terminal(Some(project.id), cx));
+        });
+    });
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        shell.update(cx, |s, cx| {
+            s.open_file_in_project(project.id, "a.rs".to_string(), true, win, cx);
+        });
+    })
+    .expect("update window");
+    cx.run_until_parked();
+    let code = cx.update(|cx| {
+        shell
+            .read(cx)
+            .code_view_for_project(project.id)
+            .expect("code workbench")
+            .clone()
+    });
+    cx.update_window(handle, |_, win, cx| {
+        code.update(cx, |code, cx| code.focus_active_editor(win, cx));
+    })
+    .expect("update window");
+    draw_frames(cx, handle);
+
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        win.click("code-language-btn", cx);
+    })
+    .expect("update window");
+    draw_frames(cx, handle);
+    cx.update_window(handle, |_, win, _| {
+        assert!(
+            win.try_find("lsp-pop-restrict").is_some(),
+            "the language popover must open"
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "escape");
+    draw_frames(cx, handle);
+    cx.update_window(handle, |_, win, cx| {
+        assert!(
+            win.try_find("lsp-pop-restrict").is_none(),
+            "Esc must close the language popover"
+        );
+        let on_button = win
+            .try_find("code-language-btn")
+            .and_then(|button| button.focused())
+            .unwrap_or(false);
+        assert!(
+            on_button || code.read(cx).has_focus(win, cx),
+            "Esc on the language popover must give the keyboard back to its opener"
+        );
+    })
+    .expect("update window");
+}
+
+/// Esc on a context menu closes it and gives the keyboard back to the row that opened it.
+#[gpui_kit::test]
+fn context_menu_escape_returns_focus_to_its_row(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    cx.update(|cx| cx.set_reduce_motion(false));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+    draw_frames(cx, handle);
+    let tab_id = cx
+        .update(|cx| shell.read(cx).model().read(cx).selected_tab_id)
+        .expect("a Terminal");
+    let terminal_focused = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            let tv = shell.read(cx).active_terminal_view(cx).expect("terminal");
+            tv.read(cx).has_input_focus(window, cx)
+        })
+        .expect("update window")
+    };
+    assert!(
+        terminal_focused(cx),
+        "the Terminal starts with the keyboard"
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.right_click(("sidebar-terminal", tab_id as usize), cx);
+    })
+    .expect("update window");
+    draw_frames(cx, handle);
+    cx.update_window(handle, |_, window, _| {
+        assert!(
+            window.try_find_by_label("Rename").is_some(),
+            "the row's context menu must open"
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "escape");
+    draw_frames(cx, handle);
+    cx.update_window(handle, |_, window, _| {
+        assert!(
+            window.try_find_by_label("Rename").is_none(),
+            "Esc must close the context menu"
+        );
+        assert_eq!(
+            window
+                .try_find(("sidebar-terminal", tab_id as usize))
+                .and_then(|row| row.focused()),
+            Some(true),
+            "Esc on a context menu must give the keyboard back to the row that opened it"
+        );
+    })
+    .expect("update window");
+}
+
 #[gpui_kit::test]
 fn shortcut_recording_records_keys_and_refuses_taken_ones_on_the_row(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().expect("tempdir");
