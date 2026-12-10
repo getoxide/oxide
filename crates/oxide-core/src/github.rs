@@ -2298,7 +2298,7 @@ pub fn issues_state(gh: &Gh, cwd: &Path) -> IssuesState {
     }
 }
 
-/// Issues of the repository, open or closed, optionally only those the user opened and
+/// Issues of the repository, open or closed, optionally only those assigned to the user and
 /// narrowed by a search query.
 pub fn list_issues(
     gh: &Gh,
@@ -2320,7 +2320,7 @@ pub fn list_issues(
         if closed { "closed" } else { "open" },
     ];
     if mine {
-        args.extend(["--author", "@me"]);
+        args.extend(["--assignee", "@me"]);
     }
     if !search.is_empty() {
         args.extend(["--search", search]);

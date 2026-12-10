@@ -2503,11 +2503,41 @@ fn edit_issue_changes_text_assignees_and_labels() {
         )
         .unwrap_err();
     assert!(err.to_string().contains("title"), "{err}");
+}
 
-    // "Mine" lists only what the signed-in user opened
+#[test]
+fn mine_lists_the_issues_assigned_to_the_signed_in_user() {
+    let f = fixture();
+    let issue = |number: u32, author: &str, assignees: serde_json::Value| {
+        serde_json::json!({
+            "number": number,
+            "title": format!("Issue {number}"),
+            "body": "",
+            "state": "OPEN",
+            "author": {"login": author},
+            "url": format!("https://github.com/fake/repo/issues/{number}"),
+            "createdAt": "2026-01-01T00:00:00Z",
+            "comments": [],
+            "assignees": assignees,
+        })
+    };
+    install_gh(
+        &f,
+        &serde_json::json!({
+            "auth": "ok",
+            "default_branch": "main",
+            "viewer": "me",
+            "issues": [
+                issue(1, "me", serde_json::json!([])),
+                issue(2, "carol", serde_json::json!([{"login": "me"}])),
+                issue(3, "carol", serde_json::json!([{"login": "bob"}])),
+            ]
+        }),
+    );
+
     let mine = f.core.list_issues(f.project.id, false, true, "").unwrap();
-    assert_eq!(mine.len(), 1);
-    assert_eq!(mine[0].number, 3);
+    let numbers: Vec<u32> = mine.iter().map(|i| i.number).collect();
+    assert_eq!(numbers, [2]);
 }
 
 #[test]

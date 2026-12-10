@@ -461,6 +461,10 @@ if args[:2] == ["issue", "list"]:
     if author:
         login = state.get("viewer", "me") if author == "@me" else author
         issues = [i for i in issues if i.get("author", {}).get("login") == login]
+    assignee = flag("--assignee")
+    if assignee:
+        login = state.get("viewer", "me") if assignee == "@me" else assignee
+        issues = [i for i in issues if login in [a.get("login") for a in i.get("assignees", [])]]
     query = flag("--search")
     if query:
         issues = [i for i in issues if query.lower() in i.get("title", "").lower() or query.lower() in i.get("body", "").lower()]
