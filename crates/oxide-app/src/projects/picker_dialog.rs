@@ -20,6 +20,7 @@ use gpui_kit::{
 };
 use oxide_core::{GithubRepository, ProjectSummary};
 
+use super::picker_errors::{FieldError, PickerField, PickerForm, form_error};
 use super::picker_search::{
     PaletteActionId, PickerRow, PickerSectionId, match_actions, move_highlight, picker_rows,
     picker_sections,
@@ -28,27 +29,6 @@ use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core};
 use crate::shared::loading::{ButtonLoadingExt as _, MaterialSpinner};
 use crate::terminal::sidebar_entries::readable_path;
-
-/// The field a picker error is about: it is shown under that field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PickerField {
-    /// The list of places, for errors of Add local folder.
-    Places,
-    /// The new Project's name.
-    Name,
-    /// The Git URL to clone.
-    Url,
-    /// The parent folder a Project is created or cloned in.
-    Parent,
-    /// The GitHub repository search and its results.
-    Github,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FieldError {
-    field: PickerField,
-    message: String,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PickerStep {
@@ -238,10 +218,7 @@ impl NewTerminalPicker {
     }
 
     fn set_error(&mut self, field: PickerField, message: impl Into<String>) {
-        self.error = Some(FieldError {
-            field,
-            message: message.into(),
-        });
+        self.error = Some(FieldError::new(field, message));
     }
 
     /// Clears the error shown under `field`, once the user changes that field.
@@ -411,7 +388,10 @@ impl NewTerminalPicker {
                                 });
                             }
                             Err(err) => {
-                                this.set_error(PickerField::Places, err.to_string());
+                                this.set_error(
+                                    PickerField::Places,
+                                    format!("Oxide could not add this folder ({err}). Choose another folder."),
+                                );
                                 cx.notify();
                             }
                         }
@@ -457,7 +437,7 @@ impl NewTerminalPicker {
                         });
                     }
                     Err(err) => {
-                        this.set_error(PickerField::Name, err.to_string());
+                        this.error = Some(form_error(PickerForm::NewProject, &err));
                         cx.notify();
                     }
                 }
@@ -501,7 +481,7 @@ impl NewTerminalPicker {
                         });
                     }
                     Err(err) => {
-                        this.set_error(PickerField::Url, err.to_string());
+                        this.error = Some(form_error(PickerForm::CloneUrl, &err));
                         cx.notify();
                     }
                 }
@@ -567,7 +547,7 @@ impl NewTerminalPicker {
                         });
                     }
                     Err(err) => {
-                        this.set_error(PickerField::Github, err.to_string());
+                        this.error = Some(form_error(PickerForm::CloneGithub, &err));
                         cx.notify();
                     }
                 }
