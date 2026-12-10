@@ -265,7 +265,7 @@ impl IssuesSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search issues…"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let edit_title_input = cx.new(|cx| InputState::new(window, cx).placeholder("Issue title"));
         let edit_body_input = cx.new(|cx| {
             TextareaState::new(window, cx)

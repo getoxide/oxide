@@ -393,8 +393,7 @@ impl PullRequestsSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search pull requests…"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let comment_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(3, 10)

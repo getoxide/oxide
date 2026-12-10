@@ -8,15 +8,28 @@
 )]
 
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{Bounds, Pixels, TestAppContext, px};
+use gpui_kit::{Bounds, Pixels, TestAppContext, TextRun, Window, px};
 use oxide_app_lib::workspace::panel_layout::TOOLS_MIN;
 
 mod common;
 use common::{Fixture, issue_json, issues_state, open_panel, open_pr, pr_json, prs_state};
 
-/// Room for "Search pull requests…" in the 14 px UI font, after the search icon and the clear
-/// button.
-const SEARCH_TEXT_MIN: Pixels = px(150.0);
+/// The width `text` takes in the window's UI font at the 14 px of the search fields.
+fn text_width(window: &Window, text: &'static str) -> Pixels {
+    let style = window.text_style();
+    let run = TextRun {
+        len: text.len(),
+        font: style.font(),
+        color: style.color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_line(text.into(), px(14.0), &[run], None)
+        .width
+}
 
 fn at_min_width(f: &Fixture, cx: &mut TestAppContext) {
     let shell = f.shell.clone();
@@ -38,11 +51,22 @@ fn assert_inside(inner: Bounds<Pixels>, outer: Bounds<Pixels>, what: &str) {
     );
 }
 
-/// The search field's text area: the input inside the search box.
-fn search_text(f: &Fixture, cx: &mut TestAppContext, box_id: &'static str) -> Bounds<Pixels> {
+/// Asserts the search field's text area (the input inside the search box) shows the whole
+/// placeholder.
+fn assert_placeholder_fits(
+    f: &Fixture,
+    cx: &mut TestAppContext,
+    box_id: &'static str,
+    placeholder: &'static str,
+) {
     f.update(cx, |window, _| {
-        window.within(box_id).find("input-state").bounds()
-    })
+        let area = window.within(box_id).find("input-state").bounds();
+        let needed = text_width(window, placeholder);
+        assert!(
+            area.size.width >= needed,
+            "{placeholder:?} needs {needed:?}, the search field gives {area:?}"
+        );
+    });
 }
 
 #[gpui_kit::test]
@@ -55,11 +79,7 @@ fn the_pull_request_list_header_keeps_its_search_whole(cx: &mut TestAppContext) 
 
     let panel = bounds(&f, cx, "workspace-tools-dock");
     assert_eq!(panel.size.width, px(TOOLS_MIN));
-    let text = search_text(&f, cx, "prs-search");
-    assert!(
-        text.size.width >= SEARCH_TEXT_MIN,
-        "the search placeholder has room: {text:?}"
-    );
+    assert_placeholder_fits(&f, cx, "prs-search", "Search");
     for id in ["prs-filter-mine", "prs-new-btn"] {
         assert_inside(bounds(&f, cx, id), panel, id);
     }
@@ -71,12 +91,12 @@ fn the_issue_list_header_keeps_its_search_whole(cx: &mut TestAppContext) {
     at_min_width(&f, cx);
 
     let panel = bounds(&f, cx, "workspace-tools-dock");
-    let text = search_text(&f, cx, "issues-search");
-    assert!(
-        text.size.width >= SEARCH_TEXT_MIN,
-        "the search placeholder has room: {text:?}"
-    );
-    for id in ["issues-filter-trigger", "issues-new-btn"] {
+    assert_placeholder_fits(&f, cx, "issues-search", "Search");
+    for id in [
+        "issues-filter-state",
+        "issues-filter-mine",
+        "issues-new-btn",
+    ] {
         assert_inside(bounds(&f, cx, id), panel, id);
     }
 }
