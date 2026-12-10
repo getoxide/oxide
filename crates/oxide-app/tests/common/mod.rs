@@ -123,7 +123,12 @@ pub fn open_panel_sized(
     }
     std::fs::write(bin.join("state.json"), state.to_string()).unwrap();
 
-    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    // A temp user home, so project discovery never reads the real one.
+    let user_home = temp.path().join("home");
+    std::fs::create_dir_all(&user_home).unwrap();
+    let core = Arc::new(
+        Core::open_with_user_home(temp.path().join("oxide"), &user_home).expect("open core"),
+    );
     core.set_gh_search_path(Some(vec![bin.clone()]));
     let project = core
         .add_project(repo_dir.to_str().unwrap())
