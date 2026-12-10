@@ -436,7 +436,13 @@ pub(crate) fn extract_frontmatter(source: &str) -> MarkdownDocument {
 pub(crate) enum MarkdownLink {
     External(String),
     File(String),
-    Anchor,
+    Anchor(String),
+}
+
+fn normalize_anchor_slug(fragment: &str) -> String {
+    percent_encoding::percent_decode_str(fragment.trim_start_matches('#').trim())
+        .decode_utf8_lossy()
+        .to_ascii_lowercase()
 }
 
 /// Classifies a Markdown destination and normalizes local links relative to the current file.
@@ -447,8 +453,8 @@ pub(crate) fn normalize_markdown_link(markdown_path: &str, href: &str) -> Option
     if href.is_empty() || href.chars().any(char::is_control) {
         return None;
     }
-    if href.starts_with('#') {
-        return Some(MarkdownLink::Anchor);
+    if let Some(fragment) = href.strip_prefix('#') {
+        return Some(MarkdownLink::Anchor(normalize_anchor_slug(fragment)));
     }
     if let Ok(url) = url::Url::parse(href) {
         return match url.scheme() {
@@ -462,7 +468,8 @@ pub(crate) fn normalize_markdown_link(markdown_path: &str, href: &str) -> Option
 
     let path = href.split(['#', '?']).next().unwrap_or_default();
     if path.is_empty() {
-        return Some(MarkdownLink::Anchor);
+        let fragment = href.split_once('#').map_or("", |(_, f)| f);
+        return Some(MarkdownLink::Anchor(normalize_anchor_slug(fragment)));
     }
     let mut segments: Vec<&str> = markdown_path
         .rsplit_once('/')
@@ -482,6 +489,173 @@ pub(crate) fn normalize_markdown_link(markdown_path: &str, href: &str) -> Option
         return None;
     }
     Some(MarkdownLink::File(segments.join("/")))
+}
+
+fn strip_inline_markdown_for_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '<'
+            && let Some(rel_end) = chars[i..].iter().position(|&c| c == '>')
+        {
+            i += rel_end + 1;
+            continue;
+        }
+        if chars[i] == '['
+            && let Some(close_bracket) = chars[i + 1..].iter().position(|&c| c == ']')
+        {
+            let inner: String = chars[i + 1..i + 1 + close_bracket].iter().collect();
+            let after_bracket = i + 1 + close_bracket + 1;
+            if chars.get(after_bracket) == Some(&'(')
+                && let Some(close_paren) = chars[after_bracket + 1..].iter().position(|&c| c == ')')
+            {
+                out.push_str(&inner);
+                i = after_bracket + 1 + close_paren + 1;
+                continue;
+            }
+        }
+        if !matches!(chars[i], '`' | '*') {
+            out.push(chars[i]);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Computes the GitHub-style anchor slug for a Markdown heading title.
+pub(crate) fn github_heading_slug(raw: &str) -> String {
+    let plain = strip_inline_markdown_for_slug(raw);
+    let mut slug = String::with_capacity(plain.len());
+    for ch in plain.trim().chars() {
+        for lower in ch.to_lowercase() {
+            if lower.is_alphanumeric() || lower == '-' || lower == '_' {
+                slug.push(lower);
+            } else if lower == ' ' {
+                slug.push('-');
+            }
+        }
+    }
+    slug
+}
+
+fn parse_atx_heading_range(line: &str) -> Option<(usize, usize)> {
+    let trimmed = line.trim_start();
+    let leading = line.len() - trimmed.len();
+    if leading > 3 {
+        return None;
+    }
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let after_hashes = &trimmed[hashes..];
+    if !after_hashes.is_empty() && !after_hashes.starts_with([' ', '\t']) {
+        return None;
+    }
+    let content = after_hashes.trim_start();
+    let content_start = leading + hashes + (after_hashes.len() - content.len());
+    let trimmed_end = content.trim_end();
+    let without_closing = trimmed_end
+        .trim_end_matches('#')
+        .trim_end_matches([' ', '\t']);
+    let title = if trimmed_end.ends_with('#')
+        && (without_closing.len() < trimmed_end.trim_end_matches('#').len()
+            || trimmed_end.chars().all(|c| c == '#'))
+    {
+        without_closing
+    } else {
+        trimmed_end
+    };
+    Some((content_start, content_start + title.len()))
+}
+
+fn parse_html_heading_range(line: &str) -> Option<(usize, usize)> {
+    let trimmed = line.trim_start();
+    let leading = line.len() - trimmed.len();
+    let lower = trimmed.to_ascii_lowercase();
+    let level = lower.strip_prefix("<h")?.as_bytes().first().copied()?;
+    if !(b'1'..=b'6').contains(&level) {
+        return None;
+    }
+    let open_end = trimmed.find('>')?;
+    let close_tag = format!("</h{}>", level as char);
+    let close_rel = lower[open_end + 1..].find(&close_tag)?;
+    let start = leading + open_end + 1;
+    let end = start + close_rel;
+    Some((start, end))
+}
+
+/// Finds the first heading matching `target_slug` across local Markdown items.
+pub(crate) fn find_markdown_heading(
+    items: &[crate::shared::markdown::LocalMarkdownItem],
+    segment_ids: &[crate::shared::markdown::MarkdownSegmentId],
+    target_slug: &str,
+) -> Option<(
+    crate::shared::markdown::MarkdownSegmentId,
+    std::ops::Range<usize>,
+    String,
+)> {
+    let mut seen_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for (item, &segment_id) in items.iter().zip(segment_ids.iter()) {
+        let crate::shared::markdown::MarkdownSegment::Text(markdown) = &item.segment else {
+            continue;
+        };
+        let md = markdown.as_ref();
+        let mut offset = 0usize;
+        let mut in_fence: Option<char> = None;
+        for line_with_nl in md.split_inclusive('\n') {
+            let line = line_with_nl.trim_end_matches(['\r', '\n']);
+            let line_start = offset;
+            offset += line_with_nl.len();
+            let trimmed = line.trim_start();
+            if let Some(fence_ch) = in_fence {
+                if trimmed
+                    .bytes()
+                    .take_while(|&b| b as char == fence_ch)
+                    .count()
+                    >= 3
+                {
+                    in_fence = None;
+                }
+                continue;
+            }
+            if trimmed.starts_with("```") {
+                in_fence = Some('`');
+                continue;
+            }
+            if trimmed.starts_with("~~~") {
+                in_fence = Some('~');
+                continue;
+            }
+            let title_rel =
+                parse_atx_heading_range(line).or_else(|| parse_html_heading_range(line));
+            if let Some((rel_start, rel_end)) = title_rel {
+                let raw_title = &line[rel_start..rel_end];
+                let base_slug = github_heading_slug(raw_title);
+                if base_slug.is_empty() {
+                    continue;
+                }
+                let count = seen_counts.entry(base_slug.clone()).or_insert(0);
+                let effective_slug = if *count == 0 {
+                    base_slug
+                } else {
+                    format!("{base_slug}-{}", *count)
+                };
+                *count += 1;
+                if effective_slug == target_slug {
+                    let plain = strip_inline_markdown_for_slug(raw_title).trim().to_string();
+                    return Some((
+                        segment_id,
+                        (line_start + rel_start)..(line_start + rel_end),
+                        plain,
+                    ));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Resolves a local Markdown image to a root-relative path without touching the filesystem.
@@ -667,7 +841,7 @@ mod tests {
         );
         assert_eq!(
             normalize_markdown_link("docs/README.md", "#section"),
-            Some(MarkdownLink::Anchor)
+            Some(MarkdownLink::Anchor("section".to_string()))
         );
         for href in [
             "../secret.md",
@@ -802,5 +976,40 @@ mod tests {
         assert_eq!(table.total_columns(), 4);
         assert_eq!(table.displayed_columns(), 2);
         assert!(table.is_truncated());
+    }
+
+    #[test]
+    fn heading_slug_and_anchor_lookup_resolve_real_readme_sections() {
+        assert_eq!(
+            super::github_heading_slug("What is Oxide?"),
+            "what-is-oxide"
+        );
+        assert_eq!(
+            super::github_heading_slug("Build from source"),
+            "build-from-source"
+        );
+        assert_eq!(
+            super::github_heading_slug("Linux: add the APT repository (Debian, Ubuntu)"),
+            "linux-add-the-apt-repository-debian-ubuntu"
+        );
+
+        let readme = include_str!("../../../../README.md");
+        let items = crate::shared::markdown::split_local_markdown_items(readme);
+        let segments: Vec<_> = items.iter().map(|i| i.segment.clone()).collect();
+        let ids = crate::shared::markdown::markdown_segment_ids(&segments);
+
+        for (slug, expected_title) in [
+            ("install", "Install"),
+            ("features", "Features"),
+            ("how-it-works", "How it works"),
+            ("build-from-source", "Build from source"),
+            ("faq", "FAQ"),
+        ] {
+            let found = super::find_markdown_heading(&items, &ids, slug);
+            assert!(found.is_some(), "missing heading for #{slug}");
+            if let Some((_, _, title)) = found {
+                assert_eq!(title, expected_title);
+            }
+        }
     }
 }

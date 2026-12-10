@@ -21,20 +21,22 @@ use gpui_kit::component::input::{
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, Size,
-    StyledExt as _, WindowExt as _, h_flex, scroll::ScrollableElement as _, v_flex,
+    StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, ElementId, Entity,
     EntityInputHandler as _, FocusHandle, Focusable as _, FontWeight, HighlightStyle, Hsla,
-    ImageFormat, ImageSource, InteractiveElement as _, IntoElement, KeyDownEvent, ObjectFit,
-    ParentElement as _, Pixels, Render, RenderImage, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, Subscription, SvgRenderer, Task, TestSupportExt as _,
-    WeakEntity, Window, deferred, div, img, px, relative, rems,
+    ImageFormat, ImageSource, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _, Pixels, Point, Render,
+    RenderImage, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
+    Subscription, SvgRenderer, Task, TestSupportExt as _, WeakEntity, Window, deferred, div, img,
+    point, px, relative, rems,
 };
 use lsp_types::{
     DiagnosticSeverity as LspSeverity, Documentation, SignatureHelp, SignatureHelpTriggerKind,
@@ -75,12 +77,14 @@ use super::navigation::{
     parse_line_col_input, path_segments, symbol_kind_label,
 };
 use super::preview::{
-    FileViewMode, MarkdownLink, PreviewCapability, extract_frontmatter, markdown_image_format,
-    normalize_markdown_image, normalize_markdown_link, preview_capability, svg_dimensions,
+    FileViewMode, MarkdownLink, PreviewCapability, extract_frontmatter, find_markdown_heading,
+    markdown_image_format, normalize_markdown_image, normalize_markdown_link, preview_capability,
+    svg_dimensions,
 };
 use super::preview_render::human_readable_size;
 use super::preview_state::{
-    LocalMarkdownImage, LocalMermaidDiagram, PreviewState, RasterLoad, RasterPreviewError,
+    LocalMarkdownImage, LocalMermaidDiagram, MiddleScrollState, PreviewState, RasterLoad,
+    RasterPreviewError, render_middle_scroll_indicator, step_middle_scroll,
 };
 use super::scroll_filter::{CodeScrollFilterElement, CodeScrollFilterState};
 use super::settings::{
@@ -104,7 +108,8 @@ use crate::shared::markdown::{
     MarkdownImageContext, MarkdownImageHints, MarkdownSegment, MarkdownSegmentId,
     MarkdownViewCache, cached_local_markdown_items, markdown_segment_ids,
     obsidian_blockquote_style, obsidian_inline_code_style, obsidian_list_style,
-    obsidian_markdown_extensions, obsidian_markdown_text_view_style, render_markdown_image,
+    obsidian_markdown_extensions, obsidian_markdown_text_view_style, parse_shields_badge,
+    render_markdown_image, render_shields_badge,
 };
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
@@ -1537,7 +1542,47 @@ impl CodeWorkbenchView {
                 )
                 .detach();
             }
-            Some(MarkdownLink::Anchor) => {}
+            Some(MarkdownLink::Anchor(slug)) => {
+                if let Some(tab) = self.tabs.iter().find(|t| t.path == markdown_path) {
+                    if slug.is_empty() {
+                        tab.preview_state
+                            .markdown_scroll_handle
+                            .set_offset(point(px(0.0), px(0.0)));
+                        cx.notify();
+                        return;
+                    }
+                    let document = extract_frontmatter(&tab.preview_state.content);
+                    let items = cached_local_markdown_items(&document.markdown);
+                    let segments: Vec<MarkdownSegment> =
+                        items.iter().map(|item| item.segment.clone()).collect();
+                    let segment_ids = markdown_segment_ids(&segments);
+                    if let Some((segment_id, source_range, _plain_title)) =
+                        find_markdown_heading(&items, &segment_ids, &slug)
+                    {
+                        let key = SharedString::from(format!(
+                            "code-markdown-preview:{}:{}",
+                            tab.path,
+                            segment_id.key()
+                        ));
+                        if let Some(state) = self.markdown_views.borrow().get(&key) {
+                            let target_offset = state
+                                .read(cx)
+                                .rendered_text()
+                                .range_for_source(source_range)
+                                .map(|r| r.start);
+                            if let Some(offset) = target_offset {
+                                state.update(
+                                    cx,
+                                    |s, cx| {
+                                        if s.reveal_range(offset..offset, cx).is_err() {}
+                                    },
+                                );
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
+            }
             None => {
                 self.save_error = Some(
                     "This Markdown link leaves the current folder or uses an unsupported scheme."
@@ -3478,10 +3523,101 @@ impl CodeWorkbenchView {
             .into_any_element()
     }
 
+    fn toggle_middle_scroll_slot(slot: &mut Option<MiddleScrollState>, position: Point<Pixels>) {
+        if slot.is_some() {
+            *slot = None;
+        } else {
+            *slot = Some(MiddleScrollState {
+                origin: position,
+                cursor: position,
+                moved_while_held: false,
+                locked: false,
+            });
+        }
+    }
+
+    fn update_middle_scroll_slot(
+        slot: &mut Option<MiddleScrollState>,
+        position: Point<Pixels>,
+        middle_held: bool,
+    ) -> bool {
+        let Some(state) = slot.as_mut() else {
+            return false;
+        };
+        state.cursor = position;
+        if middle_held && !state.locked {
+            let dx = f32::from(position.x - state.origin.x);
+            let dy = f32::from(position.y - state.origin.y);
+            if dx * dx + dy * dy > 36.0 {
+                state.moved_while_held = true;
+            }
+        }
+        true
+    }
+
+    fn finish_middle_scroll_slot(slot: &mut Option<MiddleScrollState>) -> bool {
+        let Some(state) = slot.as_mut() else {
+            return false;
+        };
+        if state.moved_while_held {
+            *slot = None;
+        } else {
+            state.locked = true;
+        }
+        true
+    }
+
+    pub(crate) fn toggle_delimited_middle_scroll(
+        &mut self,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.active_tab_mut() {
+            Self::toggle_middle_scroll_slot(
+                &mut tab.preview_state.delimited_middle_scroll,
+                position,
+            );
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_delimited_middle_scroll(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab_mut()
+            && tab.preview_state.delimited_middle_scroll.take().is_some()
+        {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn update_delimited_middle_scroll(
+        &mut self,
+        position: Point<Pixels>,
+        middle_held: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.active_tab_mut()
+            && Self::update_middle_scroll_slot(
+                &mut tab.preview_state.delimited_middle_scroll,
+                position,
+                middle_held,
+            )
+        {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn finish_delimited_middle_scroll(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab_mut()
+            && Self::finish_middle_scroll_slot(&mut tab.preview_state.delimited_middle_scroll)
+        {
+            cx.notify();
+        }
+    }
+
     fn render_active_dual_mode_split(
         &self,
         view: &WeakEntity<Self>,
-        window: &Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
         let tab = self.active_tab()?;
@@ -3489,7 +3625,7 @@ impl CodeWorkbenchView {
         let PreviewCapability::DualMode(kind) = tab.preview_capability else {
             return None;
         };
-        let preview = self.render_active_dual_mode_preview(view, cx)?;
+        let preview = self.render_active_dual_mode_preview(view, window, cx)?;
         let editor = Self::render_editor(tab, &self.settings, &self.trackpad_scroll_filter, cx);
         let palette = OxideTheme::read(cx).palette;
         let prefix = kind.element_prefix();
@@ -3564,11 +3700,12 @@ impl CodeWorkbenchView {
     fn render_active_dual_mode_preview(
         &self,
         view: &WeakEntity<Self>,
+        window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
         let tab = self.active_tab()?;
         if tab.preview_capability.delimited_kind().is_some() {
-            super::preview_render::render_delimited_preview(&tab.preview_state, cx)
+            super::preview_render::render_delimited_preview(&tab.preview_state, view, window, cx)
         } else if tab.preview_capability.is_svg() {
             Some(super::preview_render::render_svg_preview(
                 &tab.preview_state,
@@ -3580,13 +3717,14 @@ impl CodeWorkbenchView {
                 cx,
             ))
         } else {
-            self.render_active_markdown_preview(view, cx)
+            self.render_active_markdown_preview(view, window, cx)
         }
     }
 
     fn render_active_markdown_preview(
         &self,
         view: &WeakEntity<Self>,
+        window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
         let tab = self.active_tab()?;
@@ -3594,15 +3732,24 @@ impl CodeWorkbenchView {
             return None;
         }
         let palette = OxideTheme::read(cx).palette;
+        let scroll_handle = tab.preview_state.markdown_scroll_handle.clone();
+        let middle_scroll = tab.preview_state.markdown_middle_scroll;
+        if let Some(ms) = middle_scroll
+            && step_middle_scroll(ms, &scroll_handle, false, true)
+        {
+            window.request_animation_frame();
+        }
         let document = extract_frontmatter(&tab.preview_state.content);
         let items = cached_local_markdown_items(&document.markdown);
         let segments: Vec<MarkdownSegment> =
             items.iter().map(|item| item.segment.clone()).collect();
         let segment_ids = markdown_segment_ids(&segments);
 
-        let is_remote_chip_image = |url: &str| {
-            url::Url::parse(url).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
-                && !(self.project_id.is_some() && is_github_image_url(url))
+        let is_inline_remote_item = |url: &str| {
+            parse_shields_badge(url).is_some()
+                || (url::Url::parse(url)
+                    .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
+                    && !(self.project_id.is_some() && is_github_image_url(url)))
         };
 
         let md_style = obsidian_markdown_text_view_style(cx);
@@ -3616,6 +3763,56 @@ impl CodeWorkbenchView {
         while idx < items.len() {
             let item = &items[idx];
             let segment_id = segment_ids[idx];
+            if let Some((links, separator)) = &item.centered_links {
+                let mut row_children: Vec<AnyElement> = Vec::with_capacity(links.len() * 2);
+                for (link_ix, link) in links.iter().enumerate() {
+                    if link_ix > 0 {
+                        row_children.push(
+                            div()
+                                .text_size(px(14.0))
+                                .text_color(palette.text_muted)
+                                .child(separator.clone())
+                                .into_any_element(),
+                        );
+                    }
+                    let view = view.clone();
+                    let href = link.href.clone();
+                    row_children.push(
+                        div()
+                            .id(SharedString::from(format!(
+                                "markdown-nav-link:{}:{link_ix}",
+                                segment_id.key()
+                            )))
+                            .test_support()
+                            .aria_label(link.label.clone())
+                            .cursor_pointer()
+                            .text_size(px(14.0))
+                            .text_color(palette.text_accent)
+                            .underline()
+                            .hover(|s| s.text_color(palette.accent_hover))
+                            .on_click(move |_, window, cx| {
+                                let _updated = view.update(cx, |this, cx| {
+                                    this.open_markdown_link(&href, window, cx);
+                                });
+                            })
+                            .child(link.label.clone())
+                            .into_any_element(),
+                    );
+                }
+                rendered_blocks.push(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .justify_center()
+                        .items_center()
+                        .gap_1p5()
+                        .py_1()
+                        .children(row_children)
+                        .into_any_element(),
+                );
+                idx += 1;
+                continue;
+            }
             match &item.segment {
                 MarkdownSegment::Text(markdown) => {
                     let key = SharedString::from(format!(
@@ -3628,6 +3825,7 @@ impl CodeWorkbenchView {
                         .borrow_mut()
                         .get_or_create(key, markdown, cx);
                     let view = view.clone();
+                    let reveal_scroll = scroll_handle.clone();
                     let tv = TextView::new(&state)
                         .style(md_style.clone())
                         .inline_code_style(inline_code_style.clone())
@@ -3669,6 +3867,16 @@ impl CodeWorkbenchView {
                         })
                         .selectable(true)
                         .w_full()
+                        .on_reveal(move |line, window, _| {
+                            let viewport = reveal_scroll.bounds();
+                            let max_y = reveal_scroll.max_offset().y;
+                            let target_top = viewport.top() + px(24.0);
+                            let mut offset = reveal_scroll.offset();
+                            offset.y =
+                                (offset.y + (target_top - line.top())).clamp(-max_y, px(0.0));
+                            reveal_scroll.set_offset(offset);
+                            window.refresh();
+                        })
                         .on_link_click(move |url, _, window, cx| {
                             let _updated = view.update(cx, |this, cx| {
                                 this.open_markdown_link(url.as_ref(), window, cx);
@@ -3686,20 +3894,20 @@ impl CodeWorkbenchView {
                     );
                     idx += 1;
                 }
-                MarkdownSegment::Image { url, .. } if is_remote_chip_image(url) => {
+                MarkdownSegment::Image { url, .. } if is_inline_remote_item(url) => {
                     let mut chips = Vec::new();
                     let mut any_centered = false;
                     while idx < items.len() {
                         if let MarkdownSegment::Image { alt, url } = &items[idx].segment
-                            && is_remote_chip_image(url)
+                            && is_inline_remote_item(url)
                         {
                             any_centered |= items[idx].image_hints.centered;
                             chips.push(self.render_local_markdown_image(
                                 tab,
                                 segment_ids[idx],
-                                alt,
-                                url,
-                                items[idx].image_hints,
+                                (alt, url),
+                                &items[idx].image_hints,
+                                view,
                                 cx,
                             ));
                             idx += 1;
@@ -3722,9 +3930,9 @@ impl CodeWorkbenchView {
                     rendered_blocks.push(self.render_local_markdown_image(
                         tab,
                         segment_id,
-                        alt,
-                        url,
-                        item.image_hints,
+                        (alt, url),
+                        &item.image_hints,
+                        view,
                         cx,
                     ));
                     idx += 1;
@@ -3820,6 +4028,14 @@ impl CodeWorkbenchView {
                 .children(rendered_blocks),
         );
 
+        let view_down = view.clone();
+        let view_left = view.clone();
+        let view_right = view.clone();
+        let view_move = view.clone();
+        let view_up = view.clone();
+        let view_up_out = view.clone();
+        let viewport_bounds = scroll_handle.bounds();
+
         Some(
             v_flex()
                 .id("markdown-preview")
@@ -3831,11 +4047,105 @@ impl CodeWorkbenchView {
                 .text_color(palette.text)
                 .child(
                     div()
+                        .relative()
                         .flex_1()
                         .min_h_0()
                         .w_full()
-                        .overflow_y_scrollbar()
-                        .child(reading_column),
+                        .child(
+                            div()
+                                .id("markdown-scroll-area")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&scroll_handle)
+                                .on_mouse_down(
+                                    MouseButton::Middle,
+                                    move |ev: &MouseDownEvent, _, cx| {
+                                        let _res = view_down.update(cx, |this, cx| {
+                                            if let Some(tab) = this.active_tab_mut() {
+                                                Self::toggle_middle_scroll_slot(
+                                                    &mut tab.preview_state.markdown_middle_scroll,
+                                                    ev.position,
+                                                );
+                                                cx.notify();
+                                            }
+                                        });
+                                        cx.stop_propagation();
+                                    },
+                                )
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    let _res = view_left.update(cx, |this, cx| {
+                                        if let Some(tab) = this.active_tab_mut()
+                                            && tab
+                                                .preview_state
+                                                .markdown_middle_scroll
+                                                .take()
+                                                .is_some()
+                                        {
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                                    let _res = view_right.update(cx, |this, cx| {
+                                        if let Some(tab) = this.active_tab_mut()
+                                            && tab
+                                                .preview_state
+                                                .markdown_middle_scroll
+                                                .take()
+                                                .is_some()
+                                        {
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .on_mouse_move(move |ev: &MouseMoveEvent, _, cx| {
+                                    let _res = view_move.update(cx, |this, cx| {
+                                        if let Some(tab) = this.active_tab_mut()
+                                            && Self::update_middle_scroll_slot(
+                                                &mut tab.preview_state.markdown_middle_scroll,
+                                                ev.position,
+                                                ev.pressed_button == Some(MouseButton::Middle),
+                                            )
+                                        {
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .on_mouse_up(MouseButton::Middle, move |_, _, cx| {
+                                    let _res = view_up.update(cx, |this, cx| {
+                                        if let Some(tab) = this.active_tab_mut()
+                                            && Self::finish_middle_scroll_slot(
+                                                &mut tab.preview_state.markdown_middle_scroll,
+                                            )
+                                        {
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .on_mouse_up_out(MouseButton::Middle, move |_, _, cx| {
+                                    let _res = view_up_out.update(cx, |this, cx| {
+                                        if let Some(tab) = this.active_tab_mut()
+                                            && Self::finish_middle_scroll_slot(
+                                                &mut tab.preview_state.markdown_middle_scroll,
+                                            )
+                                        {
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .child(reading_column),
+                        )
+                        .child(Scrollbar::vertical(&scroll_handle))
+                        .when_some(
+                            middle_scroll.filter(|_| f32::from(viewport_bounds.size.width) > 1.0),
+                            |el, ms| {
+                                el.child(render_middle_scroll_indicator(
+                                    ms.origin,
+                                    viewport_bounds,
+                                    cx,
+                                ))
+                            },
+                        ),
                 )
                 .into_any_element(),
         )
@@ -3867,14 +4177,14 @@ impl CodeWorkbenchView {
                         "Mermaid diagram · Light theme"
                     })
                     .tooltip("View full size")
-                    .p_4()
+                    .p_3()
                     .h_auto()
                     .relative()
                     .w_full()
                     .rounded(theme.radius_lg)
                     .border_1()
                     .border_color(palette.border)
-                    .bg(palette.surface)
+                    .bg(palette.background)
                     .overflow_hidden()
                     .on_click(move |_, window, cx| {
                         open_local_rendered_image_lightbox(
@@ -4015,9 +4325,9 @@ impl CodeWorkbenchView {
         &self,
         tab: &EditorTab,
         segment_id: MarkdownSegmentId,
-        alt: &str,
-        url: &str,
-        hints: MarkdownImageHints,
+        (alt, url): (&str, &str),
+        hints: &MarkdownImageHints,
+        view: &WeakEntity<Self>,
         cx: &mut App,
     ) -> AnyElement {
         let occurrence = segment_id.occurrence();
@@ -4026,6 +4336,26 @@ impl CodeWorkbenchView {
         } else {
             alt.to_string()
         };
+        if let Some(badge) = parse_shields_badge(url) {
+            let on_click = hints.link_href.clone().map(|href| {
+                let view = view.clone();
+                Box::new(
+                    move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
+                        let _updated = view.update(cx, |this, cx| {
+                            this.open_markdown_link(&href, window, cx);
+                        });
+                    },
+                )
+                    as Box<dyn Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static>
+            });
+            return render_shields_badge(
+                SharedString::from(format!("markdown-shields-badge:{url}:{occurrence}")),
+                alt,
+                &badge,
+                on_click,
+                cx,
+            );
+        }
         if url::Url::parse(url).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https")) {
             let base_id = ElementId::from(format!("markdown-remote-image:{url}"));
             return render_markdown_image(
@@ -4097,7 +4427,7 @@ impl CodeWorkbenchView {
                 .when(!is_compact, |btn| {
                     btn.border_1()
                         .border_color(palette.border)
-                        .bg(palette.surface)
+                        .bg(palette.background)
                 })
                 .on_click(move |_, window, cx| {
                     open_local_image_lightbox(
@@ -5906,7 +6236,10 @@ impl Render for CodeWorkbenchView {
             Some(FileViewMode::Split) => {
                 (None, self.render_active_dual_mode_split(&view, window, cx))
             }
-            Some(FileViewMode::Preview) => (self.render_active_dual_mode_preview(&view, cx), None),
+            Some(FileViewMode::Preview) => (
+                self.render_active_dual_mode_preview(&view, window, cx),
+                None,
+            ),
             _ => (None, None),
         };
         let theme = cx.theme();
@@ -6024,8 +6357,21 @@ impl Render for CodeWorkbenchView {
             .on_action(cx.listener(Self::on_format_document_action))
             .on_action(cx.listener(Self::on_trigger_signature_help_action))
             .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" && this.signature_help.take().is_some() {
-                    cx.notify();
+                if ev.keystroke.key == "escape" {
+                    let mut handled = this.signature_help.take().is_some();
+                    if let Some(tab) = this.active_tab_mut() {
+                        if tab.preview_state.markdown_middle_scroll.take().is_some() {
+                            handled = true;
+                            cx.stop_propagation();
+                        }
+                        if tab.preview_state.delimited_middle_scroll.take().is_some() {
+                            handled = true;
+                            cx.stop_propagation();
+                        }
+                    }
+                    if handled {
+                        cx.notify();
+                    }
                 }
             }))
             .capture_action(cx.listener(Self::on_capture_enter))

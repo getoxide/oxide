@@ -2525,6 +2525,194 @@ fn code_workbench_markdown_links_open_files_external_flow_and_reject_escapes(
 }
 
 #[gpui_kit::test]
+fn code_workbench_markdown_centered_links_anchors_and_shields_badges(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-badges-anchors");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("LICENSE"), "MIT License\n").expect("write LICENSE");
+    std::fs::write(repo_dir.join("CONTRIBUTING.md"), "# Contributing\n")
+        .expect("write CONTRIBUTING");
+    let mut filler = String::new();
+    for i in 0..40 {
+        filler.push_str(&format!("Paragraph {i} filler text.\n\n"));
+    }
+    let badge_url = "https://img.shields.io/badge/license-MIT-blue.svg";
+    std::fs::write(
+        repo_dir.join("README.md"),
+        format!(
+            "<p align=\"center\">\n  <a href=\"LICENSE\"><img alt=\"License: MIT\" src=\"{badge_url}\" /></a>\n</p>\n\n<p align=\"center\">\n  <a href=\"#install\">Install</a> · <a href=\"CONTRIBUTING.md\">Contributing</a>\n</p>\n\n{filler}## Install\n\nDownload here.\n"
+        ),
+    )
+    .expect("write README");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 900., 500., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("README.md".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let painted = gpui_kit::base::test_support::texts(window)
+            .iter()
+            .map(|text| text.text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!painted.contains("Open image"));
+
+        let badge_id = format!("markdown-shields-badge:{badge_url}:0");
+        assert!(window.try_find(badge_id.clone()).is_some());
+        window.click(badge_id, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(wb.read(cx).active_path(), Some("LICENSE"));
+        wb.update(cx, |view, cx| {
+            view.open_file("README.md".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let contrib = gpui_kit::base::test_support::snapshots(window)
+            .into_iter()
+            .find(|s| s.label() == Some("Contributing"))
+            .expect("nav Contributing link")
+            .bounds()
+            .center();
+        window.pointer_down(contrib, MouseButton::Left, cx);
+        window.pointer_up(contrib, MouseButton::Left, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        assert_eq!(wb.read(cx).active_path(), Some("CONTRIBUTING.md"));
+        wb.update(cx, |view, cx| {
+            view.open_file("README.md".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let install_heading_before = gpui_kit::base::test_support::texts(window)
+            .iter()
+            .filter(|t| t.text() == "Install")
+            .max_by(|a, b| f32::from(a.bounds().top()).total_cmp(&f32::from(b.bounds().top())))
+            .expect("Install heading")
+            .bounds()
+            .top();
+        let nav_install = gpui_kit::base::test_support::snapshots(window)
+            .into_iter()
+            .find(|s| s.label() == Some("Install"))
+            .expect("nav Install link")
+            .bounds()
+            .center();
+        window.pointer_down(nav_install, MouseButton::Left, cx);
+        window.pointer_up(nav_install, MouseButton::Left, cx);
+        for _ in 0..3 {
+            window.render_frame(cx);
+        }
+
+        let install_heading_after = gpui_kit::base::test_support::texts(window)
+            .iter()
+            .filter(|t| t.text() == "Install")
+            .max_by(|a, b| f32::from(a.bounds().top()).total_cmp(&f32::from(b.bounds().top())))
+            .expect("Install heading after scroll")
+            .bounds()
+            .top();
+        assert!(
+            install_heading_after < install_heading_before - px(100.),
+            "expected #install anchor to scroll heading up: before={install_heading_before:?}, after={install_heading_after:?}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn code_workbench_markdown_middle_click_autoscroll(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-middle-scroll");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let mut body = String::from("# Top\n\n");
+    for i in 0..60 {
+        body.push_str(&format!("Line {i} of long markdown content.\n\n"));
+    }
+    std::fs::write(repo_dir.join("README.md"), body).expect("write README");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 900., 500., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("README.md".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let initial_top = gpui_kit::base::test_support::texts(window)
+            .iter()
+            .find(|t| t.text() == "Top")
+            .expect("Top heading")
+            .bounds()
+            .top();
+        let viewport = window.find("markdown-preview").bounds();
+        let origin = viewport.center();
+        window.pointer_down(origin, MouseButton::Middle, cx);
+        window.pointer_move(
+            point(origin.x, origin.y + px(80.)),
+            Some(MouseButton::Middle),
+            cx,
+        );
+        for _ in 0..4 {
+            window.render_frame(cx);
+        }
+        window.pointer_up(
+            point(origin.x, origin.y + px(80.)),
+            MouseButton::Middle,
+            cx,
+        );
+        let after_top = gpui_kit::base::test_support::texts(window)
+            .iter()
+            .find(|t| t.text() == "Top")
+            .map(|t| t.bounds().top());
+        if let Some(after_top) = after_top {
+            assert!(
+                after_top < initial_top - px(10.),
+                "expected middle-click autoscroll to scroll content up: initial={initial_top:?}, after={after_top:?}"
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn code_workbench_markdown_gfm_frontmatter_and_live_theme_changes(cx: &mut TestAppContext) {
     use oxide_app_lib::theme::{Appearance, THEME_SYSTEM, apply_theme};
 

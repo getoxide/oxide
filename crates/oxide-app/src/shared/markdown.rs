@@ -89,11 +89,19 @@ pub enum MarkdownSegment {
 }
 
 /// Optional HTML layout hints preserved for local Code workspace Markdown previews.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct MarkdownImageHints {
     pub(crate) width: Option<u32>,
     pub(crate) height: Option<u32>,
     pub(crate) centered: bool,
+    pub(crate) link_href: Option<String>,
+}
+
+/// A link extracted from a centered HTML navigation bar (`<p align="center"><a href="...">...</a></p>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CenteredNavLink {
+    pub(crate) label: String,
+    pub(crate) href: String,
 }
 
 /// A local Markdown segment paired with optional HTML layout hints.
@@ -101,6 +109,7 @@ pub(crate) struct MarkdownImageHints {
 pub(crate) struct LocalMarkdownItem {
     pub(crate) segment: MarkdownSegment,
     pub(crate) image_hints: MarkdownImageHints,
+    pub(crate) centered_links: Option<(Vec<CenteredNavLink>, String)>,
 }
 
 /// Content-derived identity for a retained Markdown segment.
@@ -188,6 +197,10 @@ impl MarkdownViewCache {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.clock = 0;
+    }
+
+    pub fn get(&self, key: &str) -> Option<Entity<TextViewState>> {
+        self.entries.get(key).map(|(_, entity, _)| entity.clone())
     }
 
     pub fn get_or_create(
@@ -491,10 +504,10 @@ fn linkify_mentions_in_line(line: &str) -> String {
     out
 }
 
-fn parse_markdown_image_at(
+fn parse_markdown_image_with_link_at(
     text: &str,
     allow_local_images: bool,
-) -> Option<(String, String, usize)> {
+) -> Option<(String, String, Option<String>, usize)> {
     // Matches `[![alt](img_url)](href)` or `![alt](img_url)`
     let (after_bang, linked) = if let Some(rest) = text.strip_prefix("[![") {
         (rest, true)
@@ -515,17 +528,33 @@ fn parse_markdown_image_at(
         return None;
     }
     let mut consumed = (if linked { 3 } else { 2 }) + close_alt + 2 + close_paren + 1;
+    let mut link_href = None;
     if linked {
         let rest_after = &text[consumed..];
         if let Some(after_link_bracket) = rest_after.strip_prefix("](")
             && let Some(end_href) = after_link_bracket.find(')')
         {
+            let href = after_link_bracket[..end_href]
+                .split_whitespace()
+                .next()
+                .unwrap_or_default();
+            if !href.is_empty() {
+                link_href = Some(href.to_string());
+            }
             consumed += 2 + end_href + 1;
         } else {
             return None;
         }
     }
-    Some((alt, url.to_string(), consumed))
+    Some((alt, url.to_string(), link_href, consumed))
+}
+
+fn parse_markdown_image_at(
+    text: &str,
+    allow_local_images: bool,
+) -> Option<(String, String, usize)> {
+    let (alt, url, _, consumed) = parse_markdown_image_with_link_at(text, allow_local_images)?;
+    Some((alt, url, consumed))
 }
 
 fn split_markdown_segments_with_policy(
@@ -696,24 +725,101 @@ fn is_empty_html_wrapper_chunk(chunk: &str) -> bool {
     true
 }
 
-fn strip_trailing_open_anchor(buf: &mut String) -> bool {
+fn strip_trailing_open_anchor(buf: &mut String) -> (bool, Option<String>) {
     let trimmed_end = buf.trim_end();
     let lower = trimmed_end.to_ascii_lowercase();
     let Some(a_start) = lower.rfind("<a") else {
-        return false;
+        return (false, None);
     };
     if !is_tag_name_boundary(trimmed_end.as_bytes().get(a_start + 2).copied()) {
-        return false;
+        return (false, None);
     }
     let after_a = &trimmed_end[a_start..];
     let Some(gt) = after_a.find('>') else {
-        return false;
+        return (false, None);
     };
     if gt + 1 == after_a.len() {
+        let attrs = &after_a[2..gt];
+        let href = extract_attr(attrs, "href");
+        let href = (!href.trim().is_empty()).then(|| href.trim().to_string());
         buf.truncate(a_start);
-        return true;
+        return (true, href);
     }
-    false
+    (false, None)
+}
+
+fn parse_centered_html_link_bar(chunk: &str) -> Option<(Vec<CenteredNavLink>, String)> {
+    let trimmed = chunk.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let (open_prefix, close_tag) = if lower.starts_with("<p")
+        && is_tag_name_boundary(trimmed.as_bytes().get(2).copied())
+    {
+        ("<p", "</p>")
+    } else if lower.starts_with("<div") && is_tag_name_boundary(trimmed.as_bytes().get(4).copied())
+    {
+        ("<div", "</div>")
+    } else {
+        return None;
+    };
+    if !lower.ends_with(close_tag) {
+        return None;
+    }
+    let open_end = trimmed.find('>')?;
+    let attrs = &trimmed[open_prefix.len()..open_end];
+    if !extract_attr(attrs, "align").eq_ignore_ascii_case("center") {
+        return None;
+    }
+    let inner = &trimmed[open_end + 1..trimmed.len() - close_tag.len()];
+    let mut rest = inner.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let mut links = Vec::new();
+    let mut separator: Option<String> = None;
+    while !rest.is_empty() {
+        let rest_lower = rest.to_ascii_lowercase();
+        let a_rel = rest_lower.find("<a")?;
+        let between = rest[..a_rel].trim();
+        if !between.is_empty() {
+            if links.is_empty() {
+                return None;
+            }
+            if !between
+                .chars()
+                .all(|ch| matches!(ch, '·' | '•' | '|' | '/' | '-') || ch.is_whitespace())
+            {
+                return None;
+            }
+            if separator.is_none() {
+                separator = Some(between.to_string());
+            }
+        }
+        if !is_tag_name_boundary(rest.as_bytes().get(a_rel + 2).copied()) {
+            return None;
+        }
+        let after_open = &rest[a_rel + 2..];
+        let open_gt = after_open.find('>')?;
+        let a_attrs = &after_open[..open_gt];
+        let href = extract_attr(a_attrs, "href");
+        if href.trim().is_empty() {
+            return None;
+        }
+        let after_gt = &after_open[open_gt + 1..];
+        let close_rel = after_gt.to_ascii_lowercase().find("</a>")?;
+        let label = decode_html_entities(after_gt[..close_rel].trim());
+        if label.is_empty() || label.contains('<') {
+            return None;
+        }
+        links.push(CenteredNavLink {
+            label,
+            href: href.trim().to_string(),
+        });
+        rest = after_gt[close_rel + 4..].trim();
+    }
+    if links.is_empty() {
+        return None;
+    }
+    Some((links, separator.unwrap_or_else(|| "·".to_string())))
 }
 
 fn clean_local_markdown_source_preserving_imgs(src: &str) -> String {
@@ -767,9 +873,11 @@ pub(crate) fn split_local_markdown_items(src: &str) -> Vec<LocalMarkdownItem> {
     let flush_text = |buf: &mut String, out: &mut Vec<LocalMarkdownItem>| {
         let trimmed = trim_edge_html_wrappers(buf);
         if !trimmed.is_empty() && !is_empty_html_wrapper_chunk(trimmed) {
+            let centered_links = parse_centered_html_link_bar(trimmed);
             out.push(LocalMarkdownItem {
                 segment: MarkdownSegment::Text(SharedString::from(trimmed.to_string())),
                 image_hints: MarkdownImageHints::default(),
+                centered_links,
             });
         }
         buf.clear();
@@ -785,6 +893,7 @@ pub(crate) fn split_local_markdown_items(src: &str) -> Vec<LocalMarkdownItem> {
                         source: source.trim().to_string(),
                     },
                     image_hints: MarkdownImageHints::default(),
+                    centered_links: None,
                 });
             } else {
                 source.push_str(line);
@@ -832,7 +941,9 @@ pub(crate) fn split_local_markdown_items(src: &str) -> Vec<LocalMarkdownItem> {
                         let alt = extract_attr(attrs, "alt").replace(['[', ']', '\n'], "");
                         let width = parse_html_dimension(attrs, "width");
                         let height = parse_html_dimension(attrs, "height");
-                        if strip_trailing_open_anchor(&mut text_buf) {
+                        let (stripped_anchor, link_href) =
+                            strip_trailing_open_anchor(&mut text_buf);
+                        if stripped_anchor {
                             skip_next_close_anchor = true;
                         }
                         flush_text(&mut text_buf, &mut items);
@@ -842,7 +953,9 @@ pub(crate) fn split_local_markdown_items(src: &str) -> Vec<LocalMarkdownItem> {
                                 width,
                                 height,
                                 centered: center_depth > 0,
+                                link_href,
                             },
+                            centered_links: None,
                         });
                         idx += 4 + end + 1;
                         continue;
@@ -865,6 +978,9 @@ pub(crate) fn split_local_markdown_items(src: &str) -> Vec<LocalMarkdownItem> {
                         let attrs = &rest_raw[open_tag.len()..open_tag.len() + end];
                         let is_centered =
                             extract_attr(attrs, "align").eq_ignore_ascii_case("center");
+                        if is_centered && center_depth == 0 {
+                            flush_text(&mut text_buf, &mut items);
+                        }
                         center_stack.push(is_centered);
                         if is_centered {
                             center_depth += 1;
@@ -872,6 +988,7 @@ pub(crate) fn split_local_markdown_items(src: &str) -> Vec<LocalMarkdownItem> {
                         break;
                     }
                 }
+                let mut flushed_centered_close = false;
                 for close_tag in ["</p", "</div"] {
                     if rest_lower.starts_with(close_tag)
                         && is_tag_name_boundary(bytes.get(idx + close_tag.len()).copied())
@@ -880,15 +997,26 @@ pub(crate) fn split_local_markdown_items(src: &str) -> Vec<LocalMarkdownItem> {
                             && was_centered
                         {
                             center_depth = center_depth.saturating_sub(1);
+                            if center_depth == 0
+                                && let Some(end) = rest_raw[close_tag.len()..].find('>')
+                            {
+                                text_buf.push_str(&rest_raw[..close_tag.len() + end + 1]);
+                                idx += close_tag.len() + end + 1;
+                                flush_text(&mut text_buf, &mut items);
+                                flushed_centered_close = true;
+                            }
                         }
                         break;
                     }
                 }
+                if flushed_centered_close {
+                    continue;
+                }
             }
 
             if (bytes[idx] == b'!' || line_with_mentions[idx..].starts_with("[!["))
-                && let Some((alt, url, consumed)) =
-                    parse_markdown_image_at(&line_with_mentions[idx..], true)
+                && let Some((alt, url, link_href, consumed)) =
+                    parse_markdown_image_with_link_at(&line_with_mentions[idx..], true)
             {
                 flush_text(&mut text_buf, &mut items);
                 items.push(LocalMarkdownItem {
@@ -897,7 +1025,9 @@ pub(crate) fn split_local_markdown_items(src: &str) -> Vec<LocalMarkdownItem> {
                         width: None,
                         height: None,
                         centered: center_depth > 0,
+                        link_href,
                     },
+                    centered_links: None,
                 });
                 idx += consumed;
                 continue;
@@ -914,6 +1044,7 @@ pub(crate) fn split_local_markdown_items(src: &str) -> Vec<LocalMarkdownItem> {
                 source: source.trim().to_string(),
             },
             image_hints: MarkdownImageHints::default(),
+            centered_links: None,
         });
     }
     flush_text(&mut text_buf, &mut items);
@@ -1801,6 +1932,232 @@ pub(crate) fn obsidian_markdown_extensions() -> MarkdownExtensions {
         .clone()
 }
 
+/// Parsed static Shields.io badge (`img.shields.io/badge/...` or `img.shields.io/static/v1?...`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ShieldsBadge {
+    pub(crate) label: Option<String>,
+    pub(crate) message: String,
+    pub(crate) color: Hsla,
+    pub(crate) label_color: Option<Hsla>,
+}
+
+fn parse_shields_color(raw: &str) -> Option<Hsla> {
+    let clean = raw.trim().trim_start_matches('#').to_ascii_lowercase();
+    let hex_value: u32 = match clean.as_str() {
+        "brightgreen" | "success" => 0x44cc11,
+        "green" => 0x97ca00,
+        "yellowgreen" => 0xa4a61d,
+        "yellow" => 0xdfb317,
+        "orange" | "important" => 0xfe7d37,
+        "red" | "critical" => 0xe05d44,
+        "blue" | "informational" => 0x007ec6,
+        "lightgrey" | "lightgray" | "inactive" => 0x9f9f9f,
+        "grey" | "gray" => 0x555555,
+        "blueviolet" => 0x8a2be2,
+        "ff69b4" | "pink" => 0xff69b4,
+        _ if clean.len() == 6 => u32::from_str_radix(&clean, 16).ok()?,
+        _ if clean.len() == 3 => {
+            let bytes = clean.as_bytes();
+            let r = u32::from_str_radix(&clean[0..1], 16).ok()?;
+            let g = u32::from_str_radix(&clean[1..2], 16).ok()?;
+            let b = u32::from_str_radix(&clean[2..3], 16).ok()?;
+            let _ = bytes;
+            ((r * 17) << 16) | ((g * 17) << 8) | (b * 17)
+        }
+        _ => return None,
+    };
+    Some(rgb(hex_value).into())
+}
+
+fn decode_shields_segment(raw: &str) -> String {
+    let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
+    let chars: Vec<char> = decoded.chars().collect();
+    let mut out = String::with_capacity(decoded.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '-' && chars.get(i + 1) == Some(&'-') {
+            out.push('-');
+            i += 2;
+        } else if chars[i] == '_' && chars.get(i + 1) == Some(&'_') {
+            out.push('_');
+            i += 2;
+        } else if chars[i] == '_' {
+            out.push(' ');
+            i += 1;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn split_shields_path_parts(spec: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = spec.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '-' {
+            if chars.get(i + 1) == Some(&'-') {
+                current.push('-');
+                current.push('-');
+                i += 2;
+                continue;
+            }
+            parts.push(std::mem::take(&mut current));
+            i += 1;
+            continue;
+        }
+        current.push(chars[i]);
+        i += 1;
+    }
+    parts.push(current);
+    parts
+        .into_iter()
+        .map(|part| decode_shields_segment(&part))
+        .collect()
+}
+
+pub(crate) fn parse_shields_badge(raw_url: &str) -> Option<ShieldsBadge> {
+    let parsed = url::Url::parse(raw_url).ok()?;
+    if parsed.scheme() != "https" || parsed.host_str() != Some("img.shields.io") {
+        return None;
+    }
+    let path = parsed.path();
+    let mut query_label = None;
+    let mut query_message = None;
+    let mut query_color = None;
+    let mut query_label_color = None;
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "label" => query_label = Some(v.into_owned()),
+            "message" => query_message = Some(v.into_owned()),
+            "color" => query_color = parse_shields_color(&v),
+            "labelColor" => query_label_color = parse_shields_color(&v),
+            _ => {}
+        }
+    }
+
+    if path == "/static/v1" {
+        let message = query_message?;
+        let color = query_color.unwrap_or_else(|| rgb(0x007ec6).into());
+        return Some(ShieldsBadge {
+            label: query_label.filter(|l| !l.is_empty()),
+            message,
+            color,
+            label_color: query_label_color,
+        });
+    }
+
+    let spec = path.strip_prefix("/badge/")?;
+    let spec = spec.strip_suffix(".svg").unwrap_or(spec);
+    let parts = split_shields_path_parts(spec);
+    let (mut label, message, mut color) = match parts.as_slice() {
+        [label, message, color] => (
+            (!label.is_empty()).then(|| label.clone()),
+            message.clone(),
+            parse_shields_color(color).unwrap_or_else(|| rgb(0x007ec6).into()),
+        ),
+        [message, color] => (
+            None,
+            message.clone(),
+            parse_shields_color(color).unwrap_or_else(|| rgb(0x007ec6).into()),
+        ),
+        _ => return None,
+    };
+    if let Some(override_label) = query_label {
+        label = (!override_label.is_empty()).then_some(override_label);
+    }
+    if let Some(override_color) = query_color {
+        color = override_color;
+    }
+    Some(ShieldsBadge {
+        label,
+        message,
+        color,
+        label_color: query_label_color,
+    })
+}
+
+fn badge_contrast_text(bg: Hsla) -> Hsla {
+    let rgba = bg.to_rgb();
+    let luminance = 0.2126 * rgba.r + 0.7152 * rgba.g + 0.0722 * rgba.b;
+    if luminance > 0.55 {
+        rgb(0x1c1c1e).into()
+    } else {
+        rgb(0xffffff).into()
+    }
+}
+
+pub(crate) type BadgeClickHandler =
+    Box<dyn Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static>;
+
+pub(crate) fn render_shields_badge(
+    id: SharedString,
+    alt: &str,
+    badge: &ShieldsBadge,
+    on_click: Option<BadgeClickHandler>,
+    cx: &App,
+) -> AnyElement {
+    let palette = OxideTheme::read(cx).palette;
+    let accessible = if alt.trim().is_empty() {
+        match &badge.label {
+            Some(label) => format!("{label}: {}", badge.message),
+            None => badge.message.clone(),
+        }
+    } else {
+        alt.to_string()
+    };
+    let label_bg = badge.label_color.unwrap_or_else(|| {
+        if palette.is_dark {
+            palette.elevated
+        } else {
+            rgb(0x555555).into()
+        }
+    });
+    let label_fg = badge_contrast_text(label_bg);
+    let msg_fg = badge_contrast_text(badge.color);
+
+    h_flex()
+        .id(id)
+        .test_support()
+        .aria_label(accessible)
+        .h(px(20.0))
+        .items_stretch()
+        .rounded(px(4.0))
+        .overflow_hidden()
+        .border_1()
+        .border_color(palette.tint(palette.border, 0.7))
+        .text_size(px(11.0))
+        .line_height(px(12.0))
+        .font_medium()
+        .when_some(on_click, |el, handler| {
+            el.cursor_pointer()
+                .hover(|s| s.opacity(0.88))
+                .on_click(move |ev, window, cx| handler(ev, window, cx))
+        })
+        .when_some(badge.label.as_ref(), |el, label| {
+            el.child(
+                h_flex()
+                    .px_2()
+                    .items_center()
+                    .bg(label_bg)
+                    .text_color(label_fg)
+                    .child(label.clone()),
+            )
+        })
+        .child(
+            h_flex()
+                .px_2()
+                .items_center()
+                .bg(badge.color)
+                .text_color(msg_fg)
+                .child(badge.message.clone()),
+        )
+        .into_any_element()
+}
+
 fn render_markdown_text_chunk(
     seg_id: SharedString,
     chunk: &SharedString,
@@ -2480,6 +2837,7 @@ First paragraph with [ref][r1].
                 width: Some(128),
                 height: Some(128),
                 centered: true,
+                ..Default::default()
             }
         );
         assert!(matches!(
@@ -2491,11 +2849,49 @@ First paragraph with [ref][r1].
             MarkdownSegment::Image { alt, .. } if alt == "License: MIT"
         ));
         assert!(items[2].image_hints.centered);
+        assert_eq!(items[2].image_hints.link_href.as_deref(), Some("LICENSE"));
         assert!(matches!(
             &items[3].segment,
             MarkdownSegment::Image { alt, .. } if alt == "Platforms"
         ));
         assert!(items[3].image_hints.centered);
+        assert_eq!(items[3].image_hints.link_href, None);
+    }
+
+    #[test]
+    fn parses_shields_io_badges_including_real_readme_badges() {
+        let license = parse_shields_badge("https://img.shields.io/badge/license-MIT-blue.svg")
+            .expect("license badge");
+        assert_eq!(license.label.as_deref(), Some("license"));
+        assert_eq!(license.message, "MIT");
+
+        let platforms = parse_shields_badge(
+            "https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey.svg",
+        )
+        .expect("platforms badge");
+        assert_eq!(platforms.label.as_deref(), Some("platform"));
+        assert_eq!(platforms.message, "macOS | Windows | Linux");
+
+        let built = parse_shields_badge(
+            "https://img.shields.io/badge/built%20with-Rust%20%2B%20GPUI-orange.svg",
+        )
+        .expect("built with badge");
+        assert_eq!(built.label.as_deref(), Some("built with"));
+        assert_eq!(built.message, "Rust + GPUI");
+
+        let escaped = parse_shields_badge("https://img.shields.io/badge/pre--release-v1__0-ff69b4")
+            .expect("escaped badge");
+        assert_eq!(escaped.label.as_deref(), Some("pre-release"));
+        assert_eq!(escaped.message, "v1_0");
+
+        let static_v1 = parse_shields_badge(
+            "https://img.shields.io/static/v1?label=build&message=passing&color=brightgreen",
+        )
+        .expect("static v1 badge");
+        assert_eq!(static_v1.label.as_deref(), Some("build"));
+        assert_eq!(static_v1.message, "passing");
+
+        assert!(parse_shields_badge("https://example.com/badge.png").is_none());
     }
 
     #[test]
@@ -2512,6 +2908,7 @@ First paragraph with [ref][r1].
                 width: Some(128),
                 height: Some(128),
                 centered: true,
+                ..Default::default()
             }
         );
         let badge_start = items
@@ -2523,6 +2920,10 @@ First paragraph with [ref][r1].
                 )
             })
             .expect("shields.io badge");
+        assert_eq!(
+            items[badge_start].image_hints.link_href.as_deref(),
+            Some("LICENSE")
+        );
         for offset in 0..3 {
             assert!(
                 matches!(
@@ -2533,5 +2934,22 @@ First paragraph with [ref][r1].
             );
             assert!(items[badge_start + offset].image_hints.centered);
         }
+
+        let nav_bar = items
+            .iter()
+            .find_map(|item| item.centered_links.as_ref())
+            .expect("centered nav link bar");
+        let hrefs: Vec<&str> = nav_bar.0.iter().map(|link| link.href.as_str()).collect();
+        assert_eq!(
+            hrefs,
+            vec![
+                "#install",
+                "#features",
+                "#how-it-works",
+                "#build-from-source",
+                "#faq",
+                "CONTRIBUTING.md",
+            ]
+        );
     }
 }

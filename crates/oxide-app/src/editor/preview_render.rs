@@ -1,18 +1,23 @@
 //! Native renderers for delimited, vector and raster preview capabilities.
 
 use gpui_kit::component::label::Label;
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex,
-    scroll::ScrollableElement as _, v_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px, rems,
+    AnyElement, App, InteractiveElement as _, IntoElement as _, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, WeakEntity, Window, div, px, rems,
 };
 
 use super::preview::DelimitedTable;
-use super::preview_state::{PreviewState, RasterPreviewError};
+use super::preview_state::{
+    MiddleScrollState, PreviewState, RasterPreviewError, render_middle_scroll_indicator,
+    step_middle_scroll,
+};
+use super::workbench::CodeWorkbenchView;
 use crate::theme::OxideTheme;
 
 const DELIMITED_GUTTER_REMS: f32 = 3.5;
@@ -143,9 +148,21 @@ fn render_delimited_row(
     }
 }
 
-pub(crate) fn render_delimited_preview(state: &PreviewState, cx: &App) -> Option<AnyElement> {
+pub(crate) fn render_delimited_preview(
+    state: &PreviewState,
+    view: &WeakEntity<CodeWorkbenchView>,
+    window: &mut Window,
+    cx: &App,
+) -> Option<AnyElement> {
     let table = state.delimited_table.as_ref()?;
     let palette = OxideTheme::read(cx).palette;
+    let scroll_handle = state.delimited_scroll_handle.clone();
+    let middle_scroll = state.delimited_middle_scroll;
+    if let Some(ms) = middle_scroll
+        && step_middle_scroll(ms, &scroll_handle, true, true)
+    {
+        window.request_animation_frame();
+    }
     let rows_truncated = table.total_rows() > table.rows().len();
     let columns_truncated = table.total_columns() > table.displayed_columns();
     let truncation = match (rows_truncated, columns_truncated) {
@@ -231,15 +248,80 @@ pub(crate) fn render_delimited_preview(state: &PreviewState, cx: &App) -> Option
                         .child(message),
                 )
             })
-            .child(
+            .child({
+                let view_down = view.clone();
+                let view_left = view.clone();
+                let view_right = view.clone();
+                let view_move = view.clone();
+                let view_up = view.clone();
+                let view_up_out = view.clone();
+                let viewport_bounds = scroll_handle.bounds();
                 div()
                     .id("delimited-table-viewport")
                     .test_support()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(div().size_full().overflow_scrollbar().child(content)),
-            )
+                    .child(
+                        div()
+                            .id("delimited-table-scroll-area")
+                            .size_full()
+                            .overflow_scroll()
+                            .track_scroll(&scroll_handle)
+                            .on_mouse_down(
+                                MouseButton::Middle,
+                                move |ev: &MouseDownEvent, _, cx| {
+                                    let _res = view_down.update(cx, |this, cx| {
+                                        this.toggle_delimited_middle_scroll(ev.position, cx);
+                                    });
+                                    cx.stop_propagation();
+                                },
+                            )
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let _res = view_left.update(cx, |this, cx| {
+                                    this.clear_delimited_middle_scroll(cx);
+                                });
+                            })
+                            .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                                let _res = view_right.update(cx, |this, cx| {
+                                    this.clear_delimited_middle_scroll(cx);
+                                });
+                            })
+                            .on_mouse_move(move |ev: &MouseMoveEvent, _, cx| {
+                                let _res = view_move.update(cx, |this, cx| {
+                                    this.update_delimited_middle_scroll(
+                                        ev.position,
+                                        ev.pressed_button == Some(MouseButton::Middle),
+                                        cx,
+                                    );
+                                });
+                            })
+                            .on_mouse_up(MouseButton::Middle, move |_, _, cx| {
+                                let _res = view_up.update(cx, |this, cx| {
+                                    this.finish_delimited_middle_scroll(cx);
+                                });
+                            })
+                            .on_mouse_up_out(MouseButton::Middle, move |_, _, cx| {
+                                let _res = view_up_out.update(cx, |this, cx| {
+                                    this.finish_delimited_middle_scroll(cx);
+                                });
+                            })
+                            .child(content),
+                    )
+                    .child(Scrollbar::vertical(&scroll_handle))
+                    .child(Scrollbar::horizontal(&scroll_handle))
+                    .when_some(
+                        middle_scroll.filter(|_| f32::from(viewport_bounds.size.width) > 1.0),
+                        |el, ms: MiddleScrollState| {
+                            el.child(render_middle_scroll_indicator(
+                                ms.origin,
+                                viewport_bounds,
+                                cx,
+                            ))
+                        },
+                    )
+            })
             .into_any_element(),
     )
 }
