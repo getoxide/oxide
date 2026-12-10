@@ -27,6 +27,7 @@ pub mod diag;
 pub mod env;
 mod explorer;
 mod fonts;
+mod freedesktop_trash;
 pub mod fs;
 pub mod process;
 pub mod registry;
