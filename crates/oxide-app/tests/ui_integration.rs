@@ -7512,6 +7512,69 @@ fn settings_page_heading_leads_and_content_uses_a_wide_window(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
+fn settings_scale_with_the_largest_interface_font(cx: &mut TestAppContext) {
+    use oxide_app_lib::shortcuts::OpenSettings;
+    use oxide_app_lib::theme::apply_theme;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, _) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(OpenSettings), cx);
+    })
+    .expect("open settings");
+    cx.run_until_parked();
+
+    let measure = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let selects: Vec<f32> = window
+                .find_all("settings-select")
+                .iter()
+                .map(|select| f32::from(select.bounds().size.width))
+                .collect();
+            let label = f32::from(
+                window.find_all("settings-row-label")[0]
+                    .bounds()
+                    .size
+                    .height,
+            );
+            (selects, label)
+        })
+        .expect("measure settings")
+    };
+    let (default_selects, default_label) = measure(cx);
+    assert!(!default_selects.is_empty());
+
+    // The largest size the Interface font select offers.
+    cx.update(|cx| {
+        let mut appearance = OxideTheme::read(cx).appearance.clone();
+        appearance.typography.ui.size = 22;
+        apply_theme(appearance, cx);
+    });
+    cx.run_until_parked();
+    let (large_selects, large_label) = measure(cx);
+
+    // 22 px is 1.7 times the 13 px default: selects widen with their text so it is not clipped,
+    // and labels grow with it.
+    assert_eq!(default_selects.len(), large_selects.len());
+    for (default, large) in default_selects.iter().zip(&large_selects) {
+        assert!(
+            large / default >= 1.6,
+            "a select stayed {default} -> {large} px wide"
+        );
+    }
+    assert!(
+        large_label / default_label >= 1.5,
+        "row labels must scale: {default_label} -> {large_label} px"
+    );
+}
+
+#[gpui_kit::test]
 fn menu_update_check_opens_visible_update_status(cx: &mut TestAppContext) {
     use oxide_app_lib::settings::view::SettingsSectionId;
     use oxide_app_lib::shortcuts::CheckForUpdates;

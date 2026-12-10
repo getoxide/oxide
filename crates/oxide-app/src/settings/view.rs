@@ -44,7 +44,7 @@ use crate::shortcuts::{
     ParsedShortcut, SHORTCUT_SPECS, ShortcutActionId, ShortcutCategory, ShortcutScope,
     ShortcutsGlobal, format_shortcut, format_shortcut_parts,
 };
-use crate::theme::scale::{ButtonRole, icon, space, text};
+use crate::theme::scale::{ButtonRole, icon, radius, space, text};
 use crate::theme::{
     Appearance, FontRole, OxidePalette, OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT,
     THEME_SYSTEM, apply_theme,
@@ -74,9 +74,9 @@ type SelectEv = SelectEvent<SearchableVec<SelectOption>>;
 
 /// Width of the section navigation column.
 const NAV_WIDTH: Rems = rems(11.25);
-/// Widest a toggle's note may grow (60ch of the 12 px note font).
+/// Widest a toggle's note may grow (60ch of the 12 px note font), in px at the default UI font.
 const TOGGLE_NOTE_WIDTH: f32 = 440.0;
-/// Widest a section description may grow (75ch).
+/// Widest a section description may grow (75ch), in px at the default UI font.
 const SECTION_NOTE_WIDTH: f32 = 560.0;
 
 const FONT_WEIGHTS: &[(u16, &str)] = &[
@@ -1162,9 +1162,12 @@ impl SettingsView {
     }
 }
 
+/// A Select `width` px wide at the default UI font, widening with the font so its text fits.
 fn select_box(select: &SelectEntity, width: f32) -> AnyElement {
     div()
-        .w(px(width))
+        .id("settings-select")
+        .test_support()
+        .w(rems(width / 16.0))
         .flex_none()
         .child(Select::new(select))
         .into_any_element()
@@ -1175,15 +1178,15 @@ fn kbd(p: OxidePalette, text: impl Into<SharedString>) -> AnyElement {
         .flex()
         .items_center()
         .justify_center()
-        .min_w(px(22.0))
-        .h(px(22.0))
+        .min_w(rems(1.375))
+        .h(rems(1.375))
         .px(px(6.0))
         .py_0()
         .rounded(px(5.0))
         .border_1()
         .border_color(p.element_border)
         .bg(p.elevated)
-        .text_size(px(11.5))
+        .text_size(text::XS)
         .font_weight(FontWeight::MEDIUM)
         .text_color(p.text_bright)
         .into_any_element()
@@ -1246,7 +1249,7 @@ impl SettingsView {
         let aa = |color| {
             div()
                 .flex_1()
-                .text_size(px(15.0))
+                .text_size(text::MD)
                 .font_weight(FontWeight::SEMIBOLD)
                 .font_family(mono.clone())
                 .text_color(color)
@@ -1254,14 +1257,24 @@ impl SettingsView {
         };
         let dots = |pal: &OxidePalette| {
             h_flex()
-                .gap(px(4.0))
-                .child(div().size(px(10.0)).rounded_full().bg(pal.terminal_ansi[4]))
-                .child(div().size(px(10.0)).rounded_full().bg(pal.terminal_ansi[2]))
+                .gap(space::XS)
+                .child(
+                    div()
+                        .size(rems(0.625))
+                        .rounded_full()
+                        .bg(pal.terminal_ansi[4]),
+                )
+                .child(
+                    div()
+                        .size(rems(0.625))
+                        .rounded_full()
+                        .bg(pal.terminal_ansi[2]),
+                )
         };
         let frame = h_flex()
-            .h(px(58.0))
+            .h(rems(3.625))
             .overflow_hidden()
-            .rounded(px(6.0))
+            .rounded(radius::MD)
             .border_1()
             .border_color(gpui_kit::hsla(0.0, 0.0, 0.5, 0.3));
         match mode {
@@ -1272,7 +1285,7 @@ impl SettingsView {
                     OxidePalette::light()
                 };
                 frame
-                    .p(px(8.0))
+                    .p(space::SM)
                     .items_end()
                     .bg(pal.editor_bg)
                     .child(aa(pal.editor_fg))
@@ -1286,7 +1299,7 @@ impl SettingsView {
                         h_flex()
                             .flex_1()
                             .h_full()
-                            .p(px(8.0))
+                            .p(space::SM)
                             .items_end()
                             .rounded_l(px(5.0))
                             .bg(dark.editor_bg)
@@ -1296,7 +1309,7 @@ impl SettingsView {
                         h_flex()
                             .flex_1()
                             .h_full()
-                            .p(px(8.0))
+                            .p(space::SM)
                             .items_end()
                             .justify_end()
                             .rounded_r(px(5.0))
@@ -1310,7 +1323,6 @@ impl SettingsView {
 
     fn theme_choice(
         &self,
-        p: OxidePalette,
         id: &'static str,
         name: &'static str,
         mode: Option<bool>,
@@ -1318,6 +1330,7 @@ impl SettingsView {
         focus: &FocusHandle,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let p = OxideTheme::read(cx).palette;
         let theme_name = name.to_string();
         let key_theme_name = theme_name.clone();
         div()
@@ -1343,7 +1356,7 @@ impl SettingsView {
             .px(px(if selected { 5.0 } else { 6.0 }))
             .pt(px(if selected { 5.0 } else { 6.0 }))
             .pb(px(if selected { 7.0 } else { 8.0 }))
-            .rounded(px(10.0))
+            .rounded(radius::LG)
             .when(selected, |el| el.border_2().border_color(p.text_accent))
             .when(!selected, |el| {
                 el.border_1()
@@ -1359,12 +1372,12 @@ impl SettingsView {
             .child(Self::swatch(mode))
             .child(
                 h_flex()
-                    .px(px(2.0))
+                    .px(space::XXS)
                     .items_center()
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(text::XS)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text)
                             .child(name),
@@ -1387,10 +1400,10 @@ impl SettingsView {
 
         let theme_row = block(
             v_flex()
-                .gap(px(12.0))
+                .gap(space::MD)
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(text::SM)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text)
                         .child("Theme"),
@@ -1398,9 +1411,8 @@ impl SettingsView {
                 .child(
                     h_flex()
                         .w_full()
-                        .gap(px(12.0))
+                        .gap(space::MD)
                         .child(self.theme_choice(
-                            p,
                             "theme-system",
                             THEME_SYSTEM,
                             None,
@@ -1409,7 +1421,6 @@ impl SettingsView {
                             cx,
                         ))
                         .child(self.theme_choice(
-                            p,
                             "theme-oxide-dark",
                             THEME_OXIDE_DARK,
                             Some(true),
@@ -1418,7 +1429,6 @@ impl SettingsView {
                             cx,
                         ))
                         .child(self.theme_choice(
-                            p,
                             "theme-oxide-light",
                             THEME_OXIDE_LIGHT,
                             Some(false),
@@ -1492,10 +1502,10 @@ impl SettingsView {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(4.0))
+                    .gap(space::XS)
                     .child(
                         div()
-                            .text_size(px(13.0))
+                            .text_size(text::SM)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text)
                             .child(title),
@@ -1520,7 +1530,7 @@ impl SettingsView {
             .w_full()
             .items_center()
             .justify_end()
-            .gap(px(16.0))
+            .gap(space::LG)
             .when_some(self.appearance_error.clone(), |el, err| {
                 el.child(div().flex_1().child(error_text(p, err)))
             })
@@ -1541,7 +1551,7 @@ impl SettingsView {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(space::MD)
             .child(card(p, rows))
             .child(footer)
             .into_any_element()
@@ -1558,7 +1568,7 @@ impl SettingsView {
                     SECTION_NOTE_WIDTH,
                 ),
                 controls().child(
-                    div().w(px(168.0)).flex_none().child(
+                    div().w(rems(10.5)).flex_none().child(
                         Select::new(&self.shell_select)
                             .placeholder("System default"),
                     ),
@@ -1784,7 +1794,7 @@ impl SettingsView {
         lsp_rows.push(block(
             v_flex()
                 .w_full()
-                .gap(px(8.0))
+                .gap(space::SM)
                 .child(label(
                     p,
                     "Add or override language server",
@@ -1797,13 +1807,13 @@ impl SettingsView {
                 .child(
                     h_flex()
                         .w_full()
-                        .gap(px(8.0))
+                        .gap(space::SM)
                         .items_center()
                         .child(
                             div()
                                 .id("settings-lsp-lang-input")
                                 .test_support()
-                                .w(px(180.0))
+                                .w(rems(11.25))
                                 .flex_none()
                                 .child(Input::new(&self.custom_lsp_language).small()),
                         )
@@ -1832,7 +1842,7 @@ impl SettingsView {
                 .when_some(self.lsp_status.clone(), |col, msg| {
                     col.child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(text::XS)
                             .text_color(p.success)
                             .child(msg),
                     )
@@ -2024,17 +2034,17 @@ impl SettingsView {
                         .w_full()
                         .items_center()
                         .justify_between()
-                        .gap(px(16.0))
+                        .gap(space::LG)
                         .px(px(14.0))
                         .py(px(10.0))
                         .child(
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .gap(px(4.0))
+                                .gap(space::XS)
                                 .child(
                                     div()
-                                        .text_size(px(13.0))
+                                        .text_size(text::SM)
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(p.text)
                                         .child(spec.label),
@@ -2054,14 +2064,14 @@ impl SettingsView {
                                 .child(
                                     h_flex()
                                         .id(SharedString::from(format!("sc-bind-{cat}-{index}")))
-                                        .min_w(px(112.0))
-                                        .min_h(px(30.0))
-                                        .px(px(8.0))
+                                        .min_w(rems(7.0))
+                                        .min_h(rems(1.875))
+                                        .px(space::SM)
                                         .py(px(3.0))
-                                        .gap(px(4.0))
+                                        .gap(space::XS)
                                         .items_center()
                                         .justify_center()
-                                        .rounded(px(6.0))
+                                        .rounded(radius::MD)
                                         .border_1()
                                         .border_color(if recording {
                                             p.text_accent
@@ -2076,7 +2086,7 @@ impl SettingsView {
                                         .active(move |s| {
                                             s.bg(p.element_active).border_color(p.text_accent)
                                         })
-                                        .text_size(px(12.0))
+                                        .text_size(text::XS)
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(if parts.is_empty() && !recording {
                                             p.text_muted
@@ -2132,7 +2142,7 @@ impl SettingsView {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(text::XS)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_muted)
                             .child(category.label().to_uppercase()),
@@ -2151,7 +2161,7 @@ impl SettingsView {
                 }
             }))
             .w_full()
-            .gap(px(16.0))
+            .gap(space::LG)
             .child(toolbar)
             .when_some(self.shortcut_error.clone(), |col, err| {
                 col.child(error_text(p, err))
@@ -2212,25 +2222,25 @@ impl SettingsView {
                 .flex_1()
                 .min_w_0()
                 .items_start()
-                .gap(px(12.0))
+                .gap(space::MD)
                 .child(
                     div()
                         .flex_none()
-                        .mt(px(2.0))
+                        .mt(space::XXS)
                         .child(Icon::new(LucideIcon::Github).size_5().text_color(p.text)),
                 )
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .gap(px(4.0))
+                        .gap(space::XS)
                         .child(
                             h_flex()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(space::SM)
                                 .child(
                                     div()
-                                        .text_size(px(13.0))
+                                        .text_size(text::SM)
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(p.text)
                                         .child("GitHub account"),
@@ -2333,7 +2343,7 @@ impl SettingsView {
                             |col, path| {
                                 col.child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(text::XS)
                                         .font_family(SharedString::from(
                                             crate::theme::DEFAULT_MONO_FONT,
                                         ))
@@ -2496,7 +2506,7 @@ impl SettingsView {
                         state.install_location == InstallLocation::MoveToApplications,
                         |col| {
                             col.child(
-                                div().text_size(px(12.0)).text_color(p.warning).child(
+                                div().text_size(text::XS).text_color(p.warning).child(
                                     "Move Oxide.app to Applications to enable in-app updates.",
                                 ),
                             )
@@ -2509,10 +2519,10 @@ impl SettingsView {
                         col.child(
                             h_flex()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(space::SM)
                                 .child(
                                     div()
-                                        .text_size(px(12.0))
+                                        .text_size(text::XS)
                                         .font_family(SharedString::from(
                                             crate::theme::DEFAULT_MONO_FONT,
                                         ))
