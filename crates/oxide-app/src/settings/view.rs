@@ -606,7 +606,7 @@ impl SettingsView {
         let custom_lsp_language =
             cx.new(|cx| InputState::new(window, cx).placeholder("Language (e.g. go)"));
         let custom_lsp_path =
-            cx.new(|cx| InputState::new(window, cx).placeholder("LSP server path or command"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Language server path or command"));
         let language_tools = CoreGlobal::read(cx).core.language_tools();
 
         let mut subscriptions = vec![
@@ -1784,7 +1784,7 @@ impl SettingsView {
                     p,
                     "Add or override language server",
                     Some(
-                        "Enter a language name (for example go, java, ruby) and the path or command of its LSP server."
+                        "Enter a language name (for example go, java, ruby) and the path or command of its language server."
                             .into(),
                     ),
                     TOGGLE_NOTE_WIDTH,
@@ -1843,7 +1843,7 @@ impl SettingsView {
             .child(display)
             .child(group_title(p, "Editing & scrolling"))
             .child(editing)
-            .child(group_title(p, "Language servers (LSP)"))
+            .child(group_title(p, "Language servers"))
             .child(language_servers)
             .child(
                 div()
@@ -1890,7 +1890,7 @@ impl SettingsView {
                 self.custom_lsp_path
                     .update(cx, |s, cx| s.set_value("", window, cx));
                 self.lsp_error = None;
-                self.lsp_status = Some(format!("Saved LSP server for {normalized}."));
+                self.lsp_status = Some(format!("Saved the language server for {normalized}."));
                 self.language_tools = core.language_tools();
                 (self.on_code_settings_changed)(window, cx);
             }
@@ -1912,7 +1912,7 @@ impl SettingsView {
         match core.remove_language_server(language) {
             Ok(()) => {
                 self.lsp_error = None;
-                self.lsp_status = Some(format!("Removed custom LSP server for {language}."));
+                self.lsp_status = Some(format!("Removed the custom language server for {language}."));
                 self.language_tools = core.language_tools();
                 (self.on_code_settings_changed)(window, cx);
             }

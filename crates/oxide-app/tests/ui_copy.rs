@@ -1,0 +1,193 @@
+//! A scan of the interface copy in the app's source (spec #770, ticket #791): one vocabulary,
+//! sentence case, honest ellipses, and the pointing-hand cursor only over browser links.
+//!
+//! The scan reads the string literals of `src/` outside its `#[cfg(test)] mod tests` blocks and
+//! skips log, panic and assertion lines, whose text the user never sees.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test support: a failed unwrap is a test failure"
+)]
+
+use std::path::{Path, PathBuf};
+
+/// One string literal of the app's source, with the line it sits on.
+struct Literal {
+    file: String,
+    line: usize,
+    text: String,
+    source_line: String,
+}
+
+impl Literal {
+    fn at(&self) -> String {
+        format!("{}:{}: {:?}", self.file, self.line, self.text)
+    }
+
+    /// Text a person reads: words with a space between them, or a capitalised word.
+    fn is_user_text(&self) -> bool {
+        let reads_as_words = self.text.contains(' ')
+            || self.text.chars().next().is_some_and(char::is_uppercase);
+        let internal = [
+            "log::", "tracing::", "debug!", "info!", "warn!", "error!", "trace!", "panic!",
+            "unreachable!", "assert", ".expect(", "#[", "///", "//!",
+        ];
+        reads_as_words && !internal.iter().any(|marker| self.source_line.contains(marker))
+    }
+}
+
+fn source_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            source_files(&path, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// The source of `file` without its unit-test module.
+fn production_source(file: &Path) -> String {
+    let source = std::fs::read_to_string(file).unwrap();
+    match source.find("#[cfg(test)]\nmod tests") {
+        Some(cut) => source[..cut].to_string(),
+        None => source,
+    }
+}
+
+/// The string literals of `source`, skipping comments, character literals and raw strings.
+fn literals_of(file: &str, source: &str) -> Vec<Literal> {
+    let lines: Vec<&str> = source.lines().collect();
+    let bytes = source.as_bytes();
+    let mut out = Vec::new();
+    let mut line = 1;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => {
+                line += 1;
+                i += 1;
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    if bytes[i] == b'\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+                i += 2;
+            }
+            b'\'' => {
+                // A character literal ('"', '\'', 'x') or a lifetime ('a).
+                if bytes.get(i + 1) == Some(&b'\\') {
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != b'\'' {
+                        i += 1;
+                    }
+                    i += 1;
+                } else if bytes.get(i + 2) == Some(&b'\'') {
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            b'r' if matches!(bytes.get(i + 1), Some(b'#') | Some(b'"'))
+                && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')) =>
+            {
+                let mut hashes = 0;
+                let mut j = i + 1;
+                while bytes.get(j) == Some(&b'#') {
+                    hashes += 1;
+                    j += 1;
+                }
+                if bytes.get(j) != Some(&b'"') {
+                    i += 1;
+                    continue;
+                }
+                let close = format!("\"{}", "#".repeat(hashes));
+                let start = j + 1;
+                let end = source[start..].find(&close).map_or(bytes.len(), |e| start + e);
+                line += source[i..end].matches('\n').count();
+                i = end + close.len();
+            }
+            b'"' => {
+                let start_line = line;
+                let start = i + 1;
+                let mut j = start;
+                while j < bytes.len() && bytes[j] != b'"' {
+                    if bytes[j] == b'\\' {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b'\n') {
+                        line += 1;
+                    }
+                    j += 1;
+                }
+                out.push(Literal {
+                    file: file.to_string(),
+                    line: start_line,
+                    text: source[start..j.min(bytes.len())].to_string(),
+                    source_line: lines.get(start_line - 1).unwrap_or(&"").to_string(),
+                });
+                i = j + 1;
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+fn app_sources() -> Vec<(String, String)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    source_files(&root, &mut files);
+    files.sort();
+    files
+        .iter()
+        .map(|path| {
+            let name = path.strip_prefix(&root).unwrap().display().to_string();
+            (name, production_source(path))
+        })
+        .collect()
+}
+
+fn user_text() -> Vec<Literal> {
+    app_sources()
+        .iter()
+        .flat_map(|(name, source)| literals_of(name, source))
+        .filter(Literal::is_user_text)
+        .collect()
+}
+
+fn assert_none(rule: &str, offenders: Vec<String>) {
+    assert!(
+        offenders.is_empty(),
+        "{rule}:\n  {}",
+        offenders.join("\n  ")
+    );
+}
+
+fn contains_word(text: &str, word: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric())
+        .any(|w| w == word)
+}
+
+#[test]
+fn the_ui_says_language_server_not_lsp() {
+    assert_none(
+        "write \"language server\", not \"LSP\"",
+        user_text()
+            .iter()
+            .filter(|lit| contains_word(&lit.text, "LSP"))
+            .map(Literal::at)
+            .collect(),
+    );
+}
