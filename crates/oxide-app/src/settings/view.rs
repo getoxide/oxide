@@ -3,19 +3,21 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::{
-    Icon, IconName, IndexPath, Sizable as _, h_flex, scroll::ScrollableElement as _, v_flex,
+    Icon, IconName, IndexPath, Selectable as _, Sizable as _, h_flex,
+    scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, FocusHandle,
-    FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    TestSupportExt as _, Window, div, px, relative,
+    FontWeight, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, ParentElement as _,
+    Rems, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Task, TestSupportExt as _, Window, actions, div, px, relative, rems,
 };
 use oxide_core::{
     AvailableShell, GithubAccountStatus, InstallChannel, InstallLocation, LanguageServerConfig,
@@ -42,6 +44,7 @@ use crate::shortcuts::{
     ParsedShortcut, SHORTCUT_SPECS, ShortcutActionId, ShortcutCategory, ShortcutScope,
     ShortcutsGlobal, format_shortcut, format_shortcut_parts,
 };
+use crate::theme::scale::{ButtonRole, icon, radius, space, text};
 use crate::theme::{
     Appearance, FontRole, OxidePalette, OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT,
     THEME_SYSTEM, apply_theme,
@@ -51,12 +54,29 @@ use crate::workspace::session::{restore_session_enabled, set_restore_session};
 
 pub type SettingsCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
+/// The key context of the Settings page.
+const SETTINGS_CONTEXT: &str = "Settings";
+
+actions!(settings, [CloseSettings]);
+
+/// Binds Esc to close Settings. A deeper context (an open Select, the shortcut recorder) handles
+/// Esc first.
+pub fn init(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(
+        "escape",
+        CloseSettings,
+        Some(SETTINGS_CONTEXT),
+    )]);
+}
+
 type SelectEntity = Entity<SelectState<SearchableVec<SelectOption>>>;
 type SelectEv = SelectEvent<SearchableVec<SelectOption>>;
 
-/// Widest a toggle's note may grow (60ch of the 12 px note font).
+/// Width of the section navigation column.
+const NAV_WIDTH: Rems = rems(11.25);
+/// Widest a toggle's note may grow (60ch of the 12 px note font), in px at the default UI font.
 const TOGGLE_NOTE_WIDTH: f32 = 440.0;
-/// Widest a section description may grow (75ch).
+/// Widest a section description may grow (75ch), in px at the default UI font.
 const SECTION_NOTE_WIDTH: f32 = 560.0;
 
 const FONT_WEIGHTS: &[(u16, &str)] = &[
@@ -151,21 +171,19 @@ pub enum SettingsSectionId {
     Appearance,
     Terminal,
     Code,
-    Session,
+    Updates,
     Shortcuts,
     Github,
-    Updates,
 }
 
 impl SettingsSectionId {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 6] = [
         Self::Appearance,
         Self::Terminal,
         Self::Code,
-        Self::Session,
+        Self::Updates,
         Self::Shortcuts,
         Self::Github,
-        Self::Updates,
     ];
 
     pub fn label(self) -> &'static str {
@@ -173,7 +191,6 @@ impl SettingsSectionId {
             Self::Appearance => "Appearance",
             Self::Terminal => "Terminal",
             Self::Code => "Code",
-            Self::Session => "Session",
             Self::Shortcuts => "Shortcuts",
             Self::Github => "GitHub",
             Self::Updates => "Updates",
@@ -187,7 +204,6 @@ impl SettingsSectionId {
                 Some("Applies to newly opened Terminals; running Terminals stay unaffected.")
             }
             Self::Code => Some("Editor options apply immediately to every open Code workspace."),
-            Self::Session => None,
             Self::Shortcuts => Some(
                 "Click a shortcut and press a new key combination. Bare Ctrl+letter keys stay reserved for the Terminal unless explicitly bound here.",
             ),
@@ -203,7 +219,6 @@ impl SettingsSectionId {
             Self::Appearance => LucideIcon::Palette,
             Self::Terminal => LucideIcon::SquareTerminal,
             Self::Code => LucideIcon::Code,
-            Self::Session => LucideIcon::RotateCcw,
             Self::Shortcuts => LucideIcon::Keyboard,
             Self::Github => LucideIcon::Github,
             Self::Updates => LucideIcon::Download,
@@ -215,7 +230,6 @@ impl SettingsSectionId {
             Self::Appearance => "settings-tab-appearance",
             Self::Terminal => "settings-tab-terminal",
             Self::Code => "settings-tab-code",
-            Self::Session => "settings-tab-session",
             Self::Shortcuts => "settings-tab-shortcuts",
             Self::Github => "settings-tab-github",
             Self::Updates => "settings-tab-updates",
@@ -299,6 +313,8 @@ pub struct SettingsView {
 
     focus_handle: FocusHandle,
     record_focus: FocusHandle,
+    /// Tab stops of the System, Oxide Dark and Oxide Light theme cards.
+    theme_focus: [FocusHandle; 3],
     on_close: SettingsCallback,
     on_code_settings_changed: SettingsCallback,
     _subscriptions: Vec<Subscription>,
@@ -766,6 +782,11 @@ impl SettingsView {
             _copy_reset_task: None,
             focus_handle: cx.focus_handle(),
             record_focus: cx.focus_handle(),
+            theme_focus: [
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
+            ],
             on_close,
             on_code_settings_changed,
             _subscriptions: subscriptions,
@@ -790,6 +811,11 @@ impl SettingsView {
                 }
             },
         ));
+    }
+
+    /// The Settings page's focus: holding it lets Tab walk its sections and controls.
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
     }
 
     pub fn select_section(
@@ -1136,9 +1162,12 @@ impl SettingsView {
     }
 }
 
+/// A Select `width` px wide at the default UI font, widening with the font so its text fits.
 fn select_box(select: &SelectEntity, width: f32) -> AnyElement {
     div()
-        .w(px(width))
+        .id("settings-select")
+        .test_support()
+        .w(rems(width / 16.0))
         .flex_none()
         .child(Select::new(select))
         .into_any_element()
@@ -1149,15 +1178,15 @@ fn kbd(p: OxidePalette, text: impl Into<SharedString>) -> AnyElement {
         .flex()
         .items_center()
         .justify_center()
-        .min_w(px(22.0))
-        .h(px(22.0))
+        .min_w(rems(1.375))
+        .h(rems(1.375))
         .px(px(6.0))
         .py_0()
         .rounded(px(5.0))
         .border_1()
         .border_color(p.element_border)
         .bg(p.elevated)
-        .text_size(px(11.5))
+        .text_size(text::XS)
         .font_weight(FontWeight::MEDIUM)
         .text_color(p.text_bright)
         .into_any_element()
@@ -1220,7 +1249,7 @@ impl SettingsView {
         let aa = |color| {
             div()
                 .flex_1()
-                .text_size(px(15.0))
+                .text_size(text::MD)
                 .font_weight(FontWeight::SEMIBOLD)
                 .font_family(mono.clone())
                 .text_color(color)
@@ -1228,14 +1257,24 @@ impl SettingsView {
         };
         let dots = |pal: &OxidePalette| {
             h_flex()
-                .gap(px(4.0))
-                .child(div().size(px(10.0)).rounded_full().bg(pal.terminal_ansi[4]))
-                .child(div().size(px(10.0)).rounded_full().bg(pal.terminal_ansi[2]))
+                .gap(space::XS)
+                .child(
+                    div()
+                        .size(rems(0.625))
+                        .rounded_full()
+                        .bg(pal.terminal_ansi[4]),
+                )
+                .child(
+                    div()
+                        .size(rems(0.625))
+                        .rounded_full()
+                        .bg(pal.terminal_ansi[2]),
+                )
         };
         let frame = h_flex()
-            .h(px(58.0))
+            .h(rems(3.625))
             .overflow_hidden()
-            .rounded(px(6.0))
+            .rounded(radius::MD)
             .border_1()
             .border_color(gpui_kit::hsla(0.0, 0.0, 0.5, 0.3));
         match mode {
@@ -1246,7 +1285,7 @@ impl SettingsView {
                     OxidePalette::light()
                 };
                 frame
-                    .p(px(8.0))
+                    .p(space::SM)
                     .items_end()
                     .bg(pal.editor_bg)
                     .child(aa(pal.editor_fg))
@@ -1260,7 +1299,7 @@ impl SettingsView {
                         h_flex()
                             .flex_1()
                             .h_full()
-                            .p(px(8.0))
+                            .p(space::SM)
                             .items_end()
                             .rounded_l(px(5.0))
                             .bg(dark.editor_bg)
@@ -1270,7 +1309,7 @@ impl SettingsView {
                         h_flex()
                             .flex_1()
                             .h_full()
-                            .p(px(8.0))
+                            .p(space::SM)
                             .items_end()
                             .justify_end()
                             .rounded_r(px(5.0))
@@ -1284,17 +1323,31 @@ impl SettingsView {
 
     fn theme_choice(
         &self,
-        p: OxidePalette,
         id: &'static str,
         name: &'static str,
         mode: Option<bool>,
         selected: bool,
+        focus: &FocusHandle,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let p = OxideTheme::read(cx).palette;
         let theme_name = name.to_string();
+        let key_theme_name = theme_name.clone();
         div()
             .id(id)
             .test_support()
+            .track_focus(focus)
+            .role(Role::RadioButton)
+            .aria_label(SharedString::from(name))
+            .aria_selected(selected)
+            .focus_visible(move |s| s.border_2().border_color(p.border_focused))
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                if matches!(ev.keystroke.key.as_str(), "space" | "enter") {
+                    let name = key_theme_name.clone();
+                    this.update_appearance(move |a| a.theme_name = name, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .flex_1()
             .min_w_0()
             .flex()
@@ -1303,7 +1356,7 @@ impl SettingsView {
             .px(px(if selected { 5.0 } else { 6.0 }))
             .pt(px(if selected { 5.0 } else { 6.0 }))
             .pb(px(if selected { 7.0 } else { 8.0 }))
-            .rounded(px(10.0))
+            .rounded(radius::LG)
             .when(selected, |el| el.border_2().border_color(p.text_accent))
             .when(!selected, |el| {
                 el.border_1()
@@ -1319,12 +1372,12 @@ impl SettingsView {
             .child(Self::swatch(mode))
             .child(
                 h_flex()
-                    .px(px(2.0))
+                    .px(space::XXS)
                     .items_center()
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(text::XS)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text)
                             .child(name),
@@ -1347,10 +1400,10 @@ impl SettingsView {
 
         let theme_row = block(
             v_flex()
-                .gap(px(12.0))
+                .gap(space::MD)
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(text::SM)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text)
                         .child("Theme"),
@@ -1358,29 +1411,29 @@ impl SettingsView {
                 .child(
                     h_flex()
                         .w_full()
-                        .gap(px(12.0))
+                        .gap(space::MD)
                         .child(self.theme_choice(
-                            p,
                             "theme-system",
                             THEME_SYSTEM,
                             None,
                             current == THEME_SYSTEM,
+                            &self.theme_focus[0],
                             cx,
                         ))
                         .child(self.theme_choice(
-                            p,
                             "theme-oxide-dark",
                             THEME_OXIDE_DARK,
                             Some(true),
                             current == THEME_OXIDE_DARK,
+                            &self.theme_focus[1],
                             cx,
                         ))
                         .child(self.theme_choice(
-                            p,
                             "theme-oxide-light",
                             THEME_OXIDE_LIGHT,
                             Some(false),
                             current == THEME_OXIDE_LIGHT,
+                            &self.theme_focus[2],
                             cx,
                         )),
                 ),
@@ -1404,9 +1457,7 @@ impl SettingsView {
                 })
                 .when(self.show_all_fonts && self.fonts_error.is_some(), |el| {
                     el.child(note_text(p, self.fonts_error.clone().unwrap_or_default(), 260.0))
-                        .child(button(
-                            p,
-                            "fonts-retry",
+                        .child(button("fonts-retry",
                             "Retry",
                             ButtonKind::Normal,
                             self.system_fonts_loading,
@@ -1449,10 +1500,10 @@ impl SettingsView {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(4.0))
+                    .gap(space::XS)
                     .child(
                         div()
-                            .text_size(px(13.0))
+                            .text_size(text::SM)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.text)
                             .child(title),
@@ -1477,12 +1528,11 @@ impl SettingsView {
             .w_full()
             .items_center()
             .justify_end()
-            .gap(px(16.0))
+            .gap(space::LG)
             .when_some(self.appearance_error.clone(), |el, err| {
                 el.child(div().flex_1().child(error_text(p, err)))
             })
             .child(button(
-                p,
                 "appearance-restore-defaults-btn",
                 "Restore defaults",
                 ButtonKind::Normal,
@@ -1498,7 +1548,7 @@ impl SettingsView {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(space::MD)
             .child(card(p, rows))
             .child(footer)
             .into_any_element()
@@ -1515,7 +1565,7 @@ impl SettingsView {
                     SECTION_NOTE_WIDTH,
                 ),
                 controls().child(
-                    div().w(px(168.0)).flex_none().child(
+                    div().w(rems(10.5)).flex_none().child(
                         Select::new(&self.shell_select)
                             .placeholder("System default"),
                     ),
@@ -1546,7 +1596,34 @@ impl SettingsView {
         if let Some(err) = self.terminal_error.clone() {
             rows.push(block(error_text(p, err)));
         }
+        rows.push(self.render_session_restore(p, cx));
         card(p, rows)
+    }
+
+    /// The **Session restore** row of the Terminal section.
+    fn render_session_restore(&mut self, p: OxidePalette, cx: &mut Context<Self>) -> AnyElement {
+        let toggle = Self::toggle(cx, |this, value, _, cx| {
+            let storage = CoreGlobal::read(cx).storage.clone();
+            set_restore_session(&storage, value);
+            this.restore_session = value;
+            cx.notify();
+        });
+        row(
+            label(
+                p,
+                "Restore Terminals and files at launch",
+                Some(
+                    "Reopens each Project’s Terminals with their folder and recent output, and the files open in Code. Programs that were running start again from a fresh shell. Turning this off forgets the saved session."
+                        .into(),
+                ),
+                TOGGLE_NOTE_WIDTH,
+            ),
+            div()
+                .id("settings-restore-session")
+                .test_support()
+                .flex_none()
+                .child(switch(p, "settings-restore-session-switch", self.restore_session, toggle)),
+        )
     }
 
     fn render_code(&mut self, p: OxidePalette, cx: &mut Context<Self>) -> AnyElement {
@@ -1689,7 +1766,6 @@ impl SettingsView {
                     .when(is_custom, |el| {
                         let id = SharedString::from(format!("settings-lsp-remove-{idx}"));
                         el.child(button(
-                            p,
                             id,
                             "Remove",
                             ButtonKind::Normal,
@@ -1714,7 +1790,7 @@ impl SettingsView {
         lsp_rows.push(block(
             v_flex()
                 .w_full()
-                .gap(px(8.0))
+                .gap(space::SM)
                 .child(label(
                     p,
                     "Add or override language server",
@@ -1727,13 +1803,13 @@ impl SettingsView {
                 .child(
                     h_flex()
                         .w_full()
-                        .gap(px(8.0))
+                        .gap(space::SM)
                         .items_center()
                         .child(
                             div()
                                 .id("settings-lsp-lang-input")
                                 .test_support()
-                                .w(px(180.0))
+                                .w(rems(11.25))
                                 .flex_none()
                                 .child(Input::new(&self.custom_lsp_language).small()),
                         )
@@ -1745,9 +1821,7 @@ impl SettingsView {
                                 .min_w_0()
                                 .child(Input::new(&self.custom_lsp_path).small()),
                         )
-                        .child(button(
-                            p,
-                            "settings-lsp-save",
+                        .child(button("settings-lsp-save",
                             "Save",
                             ButtonKind::Primary,
                             false,
@@ -1762,7 +1836,7 @@ impl SettingsView {
                 .when_some(self.lsp_status.clone(), |col, msg| {
                     col.child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(text::XS)
                             .text_color(p.success)
                             .child(msg),
                     )
@@ -1786,7 +1860,6 @@ impl SettingsView {
                 div()
                     .mt(px(6.0))
                     .child(h_flex().w_full().justify_end().child(button(
-                        p,
                         "code-restore-defaults",
                         "Restore defaults",
                         ButtonKind::Normal,
@@ -1862,34 +1935,6 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn render_session(&mut self, p: OxidePalette, cx: &mut Context<Self>) -> AnyElement {
-        let toggle = Self::toggle(cx, |this, value, _, cx| {
-            let storage = CoreGlobal::read(cx).storage.clone();
-            set_restore_session(&storage, value);
-            this.restore_session = value;
-            cx.notify();
-        });
-        card(
-            p,
-            vec![row(
-                label(
-                    p,
-                    "Restore Terminals and files at launch",
-                    Some(
-                        "Reopens each Project’s Terminals with their folder and recent output, and the files open in Code. Programs that were running start again from a fresh shell. Turning this off forgets the saved session."
-                            .into(),
-                    ),
-                    TOGGLE_NOTE_WIDTH,
-                ),
-                div()
-                    .id("settings-restore-session")
-                    .test_support()
-                    .flex_none()
-                    .child(switch(p, "settings-restore-session-switch", self.restore_session, toggle)),
-            )],
-        )
-    }
-
     fn render_shortcuts(&mut self, p: OxidePalette, cx: &mut Context<Self>) -> AnyElement {
         let is_mac = cfg!(target_os = "macos");
         let shortcuts = cx.global::<ShortcutsGlobal>().clone();
@@ -1911,7 +1956,6 @@ impl SettingsView {
                 ),
             )
             .child(button(
-                p,
                 "shortcuts-reset-all",
                 "Reset all shortcuts",
                 ButtonKind::Normal,
@@ -1982,17 +2026,17 @@ impl SettingsView {
                         .w_full()
                         .items_center()
                         .justify_between()
-                        .gap(px(16.0))
+                        .gap(space::LG)
                         .px(px(14.0))
                         .py(px(10.0))
                         .child(
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .gap(px(4.0))
+                                .gap(space::XS)
                                 .child(
                                     div()
-                                        .text_size(px(13.0))
+                                        .text_size(text::SM)
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(p.text)
                                         .child(spec.label),
@@ -2012,14 +2056,14 @@ impl SettingsView {
                                 .child(
                                     h_flex()
                                         .id(SharedString::from(format!("sc-bind-{cat}-{index}")))
-                                        .min_w(px(112.0))
-                                        .min_h(px(30.0))
-                                        .px(px(8.0))
+                                        .min_w(rems(7.0))
+                                        .min_h(rems(1.875))
+                                        .px(space::SM)
                                         .py(px(3.0))
-                                        .gap(px(4.0))
+                                        .gap(space::XS)
                                         .items_center()
                                         .justify_center()
-                                        .rounded(px(6.0))
+                                        .rounded(radius::MD)
                                         .border_1()
                                         .border_color(if recording {
                                             p.text_accent
@@ -2034,7 +2078,7 @@ impl SettingsView {
                                         .active(move |s| {
                                             s.bg(p.element_active).border_color(p.text_accent)
                                         })
-                                        .text_size(px(12.0))
+                                        .text_size(text::XS)
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(if parts.is_empty() && !recording {
                                             p.text_muted
@@ -2063,7 +2107,6 @@ impl SettingsView {
                                 )
                                 .when(is_custom, |el| {
                                     el.child(button(
-                                        p,
                                         SharedString::from(format!("sc-reset-{cat}-{index}")),
                                         "Reset",
                                         ButtonKind::Normal,
@@ -2090,7 +2133,7 @@ impl SettingsView {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(text::XS)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.text_muted)
                             .child(category.label().to_uppercase()),
@@ -2109,7 +2152,7 @@ impl SettingsView {
                 }
             }))
             .w_full()
-            .gap(px(16.0))
+            .gap(space::LG)
             .child(toolbar)
             .when_some(self.shortcut_error.clone(), |col, err| {
                 col.child(error_text(p, err))
@@ -2170,25 +2213,25 @@ impl SettingsView {
                 .flex_1()
                 .min_w_0()
                 .items_start()
-                .gap(px(12.0))
+                .gap(space::MD)
                 .child(
                     div()
                         .flex_none()
-                        .mt(px(2.0))
+                        .mt(space::XXS)
                         .child(Icon::new(LucideIcon::Github).size_5().text_color(p.text)),
                 )
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .gap(px(4.0))
+                        .gap(space::XS)
                         .child(
                             h_flex()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(space::SM)
                                 .child(
                                     div()
-                                        .text_size(px(13.0))
+                                        .text_size(text::SM)
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(p.text)
                                         .child("GitHub account"),
@@ -2200,7 +2243,6 @@ impl SettingsView {
             controls()
                 .when(needs_sign_in, |el| {
                     el.child(button(
-                        p,
                         "github-copy-sign-in",
                         if self.sign_in_copied {
                             "Copied — run in terminal"
@@ -2219,7 +2261,6 @@ impl SettingsView {
                     ))
                 })
                 .child(button(
-                    p,
                     "settings-gh-recheck",
                     if self.github_checking {
                         "Checking…"
@@ -2258,7 +2299,6 @@ impl SettingsView {
                         )
                     } else if tool.can_install {
                         button(
-                            p,
                             SharedString::from(format!("install-tool-{id}")),
                             if self.installing_tool.as_deref() == Some(tool.id.as_str()) {
                                 "Installing…".to_string()
@@ -2271,7 +2311,6 @@ impl SettingsView {
                         )
                     } else {
                         button(
-                            p,
                             SharedString::from(format!("guide-tool-{id}")),
                             "Installation guide ↗",
                             ButtonKind::Normal,
@@ -2291,7 +2330,7 @@ impl SettingsView {
                             |col, path| {
                                 col.child(
                                     div()
-                                        .text_size(px(11.0))
+                                        .text_size(text::XS)
                                         .font_family(SharedString::from(
                                             crate::theme::DEFAULT_MONO_FONT,
                                         ))
@@ -2400,7 +2439,6 @@ impl SettingsView {
             }),
             controls().when(!development, |el| {
                 el.child(button(
-                    p,
                     "updates-check-now",
                     if state.checking {
                         "Checking…"
@@ -2454,7 +2492,7 @@ impl SettingsView {
                         state.install_location == InstallLocation::MoveToApplications,
                         |col| {
                             col.child(
-                                div().text_size(px(12.0)).text_color(p.warning).child(
+                                div().text_size(text::XS).text_color(p.warning).child(
                                     "Move Oxide.app to Applications to enable in-app updates.",
                                 ),
                             )
@@ -2467,10 +2505,10 @@ impl SettingsView {
                         col.child(
                             h_flex()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(space::SM)
                                 .child(
                                     div()
-                                        .text_size(px(12.0))
+                                        .text_size(text::XS)
                                         .font_family(SharedString::from(
                                             crate::theme::DEFAULT_MONO_FONT,
                                         ))
@@ -2478,7 +2516,6 @@ impl SettingsView {
                                         .child(cmd),
                                 )
                                 .child(button(
-                                    p,
                                     "updates-copy-cmd",
                                     if self.copied_update_cmd {
                                         "Copied"
@@ -2509,7 +2546,6 @@ impl SettingsView {
                     })
                     .when(can_install, |col| {
                         col.child(h_flex().child(button(
-                            p,
                             "updates-install-now",
                             "Install update",
                             ButtonKind::Primary,
@@ -2519,7 +2555,6 @@ impl SettingsView {
                     })
                     .when(installed, |col| {
                         col.child(h_flex().child(button(
-                            p,
                             "updates-restart-now",
                             "Restart to apply",
                             ButtonKind::Primary,
@@ -2539,81 +2574,103 @@ impl Render for SettingsView {
         let on_close = Rc::clone(&self.on_close);
         let section = self.active_section;
 
-        let nav = v_flex().w(px(180.0)).flex_none().gap(px(2.0)).children(
-            SettingsSectionId::ALL.into_iter().map(|sec| {
+        let nav = v_flex()
+            .id("settings-nav")
+            .test_support()
+            .w(NAV_WIDTH)
+            .flex_none()
+            .h_full()
+            .pt(space::XL)
+            .pl(space::XL)
+            .gap(space::XXS)
+            .children(SettingsSectionId::ALL.into_iter().map(|sec| {
                 let active = sec == section;
-                h_flex()
-                    .id(sec.test_id())
-                    .test_support()
+                Button::new(sec.test_id())
+                    .ghost()
+                    .selected(active)
                     .w_full()
-                    .min_h(px(32.0))
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .gap(px(8.0))
-                    .items_center()
-                    .rounded(px(6.0))
-                    .text_size(px(13.0))
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(if active { p.text_bright } else { p.text_muted })
-                    .cursor_pointer()
-                    .when(active, |el| el.bg(p.elevated))
-                    .when(!active, |el| {
-                        el.hover(move |s| s.bg(p.surface).text_color(p.text))
-                    })
-                    .active(move |s| s.bg(p.element_active).text_color(p.text_bright))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_section(sec, window, cx);
                     }))
-                    .child(Icon::new(sec.icon()).size(px(15.0)).flex_shrink_0())
-                    .child(sec.label())
-            }),
-        );
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap(space::SM)
+                            .items_center()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .child(Icon::new(sec.icon()).size(icon::SM).flex_shrink_0())
+                            .child(sec.label()),
+                    )
+            }));
 
         let body = match section {
             SettingsSectionId::Appearance => self.render_appearance(p, cx),
             SettingsSectionId::Terminal => self.render_terminal(p, cx),
             SettingsSectionId::Code => self.render_code(p, cx),
-            SettingsSectionId::Session => self.render_session(p, cx),
             SettingsSectionId::Shortcuts => self.render_shortcuts(p, cx),
             SettingsSectionId::Github => self.render_github(p, cx),
             SettingsSectionId::Updates => self.render_updates(p, cx),
         };
 
-        let content = v_flex()
-            .id(("settings-active-section", section as usize))
-            .test_support()
+        // The section title is the page heading; Settings itself needs no title band.
+        let header = h_flex()
             .w_full()
-            .gap(px(6.0))
-            .pb(px(40.0))
+            .items_center()
+            .justify_between()
+            .gap(space::LG)
             .child(
                 div()
-                    .text_size(px(13.0))
+                    .id("settings-section-title")
+                    .test_support()
+                    .min_w_0()
+                    .text_size(text::LG)
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_bright)
                     .child(section.label()),
             )
-            .when_some(section.description(), |col, text| {
-                col.child(
-                    div()
-                        .mb(px(6.0))
-                        .child(note_text(p, text, SECTION_NOTE_WIDTH)),
-                )
-            })
-            .child(body);
+            .child(
+                Button::new("settings-close")
+                    .ghost()
+                    .with_size(ButtonRole::Toolbar.size())
+                    .icon(Icon::new(IconName::Close).size(icon::SM))
+                    .accessibility_label("Close Settings")
+                    .tooltip("Close Settings (Esc)")
+                    .on_click(move |_, window, cx| on_close(window, cx)),
+            );
 
-        // The id lives on a wrapper: `overflow_y_scrollbar()` replaces the id of
-        // the element it wraps, so "settings-view" would vanish from the tree.
+        let content = v_flex()
+            .id(("settings-active-section", section as usize))
+            .test_support()
+            .w_full()
+            .gap(space::SM)
+            .pt(space::XL)
+            .pl(space::XL)
+            .pr(space::XL)
+            .pb(space::XXL)
+            .child(header)
+            .when_some(section.description(), |col, text| {
+                col.child(note_text(p, text, SECTION_NOTE_WIDTH))
+            })
+            .child(div().pt(space::SM).child(body));
+
         v_flex()
             .id("settings-view")
             .test_support()
             .track_focus(&self.focus_handle)
+            .key_context(SETTINGS_CONTEXT)
+            .on_action(cx.listener(|this, _: &CloseSettings, window, cx| {
+                if this.recording_shortcut.take().is_some() {
+                    cx.notify();
+                } else {
+                    (this.on_close)(window, cx);
+                }
+            }))
             .size_full()
             .bg(p.background)
-            .px(px(24.0))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if this.recording_shortcut.is_some() {
                     this.capture_shortcut_key(ev, cx);
@@ -2621,68 +2678,21 @@ impl Render for SettingsView {
                 }
             }))
             .child(
-                v_flex()
+                h_flex()
                     .size_full()
-                    .max_w(px(920.0))
-                    .mx_auto()
-                    .gap(px(20.0))
+                    .items_start()
+                    .child(nav)
+                    // The id lives on a wrapper: `overflow_y_scrollbar()` replaces the id of the
+                    // element it wraps. The scrollbar runs at this area's edge, past the content's
+                    // right padding.
                     .child(
-                        h_flex()
-                            .w_full()
-                            .flex_none()
-                            .items_center()
-                            .justify_between()
-                            .pt(px(20.0))
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        Icon::new(LucideIcon::Settings)
-                                            .size(px(18.0))
-                                            .flex_shrink_0()
-                                            .text_color(p.text_muted),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(18.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text_bright)
-                                            .child("Settings"),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .id("settings-close")
-                                    .test_support()
-                                    .size(px(32.0))
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(p.element_hover))
-                                    .active(move |s| s.bg(p.element_active))
-                                    .on_click(move |_, window, cx| on_close(window, cx))
-                                    .child(
-                                        Icon::new(IconName::Close)
-                                            .size(px(14.0))
-                                            .text_color(p.text_muted),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
+                        div()
+                            .id("settings-scroll-area")
+                            .test_support()
                             .flex_1()
-                            .min_h_0()
-                            .items_start()
-                            .gap(px(28.0))
-                            .child(nav)
-                            .child(
-                                div().flex_1().min_w_0().h_full().child(
-                                    v_flex().size_full().overflow_y_scrollbar().child(content),
-                                ),
-                            ),
+                            .min_w_0()
+                            .h_full()
+                            .child(v_flex().size_full().overflow_y_scrollbar().child(content)),
                     ),
             )
     }
@@ -2691,6 +2701,22 @@ impl Render for SettingsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sections_are_listed_in_one_column_with_session_restore_inside_terminal() {
+        let labels: Vec<&str> = SettingsSectionId::ALL.iter().map(|s| s.label()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Appearance",
+                "Terminal",
+                "Code",
+                "Updates",
+                "Shortcuts",
+                "GitHub"
+            ]
+        );
+    }
 
     #[test]
     fn maps_package_manager_commands_by_channel() {

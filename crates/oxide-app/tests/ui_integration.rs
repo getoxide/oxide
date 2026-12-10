@@ -20,7 +20,7 @@ use oxide_app_lib::shared::menu::context_menu_item;
 use oxide_app_lib::shortcuts::{ShortcutActionId, ShortcutsGlobal};
 use oxide_app_lib::storage::UiStorage;
 use oxide_app_lib::terminal::status::TerminalStatus;
-use oxide_app_lib::theme::{OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
+use oxide_app_lib::theme::{OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT, THEME_SYSTEM};
 use oxide_app_lib::workspace::model::RightTool;
 use oxide_app_lib::workspace::shell::WorkspaceShell;
 use oxide_app_lib::{init_app, schedule_startup_check};
@@ -143,8 +143,8 @@ fn workspace_shell_vertical_slice_flows(cx: &mut TestAppContext) {
         );
         window.click("theme-oxide-dark", cx);
         assert_eq!(OxideTheme::read(cx).appearance.theme_name, THEME_OXIDE_DARK);
-        window.click("appearance-restore-defaults", cx);
-        assert_eq!(OxideTheme::read(cx).appearance.theme_name, THEME_OXIDE_DARK);
+        window.click("appearance-restore-defaults-btn", cx);
+        assert_eq!(OxideTheme::read(cx).appearance.theme_name, THEME_SYSTEM);
         assert!(
             !cx.global::<ShortcutsGlobal>()
                 .binding(ShortcutActionId::SaveFile)
@@ -152,9 +152,16 @@ fn workspace_shell_vertical_slice_flows(cx: &mut TestAppContext) {
         );
 
         window.click("settings-tab-code", cx);
-        window.click("settings-tab-session", cx);
-        window.click("settings-restore-session", cx);
-        window.click("settings-restore-session", cx);
+        // Session restore lives in the Terminal section.
+        window.click("settings-tab-terminal", cx);
+        let restore_before = window.find("settings-restore-session-switch").checked();
+        window.click("settings-restore-session-switch", cx);
+        window.render_frame(cx);
+        assert_ne!(
+            window.find("settings-restore-session-switch").checked(),
+            restore_before
+        );
+        window.click("settings-restore-session-switch", cx);
         window.click("settings-tab-shortcuts", cx);
         window.click("settings-tab-updates", cx);
 
@@ -7311,6 +7318,271 @@ fn titlebar_update_button_starts_install_on_first_click(cx: &mut TestAppContext)
         );
     })
     .expect("update window");
+}
+
+#[gpui_kit::test]
+fn settings_work_from_the_keyboard_and_esc_returns_to_the_terminal(cx: &mut TestAppContext) {
+    use oxide_app_lib::shortcuts::OpenSettings;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(OpenSettings), cx);
+    })
+    .expect("open settings");
+    cx.run_until_parked();
+
+    let is_focused = |window: &mut Window, id: &'static str| {
+        window
+            .try_find(id)
+            .and_then(|element| element.focused())
+            .unwrap_or(false)
+    };
+    // Presses Tab until `id` has focus, collecting every id of `watch` that had it on the way.
+    let tab_to = |window: &mut Window,
+                  cx: &mut gpui_kit::App,
+                  id: &'static str,
+                  watch: &[&'static str],
+                  reached: &mut Vec<&'static str>| {
+        for _ in 0..60 {
+            window.press("tab", cx);
+            window.render_frame(cx);
+            for candidate in watch {
+                if is_focused(window, candidate) && !reached.contains(candidate) {
+                    reached.push(candidate);
+                }
+            }
+            if is_focused(window, id) {
+                return;
+            }
+        }
+        panic!("Tab never reached {id}; reached {reached:?}");
+    };
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-settings-centre").is_some());
+
+        // Every section, theme card and switch of Appearance is a Tab stop.
+        let appearance = [
+            "settings-tab-appearance",
+            "settings-tab-terminal",
+            "settings-tab-code",
+            "settings-tab-updates",
+            "settings-tab-shortcuts",
+            "settings-tab-github",
+            "theme-system",
+            "theme-oxide-dark",
+            "theme-oxide-light",
+            "show-all-system-fonts",
+        ];
+        let mut reached = Vec::new();
+        tab_to(
+            window,
+            cx,
+            "show-all-system-fonts",
+            &appearance,
+            &mut reached,
+        );
+        for id in appearance {
+            assert!(
+                reached.contains(&id),
+                "Tab skipped {id}; reached {reached:?}"
+            );
+        }
+
+        // Space picks the focused theme card.
+        tab_to(window, cx, "theme-oxide-light", &[], &mut Vec::new());
+        window.press("space", cx);
+        assert_eq!(
+            OxideTheme::read(cx).appearance.theme_name,
+            THEME_OXIDE_LIGHT
+        );
+
+        // Buttons are standard ones: a Tab stop that Space presses.
+        tab_to(
+            window,
+            cx,
+            "appearance-restore-defaults-btn",
+            &[],
+            &mut Vec::new(),
+        );
+        window.press("space", cx);
+        assert_eq!(OxideTheme::read(cx).appearance.theme_name, THEME_SYSTEM);
+
+        // Space on a focused section opens it; its switches are Tab stops too.
+        tab_to(window, cx, "settings-tab-terminal", &[], &mut Vec::new());
+        window.press("space", cx);
+        window.render_frame(cx);
+        let mut reached = Vec::new();
+        tab_to(
+            window,
+            cx,
+            "settings-restore-session-switch",
+            &["terminal-load-user-config"],
+            &mut reached,
+        );
+        assert!(reached.contains(&"terminal-load-user-config"));
+        let before = window.find("settings-restore-session-switch").checked();
+        window.press("space", cx);
+        window.render_frame(cx);
+        assert_ne!(
+            window.find("settings-restore-session-switch").checked(),
+            before,
+            "Space toggles the focused switch"
+        );
+
+        // Esc closes Settings and gives the Terminal its focus back.
+        window.press("escape", cx);
+    })
+    .expect("keyboard through settings");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-settings-centre").is_none());
+        let terminal = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            terminal.read(cx).has_input_focus(window, cx),
+            "Esc must return focus to the Terminal"
+        );
+    })
+    .expect("after esc");
+}
+
+#[gpui_kit::test]
+fn settings_page_heading_leads_and_content_uses_a_wide_window(cx: &mut TestAppContext) {
+    use oxide_app_lib::shortcuts::OpenSettings;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, _) = open_test_window(cx, 1920., 1080., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(OpenSettings), cx);
+    })
+    .expect("open settings");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let page = window.find("settings-view").bounds();
+        let nav = window.find("settings-nav").bounds();
+        let heading = window.find("settings-section-title").bounds();
+        let scroll_area = window.find("settings-scroll-area").bounds();
+        // The header row spans the content width, its close button at the trailing edge.
+        let trailing = window.find("settings-close").bounds();
+
+        // The section title is the page heading: first on the page, no "Settings" band above it,
+        // and larger than every row label.
+        assert!(
+            heading.top() - page.top() <= px(40.),
+            "the section title must open the page, found {heading:?} in {page:?}"
+        );
+        assert!(heading.size.height >= px(18.), "heading {heading:?}");
+        let labels = window.find_all("settings-row-label");
+        assert!(!labels.is_empty());
+        for label in labels {
+            assert!(
+                heading.size.height > label.bounds().size.height,
+                "the heading must be larger than the row label {:?}",
+                label.bounds()
+            );
+        }
+
+        // Content starts next to the navigation and leaves no wide empty band on either side.
+        assert!(
+            heading.left() - nav.right() <= px(48.),
+            "{nav:?} {heading:?}"
+        );
+        assert!(nav.left() - page.left() <= px(200.), "{page:?} {nav:?}");
+        assert!(
+            page.right() - trailing.right() <= px(200.),
+            "{page:?} {trailing:?}"
+        );
+
+        // The scrollbar runs at the edge of the scroll area, clear of the content.
+        assert!(
+            scroll_area.right() - trailing.right() >= px(12.),
+            "{scroll_area:?} {trailing:?}"
+        );
+    })
+    .expect("settings layout");
+}
+
+#[gpui_kit::test]
+fn settings_scale_with_the_largest_interface_font(cx: &mut TestAppContext) {
+    use oxide_app_lib::shortcuts::OpenSettings;
+    use oxide_app_lib::theme::apply_theme;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, _) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(OpenSettings), cx);
+    })
+    .expect("open settings");
+    cx.run_until_parked();
+
+    let measure = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let selects: Vec<f32> = window
+                .find_all("settings-select")
+                .iter()
+                .map(|select| f32::from(select.bounds().size.width))
+                .collect();
+            let label = f32::from(
+                window.find_all("settings-row-label")[0]
+                    .bounds()
+                    .size
+                    .height,
+            );
+            (selects, label)
+        })
+        .expect("measure settings")
+    };
+    let (default_selects, default_label) = measure(cx);
+    assert!(!default_selects.is_empty());
+
+    // The largest size the Interface font select offers.
+    cx.update(|cx| {
+        let mut appearance = OxideTheme::read(cx).appearance.clone();
+        appearance.typography.ui.size = 22;
+        apply_theme(appearance, cx);
+    });
+    cx.run_until_parked();
+    let (large_selects, large_label) = measure(cx);
+
+    // 22 px is 1.7 times the 13 px default: selects widen with their text so it is not clipped,
+    // and labels grow with it.
+    assert_eq!(default_selects.len(), large_selects.len());
+    for (default, large) in default_selects.iter().zip(&large_selects) {
+        assert!(
+            large / default >= 1.6,
+            "a select stayed {default} -> {large} px wide"
+        );
+    }
+    assert!(
+        large_label / default_label >= 1.5,
+        "row labels must scale: {default_label} -> {large_label} px"
+    );
 }
 
 #[gpui_kit::test]
