@@ -1,0 +1,74 @@
+//! The Issues and Pull requests lists at 1280×800 as compact rows with fixed columns
+//! (ADR-0030, rule 6), against the fake `gh`.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration tests: a failed unwrap or panic is a test failure"
+)]
+
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{Bounds, Pixels, TestAppContext};
+
+mod common;
+use common::{Fixture, issue_json, issues_state, open_panel, pr_json, prs_state};
+
+fn many_issues(count: u32) -> Vec<serde_json::Value> {
+    (1..=count)
+        .map(|n| {
+            let mut issue = issue_json(n, &format!("Issue number {n} about the parser"));
+            issue["labels"] = serde_json::json!([{"name": "bug", "color": "d73a4a"}]);
+            issue
+        })
+        .collect()
+}
+
+fn many_prs(count: u32) -> Vec<serde_json::Value> {
+    (1..=count)
+        .map(|n| {
+            pr_json(
+                n,
+                &format!("Pull request number {n}"),
+                &format!("feat/{n}"),
+                "CLEAN",
+            )
+        })
+        .collect()
+}
+
+/// How many rows named `{prefix}{n}` show whole inside the list `list_id`.
+fn rows_in_view(
+    f: &Fixture,
+    cx: &mut TestAppContext,
+    list_id: &'static str,
+    prefix: &str,
+    count: u32,
+) -> usize {
+    f.update(cx, |window, _| {
+        let list: Bounds<Pixels> = window.find(list_id).bounds();
+        (1..=count)
+            .filter(|n| {
+                window.try_find(format!("{prefix}{n}")).is_some_and(|row| {
+                    let b = row.bounds();
+                    b.top() >= list.top() && b.bottom() <= list.bottom()
+                })
+            })
+            .count()
+    })
+}
+
+#[gpui_kit::test]
+fn at_least_ten_issues_fit_at_1280_by_800(cx: &mut TestAppContext) {
+    let f = open_panel(cx, &issues_state(&many_issues(28)));
+    let shown = rows_in_view(&f, cx, "issues-list-scroll", "issue-row-", 28);
+    assert!(shown >= 10, "only {shown} issues fit");
+}
+
+#[gpui_kit::test]
+fn at_least_eight_pull_requests_fit_at_1280_by_800(cx: &mut TestAppContext) {
+    let f = open_panel(cx, &prs_state(&many_prs(20)));
+    f.update(cx, |window, cx| window.click("dock-tab-prs", cx));
+    cx.run_until_parked();
+    let shown = rows_in_view(&f, cx, "prs-list-scroll", "pr-row-", 20);
+    assert!(shown >= 8, "only {shown} pull requests fit");
+}

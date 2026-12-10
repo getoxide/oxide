@@ -23,10 +23,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, AppContext as _, Bounds, ClipboardItem, Context,
-    Entity, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment, ListState,
-    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, TestSupportExt as _, Window, bounce, canvas, div, ease_in_out, fill, list,
-    px, rems, size,
+    Entity, FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment,
+    ListState, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, TestSupportExt as _, Window, bounce, canvas, div, ease_in_out,
+    fill, list, px, rems, size,
 };
 use oxide_core::{
     CheckState, GithubAvailability, IssuesState, MergeMethod, MergeState, PullRequest,
@@ -34,7 +34,6 @@ use oxide_core::{
     PullRequestPhase, ReactionContent,
 };
 
-use super::card_status;
 use super::logic::{
     MergeBox, MergeRowKind, RowState, Tone, Verdict, any_pull_request_left, conflicts_recomputing,
     count_deciding_checks, dedupe_checks, default_merge_method, format_create_pr_error,
@@ -50,6 +49,9 @@ use crate::shared::avatar::render_avatar;
 use crate::shared::gh_setup::{gh_setup, render_gh_setup};
 use crate::shared::github_cache::GithubProjectCache;
 use crate::shared::images::GithubImageCache;
+use crate::shared::list_row::{
+    ROW_HEIGHT_ESTIMATE, list_row, list_with_scrollbar_gutter, opens_row, row_slot,
+};
 use crate::shared::loading::{
     ButtonLoadingExt as _, GithubListSkeletonKind, MaterialSpinner, render_compact_spinner,
     render_github_list_skeleton, render_pr_detail_skeleton,
@@ -269,6 +271,11 @@ pub struct PullRequestsSurface {
     state: Option<IssuesState>,
     prs: Vec<PullRequest>,
     pr_list_state: ListState,
+    /// One Tab stop per listed pull request, by number, so focus survives a reload of the list.
+    row_focus: HashMap<u32, FocusHandle>,
+    /// The row a pull request was opened from, focused again when Esc returns to the list.
+    return_row: Option<u32>,
+    focus_handle: FocusHandle,
     pr_list_generation: u64,
     pr_list_synced_generation: u64,
     mine_filter: bool,
@@ -499,7 +506,10 @@ impl PullRequestsSurface {
             mode: PrMode::List,
             state: None,
             prs: Vec::new(),
-            pr_list_state: ListState::new(0, ListAlignment::Top, px(240.0)),
+            pr_list_state: ListState::new(0, ListAlignment::Top, ROW_HEIGHT_ESTIMATE),
+            row_focus: HashMap::new(),
+            return_row: None,
+            focus_handle: cx.focus_handle(),
             pr_list_generation: 0,
             pr_list_synced_generation: 0,
             mine_filter: false,
@@ -2184,27 +2194,20 @@ impl Render for PullRequestsSurface {
                             {
                                 self.pr_list_synced_generation = self.pr_list_generation;
                                 self.pr_list_state
-                                    .reset_with_uniform_height(total_rows, px(84.0));
+                                    .reset_with_uniform_height(total_rows, ROW_HEIGHT_ESTIMATE);
                             }
                             let list_state = self.pr_list_state.clone();
                             let surface = cx.entity();
-                            div()
-                                .id("prs-list-scroll")
-                                .relative()
-                                .flex_1()
-                                .min_h_0()
-                                .w_full()
-                                .overflow_hidden()
-                                .child(
-                                    list(list_state.clone(), move |ix, _window, cx| {
-                                        surface.update(cx, |this, cx| {
-                                            this.render_pr_list_row(ix, total_rows, cx)
-                                        })
+                            list_with_scrollbar_gutter(
+                                "prs-list-scroll",
+                                &list_state,
+                                list(list_state.clone(), move |ix, _window, cx| {
+                                    surface.update(cx, |this, cx| {
+                                        this.render_pr_list_row(ix, total_rows, cx)
                                     })
-                                    .size_full(),
-                                )
-                                .child(Scrollbar::vertical(&list_state))
-                                .into_any_element()
+                                })
+                                .size_full(),
+                            )
                         }
                     })
                     .into_any_element()
@@ -2219,27 +2222,24 @@ impl Render for PullRequestsSurface {
 
 impl PullRequestsSurface {
     fn render_pr_list_row(
-        &self,
+        &mut self,
         ix: usize,
         total_rows: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = OxideTheme::read(cx).palette;
-        let radius = cx.theme().radius;
         let mono_font = cx.theme().mono_font_family.clone();
-        let pid = self.project_id;
-        let is_first = ix == 0;
-        let is_last = ix + 1 >= total_rows;
-
-        let pr_ix = ix;
         let entries = self.visible_pr_entries();
-        let Some(entry) = entries.get(pr_ix) else {
+        let Some(entry) = entries.get(ix) else {
             return div().id(("pr-list-missing", ix)).into_any_element();
         };
         let (pr, merged_info) = match entry {
-            PrListEntry::Open(pr) => (*pr, None),
-            PrListEntry::Merged(merged) => (&merged.pr, Some((merged.merged_at, merged.duration))),
+            PrListEntry::Open(pr) => ((*pr).clone(), None),
+            PrListEntry::Merged(merged) => {
+                (merged.pr.clone(), Some((merged.merged_at, merged.duration)))
+            }
         };
+        drop(entries);
         let is_merged = merged_info.is_some();
         let number = pr.number;
         let (pr_icon, pr_color) = if is_merged {
@@ -2249,124 +2249,112 @@ impl PullRequestsSurface {
         } else {
             (LucideIcon::GitPullRequest, palette.success)
         };
-        let status = card_status::status_box(pr).filter(|_| !is_merged);
-        let card_border = if is_merged {
-            palette.tint(palette.hint, 0.35)
-        } else {
-            palette.border
-        };
+        let focus = self
+            .row_focus
+            .entry(number)
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone();
 
-        let row_body = h_flex()
-            .w_full()
-            .px_3()
-            .py_2p5()
-            .gap_2p5()
-            .items_start()
-            .when_some(status.as_ref(), |row, mb| {
-                row.child(card_status::accent_bar(mb, &palette))
+        let meta = h_flex()
+            .min_w_0()
+            .overflow_hidden()
+            .gap(space::XS)
+            .items_center()
+            .text_size(text::XS)
+            .text_color(palette.text_muted)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(mono_font.clone())
+                    .child(format!("#{number}")),
+            )
+            .when(is_merged, |row| {
+                row.child(div().flex_shrink_0().child("·")).child(
+                    div()
+                        .id(SharedString::from(format!("pr-row-merged-badge-{number}")))
+                        .test_support()
+                        .flex_shrink_0()
+                        .font_semibold()
+                        .text_color(palette.hint)
+                        .child("Merged"),
+                )
             })
+            .child(div().flex_shrink_0().child("·"))
+            .child(div().flex_shrink_0().child(pr.author.clone()))
+            .when(!pr.created_at.is_empty(), |row| {
+                row.child(div().flex_shrink_0().child("·")).child(
+                    div()
+                        .flex_shrink_0()
+                        .child(format_relative_iso(&pr.created_at)),
+                )
+            })
+            .child(div().flex_shrink_0().child("·"))
             .child(
-                div().pt(px(2.0)).child(
-                    Icon::new(pr_icon)
-                        .size(px(16.0))
-                        .text_color(pr_color)
-                        .flex_shrink_0(),
-                ),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
+                div()
                     .min_w_0()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_size(px(14.0))
-                            .font_semibold()
-                            .text_color(palette.text_bright)
-                            .child(pr.title.clone()),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap_1p5()
-                            .items_center()
-                            .text_xs()
-                            .text_color(palette.text_muted)
-                            .child(div().font_family(mono_font).child(format!("#{number}")))
-                            .when(is_merged, |row| {
-                                row.child("·").child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "pr-row-merged-badge-{number}"
-                                        )))
-                                        .test_support()
-                                        .font_semibold()
-                                        .text_color(palette.hint)
-                                        .child("Merged"),
-                                )
-                            })
-                            .child("·")
-                            .child(render_avatar(&pr.author, 16.0, pid, cx))
-                            .child(pr.author.clone())
-                            .when(!pr.created_at.is_empty(), |row| {
-                                row.child("·").child(format_relative_iso(&pr.created_at))
-                            })
-                            .when(!is_merged && pr.draft, |row| {
-                                row.child(
-                                    div()
-                                        .h(px(18.0))
-                                        .px(px(7.0))
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(palette.element_border)
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(11.0))
-                                        .text_color(palette.text_muted)
-                                        .child("Draft"),
-                                )
-                            }),
-                    )
-                    .child(render_branch_pair(&pr.head, &pr.base, cx)),
-            )
-            .when_some(status.as_ref(), |row, mb| {
-                row.child(card_status::glyph_strip(number, mb, &palette))
-            });
+                    .truncate()
+                    .font_family(mono_font)
+                    .child(pr.head.clone()),
+            );
 
-        div()
-            .id(("pr-list-slot", number as usize))
-            .w_full()
-            .px_2p5()
-            .when(is_first, |d| d.pt_2p5())
-            .pb(if is_last { px(10.0) } else { px(8.0) })
-            .child(
-                v_flex()
-                    .id(SharedString::from(format!("pr-row-{number}")))
-                    .test_support()
-                    .w_full()
-                    .rounded(radius)
-                    .border_1()
-                    .border_color(card_border)
-                    .bg(palette.surface)
-                    .overflow_hidden()
-                    .cursor_pointer()
-                    .hover(|el| el.bg(palette.elevated).border_color(palette.element_border))
-                    .active(|el| el.bg(palette.element_active))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_detail(number, cx);
-                    }))
-                    .child(row_body)
-                    .when_some(merged_info, |card, (merged_at, duration)| {
-                        card.child(render_merged_countdown_bar(
-                            number,
-                            merged_at,
-                            duration,
-                            palette.tint(palette.hint, 0.16),
-                            palette.hint,
-                        ))
-                    }),
-            )
-            .into_any_element()
+        let row = list_row(
+            SharedString::from(format!("pr-row-{number}")),
+            &focus,
+            &palette,
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.open_from_list(number, window, cx);
+        }))
+        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+            if opens_row(ev) {
+                this.open_from_list(number, window, cx);
+                cx.stop_propagation();
+            }
+        }))
+        .child(
+            Icon::new(pr_icon)
+                .size(icon::SM)
+                .text_color(pr_color)
+                .flex_shrink_0(),
+        )
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(text::SM)
+                        .font_medium()
+                        .text_color(palette.text_bright)
+                        .child(pr.title.clone()),
+                )
+                .child(meta),
+        );
+
+        row_slot(
+            div().id(("pr-list-slot", number as usize)),
+            ix == 0,
+            ix + 1 >= total_rows,
+        )
+        .child(row)
+        .when_some(merged_info, |slot, (merged_at, duration)| {
+            slot.child(render_merged_countdown_bar(
+                number,
+                merged_at,
+                duration,
+                palette.tint(palette.hint, 0.16),
+                palette.hint,
+            ))
+        })
+        .into_any_element()
+    }
+
+    /// Opens a pull request from its list row, remembering the row so Esc can return to it.
+    fn open_from_list(&mut self, number: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.return_row = Some(number);
+        self.focus_handle.focus(window, cx);
+        self.open_detail(number, cx);
     }
 
     fn render_create(&self, cx: &mut Context<Self>) -> AnyElement {
