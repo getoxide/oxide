@@ -321,6 +321,10 @@ pub struct PullRequestsSurface {
     head_select: Entity<SelectState<SearchableVec<String>>>,
     base_select: Entity<SelectState<SearchableVec<String>>>,
     create_draft_flag: bool,
+    /// Create was pressed, so a missing title shows its error under the field.
+    create_attempted: bool,
+    /// The open pull requests when New pull request opened, to tell when the head already has one.
+    create_open_prs: Vec<PullRequest>,
     commits_beyond: Option<u32>,
     create_title_input: Entity<InputState>,
     create_body_input: Entity<TextareaState>,
@@ -538,6 +542,8 @@ impl PullRequestsSurface {
             head_select,
             base_select,
             create_draft_flag: false,
+            create_attempted: false,
+            create_open_prs: Vec::new(),
             commits_beyond: None,
             create_title_input,
             create_body_input,
@@ -1178,6 +1184,8 @@ impl PullRequestsSurface {
         self.error = None;
         self.draft = None;
         self.create_draft_flag = false;
+        self.create_attempted = false;
+        self.create_open_prs.clear();
         self.create_body_preview = false;
         self.create_title_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -1191,14 +1199,16 @@ impl PullRequestsSurface {
             move |core| {
                 let draft = core.pull_request_draft(pid, None)?;
                 let bases = core.pull_request_base_branches(pid).unwrap_or_default();
-                Ok::<_, oxide_core::Error>((draft, bases))
+                let open = core.list_pull_requests(pid, false, "").unwrap_or_default();
+                Ok::<_, oxide_core::Error>((draft, bases, open))
             },
             move |this, result, cx| {
                 if this.project_id != Some(pid) || this.mode != PrMode::Create {
                     return;
                 }
                 match result {
-                    Ok((draft, bases)) => {
+                    Ok((draft, bases, open)) => {
+                        this.create_open_prs = open;
                         this.create_head = draft.head.clone();
                         this.create_base = draft.base.clone();
                         this.commits_beyond = draft.commits_beyond;
@@ -1300,7 +1310,7 @@ impl PullRequestsSurface {
         };
         let title = self.create_title_input.read(cx).value().trim().to_string();
         if title.is_empty() {
-            self.error = Some("Enter a pull request title.".to_string());
+            self.create_attempted = true;
             cx.notify();
             return;
         }
@@ -2355,16 +2365,81 @@ impl PullRequestsSurface {
         };
         let same_branch = !self.create_head.is_empty() && self.create_head == self.create_base;
         let no_diff = self.commits_beyond == Some(0);
+        let existing = self
+            .create_open_prs
+            .iter()
+            .find(|pr| pr.head == self.create_head && !pr.cross_repository)
+            .cloned();
+        let title_missing =
+            self.create_attempted && self.create_title_input.read(cx).value().trim().is_empty();
         let can_create = !self.submitting
-            && !self.create_title_input.read(cx).value().trim().is_empty()
             && !self.create_base.is_empty()
             && !self.create_head.is_empty()
             && !protected
             && !same_branch
-            && !no_diff;
+            && !no_diff
+            && existing.is_none();
 
         let entity_preview = cx.entity();
         let entity_submit = cx.entity();
+
+        let field_label = |label: &'static str| {
+            div()
+                .text_xs()
+                .font_semibold()
+                .text_color(palette.text_bright)
+                .child(label)
+        };
+
+        let branch_note = div()
+            .text_xs()
+            .text_color(if protected || same_branch || no_diff {
+                palette.warning
+            } else {
+                palette.text_muted
+            })
+            .child(if protected {
+                format!(
+                    "Create a feature branch to open a pull request: {} can’t be the head.",
+                    self.create_head
+                )
+            } else if same_branch {
+                "The head and the base are the same branch. Choose a different head or base."
+                    .to_string()
+            } else if no_diff {
+                format!(
+                    "No commits on {} beyond {}. Commit changes before creating a pull request.",
+                    self.create_head, self.create_base
+                )
+            } else {
+                format!(
+                    "{} will be pushed before the pull request is created.",
+                    self.create_head
+                )
+            });
+
+        let existing_notice = existing.map(|pr| {
+            let number = pr.number;
+            h_flex()
+                .id("pr-create-existing")
+                .test_support()
+                .w_full()
+                .flex_wrap()
+                .gap(space::XS)
+                .items_center()
+                .text_xs()
+                .text_color(palette.text_muted)
+                .child(format!("{} already has an open pull request:", pr.head))
+                .child(
+                    Button::new("pr-create-existing-open")
+                        .link()
+                        .with_size(ButtonRole::DenseToolbar.size())
+                        .label(format!("#{number} {}", pr.title))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_detail(number, cx);
+                        })),
+                )
+        });
 
         v_flex()
             .id("prs-surface")
@@ -2374,23 +2449,31 @@ impl PullRequestsSurface {
             .child(
                 h_flex()
                     .w_full()
-                    .h_9()
-                    .px_3()
-                    .gap_2()
+                    .px(space::SM)
+                    .py(space::SM)
+                    .gap(space::SM)
                     .items_center()
                     .border_b_1()
                     .border_color(palette.border)
                     .child(
                         Button::new("pr-create-back")
                             .ghost()
-                            .xsmall()
+                            .with_size(ButtonRole::Toolbar.size())
+                            .text_color(palette.text_muted)
                             .icon(IconName::ArrowLeft)
                             .label("Pull requests")
                             .disabled(self.submitting)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.mode = PrMode::List;
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(|this, _, _, cx| this.leave_create(cx))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(palette.text_bright)
+                            .child("New pull request"),
                     ),
             )
             .child(
@@ -2398,68 +2481,88 @@ impl PullRequestsSurface {
                     .id("pr-create-scroll")
                     .flex_1()
                     .min_h_0()
-                    .p_3()
-                    .gap_3()
+                    .px(space::LG)
+                    .py(space::MD)
+                    .gap(space::LG)
                     .overflow_y_scrollbar()
                     .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .text_color(palette.text_bright)
-                            .child("New pull request"),
-                    )
-                    .when(!heads.is_empty() || !bases.is_empty(), |col| {
-                        col.child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .when(!heads.is_empty(), |row| {
-                                    row.child(
-                                        div().flex_1().min_w_0().child(
-                                            Select::new(&self.head_select)
-                                                .small()
-                                                .placeholder("Head branch"),
-                                        ),
-                                    )
-                                })
-                                .child(
-                                    Icon::new(LucideIcon::ArrowRight)
-                                        .xsmall()
-                                        .text_color(palette.text_disabled),
+                        v_flex()
+                            .id("pr-create-title")
+                            .test_support()
+                            .gap(space::XS)
+                            .child(field_label("Title"))
+                            .child(
+                                div()
+                                    .id("pr-create-title-input")
+                                    .test_support()
+                                    .child(Input::new(&self.create_title_input)),
+                            )
+                            .when(title_missing, |col| {
+                                col.child(
+                                    div()
+                                        .id("pr-create-title-error")
+                                        .test_support()
+                                        .text_xs()
+                                        .text_color(palette.error)
+                                        .child("Enter a title."),
                                 )
-                                .when(!bases.is_empty(), |row| {
-                                    row.child(
-                                        div().flex_1().min_w_0().child(
-                                            Select::new(&self.base_select)
-                                                .small()
-                                                .placeholder("Base branch"),
-                                        ),
-                                    )
-                                }),
-                        )
-                    })
-                    .child(
-                        v_flex()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(palette.text_bright)
-                                    .child("Title"),
-                            )
-                            .child(Input::new(&self.create_title_input).small()),
+                            }),
                     )
                     .child(
                         v_flex()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(palette.text_bright)
-                                    .child("Description"),
-                            )
+                            .id("pr-create-branches")
+                            .test_support()
+                            .gap(space::XS)
+                            .when(!heads.is_empty() || !bases.is_empty(), |col| {
+                                col.child(
+                                    h_flex()
+                                        .gap(space::SM)
+                                        .items_center()
+                                        .when(!heads.is_empty(), |row| {
+                                            row.child(
+                                                div().flex_1().min_w_0().child(
+                                                    Select::new(&self.head_select)
+                                                        .small()
+                                                        .placeholder("Head branch"),
+                                                ),
+                                            )
+                                        })
+                                        .child(
+                                            Icon::new(LucideIcon::ArrowRight)
+                                                .xsmall()
+                                                .text_color(palette.text_disabled),
+                                        )
+                                        .when(!bases.is_empty(), |row| {
+                                            row.child(
+                                                div().flex_1().min_w_0().child(
+                                                    Select::new(&self.base_select)
+                                                        .small()
+                                                        .placeholder("Base branch"),
+                                                ),
+                                            )
+                                        }),
+                                )
+                            })
+                            .map(|col| match existing_notice {
+                                Some(notice) => col.child(notice),
+                                None => col.child(branch_note),
+                            }),
+                    )
+                    .child(
+                        Checkbox::new("pr-create-draft-toggle")
+                            .checked(self.create_draft_flag)
+                            .label("Create as draft")
+                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                this.create_draft_flag = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        v_flex()
+                            .id("pr-create-body")
+                            .test_support()
+                            .gap(space::XS)
+                            .child(field_label("Description"))
                             .child(render_markdown_editor(
                                 MarkdownEditorProps {
                                     id_prefix: "pr-create-md",
@@ -2481,70 +2584,65 @@ impl PullRequestsSurface {
                                 },
                                 cx,
                             )),
-                    )
-                    .child(
-                        Checkbox::new("pr-create-draft-toggle")
-                            .checked(self.create_draft_flag)
-                            .label("Create as draft")
-                            .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                this.create_draft_flag = *checked;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(if protected || same_branch || no_diff {
-                                palette.warning
-                            } else {
-                                palette.text_muted
-                            })
-                            .child(if protected {
-                                format!(
-                                    "Create a feature branch to open a pull request: {} can’t be the head.",
-                                    self.create_head
-                                )
-                            } else if same_branch {
-                                "The head and the base are the same branch. Choose a different head or base."
-                                    .to_string()
-                            } else if no_diff {
-                                format!(
-                                    "No commits on {} beyond {}. Commit changes before creating a pull request.",
-                                    self.create_head, self.create_base
-                                )
-                            } else {
-                                format!(
-                                    "{} will be pushed before the pull request is created.",
-                                    self.create_head
-                                )
-                            }),
-                    )
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("pr-create-footer")
+                    .test_support()
+                    .w_full()
+                    .px(space::LG)
+                    .py(space::SM)
+                    .gap(space::SM)
+                    .border_t_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
                     .when_some(self.error.clone(), |col, err| {
                         col.child(div().text_xs().text_color(palette.error).child(err))
                     })
                     .child(
-                        Button::new("pr-create-submit")
-                            .primary()
-                            .small()
-                            .w_full()
-                            .disabled(!can_create)
-                            .material_loading(
-                                "pr-create-submit-spinner",
-                                self.submitting,
-                                Some(LucideIcon::GitPullRequest),
-                                if self.submitting {
-                                    "Creating…"
-                                } else if self.create_draft_flag {
-                                    "Create draft pull request"
-                                } else {
-                                    "Create pull request"
-                                },
-                                Size::Small,
+                        h_flex()
+                            .justify_end()
+                            .gap(space::SM)
+                            .child(
+                                Button::new("pr-create-cancel")
+                                    .ghost()
+                                    .with_size(ButtonRole::Command.size())
+                                    .disabled(self.submitting)
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| this.leave_create(cx))),
                             )
-                            .on_click(cx.listener(|this, _, _, cx| this.submit_create(cx))),
+                            .child(
+                                Button::new("pr-create-submit")
+                                    .primary()
+                                    .with_size(ButtonRole::Command.size())
+                                    .disabled(!can_create)
+                                    .material_loading(
+                                        "pr-create-submit-spinner",
+                                        self.submitting,
+                                        Some(LucideIcon::GitPullRequest),
+                                        if self.submitting {
+                                            "Creating…"
+                                        } else if self.create_draft_flag {
+                                            "Create draft pull request"
+                                        } else {
+                                            "Create pull request"
+                                        },
+                                        ButtonRole::Command.size(),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| this.submit_create(cx))),
+                            ),
                     ),
             )
             .into_any_element()
+    }
+
+    /// Leaves New pull request for the list; nothing it showed survives.
+    fn leave_create(&mut self, cx: &mut Context<Self>) {
+        self.mode = PrMode::List;
+        self.create_attempted = false;
+        self.error = None;
+        cx.notify();
     }
 
     fn render_pr_hero_metadata(
