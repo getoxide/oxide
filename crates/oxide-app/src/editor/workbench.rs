@@ -20,7 +20,7 @@ use gpui_kit::component::input::{
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _};
 use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::scroll::ScrollableMask;
+use gpui_kit::component::scroll::{ScrollableMask, Scrollbar};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
@@ -98,7 +98,7 @@ use crate::shortcuts::{
 };
 use crate::storage::keys;
 use crate::theme::OxideTheme;
-use crate::theme::scale::{ButtonRole, chrome, icon, space};
+use crate::theme::scale::{ButtonRole, chrome, icon, radius, space};
 
 struct EditorTab {
     path: String,
@@ -914,6 +914,11 @@ pub struct CodeWorkbenchView {
     problems_severity_filter: ProblemsSeverityFilter,
     problems_scope_filter: ProblemsScopeFilter,
     language_popover_open: bool,
+    /// The language list of the popover: a tab stop that takes the keyboard when it opens.
+    language_list_focus: FocusHandle,
+    language_list_scroll: ScrollHandle,
+    /// The row of the language list that Enter picks.
+    language_highlight: usize,
     indentation_popover_open: bool,
     dismissed_notices: BTreeSet<String>,
     installing_language: Option<String>,
@@ -1017,6 +1022,9 @@ impl CodeWorkbenchView {
             problems_severity_filter: ProblemsSeverityFilter::default(),
             problems_scope_filter: ProblemsScopeFilter::default(),
             language_popover_open: false,
+            language_list_focus: cx.focus_handle().tab_stop(true),
+            language_list_scroll: ScrollHandle::new(),
+            language_highlight: 0,
             indentation_popover_open: false,
             dismissed_notices: BTreeSet::new(),
             installing_language: None,
@@ -2927,6 +2935,83 @@ impl CodeWorkbenchView {
             }
         }
         false
+    }
+
+    /// Gives the active tab `lang` as its language and closes the language popover.
+    fn set_active_language(
+        &mut self,
+        lang: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut opened_for_lsp = None;
+        let srv_for_lang = self.server_language_for(lang);
+        if let Some(active) = self.active_path.clone()
+            && let Some(tab) = self.tabs.iter_mut().find(|t| t.path == active)
+        {
+            tab.language_override = Some(lang.to_string());
+            tab.editor_state.update(cx, |s, cx| {
+                s.set_highlighter(lang.to_string(), cx);
+            });
+            if !tab.binary
+                && !tab.loading
+                && let Some(srv) = srv_for_lang
+            {
+                let content = tab.editor_state.read(cx).value().to_string();
+                opened_for_lsp = Some((tab.path.clone(), srv, content));
+            }
+            self.sync_tab_visuals(&active, true, false, cx);
+        }
+        self.language_popover_open = false;
+        if let Some((path, srv, content)) = opened_for_lsp {
+            match self.trust_state {
+                ProjectTrustState::Trusted => {
+                    self.lsp
+                        .did_open(&path, lang, Some(&srv), content, cx, |v| &mut v.lsp);
+                }
+                ProjectTrustState::Undecided => {
+                    let entity = cx.entity();
+                    self.prompt_project_trust(entity, window, cx);
+                }
+                ProjectTrustState::Restricted => {}
+            }
+        }
+        self.sync_lsp_to_tabs(cx);
+        if let Some(active) = self.active_path.clone() {
+            self.schedule_syntax_diagnostics(&active, cx);
+        }
+        cx.notify();
+    }
+
+    /// Opens or closes the language popover; opening highlights the current language and
+    /// scrolls it into view.
+    fn set_language_popover_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.language_popover_open = open;
+        if open {
+            let current = self
+                .active_tab()
+                .map(EditorTab::effective_language)
+                .unwrap_or_else(|| "plaintext".to_string());
+            self.language_highlight = ALL_EDITOR_LANGUAGES
+                .iter()
+                .position(|l| *l == current)
+                .unwrap_or(0);
+            self.language_list_scroll
+                .scroll_to_item(self.language_highlight);
+        }
+        cx.notify();
+    }
+
+    /// Moves the highlighted row of the language list by `delta`, keeping it in view.
+    fn move_language_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let last = ALL_EDITOR_LANGUAGES.len().saturating_sub(1);
+        self.language_highlight = self
+            .language_highlight
+            .saturating_add_signed(delta)
+            .min(last);
+        self.language_list_scroll
+            .scroll_to_item(self.language_highlight);
+        cx.notify();
     }
 
     /// Shows one file of the workspace, selected, in the OS file manager.
@@ -5661,6 +5746,9 @@ impl Render for CodeWorkbenchView {
                         .map(|s| (s.clone(), self.lsp.state_for(s)));
                 let view_for_lang = entity.clone();
                 let view_for_indent = entity;
+                let language_list_focus = self.language_list_focus.clone();
+                let language_list_scroll = self.language_list_scroll.clone();
+                let highlight = self.language_highlight;
                 let indent_label = if self.settings.insert_spaces {
                     format!("Spaces: {}", self.settings.tab_size)
                 } else {
@@ -5869,9 +5957,9 @@ impl Render for CodeWorkbenchView {
                             Popover::new("code-language-popover")
                                     .open(self.language_popover_open)
                                     .on_open_change(cx.listener(|this, open: &bool, _, cx| {
-                                        this.language_popover_open = *open;
-                                        cx.notify();
+                                        this.set_language_popover_open(*open, cx);
                                     }))
+                                    .track_focus(&self.language_list_focus)
                                     .w(px(296.))
                                     .p(px(0.))
                                     .trigger(
@@ -5888,6 +5976,8 @@ impl Render for CodeWorkbenchView {
                                         let v_lang = view_for_lang.clone();
                                         let v_trust = view_for_lang.clone();
                                         let cur_l = current_lang.clone();
+                                        let list_focus = language_list_focus.clone();
+                                        let list_scroll = language_list_scroll.clone();
                                         let trust_color = if is_trusted {
                                             palette.success
                                         } else {
@@ -5910,30 +6000,67 @@ impl Render for CodeWorkbenchView {
                                                             .child("Language mode"),
                                                     )
                                                     .child(
+                                                        div()
+                                                            .relative()
+                                                            .w_full()
+                                                            .child(
                                                         v_flex()
+                                                            .id("code-language-list")
+                                                            .test_support()
+                                                            .track_focus(&list_focus)
                                                             .w_full()
                                                             .max_h(px(208.))
-                                                            .overflow_y_scrollbar()
-                                                            .gap(px(2.))
+                                                            .overflow_y_scroll()
+                                                            .track_scroll(&list_scroll)
+                                                            .gap(space::XXS)
+                                                            .on_key_down({
+                                                                let v_keys = v_lang.clone();
+                                                                move |ev: &KeyDownEvent, window, cx| {
+                                                                    let key = ev.keystroke.key.as_str();
+                                                                    if !matches!(key, "up" | "down" | "enter") {
+                                                                        return;
+                                                                    }
+                                                                    cx.stop_propagation();
+                                                                    v_keys.update(cx, |this, cx| match key {
+                                                                        "up" => this.move_language_highlight(-1, cx),
+                                                                        "down" => this.move_language_highlight(1, cx),
+                                                                        _ => {
+                                                                            if let Some(lang) = ALL_EDITOR_LANGUAGES
+                                                                                .get(this.language_highlight)
+                                                                            {
+                                                                                this.set_active_language(lang, window, cx);
+                                                                            }
+                                                                        }
+                                                                    });
+                                                                }
+                                                            })
                                                             .children(ALL_EDITOR_LANGUAGES.iter().enumerate().map(
                                                                 |(idx, &lang)| {
                                                                     let is_cur = lang == cur_l;
+                                                                    let is_highlighted = idx == highlight;
                                                                     let v_set = v_lang.clone();
                                                                     h_flex()
                                                                         .id(("lang-mode", idx))
+                                                                        .test_support()
                                                                         .w_full()
-                                                                        .h(px(28.))
-                                                                        .px(px(8.))
-                                                                        .gap(px(8.))
-                                                                        .rounded(px(6.))
+                                                                        .h(ButtonRole::Command.height())
+                                                                        .px(space::SM)
+                                                                        .gap(space::SM)
+                                                                        .rounded(radius::MD)
                                                                         .justify_between()
                                                                         .items_center()
                                                                         .cursor_pointer()
                                                                         .text_xs()
+                                                                        .when(is_highlighted, |el| {
+                                                                            el.bg(palette.element_hover)
+                                                                        })
                                                                         .when(is_cur, |el| {
                                                                             el.bg(palette.element)
                                                                                 .text_color(palette.text_bright)
                                                                                 .font_semibold()
+                                                                        })
+                                                                        .when(is_cur && is_highlighted, |el| {
+                                                                            el.bg(palette.element_active)
                                                                         })
                                                                         .when(!is_cur, |el| {
                                                                             el.text_color(palette.text)
@@ -5950,83 +6077,19 @@ impl Render for CodeWorkbenchView {
                                                                         .when(is_cur, |el| {
                                                                             el.child(
                                                                                 Icon::new(IconName::Check)
-                                                                                    .with_size(px(13.))
+                                                                                    .size(icon::SM)
                                                                                     .text_color(palette.text_accent),
                                                                             )
                                                                         })
                                                                         .on_click(move |_, window, cx| {
                                                                             v_set.update(cx, |this, cx| {
-                                                                                let mut opened_for_lsp = None;
-                                                                                let srv_for_lang = this.server_language_for(lang);
-                                                                                if let Some(active) = this.active_path.clone()
-                                                                                    && let Some(tab) = this
-                                                                                        .tabs
-                                                                                        .iter_mut()
-                                                                                        .find(|t| t.path == active)
-                                                                                {
-                                                                                    tab.language_override =
-                                                                                        Some(lang.to_string());
-                                                                                    tab.editor_state.update(
-                                                                                        cx,
-                                                                                        |s, cx| {
-                                                                                            s.set_highlighter(
-                                                                                                lang.to_string(),
-                                                                                                cx,
-                                                                                            );
-                                                                                        },
-                                                                                    );
-                                                                                    if !tab.binary
-                                                                                        && !tab.loading
-                                                                                        && let Some(srv) = srv_for_lang
-                                                                                    {
-                                                                                        let content = tab
-                                                                                            .editor_state
-                                                                                            .read(cx)
-                                                                                            .value()
-                                                                                            .to_string();
-                                                                                        opened_for_lsp = Some((
-                                                                                            tab.path.clone(),
-                                                                                            srv,
-                                                                                            content,
-                                                                                        ));
-                                                                                    }
-                                                                                    this.sync_tab_visuals(
-                                                                                        &active,
-                                                                                        true,
-                                                                                        false,
-                                                                                        cx,
-                                                                                    );
-                                                                                }
-                                                                                this.language_popover_open =
-                                                                                    false;
-                                                                                if let Some((path, srv, content)) = opened_for_lsp {
-                                                                                    match this.trust_state {
-                                                                                        ProjectTrustState::Trusted => {
-                                                                                            this.lsp.did_open(
-                                                                                                &path,
-                                                                                                lang,
-                                                                                                Some(&srv),
-                                                                                                content,
-                                                                                                cx,
-                                                                                                |v| &mut v.lsp,
-                                                                                            );
-                                                                                        }
-                                                                                        ProjectTrustState::Undecided => {
-                                                                                            let entity = cx.entity();
-                                                                                            this.prompt_project_trust(entity, window, cx);
-                                                                                        }
-                                                                                        ProjectTrustState::Restricted => {}
-                                                                                    }
-                                                                                }
-                                                                                this.sync_lsp_to_tabs(cx);
-                                                                                if let Some(active) = this.active_path.clone() {
-                                                                                    this.schedule_syntax_diagnostics(&active, cx);
-                                                                                }
-                                                                                cx.notify();
+                                                                                this.set_active_language(lang, window, cx);
                                                                             });
                                                                         })
                                                                 },
                                                             )),
+                                                            )
+                                                            .child(Scrollbar::vertical(&list_scroll)),
                                                     ),
                                             )
                                             .when_some(srv_snap, |el, (srv, st)| {
@@ -6882,6 +6945,95 @@ mod tests {
             assert!(window.try_find("problems-empty").is_some());
         })
         .expect("update window");
+    }
+
+    #[gpui_kit::test]
+    async fn the_language_popover_selects_the_current_language_and_works_with_the_keyboard(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir");
+        std::fs::write(repo.join("query.sql"), "select 1;\n").expect("write query");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let project = core
+            .add_project(repo.to_str().unwrap())
+            .expect("add project");
+        cx.update(|cx| crate::init_app(&core, crate::storage::UiStorage::in_memory(), cx));
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let (handle, view) = open_workbench_window(cx, project, 1000.);
+        let draw = |cx: &mut gpui_kit::TestAppContext| {
+            for _ in 0..30 {
+                cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+                    .expect("update window");
+                cx.executor().advance_clock(Duration::from_millis(16));
+                cx.run_until_parked();
+            }
+        };
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_file("query.sql".to_string(), true, window, cx);
+            });
+        })
+        .expect("update window");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| v.focus_active_editor(window, cx));
+        })
+        .expect("update window");
+        draw(cx);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("code-language-btn", cx);
+        })
+        .expect("update window");
+        draw(cx);
+
+        let sql = ALL_EDITOR_LANGUAGES
+            .iter()
+            .position(|l| *l == "sql")
+            .expect("sql is a language");
+        let list_focused = |cx: &mut gpui_kit::TestAppContext| {
+            cx.update_window(handle, |_, window, _| {
+                window
+                    .try_find("code-language-list")
+                    .and_then(|list| list.focused())
+                    .unwrap_or(false)
+            })
+            .expect("update window")
+        };
+        cx.update_window(handle, |_, window, _| {
+            let list = window.find("code-language-list").bounds();
+            let current = window.find(("lang-mode", sql)).bounds();
+            assert!(
+                current.top() >= list.top() && current.bottom() <= list.bottom(),
+                "the current language shows in the list: {list:?} {current:?}"
+            );
+        })
+        .expect("update window");
+        assert!(
+            list_focused(cx),
+            "the list takes the keyboard when the popover opens"
+        );
+
+        cx.simulate_keystrokes(handle, "tab");
+        draw(cx);
+        assert!(!list_focused(cx), "Tab moves on from the list");
+        cx.simulate_keystrokes(handle, "shift-tab");
+        draw(cx);
+        assert!(list_focused(cx), "Shift-Tab reaches the list again");
+
+        cx.simulate_keystrokes(handle, "down enter");
+        draw(cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!(
+                v.active_tab().expect("active tab").effective_language(),
+                ALL_EDITOR_LANGUAGES[sql + 1],
+                "Down and Enter pick the next language"
+            );
+            assert!(!v.language_popover_open);
+        });
     }
 
     #[gpui_kit::test]
