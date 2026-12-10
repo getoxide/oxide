@@ -4562,6 +4562,55 @@ impl Drop for CodeWorkbenchView {
     }
 }
 
+/// A one-line banner above the editor: its message, the action right after it and, at the far
+/// edge, the button that dismisses it. `danger` paints it as an error.
+#[allow(clippy::too_many_arguments)]
+fn code_banner(
+    id: &'static str,
+    message_id: &'static str,
+    message: impl Into<SharedString>,
+    action: Option<Button>,
+    dismiss: Button,
+    danger: bool,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    h_flex()
+        .id(id)
+        .test_support()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .px(space::MD)
+        .py(space::XS)
+        .gap(space::SM)
+        .items_center()
+        .border_b_1()
+        .border_color(theme.border)
+        .bg(if danger {
+            theme.danger
+        } else {
+            theme.secondary
+        })
+        .child(
+            div()
+                .id(message_id)
+                .test_support()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(if danger {
+                    theme.danger_foreground
+                } else {
+                    theme.foreground
+                })
+                .child(message.into()),
+        )
+        .children(action.map(|action| div().flex_none().child(action)))
+        .child(div().flex_1())
+        .child(div().flex_none().child(dismiss))
+}
+
 impl Render for CodeWorkbenchView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -4938,173 +4987,110 @@ impl Render for CodeWorkbenchView {
                         })),
                 )
             })
-            // Language support install notice
-            .when(show_install_notice, |this| {
-                let srv = active_server_lang.clone().unwrap_or_default();
-                let srv_install = srv.clone();
-                let srv_dismiss = srv.clone();
-                this.child(
-                    h_flex()
-                        .id("lsp-install-notice")
-                        .test_support()
-                        .w_full()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .px_3()
-                        .py_2()
-                        .gap_2()
-                        .items_center()
-                        .justify_between()
-                        .border_b_1()
-                        .border_color(theme.border)
-                        .bg(theme.secondary)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(theme.foreground)
-                                .child(format!(
-                                    "{} language server is not installed.",
-                                    server_language_display_name(&srv)
-                                )),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_none()
-                                .gap_1()
-                                .items_center()
-                                .child(
-                                    Button::new("lsp-install-notice-btn")
-                                        .primary()
-                                        .xsmall()
-                                        .disabled(self.installing_language.is_some())
-                                        .material_loading(
-                                            "lsp-install-notice-spinner",
-                                            self.installing_language.is_some(),
-                                            None,
-                                            "Install support",
-                                            Size::XSmall,
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.install_language_support(srv_install.clone(), cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("lsp-dismiss-notice-btn")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Close)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.dismissed_notices.insert(srv_dismiss.clone());
-                                            CoreGlobal::read(cx).storage.write(
-                                                &keys::language_dismissed(&srv_dismiss),
-                                                &true,
-                                            );
-                                            cx.notify();
-                                        })),
-                                ),
-                        ),
-                )
-            })
-            // External file modification banner
-            .when_some(active_externally_modified, |this, (mod_path, mod_dirty)| {
-                let reload_path = mod_path.clone();
-                let dismiss_path = mod_path;
-                let notice = if mod_dirty {
-                    "This file was modified on disk. Reloading will discard your unsaved changes."
-                } else {
-                    "This file was modified on disk."
-                };
-                this.child(
-                    h_flex()
-                        .id("code-externally-modified-banner")
-                        .test_support()
-                        .w_full()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .px_3()
-                        .py_2()
-                        .gap_2()
-                        .items_center()
-                        .justify_between()
-                        .border_b_1()
-                        .border_color(theme.border)
-                        .bg(theme.secondary)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(theme.foreground)
-                                .child(notice),
-                        )
-                        .child(
-                            h_flex()
-                                .flex_none()
-                                .gap_1()
-                                .items_center()
-                                .child(
-                                    Button::new("code-reload-modified-btn")
-                                        .primary()
-                                        .xsmall()
-                                        .label("Reload")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.reload_tab(&reload_path, window, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("code-dismiss-modified-btn")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::Close)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(tab) =
-                                                this.tabs.iter_mut().find(|t| t.path == dismiss_path)
-                                            {
-                                                tab.externally_modified = false;
-                                                cx.notify();
-                                            }
-                                        })),
-                                ),
-                        ),
-                )
-            })
-            // Save error banner
-            .when_some(self.save_error.clone(), |this, err| {
-                this.child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .px_3()
-                        .py_1p5()
-                        .gap_2()
-                        .justify_between()
-                        .items_center()
-                        .bg(theme.danger)
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(theme.danger_foreground)
-                                .child(err),
-                        )
-                        .child(
-                            Button::new("code-error-dismiss")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Close)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.save_error = None;
-                                    cx.notify();
+            // One banner at a time for the active file: a save error, then a change on disk,
+            // then the offer to install language support.
+            .map(|this| {
+                let installing = self.installing_language.is_some();
+                if let Some(err) = self.save_error.clone() {
+                    this.child(code_banner(
+                        "code-save-error-banner",
+                        "code-save-error-message",
+                        err,
+                        None,
+                        Button::new("code-error-dismiss")
+                            .ghost()
+                            .with_size(ButtonRole::DenseToolbar.size())
+                            .icon(IconName::Close)
+                            .tooltip("Dismiss")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_error = None;
+                                cx.notify();
+                            })),
+                        true,
+                        cx,
+                    ))
+                } else if let Some((mod_path, mod_dirty)) = active_externally_modified {
+                    let reload_path = mod_path.clone();
+                    let dismiss_path = mod_path;
+                    let notice = if mod_dirty {
+                        "This file changed on disk. Reloading discards your unsaved changes."
+                    } else {
+                        "This file changed on disk."
+                    };
+                    this.child(code_banner(
+                        "code-externally-modified-banner",
+                        "code-externally-modified-message",
+                        notice,
+                        Some(
+                            Button::new("code-reload-modified-btn")
+                                .outline()
+                                .with_size(ButtonRole::DenseToolbar.size())
+                                .label("Reload")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.reload_tab(&reload_path, window, cx);
                                 })),
                         ),
-                )
+                        Button::new("code-dismiss-modified-btn")
+                            .ghost()
+                            .with_size(ButtonRole::DenseToolbar.size())
+                            .icon(IconName::Close)
+                            .tooltip("Dismiss")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(tab) =
+                                    this.tabs.iter_mut().find(|t| t.path == dismiss_path)
+                                {
+                                    tab.externally_modified = false;
+                                    cx.notify();
+                                }
+                            })),
+                        false,
+                        cx,
+                    ))
+                } else if show_install_notice {
+                    let srv = active_server_lang.clone().unwrap_or_default();
+                    let srv_install = srv.clone();
+                    let srv_dismiss = srv.clone();
+                    this.child(code_banner(
+                        "lsp-install-notice",
+                        "lsp-install-notice-message",
+                        format!(
+                            "Install {} language support for completions and diagnostics.",
+                            server_language_display_name(&srv)
+                        ),
+                        Some(
+                            Button::new("lsp-install-notice-btn")
+                                .outline()
+                                .with_size(ButtonRole::DenseToolbar.size())
+                                .disabled(installing)
+                                .material_loading(
+                                    "lsp-install-notice-spinner",
+                                    installing,
+                                    None,
+                                    "Install support",
+                                    ButtonRole::DenseToolbar.size(),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.install_language_support(srv_install.clone(), cx);
+                                })),
+                        ),
+                        Button::new("lsp-dismiss-notice-btn")
+                            .ghost()
+                            .with_size(ButtonRole::DenseToolbar.size())
+                            .icon(IconName::Close)
+                            .tooltip("Dismiss")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.dismissed_notices.insert(srv_dismiss.clone());
+                                CoreGlobal::read(cx)
+                                    .storage
+                                    .write(&keys::language_dismissed(&srv_dismiss), &true);
+                                cx.notify();
+                            })),
+                        false,
+                        cx,
+                    ))
+                } else {
+                    this
+                }
             })
             // Editor body
             .child(
@@ -6463,6 +6449,128 @@ mod tests {
             assert!(m.apply_search_results(gen2, vec!["src/gamma.rs".to_string()]));
             assert_eq!(m.results, vec!["src/gamma.rs".to_string()]);
         });
+    }
+
+    /// A window of `width` × 700 with the Code workspace of `project`.
+    fn open_workbench_window(
+        cx: &mut gpui_kit::TestAppContext,
+        project: oxide_core::ProjectSummary,
+        width: f32,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<CodeWorkbenchView>) {
+        use std::future::Future as _;
+        let pid = project.id;
+        let ppath = project.path;
+        let task = cx.update(|cx| {
+            gpui_kit::open_window(
+                gpui_kit::WindowOptions {
+                    window_bounds: Some(gpui_kit::WindowBounds::Windowed(gpui_kit::Bounds::new(
+                        Default::default(),
+                        gpui_kit::size(px(width), px(700.0)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |_, cx| {
+                    cx.new(|cx| CodeWorkbenchView::new(pid, ppath, Rc::new(|_, _| {}), cx))
+                },
+            )
+        });
+        cx.run_until_parked();
+        let mut task = std::pin::pin!(task);
+        match task
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        {
+            std::task::Poll::Ready(res) => res.expect("open test window"),
+            std::task::Poll::Pending => panic!("open_window pending"),
+        }
+    }
+
+    /// A trusted Project with `main.rs` whose Rust language server points at a missing binary,
+    /// so it reads as not installed. Returns the temporary home, the Project and its folder.
+    fn project_without_rust_server(
+        cx: &mut gpui_kit::TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        oxide_core::ProjectSummary,
+        std::path::PathBuf,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            temp.path().join("language-servers.json"),
+            serde_json::json!({
+                "rust": {
+                    "command": "/nonexistent/oxide-test-rust-analyzer",
+                    "args": [],
+                    "interpreter": null
+                }
+            })
+            .to_string(),
+        )
+        .expect("write language-servers.json");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir");
+        std::fs::write(repo.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let project = core
+            .add_project(repo.to_str().unwrap())
+            .expect("add project");
+        core.set_project_trusted(project.id, true)
+            .expect("trust project");
+        cx.update(|cx| crate::init_app(&core, crate::storage::UiStorage::in_memory(), cx));
+        (temp, project, repo)
+    }
+
+    #[gpui_kit::test]
+    async fn the_code_workspace_shows_one_banner_at_a_time(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        let (_temp, project, repo) = project_without_rust_server(cx);
+        let (handle, view) = open_workbench_window(cx, project, 1000.);
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_file("main.rs".to_string(), true, window, cx)
+            });
+        })
+        .expect("update window");
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(
+                v.language_server_status("rust"),
+                LanguageServerStatus::NotInstalled
+            );
+        });
+
+        // The offer's action sits right after its message, not at the far edge.
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let message = window
+                .try_find("lsp-install-notice-message")
+                .expect("the offer's message")
+                .bounds();
+            let action = window
+                .try_find("lsp-install-notice-btn")
+                .expect("the offer's action")
+                .bounds();
+            assert!(
+                action.left() - message.right() <= px(12.),
+                "the action must sit next to the message: {message:?} {action:?}"
+            );
+        })
+        .expect("update window");
+
+        // The file changes on disk: that banner replaces the offer instead of stacking on it.
+        std::fs::write(repo.join("main.rs"), "fn main() { }\n").expect("rewrite main.rs");
+        view.update(cx, |v, cx| v.check_open_tabs_on_disk(cx));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("code-externally-modified-banner").is_some());
+            assert!(
+                window.try_find("lsp-install-notice").is_none(),
+                "only one banner shows for a file"
+            );
+        })
+        .expect("update window");
     }
 
     #[gpui_kit::test]
