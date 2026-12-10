@@ -16,7 +16,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Axis, ClipboardItem, Context, Empty, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
     StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
     TestSupportExt as _, Window, div, img, px, relative,
 };
@@ -1813,6 +1813,8 @@ impl WorkspaceShell {
         v_flex()
             .id("workspace-tools-dock")
             .test_support()
+            .role(Role::Group)
+            .aria_label("Issues and pull requests")
             .relative()
             .w(px(width))
             .h_full()
@@ -1832,6 +1834,9 @@ impl WorkspaceShell {
                         h_flex()
                             .id("dock-tab-issues")
                             .test_support()
+                            .role(Role::Tab)
+                            .aria_label(RightTool::Issues.label())
+                            .aria_selected(active_tool == RightTool::Issues)
                             .px_3()
                             .gap_1p5()
                             .items_center()
@@ -1869,6 +1874,9 @@ impl WorkspaceShell {
                         h_flex()
                             .id("dock-tab-prs")
                             .test_support()
+                            .role(Role::Tab)
+                            .aria_label(RightTool::PullRequests.label())
+                            .aria_selected(active_tool == RightTool::PullRequests)
                             .px_3()
                             .gap_1p5()
                             .items_center()

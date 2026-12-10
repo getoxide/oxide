@@ -50,7 +50,7 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
     let open_settings_tip =
         shortcuts.title_with_shortcut("Settings", ShortcutActionId::OpenSettings);
     let toggle_dock_tip =
-        shortcuts.title_with_shortcut("Issues and Pull requests", ShortcutActionId::ToggleTools);
+        shortcuts.title_with_shortcut("Issues and pull requests", ShortcutActionId::ToggleTools);
 
     let on_toggle_sidebar = Rc::new(props.on_toggle_sidebar);
     let on_toggle_settings = Rc::new(props.on_toggle_settings);

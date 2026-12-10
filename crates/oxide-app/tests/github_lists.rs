@@ -393,3 +393,16 @@ fn no_scrollbar_covers_a_row(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_scrollbar_clear_of_rows(&f, cx, "prs-list-scroll", "pr-row-", 30);
 }
+
+#[gpui_kit::test]
+fn the_right_panel_is_named_issues_and_pull_requests(cx: &mut TestAppContext) {
+    let f = open_panel(cx, &issues_state(&[]));
+    f.update(cx, |window, _| {
+        assert_eq!(
+            window.find("workspace-tools-dock").label(),
+            Some("Issues and pull requests")
+        );
+        assert_eq!(window.find("dock-tab-issues").label(), Some("Issues"));
+        assert_eq!(window.find("dock-tab-prs").label(), Some("Pull requests"));
+    });
+}
