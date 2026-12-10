@@ -20,23 +20,22 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, Size,
-    StyledExt as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, InteractiveElementExt as _,
+    Selectable as _, Sizable as _, Size, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, ElementId, Entity,
-    EntityInputHandler as _, FocusHandle, Focusable as _, FontWeight, HighlightStyle, Hsla,
-    ImageFormat, ImageSource, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _, Pixels, Point, Render,
-    RenderImage, SharedString, StatefulInteractiveElement as _, Styled as _, StyledImage as _,
-    Subscription, SvgRenderer, Task, TestSupportExt as _, WeakEntity, Window, deferred, div, img,
-    point, px, relative, rems,
+    AnyElement, App, AppContext as _, Axis, Bounds, ClipboardItem, Context, DragMoveEvent,
+    ElementId, Empty, Entity, EntityInputHandler as _, FocusHandle, Focusable as _, FontWeight,
+    HighlightStyle, Hsla, ImageFormat, ImageSource, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _,
+    Pixels, Point, Render, RenderImage, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Subscription, SvgRenderer, Task, TestSupportExt as _, WeakEntity, Window,
+    canvas, deferred, div, img, px, relative, rems,
 };
 use lsp_types::{
     DiagnosticSeverity as LspSeverity, Documentation, SignatureHelp, SignatureHelpTriggerKind,
@@ -84,7 +83,8 @@ use super::preview::{
 use super::preview_render::human_readable_size;
 use super::preview_state::{
     LocalMarkdownImage, LocalMermaidDiagram, MiddleScrollState, PreviewState, RasterLoad,
-    RasterPreviewError, render_middle_scroll_indicator, step_middle_scroll,
+    RasterPreviewError, cancel_smooth_scroll, render_middle_scroll_indicator,
+    smooth_scroll_anchor_y, start_smooth_scroll, step_middle_scroll,
 };
 use super::scroll_filter::{CodeScrollFilterElement, CodeScrollFilterState};
 use super::settings::{
@@ -112,6 +112,7 @@ use crate::shared::markdown::{
     render_markdown_image, render_shields_badge,
 };
 use crate::shared::menu::context_menu_item;
+use crate::shared::resize_handle::resize_handle;
 use crate::shortcuts::{
     CODE_CONTEXT, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine, DuplicateLineDown,
     DuplicateLineUp, FindAndReplace, FindInFile, Fold, FoldAll, FormatDocument, GoToDefinition,
@@ -247,13 +248,10 @@ fn decode_local_markdown_image(
         return decode_raster_image(format, bytes);
     }
     let source = std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
-    let document = roxmltree::Document::parse(source).map_err(|error| error.to_string())?;
-    if document.root_element().tag_name().name() != "svg" {
-        return Err("The XML root element is not SVG.".to_string());
-    }
+    let natural_size = svg_dimensions(source)?;
     Ok((
         std::sync::Arc::new(gpui_kit::Image::from_bytes(ImageFormat::Svg, bytes)),
-        None,
+        natural_size,
     ))
 }
 
@@ -964,6 +962,15 @@ struct RenamePrompt {
 }
 
 /// Retained per-Project multi-tab Code workbench.
+#[derive(Clone)]
+struct DragPreviewSplit;
+
+impl Render for DragPreviewSplit {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
 pub struct CodeWorkbenchView {
     project_id: Option<u32>,
     root_path: String,
@@ -1002,6 +1009,8 @@ pub struct CodeWorkbenchView {
     _watch_poll: Task<()>,
     disk_check_generation: u64,
     trackpad_scroll_filter: Rc<RefCell<CodeScrollFilterState>>,
+    preview_split_ratio: Option<f32>,
+    preview_split_bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
 impl CodeWorkbenchView {
@@ -1121,6 +1130,8 @@ impl CodeWorkbenchView {
             }),
             disk_check_generation: 0,
             trackpad_scroll_filter: Rc::new(RefCell::new(CodeScrollFilterState::default())),
+            preview_split_ratio: None,
+            preview_split_bounds: Rc::new(Cell::new(Bounds::default())),
         }
     }
 
@@ -1548,30 +1559,57 @@ impl CodeWorkbenchView {
         if !is_focused {
             return false;
         }
-        let scroll_handle = if tab.preview_capability.is_markdown() {
-            tab.preview_state.markdown_scroll_handle.clone()
+        let (scroll_handle, animator, is_markdown) = if tab.preview_capability.is_markdown() {
+            (
+                tab.preview_state.markdown_scroll_handle.clone(),
+                tab.preview_state.markdown_smooth_scroll.clone(),
+                true,
+            )
         } else if tab.preview_capability.delimited_kind().is_some() {
-            tab.preview_state.delimited_scroll_handle.clone()
+            (
+                tab.preview_state.delimited_scroll_handle.clone(),
+                tab.preview_state.delimited_smooth_scroll.clone(),
+                false,
+            )
         } else {
             return false;
         };
-        let max_y = scroll_handle.max_offset().y.max(px(0.0));
+        let max_y = f32::from(scroll_handle.max_offset().y.max(px(0.0)));
         let viewport_h = f32::from(scroll_handle.bounds().size.height);
         let page_step = if viewport_h > 40.0 {
             (viewport_h * 0.85).max(40.0)
         } else {
             320.0
         };
-        let mut offset = scroll_handle.offset();
-        match key {
-            "pageup" => offset.y = (offset.y + px(page_step)).clamp(-max_y, px(0.0)),
-            "pagedown" => offset.y = (offset.y - px(page_step)).clamp(-max_y, px(0.0)),
-            "home" => offset.y = px(0.0),
-            "end" => offset.y = -max_y,
+        let base_y = smooth_scroll_anchor_y(&animator, &scroll_handle);
+        let (target_y, duration_secs) = match key {
+            "pageup" => ((base_y + page_step).clamp(-max_y, 0.0), 0.22),
+            "pagedown" => ((base_y - page_step).clamp(-max_y, 0.0), 0.22),
+            "home" => (
+                0.0,
+                (0.22 + (base_y.abs() / 4000.0) * 0.12).clamp(0.22, 0.34),
+            ),
+            "end" => (
+                -max_y,
+                (0.22 + ((-max_y - base_y).abs() / 4000.0) * 0.12).clamp(0.22, 0.34),
+            ),
             _ => return false,
+        };
+        if let Some(tab) = self.active_tab_mut() {
+            if is_markdown {
+                tab.preview_state.markdown_middle_scroll = None;
+            } else {
+                tab.preview_state.delimited_middle_scroll = None;
+            }
         }
-        scroll_handle.set_offset(offset);
-        window.refresh();
+        start_smooth_scroll(
+            &animator,
+            &scroll_handle,
+            target_y,
+            duration_secs,
+            window,
+            cx,
+        );
         cx.notify();
         true
     }
@@ -1618,12 +1656,18 @@ impl CodeWorkbenchView {
             Some(MarkdownLink::Anchor(slug)) => {
                 if let Some(tab) = self.tabs.iter().find(|t| t.path == markdown_path) {
                     if slug.is_empty() {
-                        tab.preview_state
-                            .markdown_scroll_handle
-                            .set_offset(point(px(0.0), px(0.0)));
+                        start_smooth_scroll(
+                            &tab.preview_state.markdown_smooth_scroll,
+                            &tab.preview_state.markdown_scroll_handle,
+                            0.0,
+                            0.26,
+                            window,
+                            cx,
+                        );
                         cx.notify();
                         return;
                     }
+                    cancel_smooth_scroll(&tab.preview_state.markdown_smooth_scroll);
                     let document = extract_frontmatter(&tab.preview_state.content);
                     let items = cached_local_markdown_items(&document.markdown);
                     let segments: Vec<MarkdownSegment> =
@@ -3653,6 +3697,7 @@ impl CodeWorkbenchView {
         cx: &mut Context<Self>,
     ) {
         if let Some(tab) = self.active_tab_mut() {
+            cancel_smooth_scroll(&tab.preview_state.delimited_smooth_scroll);
             Self::toggle_middle_scroll_slot(
                 &mut tab.preview_state.delimited_middle_scroll,
                 position,
@@ -3710,67 +3755,114 @@ impl CodeWorkbenchView {
         let palette = OxideTheme::read(cx).palette;
         let prefix = kind.element_prefix();
         let split_id = format!("{prefix}-split");
-        let resizable_id = format!("{prefix}-split-resizable");
         let code_pane_id = format!("{prefix}-code-pane");
         let preview_pane_id = format!("{prefix}-preview-pane");
+        let handle_id = format!("{prefix}-split-handle");
+        let bounds_cell = Rc::clone(&self.preview_split_bounds);
+        let stored_bounds = bounds_cell.get();
+        let total_w = f32::from(stored_bounds.size.width);
+        let min_w = f32::from(min_pane_width).min((total_w * 0.45).max(1.0));
+        let custom_code_w = self.preview_split_ratio.and_then(|ratio| {
+            (total_w > 1.0)
+                .then(|| px((total_w * ratio).clamp(min_w, (total_w - min_w).max(min_w))))
+        });
+        let view_reset = view.clone();
+        let make_apply_split = |view: WeakEntity<Self>, bounds_cell: Rc<Cell<Bounds<Pixels>>>| {
+            move |position: Point<Pixels>, window: &mut Window, cx: &mut App| {
+                let bounds = bounds_cell.get();
+                let width = f32::from(bounds.size.width);
+                if width <= 1.0 {
+                    return;
+                }
+                let min_pane = f32::from(rems(15.0).to_pixels(window.rem_size())).min(width * 0.45);
+                let local_x = f32::from(position.x - bounds.origin.x);
+                let clamped_x = local_x.clamp(min_pane, (width - min_pane).max(min_pane));
+                let _updated = view.update(cx, |this, cx| {
+                    this.preview_split_ratio = Some((clamped_x / width).clamp(0.1, 0.9));
+                    cx.notify();
+                });
+            }
+        };
+        let apply_drag = make_apply_split(view.clone(), Rc::clone(&self.preview_split_bounds));
+        let apply_start = make_apply_split(view.clone(), Rc::clone(&self.preview_split_bounds));
         Some(
-            div()
+            h_flex()
                 .id(split_id)
                 .test_support()
+                .relative()
                 .size_full()
                 .min_w_0()
                 .min_h_0()
+                .on_drag_move::<DragPreviewSplit>(
+                    move |ev: &DragMoveEvent<DragPreviewSplit>, window, cx| {
+                        apply_drag(ev.event.position, window, cx);
+                    },
+                )
                 .child(
-                    h_resizable(resizable_id)
+                    canvas(
+                        move |bounds, _, _| {
+                            bounds_cell.set(bounds);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .child(
+                    v_flex()
+                        .id(code_pane_id)
+                        .test_support()
+                        .h_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .when_some(custom_code_w, |el, w| el.w(w).flex_shrink_0())
+                        .when(custom_code_w.is_none(), |el| el.flex_1())
+                        .when(tab.truncated, |pane| {
+                            pane.child(
+                                h_flex()
+                                    .w_full()
+                                    .flex_none()
+                                    .px_3()
+                                    .py_1()
+                                    .gap_2()
+                                    .items_center()
+                                    .border_b_1()
+                                    .border_color(palette.tint(palette.warning, 0.30))
+                                    .bg(palette.tint(palette.warning, 0.12))
+                                    .text_xs()
+                                    .text_color(palette.text)
+                                    .child(
+                                        Icon::new(IconName::TriangleAlert)
+                                            .xsmall()
+                                            .text_color(palette.warning),
+                                    )
+                                    .child("File truncated at 1 MiB (read-only)."),
+                            )
+                        })
+                        .child(editor),
+                )
+                .child(
+                    v_flex()
+                        .id(preview_pane_id)
+                        .test_support()
+                        .relative()
+                        .flex_1()
+                        .h_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .child(preview)
                         .child(
-                            resizable_panel()
-                                .size_range(min_pane_width..Pixels::MAX)
-                                .child(
-                                    v_flex()
-                                        .id(code_pane_id)
-                                        .test_support()
-                                        .size_full()
-                                        .min_w_0()
-                                        .min_h_0()
-                                        .when(tab.truncated, |pane| {
-                                            pane.child(
-                                                h_flex()
-                                                    .w_full()
-                                                    .flex_none()
-                                                    .px_3()
-                                                    .py_1()
-                                                    .gap_2()
-                                                    .items_center()
-                                                    .border_b_1()
-                                                    .border_color(
-                                                        palette.tint(palette.warning, 0.30),
-                                                    )
-                                                    .bg(palette.tint(palette.warning, 0.12))
-                                                    .text_xs()
-                                                    .text_color(palette.text)
-                                                    .child(
-                                                        Icon::new(IconName::TriangleAlert)
-                                                            .xsmall()
-                                                            .text_color(palette.warning),
-                                                    )
-                                                    .child("File truncated at 1 MiB (read-only)."),
-                                            )
-                                        })
-                                        .child(editor),
-                                ),
-                        )
-                        .child(
-                            resizable_panel()
-                                .size_range(min_pane_width..Pixels::MAX)
-                                .child(
-                                    v_flex()
-                                        .id(preview_pane_id)
-                                        .test_support()
-                                        .size_full()
-                                        .min_w_0()
-                                        .min_h_0()
-                                        .child(preview),
-                                ),
+                            resize_handle(SharedString::from(handle_id), Axis::Horizontal)
+                                .on_drag(DragPreviewSplit, move |drag, _, window, cx| {
+                                    apply_start(window.mouse_position(), window, cx);
+                                    cx.new(|_| drag.clone())
+                                })
+                                .on_double_click(move |_, _, cx| {
+                                    let _updated = view_reset.update(cx, |this, cx| {
+                                        this.preview_split_ratio = None;
+                                        cx.notify();
+                                    });
+                                }),
                         ),
                 )
                 .into_any_element(),
@@ -4114,6 +4206,7 @@ impl CodeWorkbenchView {
         let view_move = view.clone();
         let view_up = view.clone();
         let view_up_out = view.clone();
+        let scroll_anim = tab.preview_state.markdown_smooth_scroll.clone();
         let viewport_bounds = scroll_handle.bounds();
 
         Some(
@@ -4137,12 +4230,18 @@ impl CodeWorkbenchView {
                                 .size_full()
                                 .overflow_y_scroll()
                                 .track_scroll(&scroll_handle)
+                                .on_scroll(move |_, _, _| {
+                                    cancel_smooth_scroll(&scroll_anim);
+                                })
                                 .on_mouse_down(
                                     MouseButton::Middle,
                                     move |ev: &MouseDownEvent, window, cx| {
                                         let _res = view_down.update(cx, |this, cx| {
                                             this.focus_handle.focus(window, cx);
                                             if let Some(tab) = this.active_tab_mut() {
+                                                cancel_smooth_scroll(
+                                                    &tab.preview_state.markdown_smooth_scroll,
+                                                );
                                                 Self::toggle_middle_scroll_slot(
                                                     &mut tab.preview_state.markdown_middle_scroll,
                                                     ev.position,
@@ -4223,8 +4322,10 @@ impl CodeWorkbenchView {
                             middle_scroll.filter(|_| f32::from(viewport_bounds.size.width) > 1.0),
                             |el, ms| {
                                 el.child(render_middle_scroll_indicator(
-                                    ms.origin,
+                                    ms,
                                     viewport_bounds,
+                                    false,
+                                    true,
                                     cx,
                                 ))
                             },
@@ -6732,7 +6833,13 @@ impl Render for CodeWorkbenchView {
                     ),
             )
             // Breadcrumb bar
-            .when_some(self.active_breadcrumb_parts(cx), |this, (segments, symbol_chain)| {
+            .when_some(
+                self.active_breadcrumb_parts(cx)
+                    .filter(|(segments, symbol_chain)| {
+                        active_view_mode == Some(FileViewMode::Code)
+                            && (segments.len() > 1 || !symbol_chain.is_empty())
+                    }),
+                |this, (segments, symbol_chain)| {
                 let seg_count = segments.len();
 
                 this.child(
@@ -8304,12 +8411,10 @@ mod tests {
             let task = cx.update(|cx| {
                 gpui_kit::open_window(
                     gpui_kit::WindowOptions {
-                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(
-                            gpui_kit::Bounds::new(
-                                Default::default(),
-                                gpui_kit::size(px(1000.0), px(700.0)),
-                            ),
-                        )),
+                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            gpui_kit::size(px(1000.0), px(700.0)),
+                        ))),
                         ..Default::default()
                     },
                     cx,

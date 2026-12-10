@@ -1975,8 +1975,13 @@ fn code_workbench_markdown_loads_local_raster_and_svg_and_opens_lightbox(cx: &mu
     )
     .expect("write SVG");
     std::fs::write(
+        repo_dir.join("docs/guide/large.svg"),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 824 824"><rect width="824" height="824" fill="blue"/></svg>"#,
+    )
+    .expect("write large SVG");
+    std::fs::write(
         repo_dir.join("docs/guide/README.md"),
-        "![Pixel](../assets/pixel%20one.png?raw=1#preview)\n\n<img src=\"./vector.svg\" alt=\"Vector\">\n",
+        "![Pixel](../assets/pixel%20one.png?raw=1#preview)\n\n<img src=\"./vector.svg\" alt=\"Vector\">\n\n<img src=\"./large.svg\" width=\"128\" height=\"128\" alt=\"Large Vector\">\n",
     )
     .expect("write README");
     let project = core
@@ -2013,6 +2018,35 @@ fn code_workbench_markdown_loads_local_raster_and_svg_and_opens_lightbox(cx: &mu
         window.render_frame(cx);
         assert!(window.try_find("github-image-lightbox").is_some());
         assert_eq!(window.find("lightbox-zoom-readout").label(), Some("100%"));
+        window.click("lightbox-close", cx);
+        assert!(window.try_find("github-image-lightbox").is_none());
+
+        let large = "markdown-local-image:./large.svg:0";
+        window.click(large, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(window.try_find("github-image-lightbox").is_some());
+        let zoom_pct = window
+            .find("lightbox-zoom-readout")
+            .label()
+            .and_then(|label| label.strip_suffix('%'))
+            .and_then(|value| value.parse::<u32>().ok())
+            .expect("lightbox zoom percentage");
+        assert!(
+            zoom_pct < 100,
+            "expected 824x824 SVG to fit below 100%, got {zoom_pct}%"
+        );
+        let viewport_bounds = window.find("lightbox-inspection-viewport").bounds();
+        let content_bounds = window.find("lightbox-inspection-content").bounds();
+        assert!(
+            content_bounds.size.width <= viewport_bounds.size.width
+                && content_bounds.size.height <= viewport_bounds.size.height,
+            "expected fitted SVG {content_bounds:?} to fit inside viewport {viewport_bounds:?}"
+        );
         window.click("lightbox-close", cx);
         assert!(window.try_find("github-image-lightbox").is_none());
     })
@@ -2301,9 +2335,11 @@ fn workspace_shell_markdown_split_resizes_and_collapses_on_restore(cx: &mut Test
 
     window.update(|window, cx| {
         window.render_frame(cx);
+        assert!(window.try_find("code-breadcrumb-bar").is_none());
         assert!(window.try_find("split-view-mode").is_some());
         window.click("split-view-mode", cx);
         assert_eq!(code.read(cx).active_view_mode(), Some(FileViewMode::Split));
+        assert!(window.try_find("code-breadcrumb-bar").is_none());
         assert!(window.try_find("markdown-split").is_some());
         assert!(window.try_find("code-editor-view").is_some());
         assert!(window.try_find("markdown-preview").is_some());
@@ -2331,6 +2367,38 @@ fn workspace_shell_markdown_split_resizes_and_collapses_on_restore(cx: &mut Test
         window.pointer_up(point(start + px(80.), y), MouseButton::Left, cx);
         let resized_code = window.find("markdown-code-pane").bounds();
         assert!(resized_code.size.width > code_bounds.size.width + px(40.));
+
+        let handle_pt = point(resized_code.right(), resized_code.center().y);
+        for click_count in [1usize, 2usize] {
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: handle_pt,
+                    modifiers: gpui_kit::Modifiers::none(),
+                    click_count,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: handle_pt,
+                    modifiers: gpui_kit::Modifiers::none(),
+                    click_count,
+                }),
+                cx,
+            );
+        }
+        window.render_frame(cx);
+        let reset_code = window.find("markdown-code-pane").bounds();
+        let reset_preview = window.find("markdown-preview-pane").bounds();
+        assert!(
+            (reset_code.size.width - reset_preview.size.width).abs() < px(2.),
+            "expected double-click on split handle to reset 50/50: code={:?}, preview={:?}",
+            reset_code.size.width,
+            reset_preview.size.width
+        );
 
         model.update(cx, |model, cx| {
             model.toggle_maximize_half(Half::Code, cx);
@@ -2784,6 +2852,25 @@ fn code_workbench_preview_keyboard_navigation_pageup_pagedown_home_end(cx: &mut 
     .unwrap();
     cx.run_until_parked();
 
+    let settle_smooth_scroll = |cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle| {
+        for _ in 0..30 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(16));
+            let ran = cx
+                .update_window(handle, |_, win, cx| {
+                    let count = win.simulate_next_frame(cx);
+                    if count > 0 {
+                        win.render_frame(cx);
+                    }
+                    count
+                })
+                .unwrap();
+            if ran == 0 {
+                break;
+            }
+        }
+    };
+
     let md_top = |win: &mut Window| -> Option<gpui_kit::Pixels> {
         gpui_kit::base::test_support::texts(win)
             .iter()
@@ -2798,6 +2885,19 @@ fn code_workbench_preview_keyboard_navigation_pageup_pagedown_home_end(cx: &mut 
     .unwrap();
 
     cx.simulate_keystrokes(handle, "pagedown");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(16));
+    cx.update_window(handle, |_, win, cx| {
+        assert!(win.simulate_next_frame(cx) > 0);
+        win.render_frame(cx);
+        let first_step = md_top(win).expect("Top heading on first smooth frame");
+        assert!(
+            first_step < initial_top && first_step > initial_top - px(300.),
+            "expected partial smooth step on first frame: initial={initial_top:?}, first_step={first_step:?}"
+        );
+    })
+    .unwrap();
+    settle_smooth_scroll(cx, handle);
     cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         let after_pgdn = md_top(win);
@@ -2809,6 +2909,7 @@ fn code_workbench_preview_keyboard_navigation_pageup_pagedown_home_end(cx: &mut 
     .unwrap();
 
     cx.simulate_keystrokes(handle, "pageup");
+    settle_smooth_scroll(cx, handle);
     cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         let after_pgup = md_top(win).expect("Top heading after pageup");
@@ -2820,6 +2921,7 @@ fn code_workbench_preview_keyboard_navigation_pageup_pagedown_home_end(cx: &mut 
     .unwrap();
 
     cx.simulate_keystrokes(handle, "end");
+    settle_smooth_scroll(cx, handle);
     cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         let after_end = md_top(win);
@@ -2839,6 +2941,7 @@ fn code_workbench_preview_keyboard_navigation_pageup_pagedown_home_end(cx: &mut 
     .unwrap();
 
     cx.simulate_keystrokes(handle, "home");
+    settle_smooth_scroll(cx, handle);
     cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         let after_home = md_top(win).expect("Top heading after home");
@@ -2860,6 +2963,7 @@ fn code_workbench_preview_keyboard_navigation_pageup_pagedown_home_end(cx: &mut 
     })
     .unwrap();
     cx.simulate_keystrokes(handle, "pagedown");
+    settle_smooth_scroll(cx, handle);
     cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         let split_top_while_editor_focused = md_top(win).expect("Top heading in split");
@@ -2874,6 +2978,7 @@ fn code_workbench_preview_keyboard_navigation_pageup_pagedown_home_end(cx: &mut 
     })
     .unwrap();
     cx.simulate_keystrokes(handle, "pagedown");
+    settle_smooth_scroll(cx, handle);
     cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         let split_top_after_click = md_top(win);
@@ -2899,6 +3004,7 @@ fn code_workbench_preview_keyboard_navigation_pageup_pagedown_home_end(cx: &mut 
     })
     .unwrap();
     cx.simulate_keystrokes(handle, "pagedown");
+    settle_smooth_scroll(cx, handle);
     cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         let after_pgdn = win.find("delimited-table-header").bounds().top();
@@ -2909,6 +3015,7 @@ fn code_workbench_preview_keyboard_navigation_pageup_pagedown_home_end(cx: &mut 
     })
     .unwrap();
     cx.simulate_keystrokes(handle, "end");
+    settle_smooth_scroll(cx, handle);
     cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         let after_end = win.find("delimited-table-header").bounds().top();
@@ -2919,6 +3026,7 @@ fn code_workbench_preview_keyboard_navigation_pageup_pagedown_home_end(cx: &mut 
     })
     .unwrap();
     cx.simulate_keystrokes(handle, "home");
+    settle_smooth_scroll(cx, handle);
     cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         let after_home = win.find("delimited-table-header").bounds().top();

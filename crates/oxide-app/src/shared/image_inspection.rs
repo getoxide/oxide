@@ -159,9 +159,9 @@ impl ImageInspectionState {
     }
 
     fn canvas_margin_px(&self) -> f32 {
-        // First-frame fallback: 1.5 rem at Oxide's standard 16 px base. Render replaces it with
+        // First-frame fallback: 2.5 rem at Oxide's standard 16 px base. Render replaces it with
         // the actual rem-resolved margin before any measured viewport is used.
-        self.canvas_margin.get().map_or(24.0, f32::from)
+        self.canvas_margin.get().map_or(40.0, f32::from)
     }
 
     fn compute_fit_scale(&self, canvas_w: f32, canvas_h: f32) -> f32 {
@@ -224,7 +224,7 @@ impl Render for ImageInspectionState {
         let palette = OxideTheme::read(cx).palette;
         let viewport = window.viewport_size();
         self.canvas_margin
-            .set(Some(rems(1.5).to_pixels(window.rem_size())));
+            .set(Some(rems(2.5).to_pixels(window.rem_size())));
         let stored_bounds = self.canvas_bounds.get();
         let canvas_w = if f32::from(stored_bounds.size.width) > 1.0 {
             f32::from(stored_bounds.size.width)
@@ -490,8 +490,17 @@ impl Render for ImageInspectionState {
                     )
                     .child(
                         canvas(
-                            move |bounds, _, _| {
+                            move |bounds, window, _| {
+                                let prev = bounds_cell.get();
                                 bounds_cell.set(bounds);
+                                if (f32::from(bounds.size.width) - f32::from(prev.size.width)).abs()
+                                    > 0.5
+                                    || (f32::from(bounds.size.height) - f32::from(prev.size.height))
+                                        .abs()
+                                        > 0.5
+                                {
+                                    window.refresh();
+                                }
                             },
                             |_, _, _, _| {},
                         )

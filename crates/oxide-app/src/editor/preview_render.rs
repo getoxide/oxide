@@ -14,8 +14,8 @@ use gpui_kit::{
 
 use super::preview::DelimitedTable;
 use super::preview_state::{
-    MiddleScrollState, PreviewState, RasterPreviewError, render_middle_scroll_indicator,
-    step_middle_scroll,
+    MiddleScrollState, PreviewState, RasterPreviewError, cancel_smooth_scroll,
+    render_middle_scroll_indicator, step_middle_scroll,
 };
 use super::workbench::CodeWorkbenchView;
 use crate::theme::OxideTheme;
@@ -255,6 +255,7 @@ pub(crate) fn render_delimited_preview(
                 let view_move = view.clone();
                 let view_up = view.clone();
                 let view_up_out = view.clone();
+                let smooth_scroll = state.delimited_smooth_scroll.clone();
                 let viewport_bounds = scroll_handle.bounds();
                 div()
                     .id("delimited-table-viewport")
@@ -269,6 +270,9 @@ pub(crate) fn render_delimited_preview(
                             .size_full()
                             .overflow_scroll()
                             .track_scroll(&scroll_handle)
+                            .on_scroll(move |_, _, _| {
+                                cancel_smooth_scroll(&smooth_scroll);
+                            })
                             .on_mouse_down(
                                 MouseButton::Middle,
                                 move |ev: &MouseDownEvent, window, cx| {
@@ -318,8 +322,10 @@ pub(crate) fn render_delimited_preview(
                         middle_scroll.filter(|_| f32::from(viewport_bounds.size.width) > 1.0),
                         |el, ms: MiddleScrollState| {
                             el.child(render_middle_scroll_indicator(
-                                ms.origin,
+                                ms,
                                 viewport_bounds,
+                                true,
+                                true,
                                 cx,
                             ))
                         },

@@ -1,11 +1,15 @@
 //! Retained state for file-preview content, asynchronous assets and native inspection surfaces.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui_kit::{
     AnyElement, App, Bounds, Entity, Image, ImageFormat, IntoElement as _, ParentElement as _,
-    Pixels, Point, RenderImage, ScrollHandle, Styled as _, Task, div, px,
+    PathBuilder, Pixels, Point, RenderImage, ScrollHandle, Styled as _, Task, Window, canvas, div,
+    point, px,
 };
 
 use super::mermaid::MermaidCacheKey;
@@ -65,34 +69,234 @@ pub(crate) fn step_middle_scroll(
     true
 }
 
-/// Renders the subtle circular autoscroll anchor at `origin` inside `viewport_bounds`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SmoothScrollTarget {
+    pub(crate) start_y: f32,
+    pub(crate) target_y: f32,
+    pub(crate) started_at: Instant,
+    pub(crate) duration_secs: f32,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SmoothScrollAnimator {
+    pub(crate) active: Option<SmoothScrollTarget>,
+    pub(crate) tick_scheduled: bool,
+}
+
+pub(crate) fn cancel_smooth_scroll(animator: &Rc<RefCell<SmoothScrollAnimator>>) {
+    animator.borrow_mut().active = None;
+}
+
+pub(crate) fn smooth_scroll_anchor_y(
+    animator: &Rc<RefCell<SmoothScrollAnimator>>,
+    scroll_handle: &ScrollHandle,
+) -> f32 {
+    animator
+        .borrow()
+        .active
+        .map_or_else(|| f32::from(scroll_handle.offset().y), |anim| anim.target_y)
+}
+
+pub(crate) fn start_smooth_scroll(
+    animator: &Rc<RefCell<SmoothScrollAnimator>>,
+    scroll_handle: &ScrollHandle,
+    target_y: f32,
+    duration_secs: f32,
+    window: &mut Window,
+    cx: &App,
+) {
+    let max_y = f32::from(scroll_handle.max_offset().y.max(px(0.0)));
+    let clamped_target = target_y.clamp(-max_y, 0.0);
+    let mut offset = scroll_handle.offset();
+    let start_y = f32::from(offset.y);
+    if (clamped_target - start_y).abs() < 0.5 || cx.reduce_motion() {
+        cancel_smooth_scroll(animator);
+        offset.y = px(clamped_target);
+        scroll_handle.set_offset(offset);
+        window.refresh();
+        return;
+    }
+
+    let should_schedule = {
+        let mut state = animator.borrow_mut();
+        state.active = Some(SmoothScrollTarget {
+            start_y,
+            target_y: clamped_target,
+            started_at: cx.background_executor().now(),
+            duration_secs: duration_secs.max(0.05),
+        });
+        if !state.tick_scheduled {
+            state.tick_scheduled = true;
+            true
+        } else {
+            false
+        }
+    };
+    if should_schedule {
+        schedule_smooth_scroll_tick(Rc::clone(animator), scroll_handle.clone(), window);
+    }
+}
+
+fn schedule_smooth_scroll_tick(
+    animator: Rc<RefCell<SmoothScrollAnimator>>,
+    scroll_handle: ScrollHandle,
+    window: &Window,
+) {
+    window.on_next_frame(move |window, cx| {
+        let now = cx.background_executor().now();
+        let next_step = {
+            let mut state = animator.borrow_mut();
+            state.tick_scheduled = false;
+            let Some(anim) = state.active else {
+                return;
+            };
+            if cx.reduce_motion() {
+                state.active = None;
+                Some((anim.target_y, false))
+            } else {
+                let elapsed = now.saturating_duration_since(anim.started_at).as_secs_f32();
+                let t = (elapsed / anim.duration_secs).clamp(0.0, 1.0);
+                let eased = 1.0 - (1.0 - t).powi(3);
+                let next_y = anim.start_y + (anim.target_y - anim.start_y) * eased;
+                if t >= 1.0 || (anim.target_y - next_y).abs() < 0.25 {
+                    state.active = None;
+                    Some((anim.target_y, false))
+                } else {
+                    state.tick_scheduled = true;
+                    Some((next_y, true))
+                }
+            }
+        };
+
+        let Some((next_y, reschedule)) = next_step else {
+            return;
+        };
+        let mut offset = scroll_handle.offset();
+        offset.y = px(next_y);
+        scroll_handle.set_offset(offset);
+        window.refresh();
+        if reschedule {
+            schedule_smooth_scroll_tick(animator, scroll_handle, window);
+        }
+    });
+}
+
+/// Renders a browser-style circular autoscroll indicator at `state.origin` inside `viewport_bounds`.
 pub(crate) fn render_middle_scroll_indicator(
-    origin: Point<Pixels>,
+    state: MiddleScrollState,
     viewport_bounds: Bounds<Pixels>,
+    allow_x: bool,
+    allow_y: bool,
     cx: &App,
 ) -> AnyElement {
     let palette = OxideTheme::read(cx).palette;
-    let rel_x = origin.x - viewport_bounds.origin.x - px(11.0);
-    let rel_y = origin.y - viewport_bounds.origin.y - px(11.0);
+    let rel_x = state.origin.x - viewport_bounds.origin.x - px(14.0);
+    let rel_y = state.origin.y - viewport_bounds.origin.y - px(14.0);
+    let dx = f32::from(state.cursor.x - state.origin.x);
+    let dy = f32::from(state.cursor.y - state.origin.y);
+    let bg = if palette.is_dark {
+        palette.elevated.opacity(0.92)
+    } else {
+        palette.surface.opacity(0.95)
+    };
+    let idle_color = palette.text_muted.opacity(0.85);
+    let active_color = palette.text_bright;
+    let paint_triangle = |window: &mut Window,
+                          p0: Point<Pixels>,
+                          p1: Point<Pixels>,
+                          p2: Point<Pixels>,
+                          color: gpui_kit::Hsla| {
+        let mut builder = PathBuilder::fill();
+        builder.move_to(p0);
+        builder.line_to(p1);
+        builder.line_to(p2);
+        builder.close();
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, color);
+        }
+    };
+
     div()
         .absolute()
         .left(rel_x)
         .top(rel_y)
-        .w(px(22.0))
-        .h(px(22.0))
+        .w(px(28.0))
+        .h(px(28.0))
         .rounded_full()
         .border_1()
-        .border_color(palette.border_focused)
-        .bg(palette.tint(palette.elevated, 0.92))
-        .flex()
-        .items_center()
-        .justify_center()
+        .border_color(palette.text_muted.opacity(0.45))
+        .bg(bg)
+        .shadow_md()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let center = bounds.center();
+                    if allow_y {
+                        let up_color = if dy < -MIDDLE_SCROLL_DEADZONE {
+                            active_color
+                        } else {
+                            idle_color
+                        };
+                        let down_color = if dy > MIDDLE_SCROLL_DEADZONE {
+                            active_color
+                        } else {
+                            idle_color
+                        };
+                        paint_triangle(
+                            window,
+                            point(center.x, center.y - px(9.5)),
+                            point(center.x - px(3.2), center.y - px(5.5)),
+                            point(center.x + px(3.2), center.y - px(5.5)),
+                            up_color,
+                        );
+                        paint_triangle(
+                            window,
+                            point(center.x, center.y + px(9.5)),
+                            point(center.x - px(3.2), center.y + px(5.5)),
+                            point(center.x + px(3.2), center.y + px(5.5)),
+                            down_color,
+                        );
+                    }
+                    if allow_x {
+                        let left_color = if dx < -MIDDLE_SCROLL_DEADZONE {
+                            active_color
+                        } else {
+                            idle_color
+                        };
+                        let right_color = if dx > MIDDLE_SCROLL_DEADZONE {
+                            active_color
+                        } else {
+                            idle_color
+                        };
+                        paint_triangle(
+                            window,
+                            point(center.x - px(9.5), center.y),
+                            point(center.x - px(5.5), center.y - px(3.2)),
+                            point(center.x - px(5.5), center.y + px(3.2)),
+                            left_color,
+                        );
+                        paint_triangle(
+                            window,
+                            point(center.x + px(9.5), center.y),
+                            point(center.x + px(5.5), center.y - px(3.2)),
+                            point(center.x + px(5.5), center.y + px(3.2)),
+                            right_color,
+                        );
+                    }
+                },
+            )
+            .size_full(),
+        )
         .child(
             div()
-                .w(px(6.0))
-                .h(px(6.0))
+                .absolute()
+                .left(px(11.25))
+                .top(px(11.25))
+                .w(px(3.5))
+                .h(px(3.5))
                 .rounded_full()
-                .bg(palette.text_muted),
+                .bg(palette.text_bright.opacity(0.88)),
         )
         .into_any_element()
 }
@@ -167,8 +371,10 @@ pub(crate) struct PreviewState {
     pub(crate) image_inspection: Option<Entity<ImageInspectionState>>,
     pub(crate) markdown_scroll_handle: ScrollHandle,
     pub(crate) markdown_middle_scroll: Option<MiddleScrollState>,
+    pub(crate) markdown_smooth_scroll: Rc<RefCell<SmoothScrollAnimator>>,
     pub(crate) delimited_scroll_handle: ScrollHandle,
     pub(crate) delimited_middle_scroll: Option<MiddleScrollState>,
+    pub(crate) delimited_smooth_scroll: Rc<RefCell<SmoothScrollAnimator>>,
 }
 
 impl PreviewState {
