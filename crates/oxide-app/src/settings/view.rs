@@ -2064,32 +2064,26 @@ impl SettingsView {
                         .child(
                             controls()
                                 .child(
-                                    h_flex()
-                                        .id(SharedString::from(format!("sc-bind-{key}")))
-                                        .test_support()
+                                    Button::new(SharedString::from(format!("sc-bind-{key}")))
+                                        .outline()
+                                        .with_size(ButtonRole::Command.size())
+                                        .selected(recording)
+                                        .accessibility_label(format!(
+                                            "{}: {}",
+                                            spec.label,
+                                            if recording {
+                                                "press keys".to_string()
+                                            } else if parts.is_empty() {
+                                                "unassigned".to_string()
+                                            } else {
+                                                parts
+                                                    .iter()
+                                                    .map(ToString::to_string)
+                                                    .collect::<Vec<_>>()
+                                                    .join(" ")
+                                            }
+                                        ))
                                         .min_w(rems(7.0))
-                                        .min_h(rems(1.875))
-                                        .px(space::SM)
-                                        .py_1()
-                                        .gap(space::XS)
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(radius::MD)
-                                        .border_1()
-                                        .border_color(if recording {
-                                            p.text_accent
-                                        } else {
-                                            p.border
-                                        })
-                                        .bg(p.background)
-                                        .hover(move |s| {
-                                            s.bg(p.elevated).border_color(p.element_border)
-                                        })
-                                        .active(move |s| {
-                                            s.bg(p.element_active).border_color(p.text_accent)
-                                        })
-                                        .text_size(text::XS)
-                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(if parts.is_empty() && !recording {
                                             p.text_muted
                                         } else {

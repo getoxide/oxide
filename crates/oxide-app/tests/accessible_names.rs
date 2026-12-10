@@ -190,3 +190,46 @@ fn every_actionable_element_is_named_and_big_enough(cx: &mut TestAppContext) {
         found.too_small.join("\n")
     );
 }
+
+/// The shortcut recorder of a Settings row is reachable with Tab, starts recording on Enter, and
+/// is announced with the action it binds.
+#[gpui_kit::test]
+fn the_shortcut_recorder_is_reached_with_tab_and_started_with_enter(cx: &mut TestAppContext) {
+    let f = open_panel(cx, &state());
+    f.update(cx, |window, cx| {
+        window.dispatch_action(Box::new(OpenSettings), cx)
+    });
+    cx.run_until_parked();
+    f.update(cx, |window, cx| window.click("settings-tab-shortcuts", cx));
+    cx.run_until_parked();
+
+    let recorder = "sc-bind-NewTerminalPicker";
+    let reached = f.update(cx, |window, cx| {
+        for _ in 0..80 {
+            window.press("tab", cx);
+            window.render_frame(cx);
+            if window.find(recorder).focused() == Some(true) {
+                return true;
+            }
+        }
+        false
+    });
+    assert!(reached, "Tab reaches the recorder");
+    f.update(cx, |window, _| {
+        let label = window.find(recorder).label().map(str::to_string);
+        assert!(
+            label
+                .as_deref()
+                .is_some_and(|l| l.starts_with("New terminal")),
+            "the recorder is named after its action, got {label:?}"
+        );
+    });
+    f.update(cx, |window, cx| window.press("enter", cx));
+    cx.run_until_parked();
+    f.update(cx, |window, _| {
+        assert!(
+            window.try_find("sc-recording").is_some(),
+            "Enter starts recording"
+        );
+    });
+}
