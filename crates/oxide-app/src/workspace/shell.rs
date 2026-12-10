@@ -128,7 +128,7 @@ pub struct WorkspaceShell {
     prs_view: Entity<PullRequestsSurface>,
     settings_view: Entity<SettingsView>,
     menu_bar: Entity<AppMenuBar>,
-    renaming_tab: Option<(u32, Entity<InputState>, Subscription)>,
+    renaming_tab: Option<RenamingTab>,
     /// The Terminal whose sidebar row is under the pointer.
     hovered_terminal: Option<u32>,
     /// Scrolls the Terminals view; brings a new or newly selected Terminal into view.
@@ -147,6 +147,13 @@ pub struct WorkspaceShell {
 }
 
 type FocusCallback = Arc<dyn Fn(&mut Window, &mut App)>;
+
+/// A Terminal row being renamed in place.
+struct RenamingTab {
+    tab_id: u32,
+    input: Entity<InputState>,
+    _subscriptions: [Subscription; 2],
+}
 
 impl WorkspaceShell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -780,23 +787,37 @@ impl WorkspaceShell {
         let sub = cx.subscribe_in(
             &input,
             window,
-            move |this, state, ev: &InputEvent, window, cx| match ev {
-                InputEvent::PressEnter { .. } => {
-                    let next = state.read(cx).value().to_string();
-                    this.model
-                        .update(cx, |m, cx| m.rename_terminal(tab_id, &next, cx));
-                    this.renaming_tab = None;
+            move |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    this.finish_rename(true, window, cx);
                     this.focus_active_terminal(window, cx);
-                    cx.notify();
                 }
-                InputEvent::Blur => {
-                    this.renaming_tab = None;
-                    cx.notify();
-                }
-                _ => {}
             },
         );
-        self.renaming_tab = Some((tab_id, input, sub));
+        // Clicking elsewhere keeps the typed name, as Finder does.
+        let input_focus = gpui_kit::Focusable::focus_handle(input.read(cx), cx);
+        let blur = cx.on_focus_out(&input_focus, window, |this, _, window, cx| {
+            this.finish_rename(true, window, cx);
+        });
+        self.renaming_tab = Some(RenamingTab {
+            tab_id,
+            input,
+            _subscriptions: [sub, blur],
+        });
+        cx.notify();
+    }
+
+    /// Ends an inline rename, keeping the typed name when `commit` is set. An empty name keeps
+    /// the old one.
+    fn finish_rename(&mut self, commit: bool, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(renaming) = self.renaming_tab.take() else {
+            return;
+        };
+        if commit {
+            let next = renaming.input.read(cx).value().to_string();
+            self.model
+                .update(cx, |m, cx| m.rename_terminal(renaming.tab_id, &next, cx));
+        }
         cx.notify();
     }
 
@@ -1011,7 +1032,7 @@ impl WorkspaceShell {
         let is_renaming = self
             .renaming_tab
             .as_ref()
-            .is_some_and(|(id, _, _)| *id == tab_id);
+            .is_some_and(|renaming| renaming.tab_id == tab_id);
         let title = terminal_display_title(tab);
         let menu_items = terminal_row_menu(
             project_id.is_some(),
@@ -1029,7 +1050,7 @@ impl WorkspaceShell {
         let shell_weak = cx.entity().downgrade();
 
         let rename_input_el = is_renaming
-            .then(|| self.renaming_tab.as_ref().map(|(_, input, _)| input))
+            .then(|| self.renaming_tab.as_ref().map(|renaming| &renaming.input))
             .flatten()
             .map(|input| {
                 div()
@@ -1040,20 +1061,18 @@ impl WorkspaceShell {
                     .h(px(20.0))
                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                         if ev.keystroke.key == "escape" {
-                            this.renaming_tab = None;
+                            this.finish_rename(false, window, cx);
                             this.focus_active_terminal(window, cx);
-                            cx.notify();
                             cx.stop_propagation();
                         }
                     }))
                     .child(
+                        // A real field: its own fill and border, so the row reads as being edited.
                         Input::new(input)
                             .xsmall()
-                            .appearance(false)
-                            .bordered(false)
-                            .p_0()
+                            .px(space::XS)
                             .h(px(20.0))
-                            .text_size(px(14.0))
+                            .text_size(text::SM)
                             .line_height(px(20.0))
                             .font_medium()
                             .text_color(palette.text_bright),
