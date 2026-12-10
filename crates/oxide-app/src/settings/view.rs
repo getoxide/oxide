@@ -2017,9 +2017,7 @@ impl SettingsView {
                 let terminal_conflict = !binding.is_empty()
                     && ParsedShortcut::parse(&binding)
                         .is_some_and(|parsed| parsed.is_terminal_conflict(is_mac))
-                    && (is_custom
-                        || (spec.scope != ShortcutScope::Code
-                            && id != ShortcutActionId::NewTerminalPicker));
+                    && (is_custom || spec.scope != ShortcutScope::Code);
                 let cat = category.label();
                 rows.push(
                     h_flex()

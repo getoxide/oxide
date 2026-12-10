@@ -200,7 +200,12 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         id: ShortcutActionId::NewTerminalPicker,
         category: ShortcutCategory::ProjectsAndTerminals,
         label: "New terminal",
-        default_binding: "Mod+N",
+        // Ctrl+N belongs to the shell on Linux and Windows (Terminal priority).
+        default_binding: if cfg!(target_os = "macos") {
+            "Mod+N"
+        } else {
+            "Mod+Shift+N"
+        },
         scope: ShortcutScope::Global,
     },
     ShortcutSpec {
@@ -968,10 +973,7 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         let is_mac = cfg!(target_os = "macos");
         let context_expr: String = match spec.scope {
             ShortcutScope::Global => {
-                if parsed.is_terminal_conflict(is_mac)
-                    && !shortcuts.is_explicit_override(spec.id)
-                    && spec.id != ShortcutActionId::NewTerminalPicker
-                {
+                if parsed.is_terminal_conflict(is_mac) && !shortcuts.is_explicit_override(spec.id) {
                     format!("{WORKSPACE_CONTEXT} && !{TERMINAL_CONTEXT}")
                 } else {
                     WORKSPACE_CONTEXT.to_string()
@@ -1563,6 +1565,42 @@ mod tests {
                 .predicate()
                 .expect("workspace predicate");
             assert_eq!(predicate.to_string(), WORKSPACE_CONTEXT);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn new_terminal_shortcut_leaves_ctrl_n_to_the_terminal_off_macos(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(ShortcutsGlobal::from_overrides(BTreeMap::new()));
+            apply_keybindings_and_menus(cx);
+
+            let in_terminal = [
+                gpui_kit::KeyContext::parse(WORKSPACE_CONTEXT).expect("workspace context"),
+                gpui_kit::KeyContext::parse(TERMINAL_CONTEXT).expect("terminal context"),
+            ];
+            let key_bindings_ref = cx.key_bindings();
+            let key_bindings = key_bindings_ref.borrow();
+            let actions_for = |keys: &'static str| -> Vec<&'static str> {
+                let keystroke = Keystroke::parse(keys).expect("keystroke");
+                key_bindings
+                    .bindings_for_input(&[keystroke], &in_terminal)
+                    .0
+                    .iter()
+                    .map(|binding| binding.action().name())
+                    .collect()
+            };
+            if cfg!(target_os = "macos") {
+                assert_eq!(actions_for("cmd-n"), vec![NewTerminalPicker.name()]);
+            } else {
+                assert!(
+                    actions_for("ctrl-n").is_empty(),
+                    "Ctrl+N must reach the shell in a focused Terminal"
+                );
+                assert_eq!(actions_for("ctrl-shift-n"), vec![NewTerminalPicker.name()]);
+            }
         });
     }
 
