@@ -9,7 +9,7 @@ use std::time::Instant;
 use gpui_kit::{
     AnyElement, App, Bounds, Entity, Image, ImageFormat, IntoElement as _, ParentElement as _,
     PathBuilder, Pixels, Point, RenderImage, ScrollHandle, Styled as _, Task, Window, canvas, div,
-    point, px,
+    fill, point, px, size,
 };
 
 use super::mermaid::MermaidCacheKey;
@@ -190,8 +190,8 @@ pub(crate) fn render_middle_scroll_indicator(
     cx: &App,
 ) -> AnyElement {
     let palette = OxideTheme::read(cx).palette;
-    let rel_x = state.origin.x - viewport_bounds.origin.x - px(14.0);
-    let rel_y = state.origin.y - viewport_bounds.origin.y - px(14.0);
+    let rel_x = px((f32::from(state.origin.x - viewport_bounds.origin.x) - 14.0).round());
+    let rel_y = px((f32::from(state.origin.y - viewport_bounds.origin.y) - 14.0).round());
     let dx = f32::from(state.cursor.x - state.origin.x);
     let dy = f32::from(state.cursor.y - state.origin.y);
     let bg = if palette.is_dark {
@@ -201,6 +201,7 @@ pub(crate) fn render_middle_scroll_indicator(
     };
     let idle_color = palette.text_muted.opacity(0.85);
     let active_color = palette.text_bright;
+    let dot_color = palette.text_bright.opacity(0.88);
     let paint_triangle = |window: &mut Window,
                           p0: Point<Pixels>,
                           p1: Point<Pixels>,
@@ -232,6 +233,13 @@ pub(crate) fn render_middle_scroll_indicator(
                 |_, _, _| {},
                 move |bounds, _, window, _| {
                     let center = bounds.center();
+                    window.paint_quad(
+                        fill(
+                            Bounds::centered_at(center, size(px(4.0), px(4.0))),
+                            dot_color,
+                        )
+                        .corner_radii(px(2.0)),
+                    );
                     if allow_y {
                         let up_color = if dy < -MIDDLE_SCROLL_DEADZONE {
                             active_color
@@ -287,16 +295,6 @@ pub(crate) fn render_middle_scroll_indicator(
                 },
             )
             .size_full(),
-        )
-        .child(
-            div()
-                .absolute()
-                .left(px(11.25))
-                .top(px(11.25))
-                .w(px(3.5))
-                .h(px(3.5))
-                .rounded_full()
-                .bg(palette.text_bright.opacity(0.88)),
         )
         .into_any_element()
 }
