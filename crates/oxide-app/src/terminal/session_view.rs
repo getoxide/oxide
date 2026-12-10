@@ -41,6 +41,7 @@ use super::branch_chip::{
     BranchBadgeKind, BranchTone, branch_chip_view, checks_remote, choice_state,
 };
 use super::command_outcome::CommandOutcome;
+use gpui_kit::component::kbd::Kbd;
 use super::completion_menu::CompletionMenu;
 use super::grid_element::{
     LineShapeCache, MouseTrackState, TerminalGridElement, TerminalLineCache, TerminalMouseKind,
@@ -3123,6 +3124,46 @@ impl Render for TerminalSessionView {
                 }
                 // The PTY is as big as the block list's text area (inside the output's margins), so
                 // what a program prints wraps where the block shows it.
+                let sticky = scrolled_past_block(&self.scroll_handle, self.blocks.len())
+                    .and_then(|ix| self.blocks.get(ix).map(|block| (ix, block)))
+                    .map(|(ix, block)| {
+                        let progress = block_progress(block, blocks_closed_flag, now);
+                        let scroll = self.scroll_handle.clone();
+                        div()
+                            .id("terminal-sticky-command")
+                            .test_support()
+                            .aria_label(block.command.clone())
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .bg(terminal_bg)
+                            .border_b_1()
+                            .border_color(palette.border)
+                            .occlude()
+                            .cursor_pointer()
+                            // Back to where the block starts.
+                            .on_click(move |_, window, _| {
+                                scroll.scroll_to_top_of_item(ix + 1);
+                                window.refresh();
+                            })
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .bottom_0()
+                                    .left_0()
+                                    .w(px(2.))
+                                    .bg(block_rail_color(&progress, &palette, cx)),
+                            )
+                            .child(render_command_line(
+                                block.command.clone().into(),
+                                &progress,
+                                block_prompt_color(&progress, &palette),
+                                &block_font,
+                                &palette,
+                            ))
+                    });
                 let view_measure = view_entity.clone();
                 let measure = div()
                     .absolute()
@@ -3435,6 +3476,7 @@ impl Render for TerminalSessionView {
                                     })
                             })),
                     )
+                    .children(sticky)
                     .child(gpui_kit::component::scroll::Scrollbar::vertical(
                         &self.scroll_handle,
                     ))
@@ -3463,6 +3505,30 @@ impl Render for TerminalSessionView {
                                     this.start_shell(cx);
                                 })),
                         ),
+                )
+            })
+            // While a command runs, keys go to it: the command line's place says so, at its height.
+            .when(!self.closed && !alt_screen && self.show_running, |col| {
+                col.child(
+                    h_flex()
+                        .id(("terminal-running-hint", self.tab_id))
+                        .test_support()
+                        .aria_label("Input goes to the running command. ^C to interrupt")
+                        .w_full()
+                        .min_h(px(crate::workspace::WORKSPACE_FOOTER_HEIGHT))
+                        .flex_none()
+                        .pl(px(14.))
+                        .pr(px(20.))
+                        .gap(space::SM)
+                        .items_center()
+                        .border_t_1()
+                        .border_color(palette.border)
+                        .text_size(text::XS)
+                        .text_color(palette.text_muted)
+                        .child("Input goes to the running command")
+                        .child(div().flex_1())
+                        .child(Kbd::label("^C"))
+                        .child("to interrupt"),
                 )
             })
             // The command line is the next prompt of the Terminal itself: no card or fill, and its $
@@ -3777,9 +3843,15 @@ fn render_command_line(
                     .gap(space::XS)
                     .items_center()
                     .child(
-                        MaterialSpinner::new("terminal-block-spinner")
-                            .with_size(gpui_kit::component::Size::XSmall)
-                            .color(palette.text_accent),
+                        div()
+                            .id("terminal-block-spinner")
+                            .test_support()
+                            .aria_label("Running")
+                            .child(
+                                MaterialSpinner::new("terminal-block-spinner-arc")
+                                    .with_size(gpui_kit::component::Size::XSmall)
+                                    .color(palette.text_accent),
+                            ),
                     )
                     .child(
                         div()
@@ -3869,6 +3941,19 @@ fn render_command_line(
                     .child(trailing),
             )
         })
+}
+
+/// The block whose command line has scrolled above the top of the block list while its output
+/// still fills the top of it, as the last layout of the list placed it.
+fn scrolled_past_block(handle: &ScrollHandle, blocks: usize) -> Option<usize> {
+    let view_top = handle.bounds().top() - handle.offset().y;
+    // The list's first child is the spacer that keeps a few blocks at the bottom.
+    (0..blocks).find(|ix| {
+        handle.bounds_for_item(ix + 1).is_some_and(|block| {
+            block.top() < view_top - px(1.)
+                && block.bottom() > view_top + chrome::PANE_HEADER_HEIGHT
+        })
+    })
 }
 
 fn history_popup_layout(pane_width: f32, cursor_col: u32, char_width: f32) -> (f32, f32) {
@@ -4116,6 +4201,78 @@ mod tests {
         let (failed, ended) = block_outcome_notes(window);
         assert_eq!(failed, ["exit 1"]);
         assert_eq!(ended, ["interrupted", "shell exited"]);
+    }
+
+    /// Prints `lines` numbered lines into the running block.
+    fn print_lines(
+        view: &Entity<TerminalSessionView>,
+        window: &mut gpui_kit::VisualTestContext,
+        lines: usize,
+    ) {
+        let text: String = (1..=lines).map(|n| format!("line {n}\r\n")).collect();
+        feed(view, window, &text);
+    }
+
+    #[gpui_kit::test]
+    async fn a_long_running_command_keeps_its_line_spinner_and_time_on_top(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        let (view, window, _) = view_reporting_running(cx);
+        start_and_wait(&view, window, "seq 400");
+        print_lines(&view, window, 400);
+        window.update(|window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let sticky = window.find("terminal-sticky-command");
+            assert_eq!(sticky.label(), Some("seq 400"));
+            assert!(sticky.visible());
+            let scope = window.within("terminal-sticky-command");
+            assert!(scope.try_find("terminal-block-spinner").is_some());
+            assert!(scope.try_find("terminal-block-elapsed").is_some());
+
+            let hint = window.find(("terminal-running-hint", 104u32));
+            assert!(hint.label().is_some_and(|l| l.contains("^C")), "{:?}", hint.label());
+            assert!(
+                hint.bounds().size.height >= px(crate::workspace::WORKSPACE_FOOTER_HEIGHT),
+                "{:?}",
+                hint.bounds()
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn a_long_failed_command_keeps_its_line_and_exit_status_on_top(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        let (view, window, _) = view_reporting_running(cx);
+        start_and_wait(&view, window, "make");
+        print_lines(&view, window, 80);
+        end_block(&view, window, "make", 2);
+        window.update(|window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let sticky = window.find("terminal-sticky-command");
+            assert_eq!(sticky.label(), Some("make"));
+            assert!(sticky.visible());
+            let scope = window.within("terminal-sticky-command");
+            assert_eq!(scope.find("terminal-block-failed").label(), Some("exit 2"));
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn a_short_block_in_view_has_no_line_on_top(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        let (view, window, _) = view_reporting_running(cx);
+        start_and_wait(&view, window, "make");
+        print_lines(&view, window, 3);
+        end_block(&view, window, "make", 2);
+        window.update(|window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("terminal-sticky-command").is_none());
+        });
     }
 
     #[gpui_kit::test]
