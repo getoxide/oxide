@@ -134,7 +134,7 @@ pub fn server_binary_display_name(server_lang: &str) -> &'static str {
         "typescript" => "typescript-language-server",
         "cpp" => "clangd",
         "java" => "jdtls",
-        _ => "LSP",
+        _ => "language server",
     }
 }
 
@@ -624,7 +624,7 @@ async fn await_response(
             return std::task::Poll::Ready(res);
         }
         if timer.as_mut().poll(cx).is_ready() {
-            return std::task::Poll::Ready(Err("LSP request timed out".to_string()));
+            return std::task::Poll::Ready(Err("Language server request timed out".to_string()));
         }
         std::task::Poll::Pending
     })
@@ -1257,7 +1257,7 @@ impl LspManager {
                     let msg = err
                         .get("message")
                         .and_then(Value::as_str)
-                        .unwrap_or("LSP error")
+                        .unwrap_or("Language server error")
                         .to_string();
                     slot.resolve(Err(msg));
                 } else {
@@ -2329,7 +2329,7 @@ mod tests {
         );
 
         assert_eq!(
-            classify_server_failure("rust", Some("LSP request timed out")),
+            classify_server_failure("rust", Some("Language server request timed out")),
             LanguageServerState {
                 status: LanguageServerStatus::Stopped,
                 message: Some("Rust language server took too long to start.".to_string()),

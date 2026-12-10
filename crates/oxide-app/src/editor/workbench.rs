@@ -5523,9 +5523,15 @@ impl Render for CodeWorkbenchView {
                 let lang_btn_text = if self.trust_state != ProjectTrustState::Trusted
                     && srv_opt.is_some()
                 {
-                    format!("{lang_label} · Restricted Mode")
+                    format!("{lang_label} · Restricted mode")
                 } else if let Some(st) = server_state {
-                    format!("{lang_label} · LSP {}", st.status.label())
+                    match st.status {
+                        // The popover names the state; the status bar only says what is missing.
+                        LanguageServerStatus::NotInstalled => {
+                            format!("{lang_label} · No language server")
+                        }
+                        status => format!("{lang_label} · {}", status.label()),
+                    }
                 } else {
                     lang_label.to_string()
                 };
@@ -5916,10 +5922,14 @@ impl Render for CodeWorkbenchView {
                                                     LanguageServerStatus::NotInstalled => palette.warning,
                                                     LanguageServerStatus::Connecting => palette.text_accent,
                                                 };
+                                                // The status pill already says Not installed.
                                                 let err_msg = st
                                                     .message
                                                     .clone()
-                                                    .filter(|m| !m.trim().is_empty());
+                                                    .filter(|m| !m.trim().is_empty())
+                                                    .filter(|_| {
+                                                        st.status != LanguageServerStatus::NotInstalled
+                                                    });
                                                 el.child(
                                                     v_flex()
                                                         .w_full()
@@ -5941,7 +5951,7 @@ impl Render for CodeWorkbenchView {
                                                                         .font_semibold()
                                                                         .text_color(palette.text_bright)
                                                                         .child(format!(
-                                                                            "{} LSP",
+                                                                            "{} language server",
                                                                             server_language_display_name(&srv)
                                                                         )),
                                                                 )
@@ -5990,6 +6000,8 @@ impl Render for CodeWorkbenchView {
                                                                 };
                                                             el.child(
                                                                 div()
+                                                                    .id("lsp-pop-message")
+                                                                    .test_support()
                                                                     .w_full()
                                                                     .px(px(10.))
                                                                     .py(px(7.))
@@ -6028,7 +6040,7 @@ impl Render for CodeWorkbenchView {
                                                                             |b| {
                                                                                 b.child(
                                                                                     Button::new("lsp-pop-install")
-                                                                                        .primary()
+                                                                                        .outline()
                                                                                         .xsmall()
                                                                                         .disabled(installing)
                                                                                         .material_loading(
@@ -6049,7 +6061,9 @@ impl Render for CodeWorkbenchView {
                                                                                 )
                                                                             },
                                                                         )
-                                                                        .child(
+                                                                        .when(
+                                                                            st.status != LanguageServerStatus::NotInstalled,
+                                                                            |b| b.child(
                                                                             Button::new("lsp-pop-restart")
                                                                                 .outline()
                                                                                 .xsmall()
@@ -6064,7 +6078,7 @@ impl Render for CodeWorkbenchView {
                                                                                         );
                                                                                     });
                                                                                 }),
-                                                                        ),
+                                                                        )),
                                                                 ),
                                                         ),
                                                 )
@@ -6123,9 +6137,9 @@ impl Render for CodeWorkbenchView {
                                                                     .text_xs()
                                                                     .text_color(palette.text_muted)
                                                                     .child(if is_trusted {
-                                                                        "Build scripts and LSPs enabled."
+                                                                        "Build scripts and language servers run."
                                                                     } else {
-                                                                        "LSPs disabled in restricted mode."
+                                                                        "Language servers are off in restricted mode."
                                                                     }),
                                                             )
                                                             .child(if is_trusted {
@@ -6568,6 +6582,53 @@ mod tests {
             assert!(
                 window.try_find("lsp-install-notice").is_none(),
                 "only one banner shows for a file"
+            );
+        })
+        .expect("update window");
+    }
+
+    #[gpui_kit::test]
+    async fn an_absent_language_server_reads_not_installed_once_and_offers_no_restart(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        let (_temp, project, _repo) = project_without_rust_server(cx);
+        let (handle, view) = open_workbench_window(cx, project, 1000.);
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_file("main.rs".to_string(), true, window, cx)
+            });
+        })
+        .expect("update window");
+        cx.run_until_parked();
+        view.update(cx, |v, cx| {
+            v.language_popover_open = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let label = window
+                .find("code-language-btn")
+                .label()
+                .map(str::to_owned)
+                .unwrap_or_default();
+            assert!(!label.contains("LSP"), "status bar label: {label}");
+            assert!(
+                !label.to_lowercase().contains("not installed"),
+                "the popover already says Not installed: {label}"
+            );
+            assert!(
+                window.try_find("lsp-pop-install").is_some(),
+                "the popover offers to install"
+            );
+            assert!(
+                window.try_find("lsp-pop-message").is_none(),
+                "no second sentence repeats that the server is missing"
+            );
+            assert!(
+                window.try_find("lsp-pop-restart").is_none(),
+                "nothing to restart for a server that is not installed"
             );
         })
         .expect("update window");
