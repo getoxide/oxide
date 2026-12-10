@@ -289,3 +289,98 @@ fn close_all_terminals_asks_only_when_a_command_runs(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(count_in(busy.id, cx), 0, "Close closes both");
 }
+
+#[gpui_kit::test]
+fn the_terminals_view_is_reached_and_used_from_the_keyboard(cx: &mut TestAppContext) {
+    let (_temp, handle, shell, project_id) = open_with_project(cx);
+    let model = cx
+        .update_window(handle, |_, _, cx| shell.read(cx).model().clone())
+        .unwrap();
+    cx.update(|cx| model.update(cx, |m, cx| m.open_terminal(Some(project_id), cx)));
+    cx.run_until_parked();
+    // The projectless Terminal the window opened with, then the Project group and its two.
+    let (first, a, b) = cx.update(|cx| {
+        let tabs = &model.read(cx).tabs;
+        let in_project: Vec<u32> = tabs
+            .iter()
+            .filter(|t| t.project_id == Some(project_id))
+            .map(|t| t.id)
+            .collect();
+        let first = tabs.iter().find(|t| t.project_id.is_none()).unwrap().id;
+        (first, in_project[0], in_project[1])
+    });
+    let group = ("sidebar-group", project_id);
+    let row = |id: u32| ("sidebar-terminal", id);
+    let focused = |window: &gpui_kit::Window, id: (&'static str, u32)| {
+        window.find(id).focused() == Some(true)
+    };
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell.read(cx).active_terminal_view(cx).unwrap();
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "starts in the Terminal"
+        );
+
+        // From the Terminal, the shortcut lands on the selected row.
+        window.press("secondary-shift-j", cx);
+        assert!(focused(window, row(b)), "the selected row takes focus");
+
+        // The arrows walk rows and group headers in the order they are shown.
+        window.press("up", cx);
+        assert!(focused(window, row(a)));
+        window.press("up", cx);
+        assert!(focused(window, group), "the group header is reached");
+        window.press("up", cx);
+        assert!(focused(window, row(first)));
+        window.press("up", cx);
+        assert!(focused(window, row(first)), "the walk stops at the top");
+
+        // Tab reaches every header and row after it.
+        let mut reached = Vec::new();
+        for _ in 0..8 {
+            window.press("tab", cx);
+            for id in [group, row(a), row(b)] {
+                if focused(window, id) && !reached.contains(&id) {
+                    reached.push(id);
+                }
+            }
+        }
+        assert_eq!(reached, vec![group, row(a), row(b)]);
+
+        // Enter on a group header folds it, and again unfolds it.
+        window.press("secondary-shift-j", cx);
+        window.press("up", cx);
+        window.press("up", cx);
+        assert!(focused(window, group));
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update(|cx| assert!(model.read(cx).folded_projects.contains(&project_id)));
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        // Enter on a row selects its Terminal and gives it the keyboard.
+        window.press("down", cx);
+        assert!(focused(window, row(a)));
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!model.read(cx).folded_projects.contains(&project_id));
+        assert_eq!(model.read(cx).selected_tab_id, Some(a));
+        let tv = shell.read(cx).active_terminal_view(cx).unwrap();
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "back in the Terminal"
+        );
+    })
+    .unwrap();
+}
