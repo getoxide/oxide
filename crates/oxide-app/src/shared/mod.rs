@@ -6,6 +6,7 @@ pub mod avatar;
 pub mod gh_setup;
 pub mod github_cache;
 pub mod images;
+pub mod list_row;
 pub mod loading;
 pub mod markdown;
 pub mod markdown_editor;

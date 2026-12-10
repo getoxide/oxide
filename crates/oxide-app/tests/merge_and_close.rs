@@ -46,10 +46,8 @@ fn merge_button_and_method_menu_work_from_the_keyboard(cx: &mut TestAppContext) 
             .to_string()
     });
 
-    // The Terminal composer keeps Tab for the shell, so the panel after it is reached
-    // backwards from the titlebar.
-    f.update(cx, |window, cx| window.press("tab", cx));
-    tab_to(&f, cx, "shift-tab", "pr-merge-split-main");
+    // Opening the pull request moved focus into it, so Tab reaches its controls.
+    tab_to(&f, cx, "tab", "pr-merge-split-main");
     f.update(cx, |window, cx| window.press("tab", cx));
     cx.run_until_parked();
     f.update(cx, |window, _| {

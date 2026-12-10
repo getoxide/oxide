@@ -21,10 +21,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ListAlignment, ListState, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
-    div, list, px, rems,
+    AnyElement, AppContext as _, ClipboardItem, Context, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment, ListState,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, TestSupportExt as _, Window, div, list, px, rems,
 };
 use oxide_core::{
     GithubAvailability, IssueCloseReason, IssueDetail, IssueEdit, IssueSummary, IssuesState,
@@ -42,6 +42,10 @@ use crate::shared::avatar::render_avatar;
 use crate::shared::gh_setup::{gh_setup, render_gh_setup};
 use crate::shared::github_cache::GithubProjectCache;
 use crate::shared::images::GithubImageCache;
+use crate::shared::list_row::{
+    BackToList, DETAIL_CONTEXT, ROW_HEIGHT_ESTIMATE, list_row, list_with_scrollbar_gutter,
+    opens_row, row_slot,
+};
 use crate::shared::loading::{
     ButtonLoadingExt as _, GithubListSkeletonKind, render_compact_spinner,
     render_github_list_skeleton, render_issue_detail_skeleton, render_templates_skeleton,
@@ -179,6 +183,11 @@ pub struct IssuesSurface {
     state: Option<IssuesState>,
     issues: Vec<IssueSummary>,
     issues_list_state: ListState,
+    /// One Tab stop per listed issue, by number, so focus survives a reload of the list.
+    row_focus: HashMap<u32, FocusHandle>,
+    /// The row an issue was opened from, focused again when Esc returns to the list.
+    return_row: Option<u32>,
+    focus_handle: FocusHandle,
     issues_list_generation: u64,
     issues_list_synced_generation: u64,
     closed_filter: bool,
@@ -354,7 +363,10 @@ impl IssuesSurface {
             issue_stack: Vec::new(),
             state: None,
             issues: Vec::new(),
-            issues_list_state: ListState::new(0, ListAlignment::Top, px(84.0)),
+            issues_list_state: ListState::new(0, ListAlignment::Top, ROW_HEIGHT_ESTIMATE),
+            row_focus: HashMap::new(),
+            return_row: None,
+            focus_handle: cx.focus_handle(),
             issues_list_generation: 0,
             issues_list_synced_generation: 0,
             closed_filter: false,
@@ -1911,9 +1923,13 @@ impl Render for IssuesSurface {
                 let surface_entity = cx.entity();
                 let closed_filter = self.closed_filter;
                 let mine_filter = self.mine_filter;
-                let filtered = !self.search_input.read(cx).value().trim().is_empty()
-                    || closed_filter
-                    || mine_filter;
+                let searching = !self.search_input.read(cx).value().trim().is_empty();
+                let filtered = searching || closed_filter || mine_filter;
+                let clear_label = if searching {
+                    "Clear search"
+                } else {
+                    "Clear filters"
+                };
 
                 v_flex()
                     .id("issues-surface")
@@ -1973,33 +1989,32 @@ impl Render for IssuesSurface {
                             .child(
                                 Popover::new("issues-filter-popover")
                                     .trigger(
-                                        Button::new("issues-filter-trigger")
+                                        Button::new("issues-filter-state")
                                             .outline()
                                             .small()
-                                            .selected(closed_filter || mine_filter)
                                             .icon(IconName::ChevronDown)
-                                            .label(if closed_filter {
-                                                "Closed"
-                                            } else if mine_filter {
-                                                "Mine"
-                                            } else {
-                                                "Open"
-                                            }),
+                                            .label(if closed_filter { "Closed" } else { "Open" })
+                                            .tooltip("Which issues to show"),
                                     )
                                     .content(move |_, _, _| {
                                         let se1 = surface_entity.clone();
                                         let se2 = surface_entity.clone();
-                                        let se3 = surface_entity.clone();
+                                        let choice = |id: &'static str, label: &'static str, chosen: bool| {
+                                            Button::new(id)
+                                                .ghost()
+                                                .xsmall()
+                                                .w_full()
+                                                .justify_start()
+                                                .selected(chosen)
+                                                .toggled(chosen)
+                                                .when(chosen, |b| b.icon(IconName::Check))
+                                                .label(label)
+                                        };
                                         v_flex()
-                                            .w(px(160.0))
-                                            .gap_1()
+                                            .w(rems(10.0))
+                                            .gap(space::XXS)
                                             .child(
-                                                Button::new("issues-filter-open-btn")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .w_full()
-                                                    .selected(!closed_filter)
-                                                    .label("Open")
+                                                choice("issues-filter-open-btn", "Open", !closed_filter)
                                                     .on_click(move |_, _, cx| {
                                                         se1.update(cx, |this, cx| {
                                                             this.closed_filter = false;
@@ -2008,12 +2023,7 @@ impl Render for IssuesSurface {
                                                     }),
                                             )
                                             .child(
-                                                Button::new("issues-filter-closed-btn")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .w_full()
-                                                    .selected(closed_filter)
-                                                    .label("Closed")
+                                                choice("issues-filter-closed-btn", "Closed", closed_filter)
                                                     .on_click(move |_, _, cx| {
                                                         se2.update(cx, |this, cx| {
                                                             this.closed_filter = true;
@@ -2021,21 +2031,21 @@ impl Render for IssuesSurface {
                                                         });
                                                     }),
                                             )
-                                            .child(
-                                                Button::new("issues-filter-mine")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .w_full()
-                                                    .selected(mine_filter)
-                                                    .label("Assigned to me")
-                                                    .on_click(move |_, _, cx| {
-                                                        se3.update(cx, |this, cx| {
-                                                            this.mine_filter = !this.mine_filter;
-                                                            this.load_list(cx);
-                                                        });
-                                                    }),
-                                            )
                                     }),
+                            )
+                            .child(
+                                Button::new("issues-filter-mine")
+                                    .outline()
+                                    .small()
+                                    .selected(mine_filter)
+                                    .toggled(mine_filter)
+                                    .when(mine_filter, |b| b.icon(IconName::Check))
+                                    .label("Mine")
+                                    .tooltip("Only issues assigned to me")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.mine_filter = !this.mine_filter;
+                                        this.load_list(cx);
+                                    })),
                             )
                             .child(
                                 div().id("issues-new-btn").test_support().child(
@@ -2107,16 +2117,19 @@ impl Render for IssuesSurface {
                                                         "Issues opened in this Project’s repository appear here."
                                                     }),
                                             )
-                                            .child(
-                                                Button::new("issues-empty-new")
-                                                    .primary()
-                                                    .small()
-                                                    .icon(IconName::Plus)
-                                                    .label("New issue")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.open_create(window, cx);
-                                                    })),
-                                            ),
+                                            .when(filtered, |col| {
+                                                col.child(
+                                                    Button::new("issues-empty-clear")
+                                                        .outline()
+                                                        .small()
+                                                        .label(clear_label)
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.clear_search(window, cx);
+                                                            },
+                                                        )),
+                                                )
+                                            }),
                                     )
                                 })
                                 .into_any_element()
@@ -2127,27 +2140,20 @@ impl Render for IssuesSurface {
                             {
                                 self.issues_list_synced_generation = self.issues_list_generation;
                                 self.issues_list_state
-                                    .reset_with_uniform_height(total_rows, px(84.0));
+                                    .reset_with_uniform_height(total_rows, ROW_HEIGHT_ESTIMATE);
                             }
                             let list_state = self.issues_list_state.clone();
                             let surface = cx.entity();
-                            div()
-                                .id("issues-list-scroll")
-                                .relative()
-                                .flex_1()
-                                .min_h_0()
-                                .w_full()
-                                .overflow_hidden()
-                                .child(
-                                    list(list_state.clone(), move |ix, _window, cx| {
-                                        surface.update(cx, |this, cx| {
-                                            this.render_issue_list_row(ix, total_rows, cx)
-                                        })
+                            list_with_scrollbar_gutter(
+                                "issues-list-scroll",
+                                &list_state,
+                                list(list_state.clone(), move |ix, _window, cx| {
+                                    surface.update(cx, |this, cx| {
+                                        this.render_issue_list_row(ix, total_rows, cx)
                                     })
-                                    .size_full(),
-                                )
-                                .child(Scrollbar::vertical(&list_state))
-                                .into_any_element()
+                                })
+                                .size_full(),
+                            )
                         }
                     })
                     .into_any_element()
@@ -2162,7 +2168,7 @@ impl Render for IssuesSurface {
 
 impl IssuesSurface {
     fn render_issue_list_row(
-        &self,
+        &mut self,
         ix: usize,
         total_rows: usize,
         cx: &mut Context<Self>,
@@ -2171,183 +2177,155 @@ impl IssuesSurface {
             return div().id(("issue-list-missing", ix)).into_any_element();
         };
         let palette = OxideTheme::read(cx).palette;
-        let radius = cx.theme().radius;
         let mono_font = cx.theme().mono_font_family.clone();
         let pid = self.project_id;
         let number = issue.number;
         let phase = issue_phase(&issue.state, &issue.state_reason);
-        let has_badges = !issue.labels.is_empty()
-            || issue.blocked_by_count > 0
-            || issue.sub_issues_total > 0
-            || issue.parent.is_some();
-        let is_first = ix == 0;
-        let is_last = ix + 1 >= total_rows;
+        let focus = self
+            .row_focus
+            .entry(number)
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone();
 
-        div()
-            .id(("issue-list-slot", number as usize))
-            .w_full()
-            .px_2p5()
-            .when(is_first, |d| d.pt_2p5())
-            .pb(if is_last { px(10.0) } else { px(8.0) })
+        let meta = h_flex()
+            .min_w_0()
+            .overflow_hidden()
+            .gap(space::XS)
+            .items_center()
+            .text_size(text::XS)
+            .text_color(palette.text_muted)
             .child(
-                h_flex()
-                    .id(SharedString::from(format!("issue-row-{number}")))
-                    .test_support()
-                    .w_full()
-                    .px_3()
-                    .py_2p5()
-                    .gap_2p5()
-                    .items_start()
-                    .rounded(radius)
-                    .border_1()
-                    .border_color(palette.border)
-                    .bg(palette.surface)
-                    .cursor_pointer()
-                    .hover(|el| el.bg(palette.elevated).border_color(palette.element_border))
-                    .active(|el| el.bg(palette.element_active))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.issue_stack.clear();
-                        this.open_detail(number, cx);
-                    }))
-                    .child(
-                        div()
-                            .pt(px(2.0))
-                            .child(render_issue_state_icon(phase, 16.0, cx)),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_semibold()
-                                    .text_color(palette.text_bright)
-                                    .child(issue.title.clone()),
-                            )
-                            .child(
-                                h_flex()
-                                    .flex_wrap()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .child(div().font_family(mono_font).child(format!("#{number}")))
-                                    .child("·")
-                                    .child(render_avatar(&issue.author, 16.0, pid, cx))
-                                    .child(issue.author.clone())
-                                    .when(!issue.created_at.is_empty(), |row| {
-                                        row.child("·").child(format_relative_iso(&issue.created_at))
-                                    })
-                                    .when(issue.comments_count > 0, |row| {
-                                        row.child(
-                                            h_flex()
-                                                .ml_auto()
-                                                .gap(px(3.0))
-                                                .items_center()
-                                                .text_color(palette.text_disabled)
-                                                .child(
-                                                    Icon::new(LucideIcon::MessageSquare)
-                                                        .size(px(12.0)),
-                                                )
-                                                .child(issue.comments_count.to_string()),
-                                        )
-                                    }),
-                            )
-                            .when(has_badges, |col| {
-                                col.child(
-                                    h_flex()
-                                        .flex_wrap()
-                                        .gap(px(4.0))
-                                        .items_center()
-                                        .when(issue.blocked_by_count > 0, |row| {
-                                            row.child(
-                                                h_flex()
-                                                    .h(px(20.0))
-                                                    .px(px(7.0))
-                                                    .gap(px(4.0))
-                                                    .items_center()
-                                                    .rounded_full()
-                                                    .border_1()
-                                                    .border_color(palette.tint(palette.error, 0.35))
-                                                    .bg(palette.tint(palette.error, 0.14))
-                                                    .text_size(px(11.0))
-                                                    .font_medium()
-                                                    .text_color(palette.red_on_tint())
-                                                    .child(
-                                                        Icon::new(LucideIcon::Ban).size(px(11.0)),
-                                                    )
-                                                    .child(if issue.blocked_by_count > 1 {
-                                                        format!(
-                                                            "Blocked · {}",
-                                                            issue.blocked_by_count
-                                                        )
-                                                    } else {
-                                                        "Blocked".to_string()
-                                                    }),
-                                            )
-                                        })
-                                        .when(issue.sub_issues_total > 0, |row| {
-                                            row.child(
-                                                h_flex()
-                                                    .h(px(20.0))
-                                                    .px(px(7.0))
-                                                    .gap(px(4.0))
-                                                    .items_center()
-                                                    .rounded_full()
-                                                    .border_1()
-                                                    .border_color(palette.element_border)
-                                                    .bg(palette.element)
-                                                    .text_size(px(11.0))
-                                                    .font_medium()
-                                                    .text_color(palette.text_muted)
-                                                    .child(
-                                                        Icon::new(LucideIcon::ListChecks)
-                                                            .size(px(11.0)),
-                                                    )
-                                                    .child(format!(
-                                                        "{}/{}",
-                                                        issue.sub_issues_completed,
-                                                        issue.sub_issues_total
-                                                    )),
-                                            )
-                                        })
-                                        .when_some(issue.parent.as_ref(), |row, p| {
-                                            row.child(
-                                                div()
-                                                    .h(px(20.0))
-                                                    .px(px(7.0))
-                                                    .rounded_full()
-                                                    .border_1()
-                                                    .border_color(palette.border)
-                                                    .bg(palette.elevated)
-                                                    .flex()
-                                                    .items_center()
-                                                    .text_size(px(11.0))
-                                                    .text_color(palette.text_muted)
-                                                    .child(format!("Parent #{}", p.number)),
-                                            )
-                                        })
-                                        .children(
-                                            issue.labels.iter().map(|l| render_label_badge(l, cx)),
-                                        ),
-                                )
-                            }),
-                    )
-                    .when(!issue.assignees.is_empty(), |row| {
-                        row.child(
-                            h_flex().pt(px(2.0)).flex_shrink_0().children(
-                                issue
-                                    .assignees
-                                    .iter()
-                                    .take(3)
-                                    .map(|login| render_avatar(login, 18.0, pid, cx)),
-                            ),
-                        )
-                    }),
+                div()
+                    .flex_shrink_0()
+                    .font_family(mono_font)
+                    .child(format!("#{number}")),
             )
-            .into_any_element()
+            .child(div().flex_shrink_0().child("·"))
+            .child(div().flex_shrink_0().child(issue.author.clone()))
+            .when(!issue.created_at.is_empty(), |row| {
+                row.child(div().flex_shrink_0().child("·")).child(
+                    div()
+                        .flex_shrink_0()
+                        .child(format_relative_iso(&issue.created_at)),
+                )
+            })
+            .when(issue.blocked_by_count > 0, |row| {
+                row.child(div().flex_shrink_0().child("·")).child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(palette.red_on_tint())
+                        .child(if issue.blocked_by_count > 1 {
+                            format!("Blocked by {}", issue.blocked_by_count)
+                        } else {
+                            "Blocked".to_string()
+                        }),
+                )
+            })
+            .when(issue.sub_issues_total > 0, |row| {
+                row.child(div().flex_shrink_0().child("·"))
+                    .child(div().flex_shrink_0().child(format!(
+                        "{}/{} sub-issues",
+                        issue.sub_issues_completed, issue.sub_issues_total
+                    )))
+            })
+            .when_some(issue.parent.as_ref(), |row, p| {
+                row.child(div().flex_shrink_0().child("·"))
+                    .child(div().flex_shrink_0().child(format!("Parent #{}", p.number)))
+            })
+            .children(
+                issue
+                    .labels
+                    .iter()
+                    .map(|l| div().flex_shrink_0().child(render_label_badge(l, cx))),
+            );
+
+        let row = list_row(
+            SharedString::from(format!("issue-row-{number}")),
+            &focus,
+            &palette,
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.open_from_list(number, window, cx);
+        }))
+        .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+            if opens_row(ev) {
+                this.open_from_list(number, window, cx);
+                cx.stop_propagation();
+            }
+        }))
+        .child(render_issue_state_icon(phase, 14.0, cx))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(text::SM)
+                        .font_medium()
+                        .text_color(palette.text_bright)
+                        .child(issue.title.clone()),
+                )
+                .child(meta),
+        )
+        .when(issue.comments_count > 0, |row| {
+            row.child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap(space::XXS)
+                    .items_center()
+                    .text_size(text::XS)
+                    .text_color(palette.text_disabled)
+                    .child(Icon::new(LucideIcon::MessageSquare).size(icon::SM))
+                    .child(issue.comments_count.to_string()),
+            )
+        })
+        .when(!issue.assignees.is_empty(), |row| {
+            row.child(
+                h_flex().flex_shrink_0().children(
+                    issue
+                        .assignees
+                        .iter()
+                        .take(3)
+                        .map(|login| render_avatar(login, 16.0, pid, cx)),
+                ),
+            )
+        });
+
+        row_slot(
+            div().id(("issue-list-slot", number as usize)),
+            ix == 0,
+            ix + 1 >= total_rows,
+        )
+        .child(row)
+        .into_any_element()
+    }
+
+    /// Empties the search field and resets the filters to open issues, showing them again.
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.closed_filter = false;
+        self.mine_filter = false;
+        self.load_list(cx);
+    }
+
+    /// Back one issue, or to the list focusing the row the first issue was opened from.
+    fn back_to_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate_back_from_detail(cx);
+        if self.mode == IssuesMode::List
+            && let Some(focus) = self.return_row.and_then(|n| self.row_focus.get(&n))
+        {
+            focus.focus(window, cx);
+        }
+    }
+
+    /// Opens an issue from its list row, remembering the row so Esc can return to it.
+    fn open_from_list(&mut self, number: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.issue_stack.clear();
+        self.return_row = Some(number);
+        self.focus_handle.focus(window, cx);
+        self.open_detail(number, cx);
     }
 
     fn render_create(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -3604,6 +3582,11 @@ impl IssuesSurface {
         v_flex()
             .id("issues-surface")
             .test_support()
+            .track_focus(&self.focus_handle)
+            .key_context(DETAIL_CONTEXT)
+            .on_action(cx.listener(|this, _: &BackToList, window, cx| {
+                this.back_to_list(window, cx);
+            }))
             .size_full()
             .bg(palette.background)
             .child(nav)

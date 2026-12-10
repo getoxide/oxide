@@ -1289,7 +1289,7 @@ impl Core {
         github::account_status(&self.gh, &self.home)
     }
 
-    /// Open or closed issues of the repository, optionally only the user's own and
+    /// Open or closed issues of the repository, optionally only those assigned to the user and
     /// narrowed by a search query.
     pub fn list_issues(
         &self,

@@ -29,7 +29,7 @@ impl RightTool {
     pub fn label(self) -> &'static str {
         match self {
             Self::Issues => "Issues",
-            Self::PullRequests => "Pull request",
+            Self::PullRequests => "Pull requests",
         }
     }
 }

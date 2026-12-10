@@ -1205,7 +1205,7 @@ fn build_menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Files", OpenFiles),
                 MenuItem::action("Issues", OpenIssues),
-                MenuItem::action("Pull Requests", OpenPullRequests),
+                MenuItem::action("Pull requests", OpenPullRequests),
                 MenuItem::separator(),
                 MenuItem::action("Maximize / Restore Half", ToggleMaximizeHalf),
             ],

@@ -551,6 +551,26 @@ pub fn readiness(
     }
 }
 
+/// The readiness a listed pull request shows, for the signed-in viewer; `None` when the list
+/// came without CI, conflict and review data and the pull request is not a draft.
+pub fn list_readiness(pr: &PullRequest) -> Option<Readiness> {
+    let phase = if pr.draft {
+        PullRequestPhase::Draft
+    } else {
+        PullRequestPhase::Open
+    };
+    match pr.status.as_ref() {
+        Some(st) => Some(readiness(
+            phase,
+            &st.checks,
+            st.merge_state,
+            st.review_decision,
+            st.viewer_is_admin,
+        )),
+        None => pr.draft.then_some(Readiness::Draft),
+    }
+}
+
 /// The requirements of a ready pull request in one line, such as
 /// "CI passed · No conflicts · Review not required".
 pub fn readiness_line(mb: &MergeBox) -> String {
