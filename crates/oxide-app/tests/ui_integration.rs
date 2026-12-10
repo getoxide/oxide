@@ -103,12 +103,10 @@ fn workspace_shell_vertical_slice_flows(cx: &mut TestAppContext) {
         );
 
         // Collapse and restore sidebar.
-        // The titlebar has no hide button any more (only the shortcut hides the sidebar), so toggle the model.
-        let toggle_model = shell.read(cx).model().clone();
-        toggle_model.update(cx, |m, cx| m.toggle_sidebar(cx));
+        window.click("titlebar-toggle-sidebar", cx);
         window.render_frame(cx);
         assert!(window.try_find("workspace-sidebar").is_none());
-        window.click("titlebar-show-sidebar", cx);
+        window.click("titlebar-toggle-sidebar", cx);
         assert!(window.try_find("workspace-sidebar").is_some());
 
         // The sidebar shows the Terminals and the Files view together, split by a divider whose
@@ -8228,7 +8226,7 @@ fn titlebar_toolbar_buttons_are_24_px(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         for id in [
-            "titlebar-show-sidebar",
+            "titlebar-toggle-sidebar",
             "titlebar-update",
             "titlebar-open-settings",
             "titlebar-toggle-dock",
@@ -8241,7 +8239,7 @@ fn titlebar_toolbar_buttons_are_24_px(cx: &mut TestAppContext) {
             );
         }
         for id in [
-            "titlebar-show-sidebar",
+            "titlebar-toggle-sidebar",
             "titlebar-open-settings",
             "titlebar-toggle-dock",
         ] {
@@ -8489,4 +8487,32 @@ fn a_failed_github_action_says_so_next_to_it_and_goes_once_it_works(cx: &mut Tes
     wait_until(cx, "the error goes once closing works", |cx| {
         !shows(cx, handle, "issues-error")
     });
+}
+
+#[gpui_kit::test]
+fn one_titlebar_control_hides_and_shows_the_sidebar(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, _shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-sidebar").is_some());
+        window.click("titlebar-toggle-sidebar", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("workspace-sidebar").is_none(),
+            "the titlebar control hides the sidebar"
+        );
+        window.click("titlebar-toggle-sidebar", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("workspace-sidebar").is_some(),
+            "the same control shows it again"
+        );
+    })
+    .expect("update window");
 }
