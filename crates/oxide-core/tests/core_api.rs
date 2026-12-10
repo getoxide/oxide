@@ -255,6 +255,8 @@ mod discovery {
     fn skips_dependency_build_and_hidden_folders() {
         let f = fixture();
         for dir in [
+            "AppData",
+            "Library",
             "node_modules",
             "target",
             "dist",
@@ -267,6 +269,21 @@ mod discovery {
         repo(&f.root.join("ok"));
 
         assert_eq!(names(&f.core.rescan_projects().unwrap()), ["ok"]);
+    }
+
+    #[test]
+    fn finds_repositories_in_any_folder_under_user_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_home = tmp.path().join("user").canonicalize_or_create();
+        repo(&user_home.join("Documents/oxide"));
+        repo(&user_home.join("custom_dir/nested/my_repo"));
+        repo(&user_home.join("AppData/Local/ignored_repo"));
+        let core = Core::open_with_user_home(tmp.path().join("oxide"), &user_home).unwrap();
+
+        assert_eq!(
+            names(&core.rescan_projects().unwrap()),
+            ["my_repo", "oxide"]
+        );
     }
 
     #[test]

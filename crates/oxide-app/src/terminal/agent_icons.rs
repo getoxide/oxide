@@ -281,7 +281,6 @@ const TITLE_NAMES: &[(&str, &str)] = &[
 /// Text only an agent's own interface prints, and the agent it means.
 const SCREEN_MARKS: &[(&str, &str)] = &[
     ("Welcome to Claude Code", "claude"),
-    ("shift+tab to cycle", "claude"),
     ("OpenAI Codex", "codex"),
     ("Gemini CLI", "gemini"),
 ];
@@ -401,9 +400,12 @@ mod tests {
             Some("codex")
         );
         assert_eq!(
-            detect_cli_agent_in_output("\x1b[?25l>> auto mode on (shift+tab to cycle)")
-                .map(|a| a.id),
+            detect_cli_agent_in_output("\x1b[?25lWelcome to Claude Code").map(|a| a.id),
             Some("claude")
+        );
+        assert_eq!(
+            detect_cli_agent_in_output("\x1b[?25l>> auto mode on (shift+tab to cycle)"),
+            None
         );
         // A file that only mentions an agent is not one.
         assert_eq!(
