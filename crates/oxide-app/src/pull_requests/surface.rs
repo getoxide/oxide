@@ -2364,7 +2364,7 @@ impl PullRequestsSurface {
                         .text_size(text::SM)
                         .font_medium()
                         .text_color(palette.text_bright)
-                        .child(pr.title.clone()),
+                        .child(pr.title),
                 )
                 .child(meta),
         )
