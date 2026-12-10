@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::storage::UiStorage;
+use gpui_kit::component::ThemeStyled as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{
     Copy as InputCopy, Enter as InputEnter, Escape as InputEscape, IndentInline, Input, InputEvent,
@@ -3660,11 +3661,7 @@ impl Render for TerminalSessionView {
                                     .min_w(px(220.))
                                     .max_w(px(360.))
                                     .p_1()
-                                    .bg(palette.surface)
-                                    .border_1()
-                                    .border_color(palette.border)
-                                    .rounded(px(6.))
-                                    .shadow_lg()
+                                    .popover_style(cx)
                                     .occlude()
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
@@ -3701,11 +3698,7 @@ impl Render for TerminalSessionView {
                                     .mb_1()
                                     .left(px(history_left))
                                     .w(px(history_width))
-                                    .bg(cx.theme().popover)
-                                    .border_1()
-                                    .border_color(palette.border)
-                                    .rounded(cx.theme().radius_lg)
-                                    .shadow_lg()
+                                    .popover_style(cx)
                                     .occlude()
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();

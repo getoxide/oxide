@@ -7,6 +7,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::component::ThemeStyled as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogId;
 use gpui_kit::component::input::{
@@ -4842,8 +4843,6 @@ impl Render for CodeWorkbenchView {
         self.reveal_active_tab();
         let hidden_tabs = self.hidden_tab_count.get();
         let quick_open_modal = self.quick_open.as_ref().map(|o| o.modal.clone());
-        let quick_open_bg = cx.theme().popover;
-        let quick_open_border = cx.theme().border;
 
         v_flex()
             .id(("code-workbench", self.project_id.unwrap_or(0)))
@@ -5300,11 +5299,7 @@ impl Render for CodeWorkbenchView {
                                 .w(px(280.0))
                                 .p_2()
                                 .gap_2()
-                                .bg(theme.popover)
-                                .border_1()
-                                .border_color(theme.border)
-                                .rounded(theme.radius)
-                                .shadow_md()
+                                .popover_style(cx)
                                 .child(
                                     h_flex()
                                         .justify_between()
@@ -6436,11 +6431,7 @@ impl Render for CodeWorkbenchView {
                                 .left(pos_x)
                                 .top(pos_y)
                                 .max_w(px(520.0))
-                                .bg(theme.popover)
-                                .border_1()
-                                .border_color(theme.border)
-                                .rounded(theme.radius)
-                                .shadow_md()
+                                .popover_style(cx)
                                 .px_3()
                                 .py_1()
                                 .gap_1()
@@ -6549,11 +6540,7 @@ impl Render for CodeWorkbenchView {
                                 .max_w_full()
                                 .p(space::MD)
                                 .gap(space::SM)
-                                .bg(quick_open_bg)
-                                .border_1()
-                                .border_color(quick_open_border)
-                                .rounded(radius::LG)
-                                .shadow_lg()
+                                .popover_style(cx)
                                 .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                                     this.dismiss_quick_open(false, window, cx);
                                 }))

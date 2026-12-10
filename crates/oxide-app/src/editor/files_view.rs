@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::component::ThemeStyled as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -65,19 +66,13 @@ struct DraggedFileGhost {
 
 impl Render for DraggedFileGhost {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
         let light = !OxideTheme::read(cx).palette.is_dark;
         h_flex()
             .px_3()
             .py_1()
             .gap_2()
             .items_center()
-            .rounded(theme.radius)
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
-            .text_color(theme.popover_foreground)
-            .shadow_md()
+            .popover_style(cx)
             .text_xs()
             .child(
                 img(if self.is_dir {
