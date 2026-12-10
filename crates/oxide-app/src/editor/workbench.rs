@@ -4767,7 +4767,7 @@ fn code_banner(
         .border_b_1()
         .border_color(theme.border)
         .bg(if danger {
-            theme.danger
+            theme.button_danger
         } else {
             theme.secondary
         })
@@ -4779,7 +4779,7 @@ fn code_banner(
                 .truncate()
                 .text_xs()
                 .text_color(if danger {
-                    theme.danger_foreground
+                    theme.button_danger_foreground
                 } else {
                     theme.foreground
                 })

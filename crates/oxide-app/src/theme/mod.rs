@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::storage::{UiStorage, keys};
 
+pub mod contrast;
 pub mod scale;
 
 pub const DEFAULT_UI_FONT: &str = "Inter";
@@ -282,7 +283,7 @@ impl OxidePalette {
             editor_bg: hex(0x1C1C1E),
             editor_fg: hex(0xE8E6E1),
             editor_gutter: hex(0x1C1C1E),
-            editor_line_number: hex(0x7A7974),
+            editor_line_number: hex(0x8E8D88),
             editor_active_line_number: hex(0xB3B1AB),
             editor_active_line_bg: hex(0x242426),
             editor_selection_bg: selection_base,
@@ -360,7 +361,7 @@ impl OxidePalette {
             editor_bg: hex(0xFBFBFA),
             editor_fg: hex(0x2C2C2E),
             editor_gutter: hex(0xFBFBFA),
-            editor_line_number: hex(0x8A8883),
+            editor_line_number: hex(0x6A6964),
             editor_active_line_number: hex(0x5F5E5A),
             editor_active_line_bg: hex(0xF2F1EE),
             editor_selection_bg: selection_base,
@@ -521,10 +522,17 @@ pub fn apply_theme(appearance: Appearance, cx: &mut App) {
         c.button_danger_active = palette.danger_active;
         c.button_danger_foreground = palette.on_danger;
 
-        c.danger = palette.danger;
-        c.danger_hover = palette.danger_hover;
-        c.danger_active = palette.danger_active;
-        c.danger_foreground = palette.on_danger;
+        // gpui-kit paints `danger` as text and icons (danger menu items, alerts, tags, error
+        // notifications), so it is the text-safe error tone; filled danger buttons keep
+        // `button_danger`.
+        c.danger = palette.error;
+        c.danger_hover = palette.error;
+        c.danger_active = palette.error;
+        c.danger_foreground = if palette.is_dark {
+            palette.background
+        } else {
+            palette.on_danger
+        };
 
         c.success = palette.success;
         c.success_foreground = if palette.is_dark {

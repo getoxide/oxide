@@ -16,7 +16,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ElementId, Entity, Hsla, ImageSource,
-    InteractiveElement as _, IntoElement as _, ObjectFit, ParentElement as _, Rgba, SharedString,
+    InteractiveElement as _, IntoElement as _, ObjectFit, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, div, img, px, rems, rgb,
 };
 use oxide_core::{LockExt as _, PullRequestLabel, SignedImage};
@@ -27,6 +27,7 @@ use super::images::{
 };
 use super::loading::render_image_loading_placeholder;
 use crate::assets::LucideIcon;
+use crate::theme::contrast::{MIN_TEXT, contrast_ratio, over};
 use crate::theme::{OxidePalette, OxideTheme, mix_hsla};
 use crate::workspace::model::WorkspaceModel;
 
@@ -1301,11 +1302,7 @@ pub fn label_badge_colors(hex: &str, palette: &OxidePalette) -> LabelBadgeColors
     // The badge sits on any of these; its text has to read on each.
     let behind = [palette.background, palette.surface, palette.elevated]
         .map(|surface| over(background, surface));
-    let readable = |text: Hsla| {
-        behind
-            .iter()
-            .all(|&b| contrast_ratio(text, b) >= MIN_TEXT_CONTRAST)
-    };
+    let readable = |text: Hsla| behind.iter().all(|&b| contrast_ratio(text, b) >= MIN_TEXT);
     let start = if palette.is_dark { 0.55 } else { 0.35 };
     // Move the label's colour towards the theme's text colour until it reads (WCAG AA).
     let text = (0..=20)
@@ -1317,42 +1314,6 @@ pub fn label_badge_colors(hex: &str, palette: &OxidePalette) -> LabelBadgeColors
         border: palette.tint(tint, 0.50),
         text,
     }
-}
-
-/// WCAG AA contrast for body text.
-const MIN_TEXT_CONTRAST: f32 = 4.5;
-
-/// `top` painted over the opaque `bottom`.
-fn over(top: Hsla, bottom: Hsla) -> Hsla {
-    let (t, b) = (top.to_rgb(), bottom.to_rgb());
-    Rgba {
-        r: t.r * t.a + b.r * (1.0 - t.a),
-        g: t.g * t.a + b.g * (1.0 - t.a),
-        b: t.b * t.a + b.b * (1.0 - t.a),
-        a: 1.0,
-    }
-    .into()
-}
-
-fn relative_luminance(color: Hsla) -> f32 {
-    let c = color.to_rgb();
-    let linear = |v: f32| {
-        if v <= 0.039_28 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
-}
-
-/// The WCAG contrast ratio of an opaque `text` over `background`, from 1 to 21.
-fn contrast_ratio(text: Hsla, background: Hsla) -> f32 {
-    let (a, b) = (
-        relative_luminance(over(text, background)),
-        relative_luminance(background),
-    );
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
