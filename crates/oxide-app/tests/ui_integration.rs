@@ -9255,9 +9255,12 @@ fn the_terminal_half_header_names_the_terminal_and_its_folder_on_the_code_tab_ro
     window.update(|win, cx| {
         win.render_frame(cx);
         assert_eq!(win.find("terminal-header-name").label(), Some("Deploy"));
+        // The folder reads as the user's home-relative path (on Windows the temp folder sits
+        // under the home folder, so it starts with `~`).
+        let folder = oxide_app_lib::terminal::sidebar_entries::readable_path(&project.path);
         assert_eq!(
             win.find("terminal-header-folder").label(),
-            Some(project.path.as_str())
+            Some(folder.as_str())
         );
     });
 

@@ -6935,11 +6935,14 @@ mod tests {
             .and_then(|item| item.text())
             .expect("a path on the clipboard");
         assert_eq!(copied, "assets/logo.png", "the same path a tab copies");
-        let file = repo
-            .canonicalize()
-            .expect("canonical")
-            .join("assets/logo.png");
-        assert_eq!(system.revealed.lock_recover().as_slice(), [file]);
+        let canonical = repo.canonicalize().expect("canonical");
+        // Core reveals a plain path, never Windows' verbatim `\\?\` form.
+        let plain = canonical.to_string_lossy();
+        let plain = std::path::PathBuf::from(plain.strip_prefix(r"\\?\").unwrap_or(&plain));
+        assert_eq!(
+            system.revealed.lock_recover().as_slice(),
+            [plain.join("assets/logo.png")]
+        );
     }
 
     #[gpui_kit::test]

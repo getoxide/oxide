@@ -214,7 +214,8 @@ fn revealing_a_code_file_shows_it_inside_its_project_or_folder() {
     f.core
         .reveal_folder_file(repo.to_str().unwrap(), "assets/logo.png")
         .unwrap();
-    let file = repo.canonicalize().unwrap().join("assets/logo.png");
+    // Core reveals a plain path, never Windows' verbatim `\\?\` form.
+    let file = dunce::canonicalize(&repo).unwrap().join("assets/logo.png");
     assert_eq!(
         system.revealed.lock_recover().as_slice(),
         [file.clone(), file]

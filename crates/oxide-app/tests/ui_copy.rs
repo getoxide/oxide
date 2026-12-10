@@ -67,7 +67,8 @@ fn source_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 /// The source of `file` without its unit-test module.
 fn production_source(file: &Path) -> String {
-    let source = std::fs::read_to_string(file).unwrap();
+    // A Windows checkout ends lines with CRLF.
+    let source = std::fs::read_to_string(file).unwrap().replace("\r\n", "\n");
     match source.find("#[cfg(test)]\nmod tests") {
         Some(cut) => source[..cut].to_string(),
         None => source,
