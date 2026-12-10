@@ -1503,6 +1503,79 @@ impl CodeWorkbenchView {
     }
 
     /// Returns whether the code workbench or any of its editor tabs has focus.
+    pub(crate) fn focus_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+    }
+
+    fn handle_preview_scroll_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mods = &ev.keystroke.modifiers;
+        if mods.alt || mods.shift {
+            return false;
+        }
+        let key = ev.keystroke.key.as_str();
+        if matches!(key, "pageup" | "pagedown") && (mods.control || mods.platform) {
+            return false;
+        }
+        if !matches!(key, "pageup" | "pagedown" | "home" | "end") {
+            return false;
+        }
+        let Some(tab) = self.active_tab() else {
+            return false;
+        };
+        let is_focused = match tab.view_mode {
+            FileViewMode::Preview => self.focus_handle.contains_focused(window, cx),
+            FileViewMode::Split => {
+                self.focus_handle.contains_focused(window, cx)
+                    && !tab
+                        .editor_state
+                        .read(cx)
+                        .focus_handle(cx)
+                        .contains_focused(window, cx)
+                    && self.rename_prompt.as_ref().is_none_or(|p| {
+                        !p.input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .contains_focused(window, cx)
+                    })
+            }
+            FileViewMode::Code => return false,
+        };
+        if !is_focused {
+            return false;
+        }
+        let scroll_handle = if tab.preview_capability.is_markdown() {
+            tab.preview_state.markdown_scroll_handle.clone()
+        } else if tab.preview_capability.delimited_kind().is_some() {
+            tab.preview_state.delimited_scroll_handle.clone()
+        } else {
+            return false;
+        };
+        let max_y = scroll_handle.max_offset().y.max(px(0.0));
+        let viewport_h = f32::from(scroll_handle.bounds().size.height);
+        let page_step = if viewport_h > 40.0 {
+            (viewport_h * 0.85).max(40.0)
+        } else {
+            320.0
+        };
+        let mut offset = scroll_handle.offset();
+        match key {
+            "pageup" => offset.y = (offset.y + px(page_step)).clamp(-max_y, px(0.0)),
+            "pagedown" => offset.y = (offset.y - px(page_step)).clamp(-max_y, px(0.0)),
+            "home" => offset.y = px(0.0),
+            "end" => offset.y = -max_y,
+            _ => return false,
+        }
+        scroll_handle.set_offset(offset);
+        window.refresh();
+        cx.notify();
+        true
+    }
+
     pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus_handle.is_focused(window)
             || self
@@ -1604,9 +1677,13 @@ impl CodeWorkbenchView {
             if pin {
                 existing.unpinned = false;
             }
+            let is_preview = existing.view_mode == FileViewMode::Preview;
             let needs_symbols = existing.symbols_dirty || existing.symbols.is_empty();
             self.active_path = Some(rel_path.clone());
             self.save_error = None;
+            if is_preview {
+                self.focus_handle.focus(window, cx);
+            }
             if needs_symbols {
                 self.refresh_tab_symbols(&rel_path, cx);
             }
@@ -1729,6 +1806,9 @@ impl CodeWorkbenchView {
 
         self.active_path = Some(rel_path.clone());
         self.save_error = None;
+        if view_mode == FileViewMode::Preview {
+            self.focus_handle.focus(window, cx);
+        }
         self.persist_open_tabs(cx);
         self.rewatch_open_tabs(cx);
         cx.notify();
@@ -4059,8 +4139,9 @@ impl CodeWorkbenchView {
                                 .track_scroll(&scroll_handle)
                                 .on_mouse_down(
                                     MouseButton::Middle,
-                                    move |ev: &MouseDownEvent, _, cx| {
+                                    move |ev: &MouseDownEvent, window, cx| {
                                         let _res = view_down.update(cx, |this, cx| {
+                                            this.focus_handle.focus(window, cx);
                                             if let Some(tab) = this.active_tab_mut() {
                                                 Self::toggle_middle_scroll_slot(
                                                     &mut tab.preview_state.markdown_middle_scroll,
@@ -4072,8 +4153,9 @@ impl CodeWorkbenchView {
                                         cx.stop_propagation();
                                     },
                                 )
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                     let _res = view_left.update(cx, |this, cx| {
+                                        this.focus_handle.focus(window, cx);
                                         if let Some(tab) = this.active_tab_mut()
                                             && tab
                                                 .preview_state
@@ -4085,8 +4167,9 @@ impl CodeWorkbenchView {
                                         }
                                     });
                                 })
-                                .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                                .on_mouse_down(MouseButton::Right, move |_, window, cx| {
                                     let _res = view_right.update(cx, |this, cx| {
+                                        this.focus_handle.focus(window, cx);
                                         if let Some(tab) = this.active_tab_mut()
                                             && tab
                                                 .preview_state
@@ -6356,7 +6439,11 @@ impl Render for CodeWorkbenchView {
             .on_action(cx.listener(Self::on_rename_symbol_action))
             .on_action(cx.listener(Self::on_format_document_action))
             .on_action(cx.listener(Self::on_trigger_signature_help_action))
-            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.handle_preview_scroll_key(ev, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if ev.keystroke.key == "escape" {
                     let mut handled = this.signature_help.take().is_some();
                     if let Some(tab) = this.active_tab_mut() {

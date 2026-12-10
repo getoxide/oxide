@@ -271,20 +271,23 @@ pub(crate) fn render_delimited_preview(
                             .track_scroll(&scroll_handle)
                             .on_mouse_down(
                                 MouseButton::Middle,
-                                move |ev: &MouseDownEvent, _, cx| {
+                                move |ev: &MouseDownEvent, window, cx| {
                                     let _res = view_down.update(cx, |this, cx| {
+                                        this.focus_preview(window, cx);
                                         this.toggle_delimited_middle_scroll(ev.position, cx);
                                     });
                                     cx.stop_propagation();
                                 },
                             )
-                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                 let _res = view_left.update(cx, |this, cx| {
+                                    this.focus_preview(window, cx);
                                     this.clear_delimited_middle_scroll(cx);
                                 });
                             })
-                            .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                            .on_mouse_down(MouseButton::Right, move |_, window, cx| {
                                 let _res = view_right.update(cx, |this, cx| {
+                                    this.focus_preview(window, cx);
                                     this.clear_delimited_middle_scroll(cx);
                                 });
                             })

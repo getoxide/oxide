@@ -418,21 +418,45 @@ fn code_workbench_raster_preview_supports_native_inspection_controls(cx: &mut Te
             window.find("raster-image-status").label(),
             Some(format!("PNG · 1 × 1 px · {expected_size} B · 100%").as_str())
         );
-        window.click("image-backdrop-light", cx);
-        assert_eq!(
-            window.find("image-inspection-viewport").label(),
-            Some("Image viewport · Light backdrop")
-        );
-        window.click("image-backdrop-dark", cx);
-        assert_eq!(
-            window.find("image-inspection-viewport").label(),
-            Some("Image viewport · Dark backdrop")
-        );
-        window.click("image-backdrop-checkerboard", cx);
-        assert_eq!(
-            window.find("image-inspection-viewport").label(),
-            Some("Image viewport · Checkerboard backdrop")
-        );
+        assert!(window.try_find("image-backdrop-checkerboard").is_none());
+        assert!(window.try_find("image-backdrop-light").is_none());
+        assert!(window.try_find("image-backdrop-dark").is_none());
+        {
+            use oxide_app_lib::theme::{
+                Appearance, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT, THEME_SYSTEM, apply_theme,
+            };
+            apply_theme(
+                Appearance {
+                    theme_name: THEME_OXIDE_LIGHT.to_string(),
+                    ..Default::default()
+                },
+                cx,
+            );
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("image-inspection-viewport").label(),
+                Some("Image viewport · Light backdrop")
+            );
+            apply_theme(
+                Appearance {
+                    theme_name: THEME_OXIDE_DARK.to_string(),
+                    ..Default::default()
+                },
+                cx,
+            );
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("image-inspection-viewport").label(),
+                Some("Image viewport · Dark backdrop")
+            );
+            apply_theme(
+                Appearance {
+                    theme_name: THEME_SYSTEM.to_string(),
+                    ..Default::default()
+                },
+                cx,
+            );
+        }
 
         window.scroll(
             "image-inspection-viewport",
@@ -634,20 +658,17 @@ fn code_workbench_svg_supports_modes_and_native_inspection_controls(cx: &mut Tes
             window.find("svg-image-status").label(),
             Some(status(100).as_str())
         );
-        window.click("image-backdrop-light", cx);
+        assert!(window.try_find("image-backdrop-checkerboard").is_none());
+        assert!(window.try_find("image-backdrop-light").is_none());
+        assert!(window.try_find("image-backdrop-dark").is_none());
+        let expected_backdrop = if OxideTheme::read(cx).palette.is_dark {
+            "Image viewport · Dark backdrop"
+        } else {
+            "Image viewport · Light backdrop"
+        };
         assert_eq!(
             window.find("image-inspection-viewport").label(),
-            Some("Image viewport · Light backdrop")
-        );
-        window.click("image-backdrop-dark", cx);
-        assert_eq!(
-            window.find("image-inspection-viewport").label(),
-            Some("Image viewport · Dark backdrop")
-        );
-        window.click("image-backdrop-checkerboard", cx);
-        assert_eq!(
-            window.find("image-inspection-viewport").label(),
-            Some("Image viewport · Checkerboard backdrop")
+            Some(expected_backdrop)
         );
         window.scroll(
             "image-inspection-viewport",
@@ -967,10 +988,17 @@ fn image_lightbox_reuses_the_native_inspection_surface(cx: &mut TestAppContext) 
         assert_eq!(window.find("lightbox-zoom-readout").label(), Some("125%"));
         window.click("lightbox-zoom-100", cx);
         assert_eq!(window.find("lightbox-zoom-readout").label(), Some("100%"));
-        window.click("lightbox-backdrop-dark", cx);
+        assert!(window.try_find("lightbox-backdrop-checkerboard").is_none());
+        assert!(window.try_find("lightbox-backdrop-light").is_none());
+        assert!(window.try_find("lightbox-backdrop-dark").is_none());
+        let expected_backdrop = if OxideTheme::read(cx).palette.is_dark {
+            "Image viewport · Dark backdrop"
+        } else {
+            "Image viewport · Light backdrop"
+        };
         assert_eq!(
             window.find("lightbox-inspection-viewport").label(),
-            Some("Image viewport · Dark backdrop")
+            Some(expected_backdrop)
         );
         window.click("lightbox-close", cx);
         assert!(window.try_find("github-image-lightbox").is_none());
@@ -1625,10 +1653,17 @@ fn code_workbench_standalone_mermaid_supports_modes_and_native_inspection(cx: &m
                 .ends_with("· 125%")
         );
         window.click("image-zoom-100", cx);
-        window.click("image-backdrop-dark", cx);
+        assert!(window.try_find("image-backdrop-checkerboard").is_none());
+        assert!(window.try_find("image-backdrop-light").is_none());
+        assert!(window.try_find("image-backdrop-dark").is_none());
+        let expected_backdrop = if OxideTheme::read(cx).palette.is_dark {
+            "Image viewport · Dark backdrop"
+        } else {
+            "Image viewport · Light backdrop"
+        };
         assert_eq!(
             window.find("image-inspection-viewport").label(),
-            Some("Image viewport · Dark backdrop")
+            Some(expected_backdrop)
         );
 
         window.click("code-view-mode", cx);
@@ -2708,6 +2743,189 @@ fn code_workbench_markdown_middle_click_autoscroll(cx: &mut TestAppContext) {
                 "expected middle-click autoscroll to scroll content up: initial={initial_top:?}, after={after_top:?}"
             );
         }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn code_workbench_preview_keyboard_navigation_pageup_pagedown_home_end(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("preview-key-nav");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    let mut md = String::from("# Top\n\n");
+    for i in 0..80 {
+        md.push_str(&format!("Paragraph {i} of long markdown preview.\n\n"));
+    }
+    md.push_str("## Bottom\n\nEnd of file.\n");
+    std::fs::write(repo_dir.join("README.md"), md).expect("write README");
+
+    let mut csv = String::from("id,name\n");
+    for i in 0..100 {
+        csv.push_str(&format!("{i},row-{i}\n"));
+    }
+    std::fs::write(repo_dir.join("data.csv"), csv).expect("write data.csv");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 900., 500., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("README.md".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let md_top = |win: &mut Window| -> Option<gpui_kit::Pixels> {
+        gpui_kit::base::test_support::texts(win)
+            .iter()
+            .find(|t| t.text() == "Top")
+            .map(|t| t.bounds().top())
+    };
+    let mut initial_top = px(0.);
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        initial_top = md_top(win).expect("Top heading");
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "pagedown");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let after_pgdn = md_top(win);
+        assert!(
+            after_pgdn.is_none_or(|y| y < initial_top - px(100.)),
+            "expected pagedown to scroll markdown: initial={initial_top:?}, after={after_pgdn:?}"
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "pageup");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let after_pgup = md_top(win).expect("Top heading after pageup");
+        assert!(
+            (f32::from(after_pgup) - f32::from(initial_top)).abs() < 20.,
+            "expected pageup to return near top: initial={initial_top:?}, after={after_pgup:?}"
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "end");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let after_end = md_top(win);
+        assert!(
+            after_end.is_none_or(|y| y < initial_top - px(500.)),
+            "expected end key to scroll Top far up: initial={initial_top:?}, after={after_end:?}"
+        );
+        let bottom_top = gpui_kit::base::test_support::texts(win)
+            .iter()
+            .find(|t| t.text() == "Bottom")
+            .map(|t| t.bounds().top());
+        assert!(
+            bottom_top.is_some_and(|y| y < px(500.)),
+            "expected end key to bring Bottom heading into viewport: {bottom_top:?}"
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "home");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let after_home = md_top(win).expect("Top heading after home");
+        assert!(
+            (f32::from(after_home) - f32::from(initial_top)).abs() < 2.,
+            "expected home to return to top: initial={initial_top:?}, after={after_home:?}"
+        );
+    })
+    .unwrap();
+
+    // Split mode: when editor has focus, PageDown should not scroll the Markdown preview;
+    // after clicking the preview, PageDown scrolls it.
+    cx.update_window(handle, |_, win, cx| {
+        wb.update(cx, |view, cx| {
+            view.set_maximized_code(true, cx);
+            view.set_active_view_mode(FileViewMode::Split, win, cx);
+        });
+        win.render_frame(cx);
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "pagedown");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let split_top_while_editor_focused = md_top(win).expect("Top heading in split");
+        assert!(
+            (f32::from(split_top_while_editor_focused) - f32::from(initial_top)).abs() < 2.,
+            "expected editor-focused pagedown not to scroll markdown preview"
+        );
+        let preview_pt = win.find("markdown-preview").bounds().center();
+        win.pointer_down(preview_pt, MouseButton::Left, cx);
+        win.pointer_up(preview_pt, MouseButton::Left, cx);
+        win.render_frame(cx);
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "pagedown");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let split_top_after_click = md_top(win);
+        assert!(
+            split_top_after_click.is_none_or(|y| y < initial_top - px(100.)),
+            "expected preview-focused pagedown in split to scroll markdown: after={split_top_after_click:?}"
+        );
+    })
+    .unwrap();
+
+    // Delimited CSV preview keyboard navigation.
+    cx.update_window(handle, |_, win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("data.csv".to_string(), true, win, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut header_initial = px(0.);
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        header_initial = win.find("delimited-table-header").bounds().top();
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "pagedown");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let after_pgdn = win.find("delimited-table-header").bounds().top();
+        assert!(
+            after_pgdn < header_initial - px(100.),
+            "expected pagedown to scroll CSV preview: initial={header_initial:?}, after={after_pgdn:?}"
+        );
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "end");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let after_end = win.find("delimited-table-header").bounds().top();
+        assert!(
+            after_end < header_initial - px(500.),
+            "expected end to scroll CSV preview to bottom: after={after_end:?}"
+        );
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "home");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let after_home = win.find("delimited-table-header").bounds().top();
+        assert!(
+            (f32::from(after_home) - f32::from(header_initial)).abs() < 2.,
+            "expected home to return CSV preview to top: initial={header_initial:?}, after={after_home:?}"
+        );
     })
     .unwrap();
 }

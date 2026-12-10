@@ -1,7 +1,7 @@
-//! Reusable native image inspection with fit/actual-size zoom, cursor anchoring, pan and backdrops.
+//! Reusable native image inspection with fit/actual-size zoom, cursor anchoring and pan.
 //!
-//! Pixel geometry is limited to measured viewports, natural raster dimensions, cursor deltas and
-//! painted checker quads. Layout minima and inspection spacing are resolved from `rem`.
+//! Pixel geometry is limited to measured viewports, natural raster dimensions and cursor deltas.
+//! Layout minima and inspection spacing are resolved from `rem`.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -17,11 +17,10 @@ use gpui_kit::{
     Bounds, Context, FocusHandle, Image, ImageSource, InteractiveElement as _, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _,
     Pixels, Point, Render, RenderImage, ScrollEvent, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, TestSupportExt as _, Window, canvas, div, fill, img, point, px,
-    rems, size,
+    Styled as _, StyledImage as _, TestSupportExt as _, Window, canvas, div, img, point, px, rems,
 };
 
-use crate::theme::{OxidePalette, OxideTheme};
+use crate::theme::OxideTheme;
 
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 8.0;
@@ -30,13 +29,6 @@ const MAX_ZOOM: f32 = 8.0;
 pub enum ImageZoomMode {
     Fit,
     Custom(f32),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ImageBackdrop {
-    Checkerboard,
-    Light,
-    Dark,
 }
 
 #[derive(Clone, Copy)]
@@ -68,7 +60,7 @@ pub fn zoom_around_cursor(
 }
 
 /// Retained image-inspection behavior. Owners embed the entity and may replace its image without
-/// recreating zoom, pan, focus or backdrop state.
+/// recreating zoom, pan or focus state.
 pub struct ImageInspectionState {
     id: SharedString,
     source: ImageSource,
@@ -76,7 +68,6 @@ pub struct ImageInspectionState {
     zoom_mode: ImageZoomMode,
     pan: Point<Pixels>,
     panning: Option<PanDrag>,
-    backdrop: ImageBackdrop,
     show_footer: bool,
     canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
     canvas_margin: Cell<Option<Pixels>>,
@@ -117,7 +108,6 @@ impl ImageInspectionState {
             zoom_mode: ImageZoomMode::Fit,
             pan: point(px(0.0), px(0.0)),
             panning: None,
-            backdrop: ImageBackdrop::Checkerboard,
             show_footer: false,
             canvas_bounds: Rc::new(Cell::new(Bounds::default())),
             canvas_margin: Cell::new(None),
@@ -265,18 +255,7 @@ impl Render for ImageInspectionState {
         let image_left = canvas_w * 0.5 + f32::from(self.pan.x) - display_w * 0.5;
         let image_top = canvas_h * 0.5 + f32::from(self.pan.y) - display_h * 0.5;
         let bounds_cell = Rc::clone(&self.canvas_bounds);
-        let backdrop = self.backdrop;
-        let checker_base = palette.background;
-        let checker_tile = if palette.is_dark {
-            palette.surface
-        } else {
-            palette.elevated
-        };
-        let canvas_background = match backdrop {
-            ImageBackdrop::Checkerboard => checker_base,
-            ImageBackdrop::Light => OxidePalette::light().background,
-            ImageBackdrop::Dark => OxidePalette::dark().background,
-        };
+        let canvas_background = palette.background;
 
         v_flex()
             .id(self.control_id("inspection"))
@@ -384,60 +363,16 @@ impl Render for ImageInspectionState {
                                             })),
                                     ),
                             ),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .flex_shrink_0()
-                            .p(px(2.0))
-                            .gap(px(2.0))
-                            .rounded(theme.radius)
-                            .bg(palette.background)
-                            .border_1()
-                            .border_color(palette.border)
-                            .child(
-                                Button::new(self.control_id("backdrop-checkerboard"))
-                                    .xsmall()
-                                    .ghost()
-                                    .selected(backdrop == ImageBackdrop::Checkerboard)
-                                    .label("Checkerboard")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.backdrop = ImageBackdrop::Checkerboard;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new(self.control_id("backdrop-light"))
-                                    .xsmall()
-                                    .ghost()
-                                    .selected(backdrop == ImageBackdrop::Light)
-                                    .label("Light")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.backdrop = ImageBackdrop::Light;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new(self.control_id("backdrop-dark"))
-                                    .xsmall()
-                                    .ghost()
-                                    .selected(backdrop == ImageBackdrop::Dark)
-                                    .label("Dark")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.backdrop = ImageBackdrop::Dark;
-                                        cx.notify();
-                                    })),
-                            ),
                     ),
             )
             .child(
                 div()
                     .id(self.control_id("inspection-viewport"))
                     .test_support()
-                    .aria_label(match backdrop {
-                        ImageBackdrop::Checkerboard => "Image viewport · Checkerboard backdrop",
-                        ImageBackdrop::Light => "Image viewport · Light backdrop",
-                        ImageBackdrop::Dark => "Image viewport · Dark backdrop",
+                    .aria_label(if palette.is_dark {
+                        "Image viewport · Dark backdrop"
+                    } else {
+                        "Image viewport · Light backdrop"
                     })
                     .relative()
                     .flex_1()
@@ -558,30 +493,7 @@ impl Render for ImageInspectionState {
                             move |bounds, _, _| {
                                 bounds_cell.set(bounds);
                             },
-                            move |bounds, _, window, _| {
-                                if backdrop != ImageBackdrop::Checkerboard {
-                                    return;
-                                }
-                                let tile = rems(0.75).to_pixels(window.rem_size());
-                                let mut row = 0usize;
-                                let mut y = bounds.origin.y;
-                                while y < bounds.bottom() {
-                                    let mut column = 0usize;
-                                    let mut x = bounds.origin.x;
-                                    while x < bounds.right() {
-                                        if (row + column).is_multiple_of(2) {
-                                            window.paint_quad(fill(
-                                                Bounds::new(point(x, y), size(tile, tile)),
-                                                checker_tile,
-                                            ));
-                                        }
-                                        column += 1;
-                                        x += tile;
-                                    }
-                                    row += 1;
-                                    y += tile;
-                                }
-                            },
+                            |_, _, _, _| {},
                         )
                         .absolute()
                         .inset_0(),
