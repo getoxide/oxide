@@ -97,6 +97,40 @@ fn pr_json(number: u32, title: &str, head: &str, merge_state: &str) -> serde_jso
     })
 }
 
+fn issue_json(number: u32, title: &str) -> serde_json::Value {
+    serde_json::json!({
+        "number": number,
+        "title": title,
+        "body": "Body.",
+        "state": "OPEN",
+        "stateReason": "",
+        "author": {"login": "me"},
+        "url": format!("https://github.com/fake/repo/issues/{number}"),
+        "createdAt": "2026-01-01T00:00:00Z",
+        "comments": [],
+        "assignees": [],
+        "labels": [],
+    })
+}
+
+fn issues_state(issues: &[serde_json::Value]) -> serde_json::Value {
+    serde_json::json!({"auth": "ok", "default_branch": "main", "prs": {}, "issues": issues})
+}
+
+/// Opens the issue detail of `number` from the Issues tab.
+fn open_issue(f: &Fixture, cx: &mut TestAppContext, number: u32) {
+    f.update(cx, |window, cx| {
+        window.click(format!("issue-row-{number}"), cx)
+    });
+    cx.run_until_parked();
+    f.update(cx, |window, _| {
+        assert!(
+            window.try_find("issue-detail-loaded").is_some(),
+            "detail loads"
+        );
+    });
+}
+
 fn open_panel(cx: &mut TestAppContext, state: serde_json::Value) -> Fixture {
     use std::future::Future as _;
 
@@ -314,7 +348,8 @@ fn a_disabled_merge_explains_why_on_hover_and_next_to_it(cx: &mut TestAppContext
 
 /// Lets entrance and exit animations finish.
 fn settle(cx: &mut TestAppContext) {
-    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
     cx.run_until_parked();
 }
 
@@ -420,4 +455,89 @@ fn merge_asks_for_confirmation_and_merges_only_after_merge_is_pressed(cx: &mut T
     cx.run_until_parked();
     let merges = f.calls_starting(&["pr", "merge", "5"]);
     assert_eq!(merges.len(), 1, "Merge merges once: {merges:?}");
+}
+
+#[gpui_kit::test]
+fn closing_an_issue_runs_at_once_and_offers_reopen(cx: &mut TestAppContext) {
+    let f = open_panel(cx, issues_state(&[issue_json(1, "Parser drops comments")]));
+    open_issue(&f, cx, 1);
+    f.update(cx, |window, _| {
+        assert_eq!(
+            window.find("issue-close-split-main").label(),
+            Some("Close issue")
+        );
+    });
+
+    f.update(cx, |window, cx| window.click("issue-close-split-main", cx));
+    cx.run_until_parked();
+    f.update(cx, |window, cx| {
+        assert!(!window.has_active_dialog(cx), "no confirmation")
+    });
+    assert_eq!(
+        f.calls_starting(&["issue", "close", "1"]),
+        [["issue", "close", "1", "--reason", "completed"]]
+    );
+    assert_eq!(
+        notification_count(&f, cx),
+        1,
+        "closing shows a notification"
+    );
+    f.update(cx, |window, _| {
+        assert!(
+            window.try_find("issue-reopen-btn").is_some(),
+            "the closed detail offers Reopen"
+        );
+    });
+
+    settle(cx);
+    f.update(cx, |window, cx| {
+        window.click("issue-closed-notification-reopen", cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(f.calls_starting(&["issue", "reopen", "1"]).len(), 1);
+    f.update(cx, |window, _| {
+        assert!(
+            window.try_find("issue-close-split-main").is_some(),
+            "reopened"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn a_close_reason_applies_only_to_the_issue_it_was_chosen_for(cx: &mut TestAppContext) {
+    let f = open_panel(
+        cx,
+        issues_state(&[
+            issue_json(1, "Parser drops comments"),
+            issue_json(2, "Lexer is slow"),
+        ]),
+    );
+    open_issue(&f, cx, 1);
+    f.update(cx, |window, cx| {
+        window.click("issue-close-split-toggle", cx)
+    });
+    cx.run_until_parked();
+    f.update(cx, |window, cx| window.click("issue-close-not-planned", cx));
+    cx.run_until_parked();
+    assert_eq!(
+        f.calls_starting(&["issue", "close", "1"]),
+        [["issue", "close", "1", "--reason", "not planned"]]
+    );
+
+    f.update(cx, |window, cx| window.click("issue-detail-back", cx));
+    cx.run_until_parked();
+    open_issue(&f, cx, 2);
+    f.update(cx, |window, _| {
+        assert_eq!(
+            window.find("issue-close-split-main").label(),
+            Some("Close issue"),
+            "the next issue's close button is back to completed"
+        );
+    });
+    f.update(cx, |window, cx| window.click("issue-close-split-main", cx));
+    cx.run_until_parked();
+    assert_eq!(
+        f.calls_starting(&["issue", "close", "2"]),
+        [["issue", "close", "2", "--reason", "completed"]]
+    );
 }

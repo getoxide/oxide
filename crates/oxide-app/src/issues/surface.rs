@@ -6,10 +6,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, Size,
@@ -724,6 +726,8 @@ impl IssuesSurface {
         let switching_issue = self.mode != IssuesMode::Detail(number);
         self.mode = IssuesMode::Detail(number);
         if switching_issue {
+            // A close reason is chosen for one issue; the next one starts from "completed".
+            self.close_reason = IssueCloseReason::Completed;
             self.detail_scroll_generation = self.detail_scroll_generation.wrapping_add(1);
             self.markdown_views.borrow_mut().clear();
             self.title_expanded = false;
@@ -1117,6 +1121,13 @@ impl IssuesSurface {
         self.submitting = true;
         self.error = None;
         cx.notify();
+        let window_handle = window.window_handle();
+        if reopen {
+            window.remove_notification1::<IssueClosedNotification>(
+                SharedString::from(number.to_string()),
+                cx,
+            );
+        }
 
         run_core(
             cx,
@@ -1135,6 +1146,12 @@ impl IssuesSurface {
                 } else {
                     if let Some(cache) = GithubProjectCache::try_entity(cx) {
                         cache.update(cx, |c, _| c.invalidate_issues_lists(pid));
+                    }
+                    if !reopen {
+                        let surface = cx.entity().downgrade();
+                        let _shown = cx.update_window(window_handle, |_, window, cx| {
+                            window.push_notification(closed_notification(number, surface), cx);
+                        });
                     }
                     this.fetch_detail(number, cx);
                     this.load_list(cx);
@@ -3322,7 +3339,7 @@ impl IssuesSurface {
                 } else if current_reason == IssueCloseReason::NotPlanned {
                     "Close as not planned".into()
                 } else {
-                    "Close as completed".into()
+                    "Close issue".into()
                 };
 
                 v_flex()
@@ -3344,7 +3361,7 @@ impl IssuesSurface {
                             disabled: self.submitting,
                             loading: self.submitting,
                             menu_disabled: self.submitting,
-                            tone: SplitButtonTone::Primary,
+                            tone: SplitButtonTone::Neutral,
                             menu_label: "Close reason".into(),
                             tooltip: None,
                             on_click: Rc::new(move |window, cx| {
@@ -4144,6 +4161,36 @@ impl IssuesSurface {
             )
             .into_any_element()
     }
+}
+
+struct IssueClosedNotification;
+
+/// "Issue #N closed", with Reopen.
+fn closed_notification(number: u32, surface: gpui_kit::WeakEntity<IssuesSurface>) -> Notification {
+    Notification::new()
+        .id1::<IssueClosedNotification>(SharedString::from(number.to_string()))
+        .message(format!("Issue #{number} closed."))
+        .action(move |_, _, cx| {
+            let surface = surface.clone();
+            Button::new("issue-closed-notification-reopen")
+                .label("Reopen")
+                .on_click(cx.listener(move |note, _, window, cx| {
+                    note.dismiss(window, cx);
+                    // Reopening removes this notification, which is being updated right now.
+                    let surface = surface.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _reopened = surface.update(cx, |this, cx| {
+                            this.close_or_reopen(
+                                number,
+                                true,
+                                IssueCloseReason::Completed,
+                                window,
+                                cx,
+                            );
+                        });
+                    });
+                }))
+        })
 }
 
 #[cfg(test)]
