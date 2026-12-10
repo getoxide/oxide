@@ -50,7 +50,9 @@ use crate::shared::markdown::{
 use crate::shared::markdown_editor::{MarkdownEditorProps, render_markdown_editor};
 use crate::shared::people::{PeopleCardProps, render_people_card};
 use crate::shared::reactions::{render_reaction_bar, toggle_reaction_groups};
-use crate::shared::split_button::{SplitButtonProps, render_split_button, render_split_menu_item};
+use crate::shared::split_button::{
+    SplitButtonProps, SplitButtonTone, render_split_button, split_menu_item,
+};
 use crate::shared::timeline::{
     TimelineCallbacks, TimelineItemProps, render_timeline_item, render_timeline_truncated_row,
 };
@@ -3342,35 +3344,23 @@ impl IssuesSurface {
                             disabled: self.submitting,
                             loading: self.submitting,
                             menu_disabled: self.submitting,
-                            risky: false,
+                            tone: SplitButtonTone::Primary,
+                            menu_label: "Close reason".into(),
                             tooltip: None,
-                            menu_open: None,
-                            on_menu_open_change: None,
                             on_click: Rc::new(move |window, cx| {
                                 entity_close.update(cx, |this, cx| {
                                     this.close_or_reopen(number, false, current_reason, window, cx);
                                 });
                             }),
-                            menu_content: Rc::new(move |_, cx| {
+                            menu: Rc::new(move |menu, _, _| {
                                 let e1 = entity_menu.clone();
                                 let e2 = entity_menu.clone();
-                                v_flex()
-                                    .w_full()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(palette.text_muted)
-                                            .child("Close reason"),
-                                    )
-                                    .child(render_split_menu_item(
+                                menu.label("Close reason")
+                                    .item(split_menu_item(
                                         "issue-close-completed",
                                         "Close as completed",
                                         "Done, closed, fixed, resolved",
                                         current_reason == IssueCloseReason::Completed,
-                                        false,
                                         false,
                                         Rc::new(move |window, cx| {
                                             e1.update(cx, |this, cx| {
@@ -3384,14 +3374,12 @@ impl IssuesSurface {
                                                 );
                                             });
                                         }),
-                                        cx,
                                     ))
-                                    .child(render_split_menu_item(
+                                    .item(split_menu_item(
                                         "issue-close-not-planned",
                                         "Close as not planned",
                                         "Won't fix, can't repro, duplicate, stale",
                                         current_reason == IssueCloseReason::NotPlanned,
-                                        false,
                                         false,
                                         Rc::new(move |window, cx| {
                                             e2.update(cx, |this, cx| {
@@ -3405,9 +3393,7 @@ impl IssuesSurface {
                                                 );
                                             });
                                         }),
-                                        cx,
                                     ))
-                                    .into_any_element()
                             }),
                         },
                         cx,

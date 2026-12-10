@@ -10,7 +10,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
-use gpui_kit::component::switch::Switch;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Selectable as _, Sizable as _,
     Size, StyledExt as _, h_flex,
@@ -35,7 +35,7 @@ use super::card_status;
 use super::logic::{
     MergeBox, MergeRowKind, RowState, Tone, Verdict, any_pull_request_left, conflicts_recomputing,
     count_deciding_checks, dedupe_checks, default_merge_method, format_create_pr_error,
-    mark_conflicts_recomputing, merge_action_label, merge_box_as, merge_method_help,
+    mark_conflicts_recomputing, merge_action_label, merge_box_as, merge_confirmation, merge_method_help,
     merge_method_label, restore_conflicts,
 };
 use super::merged_pr_linger_duration;
@@ -55,7 +55,9 @@ use crate::shared::markdown::{
 use crate::shared::markdown_editor::{MarkdownEditorProps, render_markdown_editor};
 use crate::shared::people::{PeopleCardProps, render_people_card};
 use crate::shared::reactions::{render_reaction_bar, toggle_reaction_groups};
-use crate::shared::split_button::{SplitButtonProps, render_split_button, render_split_menu_item};
+use crate::shared::split_button::{
+    SplitButtonProps, SplitButtonTone, render_split_button, split_menu_item,
+};
 use crate::shared::timeline::{
     TimelineCallbacks, TimelineItemProps, render_timeline_item, render_timeline_truncated_row,
 };
@@ -331,7 +333,6 @@ pub struct PullRequestsSurface {
     delete_branch_on_merge: bool,
     auto_merge: bool,
     manual_merge_chosen: bool,
-    merge_menu_open: bool,
     merge_in_flight: Option<MergeActionInFlight>,
     comment_input: Entity<TextareaState>,
     comment_preview: bool,
@@ -553,7 +554,6 @@ impl PullRequestsSurface {
             delete_branch_on_merge: false,
             auto_merge: false,
             manual_merge_chosen: false,
-            merge_menu_open: false,
             merge_in_flight: None,
             comment_input,
             comment_preview: false,
@@ -993,7 +993,6 @@ impl PullRequestsSurface {
         self.title_expanded = false;
         self.auto_merge = false;
         self.manual_merge_chosen = false;
-        self.merge_menu_open = false;
         self.unknown_merge_polls = 0;
         self.fetch_detail(number, cx);
     }
@@ -1014,8 +1013,7 @@ impl PullRequestsSurface {
             self._checks_anim_task = None;
             self.auto_merge = false;
             self.manual_merge_chosen = false;
-            self.merge_menu_open = false;
-            self.unknown_merge_polls = 0;
+                self.unknown_merge_polls = 0;
             self.copied_link = false;
             self._copy_reset_task = None;
         }
@@ -1428,7 +1426,6 @@ impl PullRequestsSurface {
         };
         self.selected_merge_method = Some(method);
         let delete_branch = self.delete_branch_on_merge;
-        self.merge_menu_open = false;
         self.merge_in_flight = Some(if auto {
             MergeActionInFlight::EnablingAutoMerge
         } else {
@@ -1458,11 +1455,46 @@ impl PullRequestsSurface {
         .detach();
     }
 
+    /// Asks before merging: a merge cannot be undone.
+    fn confirm_merge(
+        &mut self,
+        number: u32,
+        method: MergeMethod,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(d) = self.detail.as_ref() else {
+            return;
+        };
+        let confirmation = merge_confirmation(
+            number,
+            &d.pull_request.base,
+            &d.pull_request.head,
+            method,
+            self.delete_branch_on_merge,
+        );
+        let surface = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let surface = surface.clone();
+            alert
+                .confirm()
+                .title(confirmation.title.clone())
+                .description(confirmation.description.clone())
+                .ok_text("Merge")
+                .cancel_text("Cancel")
+                .on_ok(move |_, _, cx| {
+                    let _merged = surface.update(cx, |this, cx| {
+                        this.merge_pr(number, method, false, cx);
+                    });
+                    true
+                })
+        });
+    }
+
     fn disable_auto_merge(&mut self, number: u32, cx: &mut Context<Self>) {
         let Some(pid) = self.project_id else {
             return;
         };
-        self.merge_menu_open = false;
         self.merge_in_flight = Some(MergeActionInFlight::DisablingAutoMerge);
         self.submitting = true;
         self.error = None;
@@ -3859,7 +3891,6 @@ impl PullRequestsSurface {
 
         let entity_merge = cx.entity();
         let entity_menu = cx.entity();
-        let entity_menu_open = cx.entity();
         let methods = d.merge_methods.clone();
         let delete_branch = self.delete_branch_on_merge;
         let head_for_menu = d.pull_request.head.clone();
@@ -3893,14 +3924,12 @@ impl PullRequestsSurface {
                                     disabled: submitting || (!auto && (checks_running || !can_merge)),
                                     loading: self.merge_in_flight.is_some(),
                                     menu_disabled: submitting,
-                                    risky,
-                                    menu_open: Some(self.merge_menu_open),
-                                    on_menu_open_change: Some(Rc::new(move |open, _, cx| {
-                                        entity_menu_open.update(cx, |this, cx| {
-                                            this.merge_menu_open = open;
-                                            cx.notify();
-                                        });
-                                    })),
+                                    tone: if risky {
+                                        SplitButtonTone::Risky
+                                    } else {
+                                        SplitButtonTone::Primary
+                                    },
+                                    menu_label: "Merge options".into(),
                                     tooltip: if auto_merge_on {
                                         Some("Disable auto-merge for this pull request".into())
                                     } else if waiting_for_checks {
@@ -3910,113 +3939,69 @@ impl PullRequestsSurface {
                                             "Merge by itself once the required checks pass".into()
                                         })
                                     },
-                                    on_click: Rc::new(move |_, cx| {
+                                    on_click: Rc::new(move |window, cx| {
                                         entity_merge.update(cx, |this, cx| {
                                             if auto_merge_on {
                                                 this.disable_auto_merge(number, cx);
+                                            } else if auto {
+                                                this.merge_pr(number, method, true, cx);
                                             } else {
-                                                this.merge_pr(number, method, auto, cx);
+                                                this.confirm_merge(number, method, window, cx);
                                             }
                                         });
                                     }),
-                                    menu_content: Rc::new(move |_, cx| {
-                                        let mut col = v_flex().w_full().gap_1().child(
-                                            div()
-                                                .px_2()
-                                                .text_xs()
-                                                .font_semibold()
-                                                .text_color(palette.text_muted)
-                                                .child("Merge method"),
-                                        );
-
+                                    menu: Rc::new(move |mut menu, _, _| {
+                                        menu = menu.label("Merge method");
                                         for (idx, &m) in methods.iter().enumerate() {
                                             let em = entity_menu.clone();
-                                            col = col.child(render_split_menu_item(
+                                            menu = menu.item(split_menu_item(
                                                 SharedString::from(format!("pr-method-opt-{idx}")),
                                                 merge_method_label(m),
                                                 merge_method_help(m),
                                                 m == method && (manual_merge_chosen || !can_auto_merge),
                                                 auto_merge_on,
-                                                risky,
                                                 Rc::new(move |_, cx| {
                                                     em.update(cx, |this, cx| {
                                                         this.selected_merge_method = Some(m);
                                                         this.manual_merge_chosen = true;
-                                                        this.merge_menu_open = false;
                                                         cx.notify();
                                                     });
                                                 }),
-                                                cx,
                                             ));
                                         }
 
                                         if can_auto_merge && !auto_merge_on {
                                             let ea = entity_menu.clone();
-                                            col = col.child(render_split_menu_item(
+                                            menu = menu.item(split_menu_item(
                                                 "pr-method-auto",
                                                 "Merge when ready",
                                                 "GitHub merges it by itself once the required checks pass.",
                                                 !manual_merge_chosen,
                                                 false,
-                                                false,
                                                 Rc::new(move |_, cx| {
                                                     ea.update(cx, |this, cx| {
                                                         this.manual_merge_chosen = false;
-                                                        this.merge_menu_open = false;
                                                         cx.notify();
                                                     });
                                                 }),
-                                                cx,
                                             ));
                                         }
 
                                         let esw = entity_menu.clone();
-                                        col = col.child(
-                                            h_flex()
-                                                .w_full()
-                                                .mt_1()
-                                                .pt_2()
-                                                .px_2()
-                                                .gap_3()
-                                                .items_center()
-                                                .justify_between()
-                                                .border_t_1()
-                                                .border_color(palette.border)
-                                                .child(
-                                                    v_flex()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .gap(px(2.0))
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .font_semibold()
-                                                                .text_color(palette.text_bright)
-                                                                .child("Delete branch"),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(palette.text_muted)
-                                                                .child(format!(
-                                                                    "Removes {head_for_menu} from GitHub after merging."
-                                                                )),
-                                                        ),
-                                                )
-                                                .child(
-                                                    Switch::new("pr-delete-branch-switch")
-                                                        .checked(delete_branch)
-                                                        .on_change(move |next: &bool, _, cx| {
-                                                            let val = *next;
-                                                            esw.update(cx, |this, cx| {
-                                                                this.delete_branch_on_merge = val;
-                                                                cx.notify();
-                                                            });
-                                                        }),
-                                                ),
-                                        );
-
-                                        col.into_any_element()
+                                        menu.separator().item(split_menu_item(
+                                            "pr-delete-branch",
+                                            "Delete branch",
+                                            format!("Removes {head_for_menu} from GitHub after merging."),
+                                            delete_branch,
+                                            false,
+                                            Rc::new(move |_, cx| {
+                                                esw.update(cx, |this, cx| {
+                                                    this.delete_branch_on_merge =
+                                                        !this.delete_branch_on_merge;
+                                                    cx.notify();
+                                                });
+                                            }),
+                                        ))
                                     }),
                                 },
                                 cx,

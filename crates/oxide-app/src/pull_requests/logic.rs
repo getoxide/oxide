@@ -127,6 +127,35 @@ pub fn merge_method_label(method: MergeMethod) -> &'static str {
     }
 }
 
+/// What the merge confirmation says: the pull request, the base branch it lands on, and how.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeConfirmation {
+    pub title: String,
+    pub description: String,
+}
+
+pub fn merge_confirmation(
+    number: u32,
+    base: &str,
+    head: &str,
+    method: MergeMethod,
+    delete_branch: bool,
+) -> MergeConfirmation {
+    let how = match method {
+        MergeMethod::Merge => "with a merge commit",
+        MergeMethod::Squash => "as one squashed commit",
+        MergeMethod::Rebase => "by rebasing its commits",
+    };
+    let mut description = format!("{head} lands on {base} {how}. A merge cannot be undone.");
+    if delete_branch {
+        description.push_str(&format!(" The branch {head} is then deleted from GitHub."));
+    }
+    MergeConfirmation {
+        title: format!("Merge pull request #{number} into {base}?"),
+        description,
+    }
+}
+
 pub fn merge_method_help(method: MergeMethod) -> &'static str {
     match method {
         MergeMethod::Merge => "All commits are added to the base branch through a merge commit.",
@@ -467,6 +496,23 @@ pub fn format_create_pr_error(err: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_confirmation_names_the_pull_request_the_base_and_the_method() {
+        let c = merge_confirmation(42, "main", "feat/parser", MergeMethod::Squash, false);
+        assert_eq!(c.title, "Merge pull request #42 into main?");
+        assert_eq!(
+            c.description,
+            "feat/parser lands on main as one squashed commit. A merge cannot be undone."
+        );
+        let c = merge_confirmation(7, "release", "fix/x", MergeMethod::Merge, true);
+        assert_eq!(c.title, "Merge pull request #7 into release?");
+        assert_eq!(
+            c.description,
+            "fix/x lands on release with a merge commit. A merge cannot be undone. \
+             The branch fix/x is then deleted from GitHub."
+        );
+    }
 
     fn chk(name: &str, state: CheckState, required: bool) -> PullRequestCheck {
         PullRequestCheck {
