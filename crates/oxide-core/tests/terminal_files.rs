@@ -199,6 +199,40 @@ fn revealing_an_entry_shows_that_file_not_just_the_folder() {
 }
 
 #[test]
+fn revealing_a_code_file_shows_it_inside_its_project_or_folder() {
+    let f = fixture();
+    let system = Arc::new(RecordingSystem::default());
+    f.core.set_system(system.clone());
+    let repo = f.home.join("repo");
+    std::fs::create_dir_all(repo.join("assets")).unwrap();
+    std::fs::write(repo.join("assets/logo.png"), [0_u8, 1, 2]).unwrap();
+    let project = f.core.add_project(repo.to_str().unwrap()).unwrap();
+
+    f.core
+        .reveal_project_file(project.id, "assets/logo.png")
+        .unwrap();
+    f.core
+        .reveal_folder_file(repo.to_str().unwrap(), "assets/logo.png")
+        .unwrap();
+    let file = repo.canonicalize().unwrap().join("assets/logo.png");
+    assert_eq!(
+        system.revealed.lock_recover().as_slice(),
+        [file.clone(), file]
+    );
+
+    assert!(matches!(
+        f.core.reveal_project_file(project.id, "../outside"),
+        Err(Error::InvalidPath(_))
+    ));
+    assert!(matches!(
+        f.core
+            .reveal_folder_file(repo.to_str().unwrap(), "../outside"),
+        Err(Error::InvalidPath(_))
+    ));
+    assert_eq!(system.revealed.lock_recover().len(), 2);
+}
+
+#[test]
 fn a_file_is_created_only_in_the_folder_the_caller_saw() {
     if !support::unix_only("a POSIX shell") {
         return;
