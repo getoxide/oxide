@@ -110,9 +110,16 @@ pub fn render_split_button(props: SplitButtonProps, cx: &App) -> AnyElement {
                                 .color(fg_col),
                         ),
                 )
-                .child(div().min_w_0().whitespace_nowrap().text_ellipsis().child(label))
+                .child(
+                    div()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(label),
+                )
         } else {
-            btn.when_some(props.icon, |btn, icon| btn.icon(icon)).label(label)
+            btn.when_some(props.icon, |btn, icon| btn.icon(icon))
+                .label(label)
         }
     })
     .on_click(move |_, window, cx| on_click(window, cx));

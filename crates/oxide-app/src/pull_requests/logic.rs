@@ -534,8 +534,14 @@ mod tests {
             merge_disabled_reason(MergeState::Clean, true, "main").as_deref(),
             Some("Checks are still running. Merge is available when they finish.")
         );
-        assert_eq!(merge_disabled_reason(MergeState::Clean, false, "main"), None);
-        assert_eq!(merge_disabled_reason(MergeState::Unstable, false, "main"), None);
+        assert_eq!(
+            merge_disabled_reason(MergeState::Clean, false, "main"),
+            None
+        );
+        assert_eq!(
+            merge_disabled_reason(MergeState::Unstable, false, "main"),
+            None
+        );
     }
 
     #[test]

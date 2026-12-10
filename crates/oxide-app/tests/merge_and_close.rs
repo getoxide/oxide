@@ -12,8 +12,7 @@ use std::sync::Arc;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, TestAppContext, WindowBounds, WindowOptions, px,
-    size,
+    AnyWindowHandle, AppContext as _, Bounds, TestAppContext, WindowBounds, WindowOptions, px, size,
 };
 use oxide_app_lib::init_app;
 use oxide_app_lib::storage::UiStorage;
@@ -171,10 +170,15 @@ fn prs_state(prs: &[serde_json::Value]) -> serde_json::Value {
 fn open_pr(f: &Fixture, cx: &mut TestAppContext, number: u32) {
     f.update(cx, |window, cx| window.click("dock-tab-prs", cx));
     cx.run_until_parked();
-    f.update(cx, |window, cx| window.click(format!("pr-row-{number}"), cx));
+    f.update(cx, |window, cx| {
+        window.click(format!("pr-row-{number}"), cx)
+    });
     cx.run_until_parked();
     f.update(cx, |window, _| {
-        assert!(window.try_find("pr-detail-loaded").is_some(), "detail loads");
+        assert!(
+            window.try_find("pr-detail-loaded").is_some(),
+            "detail loads"
+        );
     });
 }
 
@@ -182,7 +186,12 @@ fn painted_text(window: &gpui_kit::Window) -> String {
     window
         .elements()
         .iter()
-        .flat_map(|e| [e.label().map(str::to_string), e.description().map(str::to_string)])
+        .flat_map(|e| {
+            [
+                e.label().map(str::to_string),
+                e.description().map(str::to_string),
+            ]
+        })
         .flatten()
         .collect::<Vec<_>>()
         .join("\n")
@@ -211,7 +220,11 @@ fn merge_button_and_method_menu_work_from_the_keyboard(cx: &mut TestAppContext) 
     );
     open_pr(&f, cx, 5);
     let before = f.update(cx, |window, _| {
-        window.find("pr-merge-split-main").label().unwrap().to_string()
+        window
+            .find("pr-merge-split-main")
+            .label()
+            .unwrap()
+            .to_string()
     });
 
     // The Terminal composer keeps Tab for the shell, so the panel after it is reached
@@ -231,7 +244,10 @@ fn merge_button_and_method_menu_work_from_the_keyboard(cx: &mut TestAppContext) 
     f.update(cx, |window, cx| window.press("enter", cx));
     cx.run_until_parked();
     f.update(cx, |window, _| {
-        assert!(window.try_find("pr-method-opt-0").is_some(), "Enter opens the method menu");
+        assert!(
+            window.try_find("pr-method-opt-0").is_some(),
+            "Enter opens the method menu"
+        );
     });
     // The first method is the current one; ↓ moves past it to the next, Enter picks that.
     for key in ["down", "down", "enter"] {
@@ -239,8 +255,15 @@ fn merge_button_and_method_menu_work_from_the_keyboard(cx: &mut TestAppContext) 
         cx.run_until_parked();
     }
     let after = f.update(cx, |window, _| {
-        assert!(window.try_find("pr-method-opt-0").is_none(), "choosing closes the menu");
-        window.find("pr-merge-split-main").label().unwrap().to_string()
+        assert!(
+            window.try_find("pr-method-opt-0").is_none(),
+            "choosing closes the menu"
+        );
+        window
+            .find("pr-merge-split-main")
+            .label()
+            .unwrap()
+            .to_string()
     });
     assert_ne!(after, before, "↓ and Enter choose another merge method");
 
@@ -252,7 +275,10 @@ fn merge_button_and_method_menu_work_from_the_keyboard(cx: &mut TestAppContext) 
     f.update(cx, |window, cx| window.press("space", cx));
     cx.run_until_parked();
     f.update(cx, |window, cx| {
-        assert!(window.has_active_dialog(cx), "Space on Merge opens the confirmation");
+        assert!(
+            window.has_active_dialog(cx),
+            "Space on Merge opens the confirmation"
+        );
     });
     assert!(f.calls_starting(&["pr", "merge"]).is_empty());
 }
@@ -267,7 +293,11 @@ fn a_disabled_merge_explains_why_on_hover_and_next_to_it(cx: &mut TestAppContext
     f.update(cx, |window, _| {
         let main = window.find("pr-merge-split-main");
         let reason = "This branch has conflicts with main. Resolve them to merge.";
-        assert_eq!(main.description(), Some(reason), "the hover tooltip says why");
+        assert_eq!(
+            main.description(),
+            Some(reason),
+            "the hover tooltip says why"
+        );
         let note = window.find("pr-merge-disabled-reason");
         assert!(note.visible(), "the reason is written next to the button");
         assert!(
@@ -277,7 +307,76 @@ fn a_disabled_merge_explains_why_on_hover_and_next_to_it(cx: &mut TestAppContext
     });
     f.update(cx, |window, cx| window.click("pr-merge-split-main", cx));
     cx.run_until_parked();
-    f.update(cx, |window, cx| assert!(!window.has_active_dialog(cx), "Merge is disabled"));
+    f.update(cx, |window, cx| {
+        assert!(!window.has_active_dialog(cx), "Merge is disabled")
+    });
+}
+
+/// Lets entrance and exit animations finish.
+fn settle(cx: &mut TestAppContext) {
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+}
+
+fn notification_count(f: &Fixture, cx: &mut TestAppContext) -> usize {
+    f.update(cx, |window, cx| window.notifications(cx).len())
+}
+
+#[gpui_kit::test]
+fn closing_a_pull_request_runs_at_once_and_offers_reopen(cx: &mut TestAppContext) {
+    let f = open_panel(
+        cx,
+        prs_state(&[pr_json(5, "Add the parser", "feat/parser", "CLEAN")]),
+    );
+    open_pr(&f, cx, 5);
+    f.update(cx, |window, _| {
+        assert!(
+            window.try_find("pr-close-btn").is_none(),
+            "Close is not by Merge"
+        );
+    });
+
+    // Close lives in the "⋯" menu and runs without a confirmation.
+    f.update(cx, |window, cx| window.click("pr-detail-more", cx));
+    cx.run_until_parked();
+    f.update(cx, |window, cx| window.click("pr-detail-close", cx));
+    cx.run_until_parked();
+    assert_eq!(f.calls_starting(&["pr", "close", "5"]).len(), 1);
+    assert_eq!(
+        notification_count(&f, cx),
+        1,
+        "closing shows a notification"
+    );
+
+    // The closed detail stays open and offers Reopen.
+    f.update(cx, |window, cx| window.click("pr-reopen-btn", cx));
+    cx.run_until_parked();
+    assert_eq!(f.calls_starting(&["pr", "reopen", "5"]).len(), 1);
+    f.update(cx, |window, _| {
+        assert!(
+            window.try_find("pr-merge-split-main").is_some(),
+            "reopened: Merge is back"
+        );
+    });
+    settle(cx);
+    assert_eq!(
+        notification_count(&f, cx),
+        0,
+        "reopening clears the stale notification"
+    );
+
+    // The notification's Reopen undoes a close too.
+    f.update(cx, |window, cx| window.click("pr-detail-more", cx));
+    cx.run_until_parked();
+    f.update(cx, |window, cx| window.click("pr-detail-close", cx));
+    cx.run_until_parked();
+    assert_eq!(f.calls_starting(&["pr", "close", "5"]).len(), 2);
+    settle(cx);
+    f.update(cx, |window, cx| {
+        window.click("pr-closed-notification-reopen", cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(f.calls_starting(&["pr", "reopen", "5"]).len(), 2);
 }
 
 #[gpui_kit::test]
@@ -293,15 +392,27 @@ fn merge_asks_for_confirmation_and_merges_only_after_merge_is_pressed(cx: &mut T
     f.update(cx, |window, cx| {
         assert!(window.has_active_dialog(cx), "Merge opens a confirmation");
         let text = painted_text(window);
-        assert!(text.contains("#5"), "the dialog names the pull request: {text}");
-        assert!(text.contains("main"), "the dialog names the target branch: {text}");
+        assert!(
+            text.contains("#5"),
+            "the dialog names the pull request: {text}"
+        );
+        assert!(
+            text.contains("main"),
+            "the dialog names the target branch: {text}"
+        );
     });
-    assert!(f.calls_starting(&["pr", "merge"]).is_empty(), "nothing merges before Merge");
+    assert!(
+        f.calls_starting(&["pr", "merge"]).is_empty(),
+        "nothing merges before Merge"
+    );
 
     f.update(cx, |window, cx| window.click("cancel", cx));
     cx.run_until_parked();
     f.update(cx, |window, cx| assert!(!window.has_active_dialog(cx)));
-    assert!(f.calls_starting(&["pr", "merge"]).is_empty(), "Cancel does not merge");
+    assert!(
+        f.calls_starting(&["pr", "merge"]).is_empty(),
+        "Cancel does not merge"
+    );
 
     f.update(cx, |window, cx| window.click("pr-merge-split-main", cx));
     cx.run_until_parked();
