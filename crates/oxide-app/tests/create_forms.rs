@@ -1,0 +1,68 @@
+//! New issue and New pull request on the shared skeleton (ADR-0030): navigation, title,
+//! meta row, properties, body and a footer whose create button is always visible; errors sit
+//! under their field. Against the fake `gh`.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration tests: a failed unwrap or panic is a test failure"
+)]
+
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{Bounds, Pixels, TestAppContext, px};
+
+mod common;
+use common::{Fixture, issues_state, open_panel, open_panel_sized};
+
+fn bounds(f: &Fixture, cx: &mut TestAppContext, id: &'static str) -> Bounds<Pixels> {
+    f.update(cx, |window, _| window.find(id).bounds())
+}
+
+/// Asserts each element starts below the one before it.
+fn assert_top_to_bottom(f: &Fixture, cx: &mut TestAppContext, ids: &[&'static str]) {
+    for pair in ids.windows(2) {
+        let above = bounds(f, cx, pair[0]);
+        let below = bounds(f, cx, pair[1]);
+        assert!(
+            below.top() >= above.bottom() - px(1.0),
+            "{} {below:?} comes after {} {above:?}",
+            pair[1],
+            pair[0]
+        );
+    }
+}
+
+/// Opens New issue; without templates it goes straight to the form.
+fn open_new_issue(f: &Fixture, cx: &mut TestAppContext) {
+    f.update(cx, |window, cx| window.click("issues-new-btn", cx));
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn new_issue_follows_the_shared_skeleton(cx: &mut TestAppContext) {
+    let f = open_panel(cx, &issues_state(&[]));
+    open_new_issue(&f, cx);
+    assert_top_to_bottom(
+        &f,
+        cx,
+        &[
+            "issue-create-back",
+            "issue-create-title",
+            "issue-create-prop-assignees",
+            "issue-create-body",
+            "issue-create-footer",
+        ],
+    );
+}
+
+#[gpui_kit::test]
+fn new_issue_create_is_visible_in_a_small_window(cx: &mut TestAppContext) {
+    let f = open_panel_sized(cx, &issues_state(&[]), 1064.0, 560.0);
+    open_new_issue(&f, cx);
+    let submit = bounds(&f, cx, "issue-create-submit");
+    let footer = bounds(&f, cx, "issue-create-footer");
+    assert!(
+        submit.bottom() <= px(560.0) && submit.top() >= footer.top(),
+        "Create issue {submit:?} is in the footer {footer:?}, inside the window"
+    );
+}

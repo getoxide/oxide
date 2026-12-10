@@ -2529,16 +2529,17 @@ impl IssuesSurface {
             .child(
                 h_flex()
                     .w_full()
-                    .h_9()
-                    .px_3()
-                    .gap_2()
+                    .px(space::SM)
+                    .py(space::SM)
+                    .gap(space::SM)
                     .items_center()
                     .border_b_1()
                     .border_color(palette.border)
                     .child(
                         Button::new("issue-create-back")
                             .ghost()
-                            .xsmall()
+                            .with_size(ButtonRole::Toolbar.size())
+                            .text_color(palette.text_muted)
                             .icon(IconName::ArrowLeft)
                             .label(if has_templates { "Templates" } else { "Issues" })
                             .disabled(self.submitting)
@@ -2550,6 +2551,16 @@ impl IssuesSurface {
                                 }
                                 cx.notify();
                             })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(palette.text_bright)
+                            .child(heading),
                     ),
             )
             .child(
@@ -2557,69 +2568,24 @@ impl IssuesSurface {
                     .id("issue-create-scroll")
                     .flex_1()
                     .min_h_0()
-                    .p_3()
-                    .gap_3()
+                    .px(space::LG)
+                    .py(space::MD)
+                    .gap(space::LG)
                     .overflow_y_scrollbar()
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(render_issue_state_icon(IssuePhase::Open, 16.0, cx))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(palette.text_bright)
-                                    .child(heading),
-                            ),
-                    )
-                    .child(
                         v_flex()
-                            .gap_1p5()
+                            .id("issue-create-title")
+                            .test_support()
+                            .gap(space::XS)
                             .child(
                                 div()
                                     .text_xs()
                                     .font_semibold()
                                     .text_color(palette.text_bright)
-                                    .child("Add a title *"),
+                                    .child("Title"),
                             )
-                            .child(Input::new(&self.create_title_input).small()),
+                            .child(Input::new(&self.create_title_input)),
                     )
-                    .child(if let Some(elements) = form_elements {
-                        self.render_template_form_fields(&elements, &md_ctx, cx)
-                    } else {
-                        v_flex()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(palette.text_bright)
-                                    .child("Description"),
-                            )
-                            .child(render_markdown_editor(
-                                MarkdownEditorProps {
-                                    id_prefix: "issue-create-md",
-                                    textarea: &self.create_body_input,
-                                    preview_active: self.create_body_preview,
-                                    disabled: self.submitting,
-                                    md: md_ctx,
-                                    on_toggle_preview: Arc::new(move |preview, _, cx| {
-                                        entity_preview.update(cx, |this, cx| {
-                                            this.create_body_preview = preview;
-                                            cx.notify();
-                                        });
-                                    }),
-                                    on_submit: Some(Arc::new(move |_, cx| {
-                                        entity_submit.update(cx, |this, cx| {
-                                            this.submit_create(cx);
-                                        });
-                                    })),
-                                },
-                                cx,
-                            ))
-                            .into_any_element()
-                    })
                     .child(render_people_card(
                         PeopleCardProps {
                             id_prefix: "issue-create",
@@ -2663,17 +2629,66 @@ impl IssuesSurface {
                         },
                         cx,
                     ))
+                    .child(div().id("issue-create-body").test_support().w_full().child(
+                        if let Some(elements) = form_elements {
+                            self.render_template_form_fields(&elements, &md_ctx, cx)
+                        } else {
+                            v_flex()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(palette.text_bright)
+                                        .child("Description"),
+                                )
+                                .child(render_markdown_editor(
+                                    MarkdownEditorProps {
+                                        id_prefix: "issue-create-md",
+                                        textarea: &self.create_body_input,
+                                        preview_active: self.create_body_preview,
+                                        disabled: self.submitting,
+                                        md: md_ctx,
+                                        on_toggle_preview: Arc::new(move |preview, _, cx| {
+                                            entity_preview.update(cx, |this, cx| {
+                                                this.create_body_preview = preview;
+                                                cx.notify();
+                                            });
+                                        }),
+                                        on_submit: Some(Arc::new(move |_, cx| {
+                                            entity_submit.update(cx, |this, cx| {
+                                                this.submit_create(cx);
+                                            });
+                                        })),
+                                    },
+                                    cx,
+                                ))
+                                .into_any_element()
+                        },
+                    )),
+            )
+            .child(
+                v_flex()
+                    .id("issue-create-footer")
+                    .test_support()
+                    .w_full()
+                    .px(space::LG)
+                    .py(space::SM)
+                    .gap(space::SM)
+                    .border_t_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
                     .when_some(self.error.clone(), |col, err| {
                         col.child(div().text_xs().text_color(palette.error).child(err))
                     })
                     .child(
                         h_flex()
                             .justify_end()
-                            .gap_2()
+                            .gap(space::SM)
                             .child(
                                 Button::new("issue-create-cancel")
-                                    .outline()
-                                    .small()
+                                    .ghost()
+                                    .with_size(ButtonRole::Command.size())
                                     .disabled(self.submitting)
                                     .label("Cancel")
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2684,7 +2699,7 @@ impl IssuesSurface {
                             .child(
                                 Button::new("issue-create-submit")
                                     .primary()
-                                    .small()
+                                    .with_size(ButtonRole::Command.size())
                                     .disabled(self.submitting)
                                     .material_loading(
                                         "issue-create-submit-spinner",
@@ -2695,7 +2710,7 @@ impl IssuesSurface {
                                         } else {
                                             "Create issue"
                                         },
-                                        Size::Small,
+                                        ButtonRole::Command.size(),
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| this.submit_create(cx))),
                             ),
