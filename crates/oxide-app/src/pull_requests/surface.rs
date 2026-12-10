@@ -2136,6 +2136,8 @@ impl Render for PullRequestsSurface {
                                     .outline()
                                     .small()
                                     .selected(self.mine_filter)
+                                    .toggled(self.mine_filter)
+                                    .when(self.mine_filter, |b| b.icon(IconName::Check))
                                     .label("Mine")
                                     .tooltip("Only pull requests you opened")
                                     .on_click(cx.listener(|this, _, _, cx| {

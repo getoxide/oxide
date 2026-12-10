@@ -1989,33 +1989,32 @@ impl Render for IssuesSurface {
                             .child(
                                 Popover::new("issues-filter-popover")
                                     .trigger(
-                                        Button::new("issues-filter-trigger")
+                                        Button::new("issues-filter-state")
                                             .outline()
                                             .small()
-                                            .selected(closed_filter || mine_filter)
                                             .icon(IconName::ChevronDown)
-                                            .label(if closed_filter {
-                                                "Closed"
-                                            } else if mine_filter {
-                                                "Mine"
-                                            } else {
-                                                "Open"
-                                            }),
+                                            .label(if closed_filter { "Closed" } else { "Open" })
+                                            .tooltip("Which issues to show"),
                                     )
                                     .content(move |_, _, _| {
                                         let se1 = surface_entity.clone();
                                         let se2 = surface_entity.clone();
-                                        let se3 = surface_entity.clone();
+                                        let choice = |id: &'static str, label: &'static str, chosen: bool| {
+                                            Button::new(id)
+                                                .ghost()
+                                                .xsmall()
+                                                .w_full()
+                                                .justify_start()
+                                                .selected(chosen)
+                                                .toggled(chosen)
+                                                .when(chosen, |b| b.icon(IconName::Check))
+                                                .label(label)
+                                        };
                                         v_flex()
-                                            .w(px(160.0))
-                                            .gap_1()
+                                            .w(rems(10.0))
+                                            .gap(space::XXS)
                                             .child(
-                                                Button::new("issues-filter-open-btn")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .w_full()
-                                                    .selected(!closed_filter)
-                                                    .label("Open")
+                                                choice("issues-filter-open-btn", "Open", !closed_filter)
                                                     .on_click(move |_, _, cx| {
                                                         se1.update(cx, |this, cx| {
                                                             this.closed_filter = false;
@@ -2024,12 +2023,7 @@ impl Render for IssuesSurface {
                                                     }),
                                             )
                                             .child(
-                                                Button::new("issues-filter-closed-btn")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .w_full()
-                                                    .selected(closed_filter)
-                                                    .label("Closed")
+                                                choice("issues-filter-closed-btn", "Closed", closed_filter)
                                                     .on_click(move |_, _, cx| {
                                                         se2.update(cx, |this, cx| {
                                                             this.closed_filter = true;
@@ -2037,21 +2031,21 @@ impl Render for IssuesSurface {
                                                         });
                                                     }),
                                             )
-                                            .child(
-                                                Button::new("issues-filter-mine")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .w_full()
-                                                    .selected(mine_filter)
-                                                    .label("Assigned to me")
-                                                    .on_click(move |_, _, cx| {
-                                                        se3.update(cx, |this, cx| {
-                                                            this.mine_filter = !this.mine_filter;
-                                                            this.load_list(cx);
-                                                        });
-                                                    }),
-                                            )
                                     }),
+                            )
+                            .child(
+                                Button::new("issues-filter-mine")
+                                    .outline()
+                                    .small()
+                                    .selected(mine_filter)
+                                    .toggled(mine_filter)
+                                    .when(mine_filter, |b| b.icon(IconName::Check))
+                                    .label("Mine")
+                                    .tooltip("Only issues assigned to me")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.mine_filter = !this.mine_filter;
+                                        this.load_list(cx);
+                                    })),
                             )
                             .child(
                                 div().id("issues-new-btn").test_support().child(

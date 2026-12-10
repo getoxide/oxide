@@ -297,3 +297,49 @@ fn an_empty_list_shows_a_single_new_button(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(count_labelled(&f, cx, "New pull request"), 1);
 }
+
+/// The Mine toggle with `id` is off, then on after a click: on, it is checked and shows a
+/// check mark, so it is wider, not only another colour.
+fn assert_mine_toggles_by_more_than_colour(f: &Fixture, cx: &mut TestAppContext, id: &'static str) {
+    let off = f.update(cx, |window, _| window.find(id));
+    assert_eq!(off.checked(), Some(false), "Mine starts off");
+    f.update(cx, |window, cx| window.click(id, cx));
+    settle(cx);
+    let on = f.update(cx, |window, _| window.find(id));
+    assert_eq!(on.checked(), Some(true), "Mine is on");
+    assert!(
+        on.bounds().size.width > off.bounds().size.width,
+        "on shows a check mark: {:?} vs {:?}",
+        on.bounds(),
+        off.bounds()
+    );
+}
+
+#[gpui_kit::test]
+fn the_pull_request_mine_filter_differs_by_more_than_colour(cx: &mut TestAppContext) {
+    let f = open_panel(cx, &prs_state(&many_prs(2)));
+    f.update(cx, |window, cx| window.click("dock-tab-prs", cx));
+    cx.run_until_parked();
+    assert_mine_toggles_by_more_than_colour(&f, cx, "prs-filter-mine");
+}
+
+#[gpui_kit::test]
+fn the_issue_filter_is_a_state_choice_and_an_assigned_to_me_toggle(cx: &mut TestAppContext) {
+    let f = open_panel(cx, &issues_state(&many_issues(2)));
+    f.update(cx, |window, _| {
+        assert_eq!(window.find("issues-filter-state").label(), Some("Open"));
+    });
+    assert_mine_toggles_by_more_than_colour(&f, cx, "issues-filter-mine");
+    let last = f.calls_starting(&["issue", "list"]).pop().unwrap();
+    assert!(
+        last.windows(2).any(|w| w == ["--assignee", "@me"]),
+        "Mine asks for the issues assigned to me: {last:?}"
+    );
+    f.update(cx, |window, _| {
+        assert_eq!(
+            window.find("issues-filter-state").label(),
+            Some("Open"),
+            "the state choice stays apart from Mine"
+        );
+    });
+}
