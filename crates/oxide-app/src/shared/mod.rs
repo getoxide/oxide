@@ -1,7 +1,9 @@
 //! Shared GitHub UI primitives: images/lightbox, avatars, Markdown, composer, reactions,
 //! split button, people/labels card, and Activity Timeline.
 
+pub mod action_error;
 pub mod avatar;
+pub mod gh_setup;
 pub mod github_cache;
 pub mod images;
 pub mod loading;

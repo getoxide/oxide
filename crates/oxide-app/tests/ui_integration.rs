@@ -8254,3 +8254,239 @@ fn titlebar_toolbar_buttons_are_24_px(cx: &mut TestAppContext) {
     })
     .expect("update window");
 }
+
+/// Puts the oxide-core fake `gh` with `state` (its `state.json`) alone on Core's search path,
+/// adds a Project and opens a workspace with a Terminal in it.
+fn github_surface_fixture(
+    cx: &mut TestAppContext,
+    state: Option<serde_json::Value>,
+) -> (
+    tempfile::TempDir,
+    gpui_kit::AnyWindowHandle,
+    Entity<WorkspaceShell>,
+    u32,
+) {
+    use std::path::Path;
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let bin_dir = temp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+    if let Some(state) = state {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../oxide-core/fixtures/gh");
+        for name in ["gh", "gh.py", "gh.cmd"] {
+            std::fs::copy(fixture.join(name), bin_dir.join(name)).expect("copy fake gh");
+        }
+        std::fs::write(bin_dir.join("state.json"), state.to_string()).expect("write gh state");
+    }
+    let core = Arc::new(Core::open(temp.path().join("home")).expect("open core"));
+    core.set_gh_search_path(Some(vec![bin_dir]));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.load_projects(cx);
+            m.open_terminal(Some(project.id), cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    (temp, handle, shell, project.id)
+}
+
+fn shows(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle, id: &'static str) -> bool {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.try_find(id).is_some()
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn signed_out_gh_offers_to_type_the_sign_in_command_in_a_terminal(cx: &mut TestAppContext) {
+    let (_temp, handle, shell, project_id) =
+        github_surface_fixture(cx, Some(serde_json::json!({"auth": "logged_out"})));
+    cx.update_window(handle, |_, window, cx| {
+        window.click("titlebar-toggle-dock", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    wait_until(cx, "issues offer to sign in", |cx| {
+        shows(cx, handle, "issues-gh-fix")
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.click("dock-tab-prs", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    wait_until(cx, "pull requests offer to sign in", |cx| {
+        shows(cx, handle, "prs-gh-fix")
+    });
+
+    let tabs_before = cx.update(|cx| shell.read(cx).model().read(cx).tabs.len());
+    cx.update_window(handle, |_, window, cx| {
+        window.click("prs-gh-fix", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let model = shell.read(cx).model().read(cx);
+        assert_eq!(model.tabs.len(), tabs_before + 1, "a new Terminal opens");
+        assert_eq!(
+            model.selected_tab().and_then(|t| t.project_id),
+            Some(project_id)
+        );
+        let terminal = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        // Typed, not run: a run command leaves the command line empty.
+        assert_eq!(terminal.read(cx).command_line(cx), "gh auth login");
+        assert!(terminal.read(cx).has_input_focus(window, cx));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn missing_gh_says_so_and_offers_the_install_step(cx: &mut TestAppContext) {
+    let (_temp, handle, _shell, _project_id) = github_surface_fixture(cx, None);
+    cx.update_window(handle, |_, window, cx| {
+        window.click("titlebar-toggle-dock", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    wait_until(cx, "issues offer to install gh", |cx| {
+        shows(cx, handle, "issues-gh-fix")
+    });
+    assert!(shows(cx, handle, "issues-gh-recheck"));
+}
+
+fn one_issue_state() -> serde_json::Value {
+    serde_json::json!({
+        "auth": "ok",
+        "viewer": "me",
+        "issues": [{
+            "number": 1,
+            "title": "Synthetic issue",
+            "body": "Synthetic body",
+            "state": "OPEN",
+            "stateReason": "",
+            "author": {"login": "me"},
+            "url": "https://github.com/fake/repo/issues/1",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "comments": [],
+            "assignees": [],
+            "labels": []
+        }]
+    })
+}
+
+fn write_gh_state(temp: &tempfile::TempDir, state: &serde_json::Value) {
+    std::fs::write(temp.path().join("bin/state.json"), state.to_string()).expect("write gh state");
+}
+
+#[gpui_kit::test]
+fn a_transient_github_error_offers_reload_and_goes_once_github_answers(cx: &mut TestAppContext) {
+    let mut state = one_issue_state();
+    state["fail"] = serde_json::json!({
+        "issue list": "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com"
+    });
+    let (temp, handle, _shell, _project_id) = github_surface_fixture(cx, Some(state));
+    cx.update_window(handle, |_, window, cx| {
+        window.click("titlebar-toggle-dock", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    wait_until(cx, "the list error offers Reload", |cx| {
+        shows(cx, handle, "issues-error-reload")
+    });
+    assert!(!shows(cx, handle, "issue-row-1"));
+
+    write_gh_state(&temp, &one_issue_state());
+    cx.update_window(handle, |_, window, cx| {
+        window.click("issues-error-reload", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    wait_until(cx, "the list loads after Reload", |cx| {
+        shows(cx, handle, "issue-row-1")
+    });
+    assert!(!shows(cx, handle, "issues-error"));
+}
+
+#[gpui_kit::test]
+fn a_failed_github_action_says_so_next_to_it_and_goes_once_it_works(cx: &mut TestAppContext) {
+    let mut state = one_issue_state();
+    state["fail"] = serde_json::json!({
+        "issue close": "GraphQL: Resource not accessible by integration (closeIssue)"
+    });
+    let (temp, handle, _shell, _project_id) = github_surface_fixture(cx, Some(state));
+    cx.update_window(handle, |_, window, cx| {
+        window.click("titlebar-toggle-dock", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    wait_until(cx, "the issue is listed", |cx| {
+        shows(cx, handle, "issue-row-1")
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.click("issue-row-1", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    wait_until(cx, "the close action shows", |cx| {
+        shows(cx, handle, "issue-close-split-main")
+    });
+
+    let click_close = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.click("issue-close-split-main", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    };
+    click_close(cx);
+    wait_until(cx, "the close error shows", |cx| {
+        shows(cx, handle, "issues-error")
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let error = window.find("issues-error").bounds();
+        let action = window.find("issue-close-split-main").bounds();
+        let gap = if error.bottom() <= action.top() {
+            action.top() - error.bottom()
+        } else {
+            error.top() - action.bottom()
+        };
+        assert!(
+            gap >= px(0.0) && gap <= px(16.0),
+            "the error sits next to the action: {error:?} vs {action:?}"
+        );
+        // A non-transient failure has nothing to reload.
+        assert!(window.try_find("issues-error-reload").is_none());
+        window.click("issues-error-dismiss", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("issues-error").is_none(), "dismissed");
+    })
+    .unwrap();
+
+    click_close(cx);
+    wait_until(cx, "the close error shows again", |cx| {
+        shows(cx, handle, "issues-error")
+    });
+    write_gh_state(&temp, &one_issue_state());
+    click_close(cx);
+    wait_until(cx, "the error goes once closing works", |cx| {
+        !shows(cx, handle, "issues-error")
+    });
+}

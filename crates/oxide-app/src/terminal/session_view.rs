@@ -846,6 +846,20 @@ impl TerminalSessionView {
         }
     }
 
+    /// What the command line holds, not yet run.
+    pub fn command_line(&self, cx: &App) -> String {
+        self.composer.read(cx).value().to_string()
+    }
+
+    /// Types `command` in the command line, caret at its end, without running it: the user reads
+    /// it and presses Enter.
+    pub fn type_command(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |input, cx| {
+            set_command_line(input, command, window, cx);
+        });
+        cx.notify();
+    }
+
     pub fn has_input_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus_handle.is_focused(window)
             || self.composer.read(cx).focus_handle(cx).is_focused(window)

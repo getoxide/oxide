@@ -102,6 +102,12 @@ if args[:2] == ["auth", "status"]:
     sys.stderr.write("You are not logged into any GitHub hosts. To log in, run: gh auth login\n")
     sys.exit(1)
 
+# "fail" maps a command ("issue list", "pr merge") to the message it fails with on stderr.
+failure = state.get("fail", {}).get(" ".join(args[:2]))
+if failure:
+    sys.stderr.write(failure + "\n")
+    sys.exit(1)
+
 if args[:2] == ["repo", "view"]:
     repo = {
         "mergeCommitAllowed": True,

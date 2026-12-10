@@ -37,7 +37,9 @@ use super::templates::{
 };
 use crate::assets::LucideIcon;
 use crate::bridge::run_core;
+use crate::shared::action_error::{ActionError, ErrorPlace, render_action_error};
 use crate::shared::avatar::render_avatar;
+use crate::shared::gh_setup::{gh_setup, render_gh_setup};
 use crate::shared::github_cache::GithubProjectCache;
 use crate::shared::images::GithubImageCache;
 use crate::shared::loading::{
@@ -186,7 +188,7 @@ pub struct IssuesSurface {
     awaiting_prefetch: bool,
     list_request_id: u64,
     _list_fetch_task: Option<Task<()>>,
-    error: Option<String>,
+    error: Option<ActionError>,
 
     detail: Option<Arc<IssueDetail>>,
     detail_cache: Option<IssueDetailCache>,
@@ -237,6 +239,8 @@ pub struct IssuesSurface {
     form_subscriptions: Vec<Subscription>,
     /// Create was pressed, so missing required fields show their error under the field.
     create_attempted: bool,
+    /// Whether the header slot was last measured with the close action's error under it.
+    close_error_shown: bool,
     /// The title, body and answers the chosen template started with, to tell whether the
     /// form holds text of the user's.
     create_baseline: (String, String, FormAnswers),
@@ -318,7 +322,12 @@ impl IssuesSurface {
                     return;
                 };
                 if cache.read(cx).last_updated_project() == Some(pid) {
-                    this.hydrate_from_cache(pid, cx);
+                    let was_waiting = this.awaiting_prefetch;
+                    let (has_data, _, prefetching) = this.hydrate_from_cache(pid, cx);
+                    // The prefetch drops its errors: fetch again here, so a failure is shown.
+                    if was_waiting && !has_data && !prefetching {
+                        this.refresh(cx);
+                    }
                     cx.notify();
                 }
             }));
@@ -400,6 +409,7 @@ impl IssuesSurface {
             form_textareas: HashMap::new(),
             form_subscriptions: Vec::new(),
             create_attempted: false,
+            close_error_shown: false,
             create_baseline: Default::default(),
             on_open_pr: None,
             _poll_task: Some(poll_task),
@@ -608,6 +618,37 @@ impl IssuesSurface {
         }
     }
 
+    /// The error shown at `place`, if the last failure happened there.
+    fn render_error(&self, place: ErrorPlace, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let error = self.error.as_ref().filter(|e| e.place() == place)?;
+        let dismiss = cx.entity().downgrade();
+        let reload = cx.entity().downgrade();
+        Some(render_action_error(
+            "issues",
+            error,
+            Box::new(move |_, _, cx| {
+                let _dismissed = dismiss.update(cx, |this, cx| {
+                    this.error = None;
+                    cx.notify();
+                });
+            }),
+            Box::new(move |_, _, cx| {
+                let _reloaded = reload.update(cx, |this, cx| this.reload(cx));
+            }),
+            cx,
+        ))
+    }
+
+    /// Fetches what the Surface shows again, after a failure that may have passed.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        self.error = None;
+        match self.mode {
+            IssuesMode::Detail(number) => self.fetch_detail(number, cx),
+            _ => self.refresh(cx),
+        }
+        cx.notify();
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let Some(pid) = self.project_id else {
             return;
@@ -641,7 +682,7 @@ impl IssuesSurface {
                     }
                     Err(err) => {
                         this.loading = false;
-                        this.error = Some(err.to_string());
+                        this.error = Some(ActionError::from_core(ErrorPlace::Page, &err));
                     }
                 }
                 cx.notify();
@@ -698,7 +739,7 @@ impl IssuesSurface {
                         this.issues = list;
                         this.issues_list_generation = this.issues_list_generation.wrapping_add(1);
                     }
-                    Err(err) => this.error = Some(err.to_string()),
+                    Err(err) => this.error = Some(ActionError::from_core(ErrorPlace::Page, &err)),
                 }
                 cx.notify();
             },
@@ -817,7 +858,7 @@ impl IssuesSurface {
             }
             Err(err) => {
                 if self.detail.as_ref().is_none_or(|d| d.number != number) {
-                    self.error = Some(err.to_string());
+                    self.error = Some(ActionError::from_core(ErrorPlace::Page, &err));
                 }
             }
         }
@@ -1113,7 +1154,7 @@ impl IssuesSurface {
                         this.load_list(cx);
                     }
                     Err(err) => {
-                        this.error = Some(err.to_string());
+                        this.error = Some(ActionError::from_core(ErrorPlace::Create, &err));
                         cx.notify();
                     }
                 }
@@ -1143,7 +1184,7 @@ impl IssuesSurface {
             move |this, result, cx| {
                 this.submitting = false;
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.error = Some(ActionError::from_core(ErrorPlace::Comment, &err));
                     cx.notify();
                 } else {
                     this.fetch_detail(number, cx);
@@ -1192,7 +1233,7 @@ impl IssuesSurface {
             move |this, result, cx| {
                 this.submitting = false;
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.error = Some(ActionError::from_core(ErrorPlace::Footer, &err));
                     cx.notify();
                 } else {
                     if let Some(cache) = GithubProjectCache::try_entity(cx) {
@@ -1237,7 +1278,7 @@ impl IssuesSurface {
                 this.submitting = false;
                 this.set_editing_title(false, cx);
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.error = Some(ActionError::from_core(ErrorPlace::Page, &err));
                     cx.notify();
                 } else {
                     if let Some(cache) = GithubProjectCache::try_entity(cx) {
@@ -1269,7 +1310,7 @@ impl IssuesSurface {
                 this.submitting = false;
                 this.editing_body = false;
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.error = Some(ActionError::from_core(ErrorPlace::Page, &err));
                     cx.notify();
                 } else {
                     this.fetch_detail(number, cx);
@@ -1300,7 +1341,7 @@ impl IssuesSurface {
             move |core| core.edit_issue(pid, number, &edit),
             move |this, result, cx| {
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.error = Some(ActionError::from_core(ErrorPlace::Page, &err));
                     cx.notify();
                 } else {
                     this.fetch_detail(number, cx);
@@ -1331,7 +1372,7 @@ impl IssuesSurface {
             move |core| core.edit_issue(pid, number, &edit),
             move |this, result, cx| {
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.error = Some(ActionError::from_core(ErrorPlace::Page, &err));
                     cx.notify();
                 } else {
                     this.fetch_detail(number, cx);
@@ -1376,7 +1417,7 @@ impl IssuesSurface {
             move |core| core.toggle_reaction(pid, &subject_id, content, add),
             move |this, result, cx| {
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.error = Some(ActionError::from_core(ErrorPlace::Page, &err));
                     this.fetch_detail(number, cx);
                 }
             },
@@ -1546,7 +1587,7 @@ impl IssuesSurface {
                         move |core| core.edit_comment(pid, &id, &body),
                         move |this, res, cx| {
                             if let Err(e) = res {
-                                this.error = Some(e.to_string());
+                                this.error = Some(ActionError::from_core(ErrorPlace::Page, &e));
                                 cx.notify();
                             } else {
                                 this.fetch_detail(number, cx);
@@ -1586,7 +1627,7 @@ impl IssuesSurface {
                         move |core| core.delete_comment(pid, &id),
                         move |this, res, cx| {
                             if let Err(e) = res {
-                                this.error = Some(e.to_string());
+                                this.error = Some(ActionError::from_core(ErrorPlace::Page, &e));
                                 cx.notify();
                             } else {
                                 this.fetch_detail(number, cx);
@@ -1836,46 +1877,32 @@ impl Render for IssuesSurface {
                 .into_any_element();
         }
 
-        if let Some(st) = &self.state
-            && st.availability != GithubAvailability::Ready
-        {
-            let guidance = st.guidance.clone().unwrap_or_else(|| {
-                "Sign in with `gh auth login` to use GitHub Issues.".to_string()
-            });
-            return v_flex()
+        if let Some(setup) = self.state.as_ref().and_then(|st| gh_setup(st.availability)) {
+            let surface = cx.entity().downgrade();
+            let recheck = cx.entity().downgrade();
+            let command = setup.command;
+            return div()
                 .id("issues-surface")
                 .test_support()
                 .size_full()
                 .font_family(surfaces_font)
-                .p_4()
-                .gap_3()
-                .child(
-                    div()
-                        .text_sm()
-                        .font_semibold()
-                        .text_color(palette.text_bright)
-                        .child("GitHub CLI required"),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(palette.text_muted)
-                        .child(guidance),
-                )
-                .child(
-                    Button::new("issues-retry-auth")
-                        .outline()
-                        .small()
-                        .disabled(self.loading)
-                        .material_loading(
-                            "issues-retry-auth-spinner",
-                            self.loading,
-                            None,
-                            "Refresh",
-                            Size::Small,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-                )
+                .child(render_gh_setup(
+                    "issues",
+                    &setup,
+                    self.loading,
+                    Box::new(move |_, _, cx| {
+                        let _opened = surface.update(cx, |this, cx| {
+                            let project_id = this.project_id;
+                            this.workspace_model.update(cx, |m, cx| {
+                                m.open_terminal_with_typed_command(project_id, command, cx)
+                            });
+                        });
+                    }),
+                    Box::new(move |_, _, cx| {
+                        let _rechecked = recheck.update(cx, |this, cx| this.refresh(cx));
+                    }),
+                    cx,
+                ))
                 .into_any_element();
         }
 
@@ -2021,16 +2048,7 @@ impl Render for IssuesSurface {
                                 ),
                             ),
                     )
-                    .when_some(self.error.clone(), |col, err| {
-                        col.child(
-                            div()
-                                .px_3()
-                                .py_1p5()
-                                .text_xs()
-                                .text_color(palette.error)
-                                .child(err),
-                        )
-                    })
+                    .children(self.render_error(ErrorPlace::Page, cx))
                     .child({
                         let show_skeleton = self.loading && self.issues.is_empty();
                         let show_empty = !self.loading && self.issues.is_empty();
@@ -2751,9 +2769,7 @@ impl IssuesSurface {
                     .border_t_1()
                     .border_color(palette.border)
                     .bg(palette.surface)
-                    .when_some(self.error.clone(), |col, err| {
-                        col.child(div().text_xs().text_color(palette.error).child(err))
-                    })
+                    .children(self.render_error(ErrorPlace::Create, cx))
                     .child(
                         h_flex()
                             .justify_end()
@@ -3499,6 +3515,15 @@ impl IssuesSurface {
                 self.detail_cache = Some(IssueDetailCache::from_detail(&d));
             }
             self.sync_detail_slots();
+            // The close action's error sits under the status row, inside the header slot.
+            let close_error = self
+                .error
+                .as_ref()
+                .is_some_and(|e| e.place() == ErrorPlace::Footer);
+            if close_error != self.close_error_shown {
+                self.close_error_shown = close_error;
+                self.remeasure_slot(IssueDetailSlot::Hero);
+            }
 
             let callbacks = self.timeline_callbacks(cx);
 
@@ -3577,16 +3602,7 @@ impl IssuesSurface {
             .size_full()
             .bg(palette.background)
             .child(nav)
-            .when_some(self.error.clone(), |col, err| {
-                col.child(
-                    div()
-                        .px_3()
-                        .py_1p5()
-                        .text_xs()
-                        .text_color(palette.error)
-                        .child(err),
-                )
-            })
+            .children(self.render_error(ErrorPlace::Page, cx))
             .child(body_and_footer)
             .into_any_element()
     }
@@ -3631,6 +3647,10 @@ impl IssuesSurface {
                     Some(self.render_close_action(number, phase, cx)),
                     cx,
                 ))
+                .children(
+                    self.render_error(ErrorPlace::Footer, cx)
+                        .map(|error| div().pt(space::SM).child(error)),
+                )
                 .into_any_element(),
 
             IssueDetailSlot::DescriptionHeader => {
@@ -4154,6 +4174,7 @@ impl IssuesSurface {
         let entity_comment_preview = cx.entity();
         let entity_comment_submit = cx.entity();
 
+        let comment_error = self.render_error(ErrorPlace::Comment, cx);
         h_flex()
             .id(("issue-slot-composer", number as usize))
             .w_full()
@@ -4216,7 +4237,8 @@ impl IssuesSurface {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.submit_comment(number, window, cx);
                             })),
-                    ),
+                    )
+                    .children(comment_error),
             )
             .into_any_element()
     }

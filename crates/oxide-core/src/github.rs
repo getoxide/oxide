@@ -30,6 +30,25 @@ pub use timeline::{
 const INSTALL_GUIDANCE: &str =
     "Install the GitHub CLI (https://cli.github.com), then run `gh auth login`.";
 const LOGIN_GUIDANCE: &str = "The GitHub CLI is not logged in. Run `gh auth login` in a terminal.";
+const CRASH_GUIDANCE: &str =
+    "The GitHub CLI stopped with an internal error. Update it, then try again.";
+const UNREACHABLE_GUIDANCE: &str =
+    "GitHub could not be reached. Check your connection, then reload.";
+const OUTAGE_GUIDANCE: &str = "GitHub is not responding right now. Wait a moment, then reload.";
+const RATE_LIMIT_GUIDANCE: &str =
+    "GitHub's rate limit was reached. Wait a few minutes, then reload.";
+
+/// What `gh` prints when the network, not the request, failed.
+const UNREACHABLE_MARKERS: [&str; 8] = [
+    "error connecting to",
+    "could not resolve host",
+    "no such host",
+    "connection refused",
+    "connection reset",
+    "i/o timeout",
+    "tls handshake",
+    "network is unreachable",
+];
 
 /// How long a passing `gh auth status`, and a repository's default branch, are reused.
 /// Each costs a round trip to GitHub, and the Pull request Surface needs both on every load.
@@ -967,9 +986,39 @@ impl From<GhError> for Error {
     fn from(e: GhError) -> Self {
         match e {
             GhError::Missing => Error::Github(INSTALL_GUIDANCE.into()),
-            GhError::Failed(message) => Error::Github(redact_url_credentials(&message)),
+            GhError::Failed(message) => describe_failure(&message),
         }
     }
+}
+
+/// What the user reads when `gh` failed: never a crash's traceback, and for a failure that may
+/// pass on its own, one sentence that says to reload. Anything else is `gh`'s own message.
+fn describe_failure(output: &str) -> Error {
+    let lower = output.to_ascii_lowercase();
+    if lower.contains("traceback (most recent call last)")
+        || lower.starts_with("panic:")
+        || lower.contains("\ngoroutine ")
+    {
+        return Error::Github(CRASH_GUIDANCE.into());
+    }
+    if lower.contains("rate limit") {
+        return Error::GithubTransient(RATE_LIMIT_GUIDANCE.into());
+    }
+    if UNREACHABLE_MARKERS.iter().any(|m| lower.contains(m)) {
+        return Error::GithubTransient(UNREACHABLE_GUIDANCE.into());
+    }
+    let server_error = lower.match_indices("http 5").any(|(at, _)| {
+        lower.as_bytes()[at + 6..]
+            .iter()
+            .take(2)
+            .filter(|b| b.is_ascii_digit())
+            .count()
+            == 2
+    });
+    if server_error {
+        return Error::GithubTransient(OUTAGE_GUIDANCE.into());
+    }
+    Error::Github(redact_url_credentials(output))
 }
 
 fn parse(json: &str) -> Result<serde_json::Value> {

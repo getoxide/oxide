@@ -19,6 +19,10 @@ pub enum Error {
     Git(String),
     #[error("{0}")]
     Github(String),
+    /// A GitHub failure that may pass on its own (the network, an outage, the rate limit), said
+    /// in one sentence: the UI offers Reload.
+    #[error("{0}")]
+    GithubTransient(String),
     #[error("{0}")]
     Editor(String),
     /// A link from repository content to a host outside the allowlist: the UI shows the host

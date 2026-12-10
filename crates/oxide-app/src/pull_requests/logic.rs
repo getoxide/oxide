@@ -229,6 +229,8 @@ pub struct MergeRow {
     pub detail: Option<String>,
     /// The branch is behind its base: the row offers "Update branch".
     pub behind: bool,
+    /// GitHub is still working the row out: the row offers Reload.
+    pub reload: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,6 +270,7 @@ fn ci_row(checks: &[PullRequestCheck]) -> MergeRow {
             title: "CI".to_string(),
             detail: Some("No checks reported".to_string()),
             behind: false,
+            reload: false,
         };
     }
     let deciding = count_deciding_checks(checks);
@@ -297,6 +300,7 @@ fn ci_row(checks: &[PullRequestCheck]) -> MergeRow {
         title: format!("CI · {}", describe_checks(count_checks(checks), " · ")),
         detail: Some(detail),
         behind: false,
+        reload: false,
     }
 }
 
@@ -317,7 +321,7 @@ fn conflicts_row(merge_state: MergeState) -> MergeRow {
         MergeState::Unknown => (
             RowState::Progress,
             "Checking for conflicts…",
-            Some("Wait while GitHub works them out."),
+            Some("GitHub is still working this out."),
             false,
         ),
         MergeState::Clean | MergeState::Blocked | MergeState::Unstable => (
@@ -333,6 +337,7 @@ fn conflicts_row(merge_state: MergeState) -> MergeRow {
         title: title.to_string(),
         detail: detail.map(str::to_string),
         behind,
+        reload: merge_state == MergeState::Unknown,
     }
 }
 
@@ -363,6 +368,7 @@ fn review_row(review_decision: Option<ReviewDecision>, viewer_is_admin: bool) ->
         title: title.to_string(),
         detail: detail.map(str::to_string),
         behind: false,
+        reload: false,
     }
 }
 
@@ -1075,6 +1081,16 @@ mod tests {
         assert_eq!(state_of(&list[0]), MergeState::Conflicting);
         assert_eq!(state_of(&list[1]), MergeState::Behind);
         assert!(!conflicts_recomputing(&list));
+    }
+
+    #[test]
+    fn conflicts_still_being_checked_offer_reload_instead_of_asking_to_wait() {
+        let mb = merge_box(PullRequestPhase::Open, &[], MergeState::Unknown, None);
+        let row = &mb.rows[1];
+        assert!(row.reload);
+        assert!(!row.detail.as_deref().unwrap_or_default().contains("moment"));
+        let clean = merge_box(PullRequestPhase::Open, &[], MergeState::Clean, None);
+        assert!(!clean.rows[1].reload);
     }
 
     #[test]
