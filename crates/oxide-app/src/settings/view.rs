@@ -3,19 +3,21 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::{
-    Icon, IconName, IndexPath, Sizable as _, h_flex, scroll::ScrollableElement as _, v_flex,
+    Icon, IconName, IndexPath, Selectable as _, Sizable as _, h_flex,
+    scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, FocusHandle,
-    FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    TestSupportExt as _, Window, div, px, relative,
+    FontWeight, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, ParentElement as _,
+    Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    TestSupportExt as _, Window, actions, div, px, relative,
 };
 use oxide_core::{
     AvailableShell, GithubAccountStatus, InstallChannel, InstallLocation, LanguageServerConfig,
@@ -50,6 +52,21 @@ use crate::updates::{self, UpdatesGlobal};
 use crate::workspace::session::{restore_session_enabled, set_restore_session};
 
 pub type SettingsCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// The key context of the Settings page.
+const SETTINGS_CONTEXT: &str = "Settings";
+
+actions!(settings, [CloseSettings]);
+
+/// Binds Esc to close Settings. A deeper context (an open Select, the shortcut recorder) handles
+/// Esc first.
+pub fn init(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(
+        "escape",
+        CloseSettings,
+        Some(SETTINGS_CONTEXT),
+    )]);
+}
 
 type SelectEntity = Entity<SelectState<SearchableVec<SelectOption>>>;
 type SelectEv = SelectEvent<SearchableVec<SelectOption>>;
@@ -293,6 +310,8 @@ pub struct SettingsView {
 
     focus_handle: FocusHandle,
     record_focus: FocusHandle,
+    /// Tab stops of the System, Oxide Dark and Oxide Light theme cards.
+    theme_focus: [FocusHandle; 3],
     on_close: SettingsCallback,
     on_code_settings_changed: SettingsCallback,
     _subscriptions: Vec<Subscription>,
@@ -760,6 +779,11 @@ impl SettingsView {
             _copy_reset_task: None,
             focus_handle: cx.focus_handle(),
             record_focus: cx.focus_handle(),
+            theme_focus: [
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
+            ],
             on_close,
             on_code_settings_changed,
             _subscriptions: subscriptions,
@@ -784,6 +808,11 @@ impl SettingsView {
                 }
             },
         ));
+    }
+
+    /// The Settings page's focus: holding it lets Tab walk its sections and controls.
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
     }
 
     pub fn select_section(
@@ -1283,12 +1312,26 @@ impl SettingsView {
         name: &'static str,
         mode: Option<bool>,
         selected: bool,
+        focus: &FocusHandle,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme_name = name.to_string();
+        let key_theme_name = theme_name.clone();
         div()
             .id(id)
             .test_support()
+            .track_focus(focus)
+            .role(Role::RadioButton)
+            .aria_label(SharedString::from(name))
+            .aria_selected(selected)
+            .focus_visible(move |s| s.border_2().border_color(p.border_focused))
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                if matches!(ev.keystroke.key.as_str(), "space" | "enter") {
+                    let name = key_theme_name.clone();
+                    this.update_appearance(move |a| a.theme_name = name, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .flex_1()
             .min_w_0()
             .flex()
@@ -1359,6 +1402,7 @@ impl SettingsView {
                             THEME_SYSTEM,
                             None,
                             current == THEME_SYSTEM,
+                            &self.theme_focus[0],
                             cx,
                         ))
                         .child(self.theme_choice(
@@ -1367,6 +1411,7 @@ impl SettingsView {
                             THEME_OXIDE_DARK,
                             Some(true),
                             current == THEME_OXIDE_DARK,
+                            &self.theme_focus[1],
                             cx,
                         ))
                         .child(self.theme_choice(
@@ -1375,6 +1420,7 @@ impl SettingsView {
                             THEME_OXIDE_LIGHT,
                             Some(false),
                             current == THEME_OXIDE_LIGHT,
+                            &self.theme_focus[2],
                             cx,
                         )),
                 ),
@@ -2535,34 +2581,26 @@ impl Render for SettingsView {
         let nav = v_flex().w(px(180.0)).flex_none().gap(px(2.0)).children(
             SettingsSectionId::ALL.into_iter().map(|sec| {
                 let active = sec == section;
-                h_flex()
-                    .id(sec.test_id())
-                    .test_support()
+                Button::new(sec.test_id())
+                    .ghost()
+                    .selected(active)
                     .w_full()
-                    .min_h(px(32.0))
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .gap(px(8.0))
-                    .items_center()
-                    .rounded(px(6.0))
-                    .text_size(px(13.0))
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(if active { p.text_bright } else { p.text_muted })
-                    .cursor_pointer()
-                    .when(active, |el| el.bg(p.elevated))
-                    .when(!active, |el| {
-                        el.hover(move |s| s.bg(p.surface).text_color(p.text))
-                    })
-                    .active(move |s| s.bg(p.element_active).text_color(p.text_bright))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_section(sec, window, cx);
                     }))
-                    .child(Icon::new(sec.icon()).size(px(15.0)).flex_shrink_0())
-                    .child(sec.label())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap(px(8.0))
+                            .items_center()
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .child(Icon::new(sec.icon()).size(px(15.0)).flex_shrink_0())
+                            .child(sec.label()),
+                    )
             }),
         );
 
@@ -2603,6 +2641,14 @@ impl Render for SettingsView {
             .id("settings-view")
             .test_support()
             .track_focus(&self.focus_handle)
+            .key_context(SETTINGS_CONTEXT)
+            .on_action(cx.listener(|this, _: &CloseSettings, window, cx| {
+                if this.recording_shortcut.take().is_some() {
+                    cx.notify();
+                } else {
+                    (this.on_close)(window, cx);
+                }
+            }))
             .size_full()
             .bg(p.background)
             .px(px(24.0))

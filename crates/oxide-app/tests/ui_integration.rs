@@ -7321,6 +7321,134 @@ fn titlebar_update_button_starts_install_on_first_click(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
+fn settings_work_from_the_keyboard_and_esc_returns_to_the_terminal(cx: &mut TestAppContext) {
+    use oxide_app_lib::shortcuts::OpenSettings;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(OpenSettings), cx);
+    })
+    .expect("open settings");
+    cx.run_until_parked();
+
+    let is_focused = |window: &mut Window, id: &'static str| {
+        window
+            .try_find(id)
+            .and_then(|element| element.focused())
+            .unwrap_or(false)
+    };
+    // Presses Tab until `id` has focus, collecting every id of `watch` that had it on the way.
+    let tab_to = |window: &mut Window,
+                  cx: &mut gpui_kit::App,
+                  id: &'static str,
+                  watch: &[&'static str],
+                  reached: &mut Vec<&'static str>| {
+        for _ in 0..60 {
+            window.press("tab", cx);
+            window.render_frame(cx);
+            for candidate in watch {
+                if is_focused(window, candidate) && !reached.contains(candidate) {
+                    reached.push(candidate);
+                }
+            }
+            if is_focused(window, id) {
+                return;
+            }
+        }
+        panic!("Tab never reached {id}; reached {reached:?}");
+    };
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-settings-centre").is_some());
+
+        // Every section, theme card and switch of Appearance is a Tab stop.
+        let appearance = [
+            "settings-tab-appearance",
+            "settings-tab-terminal",
+            "settings-tab-code",
+            "settings-tab-updates",
+            "settings-tab-shortcuts",
+            "settings-tab-github",
+            "theme-system",
+            "theme-oxide-dark",
+            "theme-oxide-light",
+            "show-all-system-fonts",
+        ];
+        let mut reached = Vec::new();
+        tab_to(
+            window,
+            cx,
+            "show-all-system-fonts",
+            &appearance,
+            &mut reached,
+        );
+        for id in appearance {
+            assert!(
+                reached.contains(&id),
+                "Tab skipped {id}; reached {reached:?}"
+            );
+        }
+
+        // Space picks the focused theme card.
+        tab_to(window, cx, "theme-oxide-light", &[], &mut Vec::new());
+        window.press("space", cx);
+        assert_eq!(
+            OxideTheme::read(cx).appearance.theme_name,
+            THEME_OXIDE_LIGHT
+        );
+
+        // Space on a focused section opens it; its switches are Tab stops too.
+        tab_to(window, cx, "settings-tab-terminal", &[], &mut Vec::new());
+        window.press("space", cx);
+        window.render_frame(cx);
+        let mut reached = Vec::new();
+        tab_to(
+            window,
+            cx,
+            "settings-restore-session-switch",
+            &["terminal-load-user-config"],
+            &mut reached,
+        );
+        assert!(reached.contains(&"terminal-load-user-config"));
+        let before = window.find("settings-restore-session-switch").checked();
+        window.press("space", cx);
+        window.render_frame(cx);
+        assert_ne!(
+            window.find("settings-restore-session-switch").checked(),
+            before,
+            "Space toggles the focused switch"
+        );
+
+        // Esc closes Settings and gives the Terminal its focus back.
+        window.press("escape", cx);
+    })
+    .expect("keyboard through settings");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-settings-centre").is_none());
+        let terminal = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            terminal.read(cx).has_input_focus(window, cx),
+            "Esc must return focus to the Terminal"
+        );
+    })
+    .expect("after esc");
+}
+
+#[gpui_kit::test]
 fn menu_update_check_opens_visible_update_status(cx: &mut TestAppContext) {
     use oxide_app_lib::settings::view::SettingsSectionId;
     use oxide_app_lib::shortcuts::CheckForUpdates;

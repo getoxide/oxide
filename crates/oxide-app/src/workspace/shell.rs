@@ -105,6 +105,7 @@ struct LastSyncedChildren {
     tools_visible: bool,
     active_tool: Option<RightTool>,
     is_max_code: bool,
+    show_settings: bool,
 }
 
 /// Main window shell coordinating the titlebar, sidebar, centre workbench, and right tools dock.
@@ -575,13 +576,27 @@ impl WorkspaceShell {
             tools_visible,
             active_tool: Some(active_tool),
             is_max_code,
+            show_settings,
         };
         if self.last_synced.as_ref() == Some(&snapshot) {
             return;
         }
         let selected_tab_changed =
             self.last_synced.as_ref().and_then(|s| s.selected_tab_id) != snapshot.selected_tab_id;
+        let settings_toggled = self
+            .last_synced
+            .as_ref()
+            .is_some_and(|s| s.show_settings != show_settings);
         self.last_synced = Some(snapshot);
+        // Settings takes the keyboard while open and gives it back to the Terminal when closed.
+        if settings_toggled {
+            if show_settings {
+                let settings_focus = self.settings_view.read(cx).focus_handle().clone();
+                settings_focus.focus(window, cx);
+            } else {
+                self.focus_active_terminal(window, cx);
+            }
+        }
 
         self.issues_view.update(cx, |iv, cx| {
             iv.set_active(tools_visible && active_tool == RightTool::Issues, cx);

@@ -163,6 +163,7 @@ pub fn init_app(core: &Arc<Core>, storage: UiStorage, cx: &mut App) {
     cx.set_global(shortcuts);
 
     apply_theme(appearance, cx);
+    settings::view::init(cx);
     apply_keybindings_and_menus(cx);
     install_menu_flash_observer(cx);
     updates::init(core, cx);
