@@ -974,6 +974,8 @@ const CHECKS = [
   { id: "platform-layer", tiers: ["fast", "pr"], platforms: EVERY_OS, command: ["node", "tools/checks/platform-layer.mjs"] },
   // docs/adr/README.md: ADR numbers are unique. Pure Node, so it is cheap enough for `fast`.
   { id: "adr-numbers", tiers: ["fast", "pr"], platforms: EVERY_OS, command: ["node", "tools/checks/adr-numbers.mjs"] },
+  // ADR-0030: spacing, text sizes and radii stay on the UI scale. Pure Node, so it is cheap enough for `fast`.
+  { id: "ui-scale", tiers: ["fast", "pr"], platforms: EVERY_OS, command: ["node", "tools/checks/ui-scale.mjs"] },
   // ADR-0016: Maintainer scripts run as root; pure Node test, cheap enough for `fast` (`pr` runs it via `tooling-tests`).
   { id: "maintainer-scripts", tiers: ["fast"], platforms: EVERY_OS, command: ["node", "--test", "tools/ci/maintainer-scripts.test.mjs"] },
   { id: "tooling-tests", tiers: ["pr"], platforms: EVERY_OS, command: ["node", "--test", "tools/**/*.test.mjs"] },

@@ -7916,3 +7916,69 @@ fn inline_terminal_rename_updates_name_and_restores_focus(cx: &mut TestAppContex
     })
     .expect("update window");
 }
+
+#[gpui_kit::test]
+fn titlebar_toolbar_buttons_are_24_px(cx: &mut TestAppContext) {
+    use oxide_app_lib::platform_ui::{TitlebarProps, render_titlebar};
+
+    struct TitlebarHost;
+
+    impl Render for TitlebarHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().w_full().child(render_titlebar(
+                TitlebarProps {
+                    sidebar_visible: false,
+                    settings_open: false,
+                    dock_visible: false,
+                    error_text: None,
+                    update_available_version: Some("9.9.9"),
+                    update_installing: false,
+                    update_restart_ready: false,
+                    update_tooltip: None,
+                    menu_bar: None,
+                    on_toggle_sidebar: Box::new(|_, _| {}),
+                    on_toggle_settings: Box::new(|_, _| {}),
+                    on_toggle_dock: Box::new(|_, _| {}),
+                    on_click_update: Box::new(|_, _| {}),
+                    on_dismiss_error: Box::new(|_, _| {}),
+                    on_close_window: Box::new(|_, _| {}),
+                },
+                cx,
+            ))
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, _) = open_test_window(cx, 1280., 800., |_, cx| cx.new(|_| TitlebarHost));
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        for id in [
+            "titlebar-show-sidebar",
+            "titlebar-update",
+            "titlebar-open-settings",
+            "titlebar-toggle-dock",
+        ] {
+            let bounds = window.find(id).bounds();
+            assert_eq!(
+                bounds.size.height,
+                px(24.),
+                "{id} is a 24 px toolbar button"
+            );
+        }
+        for id in [
+            "titlebar-show-sidebar",
+            "titlebar-open-settings",
+            "titlebar-toggle-dock",
+        ] {
+            assert_eq!(
+                window.find(id).bounds().size.width,
+                px(24.),
+                "{id} is square"
+            );
+        }
+    })
+    .expect("update window");
+}

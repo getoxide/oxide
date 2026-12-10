@@ -48,6 +48,7 @@ use crate::terminal::sidebar_entries::{
 };
 use crate::terminal::status::TerminalStatus;
 use crate::terminal::status_mark::{status_color, status_mark};
+use crate::theme::scale::{ButtonRole, space, text};
 use crate::theme::{OxidePalette, OxideTheme};
 use crate::updates::{self, UpdatesGlobal};
 
@@ -1488,13 +1489,13 @@ impl WorkspaceShell {
                             .id("sidebar-new-terminal")
                             .test_support()
                             .w_full()
-                            .p_3()
+                            .p(space::MD)
                             .child(
                                 Button::new("sidebar-new-terminal-btn")
                                     .outline()
                                     .w_full()
-                                    .h(px(32.0))
-                                    .text_size(px(14.0))
+                                    .with_size(ButtonRole::Command.size())
+                                    .text_size(text::SM)
                                     .font_medium()
                                     .icon(IconName::Plus)
                                     .label("New terminal")

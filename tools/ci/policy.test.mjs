@@ -432,13 +432,14 @@ describe("localPlan", () => {
     for (const { reason } of plan.skipped) assert.ok(reason.length > 0);
   });
 
-  test("fast has rustfmt, process-builders, platform-layer, adr-numbers and maintainer-scripts on every platform", () => {
+  test("fast has rustfmt, process-builders, platform-layer, adr-numbers, ui-scale and maintainer-scripts on every platform", () => {
     for (const platform of ["darwin", "win32", "linux"]) {
       assert.deepEqual(lines(localPlan(platform, "fast")), [
         "cargo fmt --all --check",
         "node tools/checks/process-builders.mjs",
         "node tools/checks/platform-layer.mjs",
         "node tools/checks/adr-numbers.mjs",
+        "node tools/checks/ui-scale.mjs",
         "node --test tools/ci/maintainer-scripts.test.mjs",
       ]);
     }
@@ -465,6 +466,10 @@ describe("localPlan", () => {
     const onWindows = localPlan("win32", "windows");
     assert.deepEqual(onWindows.run, []);
     assert.match(onWindows.skipped[0].reason, /macOS and Linux/);
+  });
+
+  test("the full tier checks that spacing, text sizes and radii stay on the UI scale", () => {
+    for (const platform of ["darwin", "win32", "linux"]) assert.ok(lines(localPlan(platform)).includes("node tools/checks/ui-scale.mjs"), platform);
   });
 
   test("the full tier checks that Git and gh start only in the hardened builders", () => {
