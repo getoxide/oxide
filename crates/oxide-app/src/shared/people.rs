@@ -312,6 +312,7 @@ fn render_user_picker_popover(
         .ghost()
         .xsmall()
         .icon(LucideIcon::Settings)
+        .accessibility_label(format!("Edit {}", title.to_lowercase()))
         .tooltip(format!("Edit {}", title.to_lowercase()));
 
     Popover::new(SharedString::from(format!("{id_prefix}-popover")))
@@ -419,6 +420,7 @@ fn render_label_picker_popover(
         .ghost()
         .xsmall()
         .icon(LucideIcon::Settings)
+        .accessibility_label("Edit labels")
         .tooltip("Edit labels");
 
     Popover::new(SharedString::from(format!("{id_prefix}-popover")))

@@ -2949,6 +2949,7 @@ impl PullRequestsSurface {
                                 } else {
                                     Icon::new(LucideIcon::Link)
                                 })
+                                .accessibility_label("Copy link")
                                 .tooltip(if self.copied_link {
                                     "Copied link"
                                 } else {
@@ -2963,6 +2964,7 @@ impl PullRequestsSurface {
                                 .ghost()
                                 .xsmall()
                                 .icon(LucideIcon::Github)
+                                .accessibility_label("Open this pull request on GitHub")
                                 .tooltip("Open this pull request on GitHub")
                                 .on_click(move |_, window, cx| {
                                     wm.update(cx, |m, cx| {

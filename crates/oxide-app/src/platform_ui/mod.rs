@@ -135,6 +135,7 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                                 })
                                 .size(icon::MD),
                             )
+                            .accessibility_label(sidebar_label)
                             .tooltip(sidebar_tip)
                             .on_click(move |_, window, cx| {
                                 on_toggle(window, cx);
@@ -245,6 +246,7 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                             .occlude()
                             .selected(props.settings_open)
                             .icon(Icon::new(LucideIcon::Settings).size(icon::MD))
+                            .accessibility_label("Settings")
                             .tooltip(open_settings_tip)
                             .on_click(move |_, window, cx| {
                                 on_settings(window, cx);
@@ -265,6 +267,7 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                                 })
                                 .size(icon::MD),
                             )
+                            .accessibility_label("Issues and pull requests")
                             .tooltip(toggle_dock_tip)
                             .on_click(move |_, window, cx| {
                                 on_dock(window, cx);

@@ -5098,6 +5098,11 @@ impl Render for CodeWorkbenchView {
                                     } else {
                                         IconName::Maximize
                                     })
+                                    .accessibility_label(if self.maximized_code {
+                                        "Restore split"
+                                    } else {
+                                        "Maximize Code"
+                                    })
                                     .tooltip(if self.maximized_code {
                                         "Restore split"
                                     } else {
@@ -5799,6 +5804,9 @@ impl Render for CodeWorkbenchView {
                                     Button::new("code-problems-toggle-inner")
                                         .ghost()
                                         .xsmall()
+                                        .accessibility_label(format!(
+                                            "Problems: {error_count} errors, {warn_count} warnings"
+                                        ))
                                         .selected(self.problems_open)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.problems_open = !this.problems_open;
@@ -6448,23 +6456,25 @@ impl Render for CodeWorkbenchView {
                                                     .text_xs()
                                                     .text_color(theme.muted_foreground)
                                                     .child(
-                                                        div()
-                                                            .id("signature-help-prev")
-                                                            .px_1()
+                                                        Button::new("signature-help-prev")
+                                                            .ghost()
+                                                            .with_size(ButtonRole::Toolbar.size())
+                                                            .icon(IconName::ChevronLeft)
+                                                            .accessibility_label("Previous signature")
                                                             .on_click(cx.listener(|this, _, _, cx| {
                                                                 this.cycle_signature_overload(-1, cx);
-                                                            }))
-                                                            .child("‹"),
+                                                            })),
                                                     )
                                                     .child(format!("{active_idx}/{total}"))
                                                     .child(
-                                                        div()
-                                                            .id("signature-help-next")
-                                                            .px_1()
+                                                        Button::new("signature-help-next")
+                                                            .ghost()
+                                                            .with_size(ButtonRole::Toolbar.size())
+                                                            .icon(IconName::ChevronRight)
+                                                            .accessibility_label("Next signature")
                                                             .on_click(cx.listener(|this, _, _, cx| {
                                                                 this.cycle_signature_overload(1, cx);
-                                                            }))
-                                                            .child("›"),
+                                                            })),
                                                     ),
                                             )
                                         })

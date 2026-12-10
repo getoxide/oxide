@@ -153,6 +153,7 @@ pub fn render_markdown_editor(props: MarkdownEditorProps<'_>, cx: &mut App) -> A
                                     .ghost()
                                     .xsmall()
                                     .icon(icon)
+                                    .accessibility_label(label)
                                     .tooltip(label)
                                     .disabled(disabled)
                                     .on_click(

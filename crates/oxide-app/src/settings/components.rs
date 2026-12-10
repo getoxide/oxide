@@ -121,10 +121,12 @@ pub fn group_title(p: OxidePalette, text: impl Into<SharedString>) -> AnyElement
 pub fn switch(
     _p: OxidePalette,
     id: impl Into<ElementId>,
+    name: impl Into<SharedString>,
     on: bool,
     on_toggle: impl Fn(bool, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     Switch::new(id)
+        .accessibility_label(name)
         .checked(on)
         .on_change(move |value, window, cx| on_toggle(*value, window, cx))
         .flex_none()

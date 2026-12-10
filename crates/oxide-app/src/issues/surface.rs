@@ -3450,6 +3450,7 @@ impl IssuesSurface {
                                     .ghost()
                                     .xsmall()
                                     .icon(LucideIcon::Pencil)
+                                    .accessibility_label("Edit title")
                                     .tooltip("Edit title")
                                     .disabled(self.submitting)
                                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -3469,6 +3470,7 @@ impl IssuesSurface {
                                 } else {
                                     Icon::new(LucideIcon::Link)
                                 })
+                                .accessibility_label("Copy link")
                                 .tooltip(if self.copied_link {
                                     "Copied link"
                                 } else {
@@ -3483,6 +3485,7 @@ impl IssuesSurface {
                                 .ghost()
                                 .xsmall()
                                 .icon(LucideIcon::Github)
+                                .accessibility_label("Open this issue on GitHub")
                                 .tooltip("Open this issue on GitHub")
                                 .on_click(move |_, window, cx| {
                                     wm.update(cx, |m, cx| {
@@ -3701,6 +3704,7 @@ impl IssuesSurface {
                                                 .ghost()
                                                 .xsmall()
                                                 .icon(LucideIcon::Pencil)
+                                                .accessibility_label("Edit description")
                                                 .tooltip("Edit description")
                                                 .disabled(self.submitting)
                                                 .on_click(cx.listener(
@@ -3729,6 +3733,11 @@ impl IssuesSurface {
                                                 IconName::ChevronUp
                                             } else {
                                                 IconName::ChevronDown
+                                            })
+                                            .accessibility_label(if self.body_open {
+                                                "Collapse description"
+                                            } else {
+                                                "Expand description"
                                             })
                                             .tooltip(if self.body_open {
                                                 "Collapse description"

@@ -1228,7 +1228,7 @@ impl SettingsView {
         });
         row(
             label(p, title, note.map(SharedString::from), TOGGLE_NOTE_WIDTH),
-            controls().child(switch(p, id, checked, on_toggle)),
+            controls().child(switch(p, id, title, checked, on_toggle)),
         )
     }
 
@@ -1455,6 +1455,7 @@ impl SettingsView {
                 .child(switch(
                     p,
                     "show-all-system-fonts",
+                    "Show all system fonts",
                     self.show_all_fonts,
                     Self::toggle(cx, |this, value, window, cx| {
                         this.show_all_fonts = value;
@@ -1572,6 +1573,7 @@ impl SettingsView {
                 controls().child(switch(
                     p,
                     "terminal-load-user-config",
+                    "Load user configuration",
                     current.load_user_config,
                     Self::toggle(cx, |this, value, _, cx| {
                         let mut next = this.terminal_settings;
@@ -1610,7 +1612,13 @@ impl SettingsView {
                 .id("settings-restore-session")
                 .test_support()
                 .flex_none()
-                .child(switch(p, "settings-restore-session-switch", self.restore_session, toggle)),
+                .child(switch(
+                    p,
+                    "settings-restore-session-switch",
+                    "Restore Terminals and files at launch",
+                    self.restore_session,
+                    toggle,
+                )),
         )
     }
 
@@ -2678,6 +2686,7 @@ impl Render for SettingsView {
                 let active = sec == section;
                 Button::new(sec.test_id())
                     .ghost()
+                    .accessibility_label(sec.label())
                     .selected(active)
                     .w_full()
                     .on_click(cx.listener(move |this, _, window, cx| {
