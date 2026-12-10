@@ -7635,7 +7635,16 @@ fn titlebar_menu_bar_renders_expanded_menus_on_non_macos(cx: &mut TestAppContext
 
         let menus = cx.get_menus().expect("application menus registered");
         let names: Vec<&str> = menus.iter().map(|m| m.name.as_ref()).collect();
-        assert_eq!(names, ["Oxide", "File", "Edit", "Code", "Terminal", "View"]);
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                names,
+                [
+                    "Oxide", "File", "Edit", "Code", "Terminal", "View", "Window", "Help"
+                ]
+            );
+        } else {
+            assert_eq!(names, ["Oxide", "File", "Edit", "Code", "Terminal", "View"]);
+        }
 
         if cfg!(target_os = "macos") {
             assert!(window.try_find_by_label("Oxide").is_none());
@@ -7681,22 +7690,13 @@ fn new_terminal_picker_escape_restores_terminal_focus(cx: &mut TestAppContext) {
     })
     .expect("update window");
 
-    let mod_key = if cfg!(target_os = "macos") {
-        "cmd"
+    // Ctrl+N belongs to the shell on Linux and Windows, so New terminal is Ctrl+Shift+N there.
+    let new_terminal_keys = if cfg!(target_os = "macos") {
+        "cmd-n"
     } else {
-        "ctrl"
+        "ctrl-shift-n"
     };
-    if cfg!(target_os = "macos") {
-        cx.simulate_keystrokes(handle, "cmd-n");
-    } else {
-        // On non-macOS, Ctrl+N is yielded to the terminal when it holds focus;
-        // opening via the action covers menu / sidebar triggers from a focused terminal.
-        cx.update_window(handle, |_, window, cx| {
-            window.dispatch_action(Box::new(oxide_app_lib::shortcuts::NewTerminalPicker), cx);
-        })
-        .expect("update window");
-        cx.run_until_parked();
-    }
+    cx.simulate_keystrokes(handle, new_terminal_keys);
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -7740,7 +7740,7 @@ fn new_terminal_picker_escape_restores_terminal_focus(cx: &mut TestAppContext) {
     })
     .expect("update window");
 
-    cx.simulate_keystrokes(handle, &format!("{mod_key}-n"));
+    cx.simulate_keystrokes(handle, new_terminal_keys);
 
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -7763,6 +7763,207 @@ fn new_terminal_picker_escape_restores_terminal_focus(cx: &mut TestAppContext) {
         );
     })
     .expect("update window");
+}
+
+#[gpui_kit::test]
+fn shortcut_recording_records_keys_and_refuses_taken_ones_on_the_row(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let user_home = temp.path().join("user-home");
+    std::fs::create_dir_all(&user_home).expect("user home");
+    let core = Arc::new(
+        Core::open_with_user_home(temp.path().join("oxide"), user_home).expect("open core"),
+    );
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, _shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+    let (mod_key, new_terminal_keys) = if cfg!(target_os = "macos") {
+        ("cmd", "cmd-n")
+    } else {
+        ("ctrl", "ctrl-shift-n")
+    };
+    let binding = |cx: &mut TestAppContext, id: ShortcutActionId| {
+        cx.update(|cx| cx.global::<ShortcutsGlobal>().binding(id).to_string())
+    };
+    let new_terminal_default = binding(cx, ShortcutActionId::NewTerminalPicker);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("titlebar-open-settings", cx);
+    })
+    .expect("update window");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-tab-shortcuts", cx);
+        window.render_frame(cx);
+        window.click("sc-bind-NewTerminalPicker", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("sc-recording").is_some(),
+            "recording starts"
+        );
+    })
+    .expect("update window");
+
+    // While recording, the New terminal keys are recorded and do not open the picker.
+    cx.simulate_keystrokes(handle, new_terminal_keys);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("new-terminal-picker").is_none());
+        assert!(window.try_find("sc-recording").is_none(), "recording ends");
+    })
+    .expect("update window");
+    assert_eq!(
+        binding(cx, ShortcutActionId::NewTerminalPicker),
+        new_terminal_default
+    );
+
+    // A free combination is recorded on the row being edited.
+    cx.update_window(handle, |_, window, cx| {
+        window.click("sc-bind-NewTerminal", cx);
+    })
+    .expect("update window");
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-y"));
+    assert_eq!(binding(cx, ShortcutActionId::NewTerminal), "Mod+Shift+Y");
+
+    // A key another action uses is refused next to the edited row and changes nothing.
+    cx.update_window(handle, |_, window, cx| {
+        window.click("sc-bind-NewTerminal", cx);
+    })
+    .expect("update window");
+    cx.simulate_keystrokes(handle, new_terminal_keys);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("new-terminal-picker").is_none());
+        assert!(window.try_find("sc-error-NewTerminal").is_some());
+        assert!(window.try_find("sc-error-NewTerminalPicker").is_none());
+    })
+    .expect("update window");
+    assert_eq!(binding(cx, ShortcutActionId::NewTerminal), "Mod+Shift+Y");
+
+    // Ctrl+C stays with the Terminal.
+    cx.simulate_keystrokes(handle, "ctrl-c");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("sc-error-NewTerminal").is_some());
+    })
+    .expect("update window");
+    assert_eq!(binding(cx, ShortcutActionId::NewTerminal), "Mod+Shift+Y");
+}
+
+#[gpui_kit::test]
+fn shortcuts_switch_and_close_code_tabs_and_move_between_halves(cx: &mut TestAppContext) {
+    use oxide_app_lib::shortcuts::{SHORTCUT_SPECS, ShortcutCategory};
+
+    // Listed in Settings › Shortcuts.
+    for (id, category) in [
+        (ShortcutActionId::NextTab, ShortcutCategory::Code),
+        (ShortcutActionId::PreviousTab, ShortcutCategory::Code),
+        (ShortcutActionId::CloseTab, ShortcutCategory::Code),
+        (
+            ShortcutActionId::SwitchHalf,
+            ShortcutCategory::SurfacesAndPanels,
+        ),
+    ] {
+        let spec = SHORTCUT_SPECS
+            .iter()
+            .find(|spec| spec.id == id)
+            .expect("shortcut listed");
+        assert_eq!(spec.category, category);
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let user_home = temp.path().join("user-home");
+    std::fs::create_dir_all(&user_home).expect("user home");
+    let core = Arc::new(
+        Core::open_with_user_home(temp.path().join("oxide"), user_home).expect("open core"),
+    );
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    for name in ["a.rs", "b.rs", "c.rs"] {
+        std::fs::write(repo_dir.join(name), format!("// {name}\n")).expect("write file");
+    }
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, shell) = open_test_window(cx, 1600., 900., |win, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(win, cx))
+    });
+    let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let window = &mut window;
+
+    shell.update(window, |s, cx| {
+        s.model()
+            .update(cx, |m, cx| m.open_terminal(Some(project.id), cx));
+    });
+    window.run_until_parked();
+    window.update(|win, cx| {
+        shell.update(cx, |s, cx| {
+            for name in ["a.rs", "b.rs", "c.rs"] {
+                s.open_file_in_project(project.id, name.to_string(), true, win, cx);
+            }
+        });
+    });
+    window.run_until_parked();
+
+    let code = window.read_entity(&shell, |s, _| {
+        s.code_view_for_project(project.id)
+            .expect("code workbench")
+            .clone()
+    });
+    let active = |window: &mut gpui_kit::VisualTestContext| {
+        window.read_entity(&code, |c, _| c.active_path().map(str::to_string))
+    };
+    let code_focused = |window: &mut gpui_kit::VisualTestContext| {
+        window.update(|win, cx| code.read(cx).has_focus(win, cx))
+    };
+    let terminal_focused = |window: &mut gpui_kit::VisualTestContext| {
+        window.update(|win, cx| {
+            let tv = shell.read(cx).active_terminal_view(cx).expect("terminal");
+            tv.read(cx).has_input_focus(win, cx)
+        })
+    };
+    assert_eq!(active(window).as_deref(), Some("c.rs"));
+
+    // From the Terminal, the switch shortcut moves to the Code half and back.
+    window.update(|win, cx| {
+        let tv = shell.read(cx).active_terminal_view(cx).expect("terminal");
+        tv.update(cx, |tv, cx| tv.focus_for_input(win, cx));
+    });
+    window.run_until_parked();
+    assert!(terminal_focused(window));
+    window.simulate_keystrokes("ctrl-`");
+    window.run_until_parked();
+    assert!(code_focused(window), "switch moves focus to the Code half");
+
+    // Next and previous tab wrap around; close tab closes the active one.
+    window.simulate_keystrokes("ctrl-tab");
+    assert_eq!(active(window).as_deref(), Some("a.rs"));
+    window.simulate_keystrokes("ctrl-shift-tab");
+    assert_eq!(active(window).as_deref(), Some("c.rs"));
+    window.simulate_keystrokes("ctrl-shift-tab");
+    assert_eq!(active(window).as_deref(), Some("b.rs"));
+    assert!(code_focused(window), "the newly active tab has focus");
+    let close_tab = if cfg!(target_os = "macos") {
+        "cmd-w"
+    } else {
+        "ctrl-w"
+    };
+    window.simulate_keystrokes(close_tab);
+    window.run_until_parked();
+    window.read_entity(&code, |c, _| {
+        assert_ne!(c.active_path(), Some("b.rs"));
+    });
+    assert!(code_focused(window), "focus stays in the Code half");
+
+    window.simulate_keystrokes("ctrl-`");
+    window.run_until_parked();
+    assert!(
+        terminal_focused(window),
+        "switch moves focus back to the Terminal"
+    );
 }
 
 #[gpui_kit::test]

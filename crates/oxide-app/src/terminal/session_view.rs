@@ -2239,7 +2239,7 @@ impl TerminalSessionView {
         }
 
         // Let the New Terminal shortcut reach GPUI's keybinding dispatcher instead of
-        // `translate_pty_key` (on Windows/Linux Ctrl+N would otherwise be swallowed as 0x0e).
+        // `translate_pty_key` (on Windows/Linux Ctrl+Shift+N would otherwise be sent as 0x0e).
         if let Some(shortcuts) = cx.try_global::<ShortcutsGlobal>()
             && let Some(parsed) =
                 ParsedShortcut::parse(shortcuts.binding(ShortcutActionId::NewTerminalPicker))

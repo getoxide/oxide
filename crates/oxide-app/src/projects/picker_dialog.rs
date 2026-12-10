@@ -1,4 +1,4 @@
-//! New Terminal picker dialog (`Mod+N`) with Home, MRU Projects, and project creation flows.
+//! New Terminal picker dialog (⌘N on macOS, Ctrl+Shift+N elsewhere) with Home, MRU Projects, and project creation flows.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -46,7 +46,7 @@ pub struct PickerCallbacks {
     pub on_cancel: CancelCallback,
 }
 
-/// Modal picker opened by New terminal (`Mod+N`).
+/// Modal picker opened by New terminal (⌘N on macOS, Ctrl+Shift+N elsewhere).
 pub struct NewTerminalPicker {
     projects: Vec<ProjectSummary>,
     /// The Project of the selected Terminal, highlighted while the filter is empty.

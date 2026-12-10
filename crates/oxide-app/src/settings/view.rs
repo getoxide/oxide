@@ -41,8 +41,8 @@ use crate::pull_requests::{
 };
 use crate::shared::loading::MaterialSpinner;
 use crate::shortcuts::{
-    ParsedShortcut, SHORTCUT_SPECS, ShortcutActionId, ShortcutCategory, ShortcutScope,
-    ShortcutsGlobal, format_shortcut, format_shortcut_parts,
+    ParsedShortcut, SHORTCUT_RECORDER_CONTEXT, SHORTCUT_SPECS, ShortcutActionId, ShortcutCategory,
+    ShortcutScope, ShortcutsGlobal, format_shortcut, format_shortcut_parts, shortcut_refusal,
 };
 use crate::theme::scale::{ButtonRole, icon, radius, space, text};
 use crate::theme::{
@@ -300,7 +300,8 @@ pub struct SettingsView {
 
     shortcut_search: Entity<InputState>,
     recording_shortcut: Option<ShortcutActionId>,
-    shortcut_error: Option<String>,
+    /// The refusal shown under the row being recorded: its action and one sentence.
+    shortcut_error: Option<(ShortcutActionId, String)>,
 
     tools: Option<Vec<ToolRow>>,
     github_status: Option<GithubAccountStatus>,
@@ -1133,21 +1134,8 @@ impl SettingsView {
         let candidate = parts.join("+");
 
         let shortcuts = cx.global::<ShortcutsGlobal>().clone();
-        let candidate_parsed = ParsedShortcut::parse(&candidate);
-        if let Some((other_id, _)) = shortcuts.resolved.iter().find(|(id, b)| {
-            **id != target_id
-                && (b.eq_ignore_ascii_case(&candidate)
-                    || candidate_parsed.as_ref().is_some_and(|cp| {
-                        ParsedShortcut::parse(b).is_some_and(|op| cp.same_on_os(&op, is_mac))
-                    }))
-        }) {
-            let other_label = SHORTCUT_SPECS
-                .iter()
-                .find(|s| s.id == *other_id)
-                .map(|s| s.label)
-                .unwrap_or("another action");
-            let formatted = format_shortcut(&candidate, is_mac);
-            self.shortcut_error = Some(format!("{formatted} is already bound to {other_label}."));
+        if let Some(refusal) = shortcut_refusal(&shortcuts, target_id, &candidate, is_mac) {
+            self.shortcut_error = Some((target_id, refusal));
             cx.notify();
             return;
         }
@@ -1987,8 +1975,13 @@ impl SettingsView {
                 continue;
             }
             let mut rows: Vec<AnyElement> = Vec::new();
-            for (index, spec) in specs.into_iter().enumerate() {
+            for spec in specs {
                 let id = spec.id;
+                let row_error = self
+                    .shortcut_error
+                    .as_ref()
+                    .filter(|(error_id, _)| *error_id == id)
+                    .map(|(_, message)| message.clone());
                 let binding = shortcuts.binding(id).to_string();
                 let recording = self.recording_shortcut == Some(id);
                 let parsed_binding = ParsedShortcut::parse(&binding);
@@ -2017,10 +2010,9 @@ impl SettingsView {
                 let terminal_conflict = !binding.is_empty()
                     && ParsedShortcut::parse(&binding)
                         .is_some_and(|parsed| parsed.is_terminal_conflict(is_mac))
-                    && (is_custom
-                        || (spec.scope != ShortcutScope::Code
-                            && id != ShortcutActionId::NewTerminalPicker));
-                let cat = category.label();
+                    && (is_custom || spec.scope != ShortcutScope::Code);
+                // Stable per action, so the ids survive filtering and reordering.
+                let key = format!("{id:?}");
                 rows.push(
                     h_flex()
                         .w_full()
@@ -2049,13 +2041,22 @@ impl SettingsView {
                                 })
                                 .when(terminal_conflict, |col| {
                                     col.child(error_text(p, "Conflicts with Terminal control key"))
+                                })
+                                .when_some(row_error, |col, message| {
+                                    col.child(
+                                        div()
+                                            .id(SharedString::from(format!("sc-error-{key}")))
+                                            .test_support()
+                                            .child(error_text(p, message)),
+                                    )
                                 }),
                         )
                         .child(
                             controls()
                                 .child(
                                     h_flex()
-                                        .id(SharedString::from(format!("sc-bind-{cat}-{index}")))
+                                        .id(SharedString::from(format!("sc-bind-{key}")))
+                                        .test_support()
                                         .min_w(rems(7.0))
                                         .min_h(rems(1.875))
                                         .px(space::SM)
@@ -2095,7 +2096,14 @@ impl SettingsView {
                                             this.shortcut_error = None;
                                             cx.notify();
                                         }))
-                                        .when(recording, |el| el.child("Press keys…"))
+                                        .when(recording, |el| {
+                                            el.child(
+                                                div()
+                                                    .id("sc-recording")
+                                                    .test_support()
+                                                    .child("Press keys…"),
+                                            )
+                                        })
                                         .when(!recording && parts.is_empty(), |el| {
                                             el.child("Unassigned")
                                         })
@@ -2107,7 +2115,7 @@ impl SettingsView {
                                 )
                                 .when(is_custom, |el| {
                                     el.child(button(
-                                        SharedString::from(format!("sc-reset-{cat}-{index}")),
+                                        SharedString::from(format!("sc-reset-{key}")),
                                         "Reset",
                                         ButtonKind::Normal,
                                         false,
@@ -2145,6 +2153,10 @@ impl SettingsView {
 
         v_flex()
             .track_focus(&self.record_focus)
+            // While recording, the app's shortcuts step aside so the keys reach the recorder.
+            .when(self.recording_shortcut.is_some(), |el| {
+                el.key_context(SHORTCUT_RECORDER_CONTEXT)
+            })
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if this.recording_shortcut.is_some() {
                     this.capture_shortcut_key(ev, cx);
@@ -2154,9 +2166,6 @@ impl SettingsView {
             .w_full()
             .gap(space::LG)
             .child(toolbar)
-            .when_some(self.shortcut_error.clone(), |col, err| {
-                col.child(error_text(p, err))
-            })
             .children(groups.is_empty().then(|| {
                 note_text(
                     p,

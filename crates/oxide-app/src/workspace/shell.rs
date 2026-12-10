@@ -38,11 +38,12 @@ use crate::pull_requests::surface::PullRequestsSurface;
 use crate::settings::view::{SettingsSectionId, SettingsView};
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
-    CheckForUpdates, CloseTerminal, FocusTerminals, NewTerminal,
+    AboutOxide, CheckForUpdates, CloseTerminal, FocusTerminals, MinimizeWindow, NewTerminal,
     NewTerminalPicker as NewTerminalPickerAction, NextTerminal, OpenFiles, OpenIssues,
-    OpenPullRequests, OpenSettings, PreviousTerminal, QuickOpen, Quit, SaveAllFiles, SaveFile,
-    ShortcutActionId, ShortcutsGlobal, TerminalZoomIn, TerminalZoomOut, TerminalZoomReset,
-    ToggleMaximizeHalf, ToggleSidebar, ToggleTools, WORKSPACE_CONTEXT,
+    OpenPullRequests, OpenSettings, PreviousTerminal, QuickOpen, Quit, REPORT_ISSUE_URL,
+    ReportIssue, SaveAllFiles, SaveFile, ShortcutActionId, ShortcutsGlobal, ShowShortcuts,
+    SwitchHalf, TerminalZoomIn, TerminalZoomOut, TerminalZoomReset, ToggleMaximizeHalf,
+    ToggleSidebar, ToggleTools, WORKSPACE_CONTEXT, ZoomWindow,
 };
 use crate::terminal::session_view::{
     TerminalBranchChanged, TerminalSessionView, TerminalStatusChanged,
@@ -860,15 +861,62 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_settings_section(SettingsSectionId::Updates, window, cx);
+        updates::check_now(cx);
+    }
+
+    fn open_settings_section(
+        &mut self,
+        section: SettingsSectionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.settings_view.update(cx, |settings, cx| {
-            settings.select_section(SettingsSectionId::Updates, window, cx);
+            settings.select_section(section, window, cx);
         });
         self.model.update(cx, |model, cx| {
             if !model.show_settings {
                 model.toggle_settings(cx);
             }
         });
-        updates::check_now(cx);
+    }
+
+    fn on_show_shortcuts(
+        &mut self,
+        _: &ShowShortcuts,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings_section(SettingsSectionId::Shortcuts, window, cx);
+    }
+
+    fn on_about(&mut self, _: &AboutOxide, window: &mut Window, cx: &mut Context<Self>) {
+        window.open_alert_dialog(cx, |alert, _, _| {
+            alert
+                .title("Oxide")
+                .description(format!("Version {}", env!("CARGO_PKG_VERSION")))
+        });
+    }
+
+    fn on_minimize_window(
+        &mut self,
+        _: &MinimizeWindow,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        window.minimize_window();
+    }
+
+    fn on_zoom_window(&mut self, _: &ZoomWindow, window: &mut Window, _: &mut Context<Self>) {
+        window.zoom_window();
+    }
+
+    fn on_report_issue(&mut self, _: &ReportIssue, _: &mut Window, cx: &mut Context<Self>) {
+        let core = Arc::clone(&crate::bridge::CoreGlobal::read(cx).core);
+        oxide_core::diag::best_effort(
+            "open the issue tracker",
+            core.open_confirmed_link(REPORT_ISSUE_URL),
+        );
     }
 
     fn on_quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
@@ -1062,6 +1110,39 @@ impl WorkspaceShell {
                 .unwrap_or(Half::Terminal);
             m.toggle_maximize_half(target, cx);
         });
+    }
+
+    /// Moves focus from the Code half to the Terminal half and back, restoring a maximized half.
+    fn on_switch_half(&mut self, _: &SwitchHalf, window: &mut Window, cx: &mut Context<Self>) {
+        let code_view = self
+            .model
+            .read(cx)
+            .active_code_target()
+            .and_then(|target| self.code_views.get(&target).cloned())
+            .filter(|cv| cv.read(cx).has_open_tabs());
+        let to_code = code_view
+            .as_ref()
+            .is_some_and(|cv| !cv.read(cx).has_focus(window, cx));
+        let (half, other) = if to_code {
+            (Half::Code, Half::Terminal)
+        } else {
+            (Half::Terminal, Half::Code)
+        };
+        self.model.update(cx, |m, cx| {
+            let maximized = m
+                .active_code_target()
+                .and_then(|t| m.layout_for_target(&t).maximized);
+            if maximized == Some(other) {
+                m.toggle_maximize_half(other, cx);
+            }
+            m.set_last_half(half, cx);
+        });
+        match code_view.filter(|_| to_code) {
+            Some(cv) => cv.update(cx, |cv, cx| cv.focus_active_editor(window, cx)),
+            None => {
+                self.focus_active_terminal(window, cx);
+            }
+        }
     }
 
     fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
@@ -2173,6 +2254,11 @@ impl Render for WorkspaceShell {
             .on_action(cx.listener(Self::on_toggle_tools))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_check_for_updates))
+            .on_action(cx.listener(Self::on_show_shortcuts))
+            .on_action(cx.listener(Self::on_about))
+            .on_action(cx.listener(Self::on_minimize_window))
+            .on_action(cx.listener(Self::on_zoom_window))
+            .on_action(cx.listener(Self::on_report_issue))
             .on_action(cx.listener(Self::on_quick_open))
             .on_action(cx.listener(Self::on_new_terminal))
             .on_action(cx.listener(Self::on_new_terminal_picker))
@@ -2186,6 +2272,7 @@ impl Render for WorkspaceShell {
             .on_action(cx.listener(Self::on_save_file))
             .on_action(cx.listener(Self::on_save_all_files))
             .on_action(cx.listener(Self::on_toggle_maximize_half))
+            .on_action(cx.listener(Self::on_switch_half))
             .on_action(cx.listener(Self::on_quit))
             .on_action(cx.listener(Self::on_terminal_zoom_in))
             .on_action(cx.listener(Self::on_terminal_zoom_out))

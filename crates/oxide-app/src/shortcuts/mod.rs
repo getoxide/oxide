@@ -9,7 +9,7 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::{
     Action, App, Global, KeyBinding, KeyBindingContextPredicate, Keystroke, Menu, MenuItem,
-    OsAction, actions,
+    OsAction, SystemMenuType, actions,
 };
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +32,10 @@ actions!(
         OpenIssues,
         OpenPullRequests,
         ToggleMaximizeHalf,
+        SwitchHalf,
+        NextTab,
+        PreviousTab,
+        CloseTab,
         SaveFile,
         SaveAllFiles,
         QuickOpen,
@@ -74,12 +78,25 @@ actions!(
         TerminalZoomIn,
         TerminalZoomOut,
         TerminalZoomReset,
+        AboutOxide,
+        HideOxide,
+        HideOtherApps,
+        ShowAllApps,
+        MinimizeWindow,
+        ZoomWindow,
+        ShowShortcuts,
+        ReportIssue,
     ]
 );
+
+/// Where Help › Report an Issue leads.
+pub const REPORT_ISSUE_URL: &str = "https://github.com/getoxide/oxide/issues";
 
 pub const WORKSPACE_CONTEXT: &str = "OxideWorkspace";
 pub const TERMINAL_CONTEXT: &str = "OxideTerminal";
 pub const CODE_CONTEXT: &str = "OxideCode";
+/// Set on Settings › Shortcuts while it records, so pressed keys are recorded, not run.
+pub const SHORTCUT_RECORDER_CONTEXT: &str = "OxideShortcutRecorder";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -97,6 +114,10 @@ pub enum ShortcutActionId {
     OpenIssues,
     OpenPullRequests,
     ToggleMaximizeHalf,
+    SwitchHalf,
+    NextTab,
+    PreviousTab,
+    CloseTab,
     SaveFile,
     SaveAllFiles,
     FindInFile,
@@ -202,7 +223,12 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         id: ShortcutActionId::NewTerminalPicker,
         category: ShortcutCategory::ProjectsAndTerminals,
         label: "New terminal",
-        default_binding: "Mod+N",
+        // Ctrl+N belongs to the shell on Linux and Windows (Terminal priority).
+        default_binding: if cfg!(target_os = "macos") {
+            "Mod+N"
+        } else {
+            "Mod+Shift+N"
+        },
         scope: ShortcutScope::Global,
     },
     ShortcutSpec {
@@ -288,6 +314,34 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         label: "Maximize / Restore active centre half",
         default_binding: "Mod+Shift+Enter",
         scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SwitchHalf,
+        category: ShortcutCategory::SurfacesAndPanels,
+        label: "Switch focus between Terminal and Code",
+        default_binding: "Ctrl+`",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::NextTab,
+        category: ShortcutCategory::Code,
+        label: "Next tab",
+        default_binding: "Ctrl+Tab",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::PreviousTab,
+        category: ShortcutCategory::Code,
+        label: "Previous tab",
+        default_binding: "Ctrl+Shift+Tab",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::CloseTab,
+        category: ShortcutCategory::Code,
+        label: "Close tab",
+        default_binding: "Mod+W",
+        scope: ShortcutScope::Code,
     },
     ShortcutSpec {
         id: ShortcutActionId::SaveFile,
@@ -887,6 +941,47 @@ impl ShortcutsGlobal {
     }
 }
 
+/// Keys no shortcut can take: the Terminal's interrupt, and Oxide's fixed app keys.
+fn reserved_reason(candidate: &ParsedShortcut, is_mac: bool) -> Option<&'static str> {
+    let mut reserved = vec![
+        (
+            "Ctrl+C",
+            "is reserved: it interrupts the program running in a Terminal.",
+        ),
+        ("Mod+Q", "is reserved for Quit Oxide."),
+    ];
+    if is_mac {
+        reserved.push(("Mod+H", "is reserved for Hide Oxide."));
+        reserved.push(("Mod+M", "is reserved for Minimize."));
+    }
+    reserved.into_iter().find_map(|(binding, reason)| {
+        ParsedShortcut::parse(binding)
+            .is_some_and(|key| key.same_on_os(candidate, is_mac))
+            .then_some(reason)
+    })
+}
+
+/// Why `candidate` cannot become the shortcut of `target`, as one sentence for the row being
+/// edited: the key is reserved, or another action already uses it. `None` when it is free.
+pub fn shortcut_refusal(
+    shortcuts: &ShortcutsGlobal,
+    target: ShortcutActionId,
+    candidate: &str,
+    is_mac: bool,
+) -> Option<String> {
+    let parsed = ParsedShortcut::parse(candidate)?;
+    let formatted = format_shortcut(candidate, is_mac);
+    if let Some(reason) = reserved_reason(&parsed, is_mac) {
+        return Some(format!("{formatted} {reason}"));
+    }
+    let other = SHORTCUT_SPECS.iter().find(|spec| {
+        spec.id != target
+            && ParsedShortcut::parse(shortcuts.binding(spec.id))
+                .is_some_and(|bound| bound.same_on_os(&parsed, is_mac))
+    })?;
+    Some(format!("{formatted} is already bound to {}.", other.label))
+}
+
 fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
     match id {
         ShortcutActionId::OpenSettings => Box::new(OpenSettings),
@@ -902,6 +997,10 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
         ShortcutActionId::OpenIssues => Box::new(OpenIssues),
         ShortcutActionId::OpenPullRequests => Box::new(OpenPullRequests),
         ShortcutActionId::ToggleMaximizeHalf => Box::new(ToggleMaximizeHalf),
+        ShortcutActionId::SwitchHalf => Box::new(SwitchHalf),
+        ShortcutActionId::NextTab => Box::new(NextTab),
+        ShortcutActionId::PreviousTab => Box::new(PreviousTab),
+        ShortcutActionId::CloseTab => Box::new(CloseTab),
         ShortcutActionId::SaveFile => Box::new(SaveFile),
         ShortcutActionId::SaveAllFiles => Box::new(SaveAllFiles),
         ShortcutActionId::FindInFile => Box::new(FindInFile),
@@ -978,13 +1077,10 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         let is_mac = cfg!(target_os = "macos");
         let context_expr: String = match spec.scope {
             ShortcutScope::Global => {
-                if parsed.is_terminal_conflict(is_mac)
-                    && !shortcuts.is_explicit_override(spec.id)
-                    && spec.id != ShortcutActionId::NewTerminalPicker
-                {
+                if parsed.is_terminal_conflict(is_mac) && !shortcuts.is_explicit_override(spec.id) {
                     format!("{WORKSPACE_CONTEXT} && !{TERMINAL_CONTEXT}")
                 } else {
-                    WORKSPACE_CONTEXT.to_string()
+                    format!("{WORKSPACE_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}")
                 }
             }
             ShortcutScope::Code => CODE_CONTEXT.to_string(),
@@ -1070,12 +1166,17 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         }
     }
 
+    let not_recording = KeyBindingContextPredicate::parse(&format!("!{SHORTCUT_RECORDER_CONTEXT}"))
+        .ok()
+        .map(Rc::new);
     let quit_predicate = if cfg!(target_os = "macos") {
-        None
+        not_recording.clone()
     } else {
-        KeyBindingContextPredicate::parse(&format!("!{TERMINAL_CONTEXT}"))
-            .ok()
-            .map(Rc::new)
+        KeyBindingContextPredicate::parse(&format!(
+            "!{TERMINAL_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}"
+        ))
+        .ok()
+        .map(Rc::new)
     };
     if let Ok(binding) = KeyBinding::load(
         "secondary-q",
@@ -1088,25 +1189,67 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         bindings.push(binding);
     }
 
+    // The standard macOS app and window keys, shown next to their menu items.
+    if cfg!(target_os = "macos") {
+        for (keystroke, action) in [
+            ("cmd-h", Box::new(HideOxide) as Box<dyn Action>),
+            ("alt-cmd-h", Box::new(HideOtherApps)),
+            ("cmd-m", Box::new(MinimizeWindow)),
+        ] {
+            if let Ok(binding) =
+                KeyBinding::load(keystroke, action, not_recording.clone(), false, None, cx)
+            {
+                bindings.push(binding);
+            }
+        }
+    }
+
     cx.clear_key_bindings();
     cx.bind_keys(preserved);
     cx.bind_keys(bindings);
-    cx.set_menus(build_menus());
+    cx.set_menus(build_menus(cfg!(target_os = "macos")));
     if let Some(menus) = cx.get_menus() {
         gpui_kit::base::GlobalState::global_mut(cx).set_app_menus(menus);
     }
 }
 
-fn build_menus() -> Vec<Menu> {
-    vec![
+/// Handles the app-level menu actions that need no window: hiding apps and opening links.
+pub fn install_app_menu_actions(cx: &mut App) {
+    cx.on_action(|_: &HideOxide, cx| cx.hide());
+    cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
+}
+
+/// The menu bar: the native one on macOS (with About, Hide, Window and Help), the in-window one
+/// elsewhere.
+fn build_menus(is_mac: bool) -> Vec<Menu> {
+    let app_items = if is_mac {
+        vec![
+            MenuItem::action("About Oxide", AboutOxide),
+            MenuItem::separator(),
+            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::action("Check for Updates…", CheckForUpdates),
+            MenuItem::separator(),
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Hide Oxide", HideOxide),
+            MenuItem::action("Hide Others", HideOtherApps),
+            MenuItem::action("Show All", ShowAllApps),
+            MenuItem::separator(),
+            MenuItem::action("Quit Oxide", Quit),
+        ]
+    } else {
+        vec![
+            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::action("Check for Updates…", CheckForUpdates),
+            MenuItem::separator(),
+            MenuItem::action("Quit Oxide", Quit),
+        ]
+    };
+    let mut menus = vec![
         Menu {
             name: "Oxide".into(),
-            items: vec![
-                MenuItem::action("Settings…", OpenSettings),
-                MenuItem::action("Check for Updates…", CheckForUpdates),
-                MenuItem::separator(),
-                MenuItem::action("Quit Oxide", Quit),
-            ],
+            items: app_items,
             disabled: false,
         },
         Menu {
@@ -1115,6 +1258,8 @@ fn build_menus() -> Vec<Menu> {
                 MenuItem::action("Quick Open…", QuickOpen),
                 MenuItem::action("Save", SaveFile),
                 MenuItem::action("Save All", SaveAllFiles),
+                MenuItem::separator(),
+                MenuItem::action("Close Tab", CloseTab),
             ],
             disabled: false,
         },
@@ -1219,10 +1364,34 @@ fn build_menus() -> Vec<Menu> {
                 MenuItem::action("Pull requests", OpenPullRequests),
                 MenuItem::separator(),
                 MenuItem::action("Maximize / Restore Half", ToggleMaximizeHalf),
+                MenuItem::action("Switch Terminal / Code", SwitchHalf),
+                MenuItem::separator(),
+                MenuItem::action("Next Tab", NextTab),
+                MenuItem::action("Previous Tab", PreviousTab),
             ],
             disabled: false,
         },
-    ]
+    ];
+    if is_mac {
+        // A menu named "Window" becomes the macOS Windows menu, which lists the open windows.
+        menus.push(Menu {
+            name: "Window".into(),
+            items: vec![
+                MenuItem::action("Minimize", MinimizeWindow),
+                MenuItem::action("Zoom", ZoomWindow),
+            ],
+            disabled: false,
+        });
+        menus.push(Menu {
+            name: "Help".into(),
+            items: vec![
+                MenuItem::action("Keyboard Shortcuts", ShowShortcuts),
+                MenuItem::action("Report an Issue", ReportIssue),
+            ],
+            disabled: false,
+        });
+    }
+    menus
 }
 
 fn menu_contains_action(items: &[MenuItem], action_name: &str) -> bool {
@@ -1251,8 +1420,10 @@ pub fn menu_title_for_keystroke(
     }
 
     if let Some(name) = action_name {
-        const TOP_MENUS: [&str; 6] = ["Oxide", "File", "Edit", "Code", "Terminal", "View"];
-        for menu in build_menus() {
+        const TOP_MENUS: [&str; 8] = [
+            "Oxide", "File", "Edit", "Code", "Terminal", "View", "Window", "Help",
+        ];
+        for menu in build_menus(cfg!(target_os = "macos")) {
             if menu_contains_action(&menu.items, name) {
                 return TOP_MENUS
                     .into_iter()
@@ -1355,6 +1526,40 @@ mod tests {
     }
 
     #[test]
+    fn macos_menu_bar_has_about_hide_window_and_help() {
+        fn top_level(menus: &[Menu]) -> Vec<String> {
+            menus.iter().map(|menu| menu.name.to_string()).collect()
+        }
+        fn item_names(menu: &Menu) -> Vec<String> {
+            menu.items
+                .iter()
+                .filter_map(|item| match item {
+                    MenuItem::Action { name, .. } => Some(name.to_string()),
+                    MenuItem::Submenu(sub) => Some(sub.name.to_string()),
+                    MenuItem::SystemMenu(os_menu) => Some(os_menu.name.to_string()),
+                    MenuItem::Separator => None,
+                })
+                .collect()
+        }
+
+        let mac = build_menus(true);
+        let app_menu = item_names(&mac[0]);
+        assert!(
+            app_menu.contains(&"About Oxide".to_string()),
+            "{app_menu:?}"
+        );
+        assert!(app_menu.contains(&"Hide Oxide".to_string()), "{app_menu:?}");
+        let names = top_level(&mac);
+        assert!(names.contains(&"Window".to_string()), "{names:?}");
+        assert_eq!(names.last().map(String::as_str), Some("Help"));
+
+        // The in-window menu bar on Linux and Windows keeps only what those systems use.
+        let other = build_menus(false);
+        assert!(!item_names(&other[0]).contains(&"Hide Oxide".to_string()));
+        assert!(!top_level(&other).contains(&"Window".to_string()));
+    }
+
+    #[test]
     fn menus_do_not_duplicate_actions() {
         fn collect(items: &[MenuItem], seen: &mut std::collections::HashSet<String>) {
             for item in items {
@@ -1369,7 +1574,7 @@ mod tests {
             }
         }
         let mut seen = std::collections::HashSet::new();
-        for menu in build_menus() {
+        for menu in build_menus(true) {
             collect(&menu.items, &mut seen);
         }
     }
@@ -1573,8 +1778,82 @@ mod tests {
             let predicate = new_terminal_binding
                 .predicate()
                 .expect("workspace predicate");
-            assert_eq!(predicate.to_string(), WORKSPACE_CONTEXT);
+            assert_eq!(
+                predicate.to_string(),
+                format!("{WORKSPACE_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}")
+            );
         });
+    }
+
+    #[gpui_kit::test]
+    fn new_terminal_shortcut_leaves_ctrl_n_to_the_terminal_off_macos(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(ShortcutsGlobal::from_overrides(BTreeMap::new()));
+            apply_keybindings_and_menus(cx);
+
+            let in_terminal = [
+                gpui_kit::KeyContext::parse(WORKSPACE_CONTEXT).expect("workspace context"),
+                gpui_kit::KeyContext::parse(TERMINAL_CONTEXT).expect("terminal context"),
+            ];
+            let key_bindings_ref = cx.key_bindings();
+            let key_bindings = key_bindings_ref.borrow();
+            let actions_for = |keys: &'static str| -> Vec<&'static str> {
+                let keystroke = Keystroke::parse(keys).expect("keystroke");
+                key_bindings
+                    .bindings_for_input(&[keystroke], &in_terminal)
+                    .0
+                    .iter()
+                    .map(|binding| binding.action().name())
+                    .collect()
+            };
+            if cfg!(target_os = "macos") {
+                assert_eq!(actions_for("cmd-n"), vec![NewTerminalPicker.name()]);
+            } else {
+                assert!(
+                    actions_for("ctrl-n").is_empty(),
+                    "Ctrl+N must reach the shell in a focused Terminal"
+                );
+                assert_eq!(actions_for("ctrl-shift-n"), vec![NewTerminalPicker.name()]);
+            }
+        });
+    }
+
+    #[test]
+    fn recording_refuses_ctrl_c_and_duplicates_with_one_sentence() {
+        let shortcuts = ShortcutsGlobal::from_overrides(BTreeMap::new());
+        let refuse = |candidate: &str, is_mac: bool| {
+            shortcut_refusal(&shortcuts, ShortcutActionId::NewTerminal, candidate, is_mac)
+        };
+
+        // Ctrl+C interrupts the Terminal's program on every OS (Linux records it as Mod+C).
+        assert_eq!(
+            refuse("Ctrl+C", true).as_deref(),
+            Some("⌃C is reserved: it interrupts the program running in a Terminal.")
+        );
+        assert_eq!(
+            refuse("Mod+C", false).as_deref(),
+            Some("Ctrl+C is reserved: it interrupts the program running in a Terminal.")
+        );
+        assert_eq!(
+            refuse("Mod+Q", true).as_deref(),
+            Some("⌘Q is reserved for Quit Oxide.")
+        );
+
+        assert_eq!(
+            refuse("Mod+,", true).as_deref(),
+            Some("⌘, is already bound to Open Settings.")
+        );
+        assert_eq!(
+            refuse("Mod+,", false).as_deref(),
+            Some("Ctrl+, is already bound to Open Settings.")
+        );
+
+        // A free key, or the row's own key, is accepted.
+        assert_eq!(refuse("Mod+Shift+Y", true), None);
+        assert_eq!(refuse("Mod+Shift+T", true), None);
     }
 
     #[test]
