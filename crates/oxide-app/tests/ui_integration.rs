@@ -657,7 +657,7 @@ sys.exit(0)
             assert!(window.try_find("issue-detail-loaded").is_none());
             assert!(window.try_find("issue-detail-description").is_none());
             assert!(window.try_find("issue-detail-skeleton").is_some());
-            assert!(window.try_find("issue-detail-nav-title").is_some());
+            assert!(window.try_find("issue-detail-title").is_some());
             let loading_header_y = window
                 .try_find("issue-detail-header-meta")
                 .expect("issue 2 summary header meta")
