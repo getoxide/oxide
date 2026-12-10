@@ -8,6 +8,7 @@ use std::sync::mpsc::{Receiver, channel};
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use oxide_platform::diag::{self, SenderExt as _};
+pub use oxide_platform::fs::TrashedItem;
 
 /// Largest slice of a file Core hands to the editor; the rest is cut off.
 pub const MAX_FILE_BYTES: u64 = 1_048_576;
@@ -187,56 +188,19 @@ pub fn rename_entry(root: &Path, from: &str, to: &str) -> Result<()> {
     })
 }
 
-fn clear_readonly_recursive(path: &Path) {
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        let mut perms = meta.permissions();
-        if perms.readonly() {
-            #[allow(clippy::permissions_set_readonly_false)]
-            perms.set_readonly(false);
-            diag::best_effort("clear readonly", std::fs::set_permissions(path, perms));
-        }
-        if meta.file_type().is_dir()
-            && let Ok(entries) = std::fs::read_dir(path)
-        {
-            for entry in entries.flatten() {
-                clear_readonly_recursive(&entry.path());
-            }
-        }
-    }
+/// Moves a file, symlink, or directory tree inside `root` to the system Trash, never deleting
+/// it, and returns what [`restore_trashed`] needs to put it back.
+pub fn trash_entry(root: &Path, relative: &str) -> Result<TrashedItem> {
+    let path = resolve_non_root(root, relative)?;
+    oxide_platform::fs::move_to_trash(&path).map_err(|source| Error::Io { path, source })
 }
 
-/// Deletes a file, symlink, or directory tree inside `root`.
-pub fn delete_entry(root: &Path, relative: &str) -> Result<()> {
-    let path = resolve_non_root(root, relative)?;
-    let meta = std::fs::symlink_metadata(&path).map_err(|source| Error::Io {
-        path: path.clone(),
+/// Puts an item [`trash_entry`] trashed back at its original path, never replacing what is there.
+pub fn restore_trashed(item: &TrashedItem) -> Result<()> {
+    oxide_platform::fs::restore_from_trash(item).map_err(|source| Error::Io {
+        path: item.original().to_path_buf(),
         source,
-    })?;
-    if meta.file_type().is_dir() {
-        if let Err(err) = std::fs::remove_dir_all(&path) {
-            if cfg!(windows) && err.kind() == std::io::ErrorKind::PermissionDenied {
-                clear_readonly_recursive(&path);
-                std::fs::remove_dir_all(&path).map_err(|source| Error::Io { path, source })
-            } else {
-                Err(Error::Io { path, source: err })
-            }
-        } else {
-            Ok(())
-        }
-    } else if let Err(err) = std::fs::remove_file(&path) {
-        if cfg!(windows) && err.kind() == std::io::ErrorKind::PermissionDenied {
-            clear_readonly_recursive(&path);
-            std::fs::remove_file(&path)
-                .or_else(|_| std::fs::remove_dir(&path))
-                .map_err(|source| Error::Io { path, source })
-        } else if cfg!(windows) && meta.file_type().is_symlink() {
-            std::fs::remove_dir(&path).map_err(|source| Error::Io { path, source })
-        } else {
-            Err(Error::Io { path, source: err })
-        }
-    } else {
-        Ok(())
-    }
+    })
 }
 
 pub fn find_files(root: &Path, query: &str) -> Vec<String> {
@@ -440,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn creates_renames_and_deletes_entries_within_root_only() {
+    fn creates_and_renames_entries_within_root_only() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
 
@@ -455,10 +419,5 @@ mod tests {
         assert!(rename_entry(root, "src/two.txt", "../escape.txt").is_err());
         create_file(root, "src/existing.txt").unwrap();
         assert!(rename_entry(root, "src/two.txt", "src/existing.txt").is_err());
-        assert!(delete_entry(root, "").is_err());
-        assert!(delete_entry(root, "..").is_err());
-
-        delete_entry(root, "src").unwrap();
-        assert!(!root.join("src").exists());
     }
 }

@@ -39,7 +39,7 @@ pub use branch::{BranchChoice, GitOperation, TerminalBranch};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use db::MIGRATIONS;
 pub use error::{Error, Result};
-pub use files::{FileContent, FileEntry, FolderListing, FolderWatcher};
+pub use files::{FileContent, FileEntry, FolderListing, FolderWatcher, TrashedItem};
 
 /// Where a file selected in a Terminal's Files view should open in Code.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -989,15 +989,22 @@ impl Core {
         files::rename_entry(Path::new(&folder), from, to)
     }
 
-    /// Deletes a file or directory inside the Terminal's folder, refusing paths that leave it or stale folders.
-    pub fn delete_terminal_entry(
+    /// Moves a file or directory inside the Terminal's folder to the system Trash, refusing paths
+    /// that leave it or stale folders. Nothing in the Files view deletes permanently (ADR-0031).
+    pub fn trash_terminal_entry(
         &self,
         terminal_id: u32,
         expected_folder: &str,
         path: &str,
-    ) -> Result<()> {
+    ) -> Result<TrashedItem> {
         let folder = self.terminal_folder(terminal_id, expected_folder)?;
-        files::delete_entry(Path::new(&folder), path)
+        files::trash_entry(Path::new(&folder), path)
+    }
+
+    /// Puts an entry [`Core::trash_terminal_entry`] trashed back where it was (the Undo of the
+    /// Files view's Delete), refusing when something now sits at that path.
+    pub fn restore_trashed_entry(&self, item: &TrashedItem) -> Result<()> {
+        files::restore_trashed(item)
     }
 
     /// Watches the Terminal's folder and the given folders inside it (`""` is the folder
