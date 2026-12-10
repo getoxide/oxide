@@ -127,6 +127,8 @@ pub fn switch(
 ) -> AnyElement {
     Switch::new(id)
         .accessibility_label(name)
+        // Large is the size whose track is 24 px tall, the smallest pointer target.
+        .large()
         .checked(on)
         .on_change(move |value, window, cx| on_toggle(*value, window, cx))
         .flex_none()

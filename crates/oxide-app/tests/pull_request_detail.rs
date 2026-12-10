@@ -11,7 +11,7 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Bounds, Pixels, TestAppContext, px};
 
 mod common;
-use common::{Fixture, open_panel, open_pr, pr_json, prs_state};
+use common::{Fixture, open_panel, open_panel_sized, open_pr, pr_json, prs_state};
 
 const LONG_TITLE: &str = "Bump every dependency in the monorepo to its latest major version and fix \
                           the breaking changes in the parser, the formatter and the language server";
@@ -180,7 +180,15 @@ fn the_scrollbar_has_its_own_gutter(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn the_pull_request_detail_follows_the_shared_skeleton(cx: &mut TestAppContext) {
-    let f = open_detail(cx, detailed_pr(5, "CLEAN", check("SUCCESS")));
+    // A window tall enough that the whole skeleton, comment box included, is laid out above
+    // the merge footer before any scroll.
+    let f = open_panel_sized(
+        cx,
+        &prs_state(&[detailed_pr(5, "CLEAN", check("SUCCESS"))]),
+        1280.0,
+        1000.0,
+    );
+    open_pr(&f, cx, 5);
     let order = [
         "pr-detail-back",
         "pr-detail-title",

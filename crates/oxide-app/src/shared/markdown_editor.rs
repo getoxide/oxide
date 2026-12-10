@@ -16,6 +16,7 @@ use gpui_kit::{
 use super::markdown::{MarkdownContext, render_markdown};
 use crate::assets::LucideIcon;
 use crate::theme::OxideTheme;
+use crate::theme::scale::ButtonRole;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarkdownFormat {
@@ -125,7 +126,7 @@ pub fn render_markdown_editor(props: MarkdownEditorProps<'_>, cx: &mut App) -> A
                         .child(
                             Button::new(SharedString::from(format!("{id_prefix}-tab-write")))
                                 .ghost()
-                                .xsmall()
+                                .with_size(ButtonRole::Toolbar.size())
                                 .selected(!preview)
                                 .label("Write")
                                 .on_click(move |_, window, cx| on_write(false, window, cx)),
@@ -133,7 +134,7 @@ pub fn render_markdown_editor(props: MarkdownEditorProps<'_>, cx: &mut App) -> A
                         .child(
                             Button::new(SharedString::from(format!("{id_prefix}-tab-preview")))
                                 .ghost()
-                                .xsmall()
+                                .with_size(ButtonRole::Toolbar.size())
                                 .selected(preview)
                                 .label("Preview")
                                 .on_click(move |_, window, cx| on_preview(true, window, cx)),
@@ -151,7 +152,7 @@ pub fn render_markdown_editor(props: MarkdownEditorProps<'_>, cx: &mut App) -> A
                                         "{id_prefix}-fmt-{idx}"
                                     )))
                                     .ghost()
-                                    .xsmall()
+                                    .with_size(ButtonRole::Toolbar.size())
                                     .icon(icon)
                                     .accessibility_label(label)
                                     .tooltip(label)

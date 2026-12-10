@@ -2005,7 +2005,7 @@ impl Render for IssuesSurface {
                                         let choice = |id: &'static str, label: &'static str, chosen: bool| {
                                             Button::new(id)
                                                 .ghost()
-                                                .xsmall()
+                                                .with_size(ButtonRole::Toolbar.size())
                                                 .w_full()
                                                 .justify_start()
                                                 .selected(chosen)
@@ -2362,7 +2362,7 @@ impl IssuesSurface {
                         .child(
                             Button::new("issue-tpl-back")
                                 .ghost()
-                                .xsmall()
+                                .with_size(ButtonRole::Toolbar.size())
                                 .icon(IconName::ArrowLeft)
                                 .label("Issues")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -3448,7 +3448,7 @@ impl IssuesSurface {
                             actions.child(
                                 Button::new("issue-title-edit-btn")
                                     .ghost()
-                                    .xsmall()
+                                    .with_size(ButtonRole::Toolbar.size())
                                     .icon(LucideIcon::Pencil)
                                     .accessibility_label("Edit title")
                                     .tooltip("Edit title")
@@ -3464,7 +3464,7 @@ impl IssuesSurface {
                         .child(
                             Button::new("issue-copy-link")
                                 .ghost()
-                                .xsmall()
+                                .with_size(ButtonRole::Toolbar.size())
                                 .icon(if self.copied_link {
                                     Icon::new(IconName::Check)
                                 } else {
@@ -3483,7 +3483,7 @@ impl IssuesSurface {
                         .child(
                             Button::new("issue-open-github")
                                 .ghost()
-                                .xsmall()
+                                .with_size(ButtonRole::Toolbar.size())
                                 .icon(LucideIcon::Github)
                                 .accessibility_label("Open this issue on GitHub")
                                 .tooltip("Open this issue on GitHub")
@@ -3702,7 +3702,7 @@ impl IssuesSurface {
                                         h.child(
                                             Button::new("issue-body-edit-btn")
                                                 .ghost()
-                                                .xsmall()
+                                                .with_size(ButtonRole::Toolbar.size())
                                                 .icon(LucideIcon::Pencil)
                                                 .accessibility_label("Edit description")
                                                 .tooltip("Edit description")
@@ -3728,7 +3728,7 @@ impl IssuesSurface {
                                     .child(
                                         Button::new("issue-body-collapse")
                                             .ghost()
-                                            .xsmall()
+                                            .with_size(ButtonRole::Toolbar.size())
                                             .icon(if self.body_open {
                                                 IconName::ChevronUp
                                             } else {
@@ -3813,7 +3813,7 @@ impl IssuesSurface {
                                     .child(
                                         Button::new("issue-body-cancel")
                                             .ghost()
-                                            .xsmall()
+                                            .with_size(ButtonRole::Toolbar.size())
                                             .label("Cancel")
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.editing_body = false;
@@ -3827,7 +3827,7 @@ impl IssuesSurface {
                                     .child(
                                         Button::new("issue-body-save")
                                             .primary()
-                                            .xsmall()
+                                            .with_size(ButtonRole::Toolbar.size())
                                             .disabled(self.submitting)
                                             .material_loading(
                                                 "issue-body-save-spinner",

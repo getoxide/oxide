@@ -1,6 +1,6 @@
-//! Every icon-only button has an accessible name (spec #770, ticket #792): a scan of the main
-//! window, Settings, both Surfaces and the Code workspace finds no button, link, tab or menu
-//! item that a screen reader would announce without a name.
+//! Accessibility scan (spec #770, ticket #792) of the main window, both Surfaces, the Code
+//! workspace and every Settings section: every button, link, tab, menu item and switch has an
+//! accessible name and a pointer target of at least 24×24 px.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -11,11 +11,11 @@
 mod common;
 
 use common::{Fixture, issue_json, issues_state, open_issue, open_panel, open_pr, pr_json};
-use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
-use gpui_kit::{Role, TestAppContext, Window};
+use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::{Role, TestAppContext, Window, px};
 use oxide_app_lib::shortcuts::OpenSettings;
 
-/// Roles a pointer or keyboard user activates; each needs a name.
+/// Roles a pointer or keyboard user activates.
 const ACTIONABLE: [Role; 5] = [
     Role::Button,
     Role::Link,
@@ -25,85 +25,65 @@ const ACTIONABLE: [Role; 5] = [
 ];
 
 /// The find bar of the Code workspace is gpui-kit's own search panel (`gpui-kit` 0.13): its icon
-/// buttons (match case, replace, previous, next, close) have tooltips at most and no accessible
-/// name, and the panel is private to the editor, so Oxide cannot name them. Everything else in
-/// the window must be named.
+/// buttons (match case, replace, previous, next, close) have no accessible name and are 20 px or
+/// less, and the panel is private to the editor, so Oxide can neither name nor size them.
 const GPUI_KIT_FIND_BAR: &str = "search-panel";
 
-/// The visible actionable elements of the last frame that have no accessible name.
-fn unnamed(window: &Window, screen: &str) -> Vec<String> {
-    window
-        .elements()
-        .into_iter()
-        .filter(|element| element.visible())
-        .filter(|element| {
-            !element
-                .path()
-                .iter()
-                .any(|id| format!("{id:?}").contains(GPUI_KIT_FIND_BAR))
-        })
-        .filter(|element| {
-            element
-                .role()
-                .is_some_and(|role| ACTIONABLE.contains(&role))
-        })
-        .filter(|element| element.label().is_none_or(|label| label.trim().is_empty()))
-        .map(|element| {
-            let id = element
-                .path()
-                .last()
-                .map(|id| format!("{id:?}"))
-                .unwrap_or_default();
-            let parent = element
-                .path()
-                .iter()
-                .rev()
-                .nth(3)
-                .map(|id| format!("{id:?}"))
-                .unwrap_or_default();
-            format!("{screen}: {:?} {id} in {parent}", element.role())
-        })
-        .collect()
+/// The Code workspace, whose dense bars (tab row, status bar) use 20 px buttons (ADR-0030).
+const DENSE_CODE_WORKSPACE: &str = "code-workbench";
+
+fn within(element: &ElementSnapshot, id: &str) -> bool {
+    element
+        .path()
+        .iter()
+        .any(|segment| format!("{segment:?}").contains(id))
 }
 
-/// The visible actionable elements of the last frame smaller than 24×24 px.
-fn too_small(window: &Window, screen: &str) -> Vec<String> {
-    window
-        .elements()
-        .into_iter()
-        .filter(|element| element.visible())
-        .filter(|element| {
-            element
-                .role()
-                .is_some_and(|role| ACTIONABLE.contains(&role))
-        })
-        .filter(|element| {
-            let size = element.bounds().size;
-            size.width < gpui_kit::px(24.) || size.height < gpui_kit::px(24.)
-        })
-        .map(|element| {
-            let id = element
-                .path()
-                .last()
-                .map(|id| format!("{id:?}"))
-                .unwrap_or_default();
-            format!(
-                "{screen}: {:?} {id} {:?} {:?}",
-                element.role(),
-                element.label(),
-                element.bounds().size
-            )
-        })
-        .collect()
+fn describe(screen: &str, element: &ElementSnapshot) -> String {
+    let id = element
+        .path()
+        .last()
+        .map(|id| format!("{id:?}"))
+        .unwrap_or_default();
+    format!(
+        "{screen}: {:?} {id} named {:?}, {:?}",
+        element.role(),
+        element.label(),
+        element.bounds().size
+    )
 }
 
-fn scan(f: &Fixture, cx: &mut TestAppContext, screen: &str, found: &mut Vec<String>) {
+/// What a scan of one screen found.
+#[derive(Default)]
+struct Findings {
+    unnamed: Vec<String>,
+    too_small: Vec<String>,
+}
+
+fn scan(f: &Fixture, cx: &mut TestAppContext, screen: &str, found: &mut Findings) {
     cx.run_until_parked();
-    found.extend(f.update(cx, |window, _| unnamed(window, screen)));
-    let small = f.update(cx, |window, _| too_small(window, screen));
-    for s in small {
-        eprintln!("SMALL {s}");
-    }
+    f.update(cx, |window: &mut Window, _| {
+        for element in window.elements() {
+            let actionable = element
+                .role()
+                .is_some_and(|role| ACTIONABLE.contains(&role));
+            if !element.visible() || !actionable || within(&element, GPUI_KIT_FIND_BAR) {
+                continue;
+            }
+            if element.label().is_none_or(|label| label.trim().is_empty()) {
+                found.unnamed.push(describe(screen, &element));
+            }
+            let min = if within(&element, DENSE_CODE_WORKSPACE) {
+                px(20.)
+            } else {
+                px(24.)
+            };
+            let size = element.bounds().size;
+            if size.width < min || size.height < min {
+                found.too_small.push(describe(screen, &element));
+            }
+        }
+    });
 }
 
 fn state() -> serde_json::Value {
@@ -114,9 +94,9 @@ fn state() -> serde_json::Value {
 }
 
 #[gpui_kit::test]
-fn every_actionable_element_has_an_accessible_name(cx: &mut TestAppContext) {
+fn every_actionable_element_is_named_and_big_enough(cx: &mut TestAppContext) {
     let f = open_panel(cx, &state());
-    let mut found = Vec::new();
+    let mut found = Findings::default();
 
     // The main window with a Terminal, the sidebar and the Issues Surface.
     scan(&f, cx, "main window and issues", &mut found);
@@ -166,14 +146,11 @@ fn every_actionable_element_has_an_accessible_name(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     f.update(cx, |window, _| {
-        let in_find_bar = |element: &gpui_kit::test::ElementSnapshot| {
-            element
-                .path()
-                .iter()
-                .any(|id| format!("{id:?}").contains(GPUI_KIT_FIND_BAR))
-        };
         assert!(
-            window.elements().iter().any(in_find_bar),
+            window
+                .elements()
+                .iter()
+                .any(|element| within(element, GPUI_KIT_FIND_BAR)),
             "the find bar opens"
         );
     });
@@ -198,11 +175,18 @@ fn every_actionable_element_has_an_accessible_name(cx: &mut TestAppContext) {
         scan(&f, cx, &format!("settings {section}"), &mut found);
     }
 
-    found.dedup();
+    found.unnamed.dedup();
+    found.too_small.dedup();
     assert!(
-        found.is_empty(),
+        found.unnamed.is_empty(),
         "{} actionable elements have no accessible name:\n{}",
-        found.len(),
-        found.join("\n")
+        found.unnamed.len(),
+        found.unnamed.join("\n")
+    );
+    assert!(
+        found.too_small.is_empty(),
+        "{} actionable elements are smaller than 24×24 px (20 px in the Code workspace):\n{}",
+        found.too_small.len(),
+        found.too_small.join("\n")
     );
 }

@@ -2878,7 +2878,7 @@ impl PullRequestsSurface {
             let draft_surface = surface.clone();
             Button::new("pr-detail-more")
                 .ghost()
-                .xsmall()
+                .with_size(ButtonRole::Toolbar.size())
                 .icon(IconName::Ellipsis)
                 .accessibility_label("More actions")
                 .disabled(self.submitting)
@@ -2943,7 +2943,7 @@ impl PullRequestsSurface {
                         .child(
                             Button::new("pr-copy-link")
                                 .ghost()
-                                .xsmall()
+                                .with_size(ButtonRole::Toolbar.size())
                                 .icon(if self.copied_link {
                                     Icon::new(IconName::Check)
                                 } else {
@@ -2962,7 +2962,7 @@ impl PullRequestsSurface {
                         .child(
                             Button::new("pr-open-github")
                                 .ghost()
-                                .xsmall()
+                                .with_size(ButtonRole::Toolbar.size())
                                 .icon(LucideIcon::Github)
                                 .accessibility_label("Open this pull request on GitHub")
                                 .tooltip("Open this pull request on GitHub")
@@ -3703,7 +3703,7 @@ impl PullRequestsSurface {
                                     div().pt(space::XS).child(
                                         Button::new("pr-update-branch")
                                             .outline()
-                                            .xsmall()
+                                            .with_size(ButtonRole::Toolbar.size())
                                             .disabled(self.submitting)
                                             .material_loading(
                                                 "pr-update-branch-spinner",

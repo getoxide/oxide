@@ -24,7 +24,7 @@ use super::loading::render_compact_spinner;
 use super::markdown::{parse_hex_label_color, render_label_badge};
 use crate::assets::LucideIcon;
 use crate::theme::OxideTheme;
-use crate::theme::scale::space;
+use crate::theme::scale::{ButtonRole, space};
 
 /// Renders the upstream review-state icon (`Approved`, `ChangesRequested`, `Commented`, `Dismissed`, `Requested`).
 pub fn render_review_state_icon(
@@ -170,7 +170,7 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
             values.push(
                 Button::new(SharedString::from(format!("{id_prefix}-assign-self")))
                     .ghost()
-                    .xsmall()
+                    .with_size(ButtonRole::Toolbar.size())
                     .label(if busy {
                         "Assigning…"
                     } else {
@@ -313,7 +313,7 @@ fn render_user_picker_popover(
     let palette = OxideTheme::read(cx).palette;
     let trigger = Button::new(SharedString::from(format!("{id_prefix}-edit")))
         .ghost()
-        .xsmall()
+        .with_size(ButtonRole::Toolbar.size())
         .icon(LucideIcon::Settings)
         .accessibility_label(trigger_name)
         .tooltip(trigger_name);
@@ -421,7 +421,7 @@ fn render_label_picker_popover(
     let palette = OxideTheme::read(cx).palette;
     let trigger = Button::new(SharedString::from(format!("{id_prefix}-edit")))
         .ghost()
-        .xsmall()
+        .with_size(ButtonRole::Toolbar.size())
         .icon(LucideIcon::Settings)
         .accessibility_label("Edit labels")
         .tooltip("Edit labels");
