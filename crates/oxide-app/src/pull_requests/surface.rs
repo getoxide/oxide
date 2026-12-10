@@ -6,11 +6,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::shared::menu::context_menu_item;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
+use gpui_kit::component::menu::DropdownMenu as _;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Selectable as _, Sizable as _,
     Size, StyledExt as _, h_flex,
@@ -35,8 +38,8 @@ use super::card_status;
 use super::logic::{
     MergeBox, MergeRowKind, RowState, Tone, Verdict, any_pull_request_left, conflicts_recomputing,
     count_deciding_checks, dedupe_checks, default_merge_method, format_create_pr_error,
-    mark_conflicts_recomputing, merge_action_label, merge_box_as, merge_method_help,
-    merge_method_label, restore_conflicts,
+    mark_conflicts_recomputing, merge_action_label, merge_box_as, merge_confirmation,
+    merge_disabled_reason, merge_method_help, merge_method_label, restore_conflicts,
 };
 use super::merged_pr_linger_duration;
 use crate::assets::LucideIcon;
@@ -55,7 +58,9 @@ use crate::shared::markdown::{
 use crate::shared::markdown_editor::{MarkdownEditorProps, render_markdown_editor};
 use crate::shared::people::{PeopleCardProps, render_people_card};
 use crate::shared::reactions::{render_reaction_bar, toggle_reaction_groups};
-use crate::shared::split_button::{SplitButtonProps, render_split_button, render_split_menu_item};
+use crate::shared::split_button::{
+    SplitButtonProps, SplitButtonTone, render_split_button, split_menu_item,
+};
 use crate::shared::timeline::{
     TimelineCallbacks, TimelineItemProps, render_timeline_item, render_timeline_truncated_row,
 };
@@ -303,8 +308,6 @@ pub struct PullRequestsSurface {
     list_request_id: u64,
     _list_fetch_task: Option<Task<()>>,
     error: Option<String>,
-    outcome: Option<(&'static str, u32)>,
-    _outcome_task: Option<Task<()>>,
     recently_merged: Vec<RecentlyMergedPr>,
 
     detail: Option<Arc<PullRequestDetail>>,
@@ -331,7 +334,6 @@ pub struct PullRequestsSurface {
     delete_branch_on_merge: bool,
     auto_merge: bool,
     manual_merge_chosen: bool,
-    merge_menu_open: bool,
     merge_in_flight: Option<MergeActionInFlight>,
     comment_input: Entity<TextareaState>,
     comment_preview: bool,
@@ -528,8 +530,6 @@ impl PullRequestsSurface {
             list_request_id: 0,
             _list_fetch_task: None,
             error: None,
-            outcome: None,
-            _outcome_task: None,
             recently_merged: Vec::new(),
             detail: None,
             detail_cache: None,
@@ -553,7 +553,6 @@ impl PullRequestsSurface {
             delete_branch_on_merge: false,
             auto_merge: false,
             manual_merge_chosen: false,
-            merge_menu_open: false,
             merge_in_flight: None,
             comment_input,
             comment_preview: false,
@@ -704,8 +703,6 @@ impl PullRequestsSurface {
         self.awaiting_prefetch = false;
         self.candidates = None;
         self.draft = None;
-        self.outcome = None;
-        self._outcome_task = None;
         self.recently_merged.clear();
         self.merge_in_flight = None;
         self.error = None;
@@ -993,7 +990,6 @@ impl PullRequestsSurface {
         self.title_expanded = false;
         self.auto_merge = false;
         self.manual_merge_chosen = false;
-        self.merge_menu_open = false;
         self.unknown_merge_polls = 0;
         self.fetch_detail(number, cx);
     }
@@ -1014,7 +1010,6 @@ impl PullRequestsSurface {
             self._checks_anim_task = None;
             self.auto_merge = false;
             self.manual_merge_chosen = false;
-            self.merge_menu_open = false;
             self.unknown_merge_polls = 0;
             self.copied_link = false;
             self._copy_reset_task = None;
@@ -1127,17 +1122,6 @@ impl PullRequestsSurface {
         }));
     }
 
-    fn show_outcome(&mut self, kind: &'static str, number: u32, cx: &mut Context<Self>) {
-        self.outcome = Some((kind, number));
-        self._outcome_task = Some(cx.spawn(async move |weak, cx| {
-            cx.background_executor().timer(Duration::from_secs(4)).await;
-            let _updated = weak.update(cx, |this, cx| {
-                this.outcome = None;
-                cx.notify();
-            });
-        }));
-    }
-
     fn is_recently_merged(&self, number: u32) -> bool {
         self.recently_merged.iter().any(|m| m.pr.number == number)
     }
@@ -1204,8 +1188,6 @@ impl PullRequestsSurface {
         }
         self.pr_list_generation = self.pr_list_generation.wrapping_add(1);
 
-        self.outcome = None;
-        self._outcome_task = None;
         self.mode = PrMode::List;
         self.load_list(cx);
         cx.notify();
@@ -1428,7 +1410,6 @@ impl PullRequestsSurface {
         };
         self.selected_merge_method = Some(method);
         let delete_branch = self.delete_branch_on_merge;
-        self.merge_menu_open = false;
         self.merge_in_flight = Some(if auto {
             MergeActionInFlight::EnablingAutoMerge
         } else {
@@ -1458,11 +1439,46 @@ impl PullRequestsSurface {
         .detach();
     }
 
+    /// Asks before merging: a merge cannot be undone.
+    fn confirm_merge(
+        &mut self,
+        number: u32,
+        method: MergeMethod,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(d) = self.detail.as_ref() else {
+            return;
+        };
+        let confirmation = merge_confirmation(
+            number,
+            &d.pull_request.base,
+            &d.pull_request.head,
+            method,
+            self.delete_branch_on_merge,
+        );
+        let surface = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let surface = surface.clone();
+            alert
+                .confirm()
+                .title(confirmation.title.clone())
+                .description(confirmation.description.clone())
+                .ok_text("Merge")
+                .cancel_text("Cancel")
+                .on_ok(move |_, _, cx| {
+                    let _merged = surface.update(cx, |this, cx| {
+                        this.merge_pr(number, method, false, cx);
+                    });
+                    true
+                })
+        });
+    }
+
     fn disable_auto_merge(&mut self, number: u32, cx: &mut Context<Self>) {
         let Some(pid) = self.project_id else {
             return;
         };
-        self.merge_menu_open = false;
         self.merge_in_flight = Some(MergeActionInFlight::DisablingAutoMerge);
         self.submitting = true;
         self.error = None;
@@ -1486,13 +1502,15 @@ impl PullRequestsSurface {
         .detach();
     }
 
-    fn close_pr(&mut self, number: u32, cx: &mut Context<Self>) {
+    /// Closes at once, without asking: the notification and the closed detail both offer Reopen.
+    fn close_pr(&mut self, number: u32, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pid) = self.project_id else {
             return;
         };
         self.submitting = true;
         self.error = None;
         cx.notify();
+        let window_handle = window.window_handle();
         run_core(
             cx,
             move |core| core.close_pull_request(pid, number),
@@ -1505,8 +1523,39 @@ impl PullRequestsSurface {
                     if let Some(cache) = GithubProjectCache::try_entity(cx) {
                         cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
                     }
-                    this.show_outcome("closed", number, cx);
-                    this.mode = PrMode::List;
+                    let surface = cx.entity().downgrade();
+                    let _shown = cx.update_window(window_handle, |_, window, cx| {
+                        window.push_notification(closed_notification(number, surface), cx);
+                    });
+                    this.fetch_detail(number, cx);
+                    this.load_list(cx);
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+    }
+
+    fn reopen_pr(&mut self, number: u32, cx: &mut Context<Self>) {
+        let Some(pid) = self.project_id else {
+            return;
+        };
+        self.submitting = true;
+        self.error = None;
+        cx.notify();
+        run_core(
+            cx,
+            move |core| core.reopen_pull_request(pid, number),
+            move |this, result, cx| {
+                this.submitting = false;
+                if let Err(err) = result {
+                    this.error = Some(err.to_string());
+                    cx.notify();
+                } else {
+                    if let Some(cache) = GithubProjectCache::try_entity(cx) {
+                        cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
+                    }
+                    this.fetch_detail(number, cx);
                     this.load_list(cx);
                     cx.notify();
                 }
@@ -2071,7 +2120,6 @@ impl Render for PullRequestsSurface {
                         )
                     })
                     .child({
-                        let outcome = self.outcome;
                         let visible_count = self.visible_pr_count();
                         let has_visible_prs = visible_count > 0;
                         let show_skeleton = self.loading && !has_visible_prs;
@@ -2140,7 +2188,7 @@ impl Render for PullRequestsSurface {
                                 })
                                 .into_any_element()
                         } else {
-                            let total_rows = usize::from(outcome.is_some()) + visible_count;
+                            let total_rows = visible_count;
                             if self.pr_list_synced_generation != self.pr_list_generation
                                 || self.pr_list_state.item_count() != total_rows
                             {
@@ -2190,32 +2238,10 @@ impl PullRequestsSurface {
         let radius = cx.theme().radius;
         let mono_font = cx.theme().mono_font_family.clone();
         let pid = self.project_id;
-        let has_outcome = self.outcome.is_some();
         let is_first = ix == 0;
         let is_last = ix + 1 >= total_rows;
 
-        if has_outcome && ix == 0 {
-            let Some((kind, num)) = self.outcome else {
-                return div().id("pr-list-outcome-empty").into_any_element();
-            };
-            return div()
-                .id("pr-list-outcome")
-                .w_full()
-                .px_2p5()
-                .pt_2p5()
-                .pb_2()
-                .child(
-                    div()
-                        .px_2()
-                        .pb_1()
-                        .text_xs()
-                        .text_color(palette.text_disabled)
-                        .child(format!("#{num} {kind}")),
-                )
-                .into_any_element();
-        }
-
-        let pr_ix = ix - usize::from(has_outcome);
+        let pr_ix = ix;
         let entries = self.visible_pr_entries();
         let Some(entry) = entries.get(pr_ix) else {
             return div().id(("pr-list-missing", ix)).into_any_element();
@@ -2711,6 +2737,34 @@ impl PullRequestsSurface {
             .or_else(|| summary.as_ref().map(|p| p.url.clone()))
             .filter(|u| !u.is_empty());
 
+        let closable = detail.as_ref().is_some_and(|d| {
+            matches!(d.phase, PullRequestPhase::Open | PullRequestPhase::Draft)
+                && viewer_can_close(d)
+        });
+        let more_menu = closable.then(|| {
+            let surface = cx.entity().downgrade();
+            Button::new("pr-detail-more")
+                .ghost()
+                .xsmall()
+                .icon(IconName::Ellipsis)
+                .accessibility_label("More actions")
+                .disabled(self.submitting)
+                .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, _| {
+                    let surface = surface.clone();
+                    menu.item(context_menu_item(
+                        "pr-detail-close",
+                        "Close pull request",
+                        Some(IconName::CircleX),
+                        true,
+                        move |_, window, cx| {
+                            let _closed = surface.update(cx, |this, cx| {
+                                this.close_pr(number, window, cx);
+                            });
+                        },
+                    ))
+                })
+        });
+
         let nav = h_flex()
             .w_full()
             .min_h(px(40.0))
@@ -2830,7 +2884,8 @@ impl PullRequestsSurface {
                                 }),
                         ),
                 )
-            });
+            })
+            .when_some(more_menu, |row, more| row.child(more));
 
         let body_and_footer = if let Some(d) = detail {
             if self.detail_cache.is_none() {
@@ -3709,10 +3764,14 @@ impl PullRequestsSurface {
         let palette = OxideTheme::read(cx).palette;
 
         if d.phase == PullRequestPhase::Merged || d.phase == PullRequestPhase::Closed {
-            return v_flex()
+            let can_reopen = d.phase == PullRequestPhase::Closed && viewer_can_close(d);
+            return h_flex()
                 .w_full()
                 .px_3()
                 .py_2p5()
+                .gap_2()
+                .items_center()
+                .justify_between()
                 .bg(palette.surface)
                 .border_t_1()
                 .border_color(palette.border)
@@ -3727,22 +3786,34 @@ impl PullRequestsSurface {
                             "This pull request is closed."
                         }),
                 )
+                .when(can_reopen, |row| {
+                    row.child(
+                        Button::new("pr-reopen-btn")
+                            .outline()
+                            .small()
+                            .disabled(self.submitting)
+                            .material_loading(
+                                "pr-reopen-btn-spinner",
+                                self.submitting,
+                                None,
+                                if self.submitting {
+                                    "Reopening…"
+                                } else {
+                                    "Reopen pull request"
+                                },
+                                Size::Small,
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                window.remove_notification1::<PrClosedNotification>(
+                                    SharedString::from(number.to_string()),
+                                    cx,
+                                );
+                                this.reopen_pr(number, cx);
+                            })),
+                    )
+                })
                 .into_any_element();
         }
-
-        let can_close =
-            d.viewer_can_merge || (!d.viewer.is_empty() && d.viewer == d.pull_request.author);
-
-        let close_btn = Button::new("pr-close-btn")
-            .outline()
-            .h(px(32.0))
-            .disabled(self.submitting)
-            .icon(Icon::new(LucideIcon::GitPullRequestClosed).text_color(palette.error))
-            .label("Close")
-            .tooltip("Close without merging")
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.close_pr(number, cx);
-            }));
 
         if !d.viewer_can_merge {
             return v_flex()
@@ -3759,7 +3830,6 @@ impl PullRequestsSurface {
                         .text_color(palette.text_muted)
                         .child("You don't have write access to merge this pull request."),
                 )
-                .when(can_close, |col| col.child(close_btn))
                 .into_any_element();
         }
 
@@ -3773,33 +3843,28 @@ impl PullRequestsSurface {
                 .border_t_1()
                 .border_color(palette.border)
                 .child(
-                    h_flex()
-                        .w_full()
-                        .gap_2()
-                        .items_center()
-                        .child(close_btn)
-                        .child(
-                            Button::new("pr-ready-btn")
-                                .primary()
-                                .small()
-                                .flex_1()
-                                .h(px(32.0))
-                                .disabled(self.submitting)
-                                .material_loading(
-                                    "pr-ready-btn-spinner",
-                                    self.submitting,
-                                    None,
-                                    if self.submitting {
-                                        "Marking ready…"
-                                    } else {
-                                        "Ready for review"
-                                    },
-                                    Size::Small,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_draft_flag(number, false, cx);
-                                })),
-                        ),
+                    h_flex().w_full().gap_2().items_center().child(
+                        Button::new("pr-ready-btn")
+                            .primary()
+                            .small()
+                            .flex_1()
+                            .h(px(32.0))
+                            .disabled(self.submitting)
+                            .material_loading(
+                                "pr-ready-btn-spinner",
+                                self.submitting,
+                                None,
+                                if self.submitting {
+                                    "Marking ready…"
+                                } else {
+                                    "Ready for review"
+                                },
+                                Size::Small,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_draft_flag(number, false, cx);
+                            })),
+                    ),
                 )
                 .into_any_element();
         }
@@ -3819,7 +3884,6 @@ impl PullRequestsSurface {
                         .text_color(palette.text_muted)
                         .child("This repository allows no merge method."),
                 )
-                .child(close_btn)
                 .into_any_element();
         };
 
@@ -3832,6 +3896,7 @@ impl PullRequestsSurface {
         let auto = self.auto_merge || (can_auto_merge && !self.manual_merge_chosen);
         let checks_running = count_deciding_checks(&d.checks).pending > 0;
         let waiting_for_checks = !auto && checks_running;
+        let submitting_now = self.submitting;
         let risky = verdict == Verdict::Blocked && !auto && !waiting_for_checks;
 
         let (main_label, main_icon): (SharedString, LucideIcon) =
@@ -3857,9 +3922,12 @@ impl PullRequestsSurface {
                 )
             };
 
+        let disabled_reason = (!submitting_now && !auto)
+            .then(|| merge_disabled_reason(d.merge_state, checks_running, &d.pull_request.base))
+            .flatten();
+
         let entity_merge = cx.entity();
         let entity_menu = cx.entity();
-        let entity_menu_open = cx.entity();
         let methods = d.merge_methods.clone();
         let delete_branch = self.delete_branch_on_merge;
         let head_for_menu = d.pull_request.head.clone();
@@ -3880,149 +3948,106 @@ impl PullRequestsSurface {
                     .w_full()
                     .gap_2()
                     .items_stretch()
-                    .child(close_btn)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(render_split_button(
-                                SplitButtonProps {
-                                    id_prefix: "pr-merge-split".into(),
-                                    label: main_label,
-                                    icon: Some(main_icon),
-                                    disabled: submitting || (!auto && (checks_running || !can_merge)),
-                                    loading: self.merge_in_flight.is_some(),
-                                    menu_disabled: submitting,
-                                    risky,
-                                    menu_open: Some(self.merge_menu_open),
-                                    on_menu_open_change: Some(Rc::new(move |open, _, cx| {
-                                        entity_menu_open.update(cx, |this, cx| {
-                                            this.merge_menu_open = open;
+                    .child(div().flex_1().min_w_0().child(render_split_button(
+                        SplitButtonProps {
+                            id_prefix: "pr-merge-split".into(),
+                            label: main_label,
+                            icon: Some(main_icon),
+                            disabled: submitting || (!auto && (checks_running || !can_merge)),
+                            loading: self.merge_in_flight.is_some(),
+                            menu_disabled: submitting,
+                            tone: if risky {
+                                SplitButtonTone::Risky
+                            } else {
+                                SplitButtonTone::Primary
+                            },
+                            menu_label: "Merge options".into(),
+                            tooltip: if auto_merge_on {
+                                Some("Disable auto-merge for this pull request".into())
+                            } else if let Some(reason) = disabled_reason.clone() {
+                                Some(reason.into())
+                            } else {
+                                auto.then(|| "Merge by itself once the required checks pass".into())
+                            },
+                            on_click: Rc::new(move |window, cx| {
+                                entity_merge.update(cx, |this, cx| {
+                                    if auto_merge_on {
+                                        this.disable_auto_merge(number, cx);
+                                    } else if auto {
+                                        this.merge_pr(number, method, true, cx);
+                                    } else {
+                                        this.confirm_merge(number, method, window, cx);
+                                    }
+                                });
+                            }),
+                            menu: Rc::new(move |mut menu, _, _| {
+                                menu = menu.label("Merge method");
+                                for (idx, &m) in methods.iter().enumerate() {
+                                    let em = entity_menu.clone();
+                                    menu = menu.item(split_menu_item(
+                                        SharedString::from(format!("pr-method-opt-{idx}")),
+                                        merge_method_label(m),
+                                        merge_method_help(m),
+                                        m == method && (manual_merge_chosen || !can_auto_merge),
+                                        auto_merge_on,
+                                        Rc::new(move |_, cx| {
+                                            em.update(cx, |this, cx| {
+                                                this.selected_merge_method = Some(m);
+                                                this.manual_merge_chosen = true;
+                                                cx.notify();
+                                            });
+                                        }),
+                                    ));
+                                }
+
+                                if can_auto_merge && !auto_merge_on {
+                                    let ea = entity_menu.clone();
+                                    menu = menu.item(split_menu_item(
+                                        "pr-method-auto",
+                                        "Merge when ready",
+                                        "GitHub merges it by itself once the required checks pass.",
+                                        !manual_merge_chosen,
+                                        false,
+                                        Rc::new(move |_, cx| {
+                                            ea.update(cx, |this, cx| {
+                                                this.manual_merge_chosen = false;
+                                                cx.notify();
+                                            });
+                                        }),
+                                    ));
+                                }
+
+                                let esw = entity_menu.clone();
+                                menu.separator().item(split_menu_item(
+                                    "pr-delete-branch",
+                                    "Delete branch",
+                                    format!("Removes {head_for_menu} from GitHub after merging."),
+                                    delete_branch,
+                                    false,
+                                    Rc::new(move |_, cx| {
+                                        esw.update(cx, |this, cx| {
+                                            this.delete_branch_on_merge =
+                                                !this.delete_branch_on_merge;
                                             cx.notify();
                                         });
-                                    })),
-                                    tooltip: if auto_merge_on {
-                                        Some("Disable auto-merge for this pull request".into())
-                                    } else if waiting_for_checks {
-                                        Some("Waiting for checks to finish".into())
-                                    } else {
-                                        auto.then(|| {
-                                            "Merge by itself once the required checks pass".into()
-                                        })
-                                    },
-                                    on_click: Rc::new(move |_, cx| {
-                                        entity_merge.update(cx, |this, cx| {
-                                            if auto_merge_on {
-                                                this.disable_auto_merge(number, cx);
-                                            } else {
-                                                this.merge_pr(number, method, auto, cx);
-                                            }
-                                        });
                                     }),
-                                    menu_content: Rc::new(move |_, cx| {
-                                        let mut col = v_flex().w_full().gap_1().child(
-                                            div()
-                                                .px_2()
-                                                .text_xs()
-                                                .font_semibold()
-                                                .text_color(palette.text_muted)
-                                                .child("Merge method"),
-                                        );
-
-                                        for (idx, &m) in methods.iter().enumerate() {
-                                            let em = entity_menu.clone();
-                                            col = col.child(render_split_menu_item(
-                                                SharedString::from(format!("pr-method-opt-{idx}")),
-                                                merge_method_label(m),
-                                                merge_method_help(m),
-                                                m == method && (manual_merge_chosen || !can_auto_merge),
-                                                auto_merge_on,
-                                                risky,
-                                                Rc::new(move |_, cx| {
-                                                    em.update(cx, |this, cx| {
-                                                        this.selected_merge_method = Some(m);
-                                                        this.manual_merge_chosen = true;
-                                                        this.merge_menu_open = false;
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                                cx,
-                                            ));
-                                        }
-
-                                        if can_auto_merge && !auto_merge_on {
-                                            let ea = entity_menu.clone();
-                                            col = col.child(render_split_menu_item(
-                                                "pr-method-auto",
-                                                "Merge when ready",
-                                                "GitHub merges it by itself once the required checks pass.",
-                                                !manual_merge_chosen,
-                                                false,
-                                                false,
-                                                Rc::new(move |_, cx| {
-                                                    ea.update(cx, |this, cx| {
-                                                        this.manual_merge_chosen = false;
-                                                        this.merge_menu_open = false;
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                                cx,
-                                            ));
-                                        }
-
-                                        let esw = entity_menu.clone();
-                                        col = col.child(
-                                            h_flex()
-                                                .w_full()
-                                                .mt_1()
-                                                .pt_2()
-                                                .px_2()
-                                                .gap_3()
-                                                .items_center()
-                                                .justify_between()
-                                                .border_t_1()
-                                                .border_color(palette.border)
-                                                .child(
-                                                    v_flex()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .gap(px(2.0))
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .font_semibold()
-                                                                .text_color(palette.text_bright)
-                                                                .child("Delete branch"),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(palette.text_muted)
-                                                                .child(format!(
-                                                                    "Removes {head_for_menu} from GitHub after merging."
-                                                                )),
-                                                        ),
-                                                )
-                                                .child(
-                                                    Switch::new("pr-delete-branch-switch")
-                                                        .checked(delete_branch)
-                                                        .on_change(move |next: &bool, _, cx| {
-                                                            let val = *next;
-                                                            esw.update(cx, |this, cx| {
-                                                                this.delete_branch_on_merge = val;
-                                                                cx.notify();
-                                                            });
-                                                        }),
-                                                ),
-                                        );
-
-                                        col.into_any_element()
-                                    }),
-                                },
-                                cx,
-                            )),
-                    ),
+                                ))
+                            }),
+                        },
+                        cx,
+                    ))),
             )
+            .when_some(disabled_reason, |col, reason| {
+                col.child(
+                    div()
+                        .id("pr-merge-disabled-reason")
+                        .test_support()
+                        .w_full()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child(reason),
+                )
+            })
             .into_any_element()
     }
 }
@@ -4077,6 +4102,32 @@ fn render_merged_countdown_bar(
             .size_full(),
         )
         .into_any_element()
+}
+
+/// The author of a pull request, or anyone who may merge it, may close and reopen it.
+fn viewer_can_close(d: &PullRequestDetail) -> bool {
+    d.viewer_can_merge || (!d.viewer.is_empty() && d.viewer == d.pull_request.author)
+}
+
+struct PrClosedNotification;
+
+/// "Pull request #N closed", with Reopen.
+fn closed_notification(
+    number: u32,
+    surface: gpui_kit::WeakEntity<PullRequestsSurface>,
+) -> Notification {
+    Notification::new()
+        .id1::<PrClosedNotification>(SharedString::from(number.to_string()))
+        .message(format!("Pull request #{number} closed."))
+        .action(move |_, _, cx| {
+            let surface = surface.clone();
+            Button::new("pr-closed-notification-reopen")
+                .label("Reopen")
+                .on_click(cx.listener(move |note, _, window, cx| {
+                    note.dismiss(window, cx);
+                    let _reopened = surface.update(cx, |this, cx| this.reopen_pr(number, cx));
+                }))
+        })
 }
 
 fn render_branch_pair(head: &str, base: &str, cx: &gpui_kit::App) -> AnyElement {
@@ -4452,9 +4503,7 @@ mod tests {
 
             let state = surface.read(cx);
             assert_eq!(state.mode, PrMode::List);
-            assert!(state.outcome.is_none());
             assert_eq!(state.visible_pr_count(), 1);
-            assert!(window.try_find("pr-list-outcome").is_none());
             assert!(window.try_find("pr-row-10").is_some());
             assert!(window.try_find("pr-row-merged-badge-10").is_some());
             assert!(window.try_find("pr-row-merged-progress-10").is_some());

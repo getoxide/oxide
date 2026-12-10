@@ -127,6 +127,54 @@ pub fn merge_method_label(method: MergeMethod) -> &'static str {
     }
 }
 
+/// Why Merge is disabled, and what to do about it; `None` when nothing stops a merge.
+pub fn merge_disabled_reason(
+    merge_state: MergeState,
+    checks_running: bool,
+    base: &str,
+) -> Option<String> {
+    match merge_state {
+        MergeState::Conflicting => Some(format!(
+            "This branch has conflicts with {base}. Resolve them to merge."
+        )),
+        MergeState::Behind => Some(format!("{base} has moved on. Update this branch to merge.")),
+        MergeState::Blocked => Some("Required reviews or checks are missing.".into()),
+        _ if checks_running => {
+            Some("Checks are still running. Merge is available when they finish.".into())
+        }
+        _ => None,
+    }
+}
+
+/// What the merge confirmation says: the pull request, the base branch it lands on, and how.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeConfirmation {
+    pub title: String,
+    pub description: String,
+}
+
+pub fn merge_confirmation(
+    number: u32,
+    base: &str,
+    head: &str,
+    method: MergeMethod,
+    delete_branch: bool,
+) -> MergeConfirmation {
+    let how = match method {
+        MergeMethod::Merge => "with a merge commit",
+        MergeMethod::Squash => "as one squashed commit",
+        MergeMethod::Rebase => "by rebasing its commits",
+    };
+    let mut description = format!("{head} lands on {base} {how}. A merge cannot be undone.");
+    if delete_branch {
+        description.push_str(&format!(" The branch {head} is then deleted from GitHub."));
+    }
+    MergeConfirmation {
+        title: format!("Merge pull request #{number} into {base}?"),
+        description,
+    }
+}
+
 pub fn merge_method_help(method: MergeMethod) -> &'static str {
     match method {
         MergeMethod::Merge => "All commits are added to the base branch through a merge commit.",
@@ -467,6 +515,51 @@ pub fn format_create_pr_error(err: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disabled_merge_says_why_and_what_to_do() {
+        assert_eq!(
+            merge_disabled_reason(MergeState::Conflicting, false, "main").as_deref(),
+            Some("This branch has conflicts with main. Resolve them to merge.")
+        );
+        assert_eq!(
+            merge_disabled_reason(MergeState::Behind, true, "main").as_deref(),
+            Some("main has moved on. Update this branch to merge.")
+        );
+        assert_eq!(
+            merge_disabled_reason(MergeState::Blocked, false, "main").as_deref(),
+            Some("Required reviews or checks are missing.")
+        );
+        assert_eq!(
+            merge_disabled_reason(MergeState::Clean, true, "main").as_deref(),
+            Some("Checks are still running. Merge is available when they finish.")
+        );
+        assert_eq!(
+            merge_disabled_reason(MergeState::Clean, false, "main"),
+            None
+        );
+        assert_eq!(
+            merge_disabled_reason(MergeState::Unstable, false, "main"),
+            None
+        );
+    }
+
+    #[test]
+    fn merge_confirmation_names_the_pull_request_the_base_and_the_method() {
+        let c = merge_confirmation(42, "main", "feat/parser", MergeMethod::Squash, false);
+        assert_eq!(c.title, "Merge pull request #42 into main?");
+        assert_eq!(
+            c.description,
+            "feat/parser lands on main as one squashed commit. A merge cannot be undone."
+        );
+        let c = merge_confirmation(7, "release", "fix/x", MergeMethod::Merge, true);
+        assert_eq!(c.title, "Merge pull request #7 into release?");
+        assert_eq!(
+            c.description,
+            "fix/x lands on release with a merge commit. A merge cannot be undone. \
+             The branch fix/x is then deleted from GitHub."
+        );
+    }
 
     fn chk(name: &str, state: CheckState, required: bool) -> PullRequestCheck {
         PullRequestCheck {

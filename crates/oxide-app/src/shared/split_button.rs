@@ -1,21 +1,20 @@
-//! Upstream-style SplitButton with attached Popover menu for Issue Close and PR Merge.
+//! Split button: a main action with an attached menu of variants, used by Issue Close and PR
+//! Merge. Both halves are buttons, so Tab reaches them and Enter or Space activates them; the
+//! menu is a [`PopupMenu`], which owns ↑/↓ navigation, Enter and Escape.
 
 use std::rc::Rc;
 
 use gpui_kit::component::button::{
     Button, ButtonCustomVariant, ButtonRounded, ButtonVariants as _,
 };
-use gpui_kit::component::popover::Popover;
-use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex,
-    v_flex,
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, AnyElement, App, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
-    px,
+    Anchor, AnyElement, App, Context, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, SharedString, Styled as _, TestSupportExt as _, Window, div, px,
 };
 
 use crate::assets::LucideIcon;
@@ -23,8 +22,18 @@ use crate::shared::loading::MaterialSpinner;
 use crate::theme::OxideTheme;
 
 pub type SplitButtonAction = Rc<dyn Fn(&mut Window, &mut App)>;
-pub type SplitButtonMenuBuilder = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
-pub type SplitButtonOpenChange = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+pub type SplitButtonMenu = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+
+/// How much the split button weighs in its region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitButtonTone {
+    /// The region's commit (Merge).
+    Primary,
+    /// An ordinary command that is not the region's commit (Close issue).
+    Neutral,
+    /// A primary action that goes against advice (merging while blocked).
+    Risky,
+}
 
 pub struct SplitButtonProps {
     pub id_prefix: SharedString,
@@ -33,130 +42,104 @@ pub struct SplitButtonProps {
     pub disabled: bool,
     pub loading: bool,
     pub menu_disabled: bool,
-    pub risky: bool,
+    pub tone: SplitButtonTone,
     pub tooltip: Option<SharedString>,
+    /// Accessible name of the menu toggle, which shows only a chevron.
+    pub menu_label: SharedString,
     pub on_click: SplitButtonAction,
-    pub menu_content: SplitButtonMenuBuilder,
-    pub menu_open: Option<bool>,
-    pub on_menu_open_change: Option<SplitButtonOpenChange>,
+    pub menu: SplitButtonMenu,
 }
 
-/// Renders an upstream-style split button: primary (or risky) main action on the left,
-/// 1px divider, and attached chevron popover menu on the right.
+/// Renders a split button: the main action on the left, a 1px divider, and the menu toggle
+/// on the right.
 pub fn render_split_button(props: SplitButtonProps, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let palette = OxideTheme::read(cx).palette;
     let prefix = props.id_prefix;
+    let tone = props.tone;
 
-    let (bg_col, hover_col, active_col, fg_col) = if props.risky {
-        (
-            palette.element,
-            palette.tint(palette.danger, 0.14),
-            palette.tint(palette.danger, 0.24),
-            palette.text_bright,
-        )
-    } else {
-        (
+    let risky_variant = || {
+        ButtonCustomVariant::new(cx)
+            .color(palette.element)
+            .foreground(palette.text_bright)
+            .hover(palette.tint(palette.danger, 0.14))
+            .active(palette.tint(palette.danger, 0.24))
+    };
+    let (border_col, divider_col, fg_col) = match tone {
+        SplitButtonTone::Primary => (
             palette.accent,
-            palette.accent_hover,
-            palette.accent_pressed,
+            palette.tint(palette.accent_foreground, 0.30),
             palette.accent_foreground,
-        )
+        ),
+        SplitButtonTone::Neutral => (palette.border, palette.border, palette.text_bright),
+        SplitButtonTone::Risky => (
+            palette.danger,
+            palette.tint(palette.danger, 0.55),
+            palette.text_bright,
+        ),
     };
-    let border_col = if props.risky {
-        palette.danger
-    } else {
-        palette.accent
-    };
-    let divider_col = if props.risky {
-        palette.tint(palette.danger, 0.55)
-    } else {
-        palette.tint(palette.accent_foreground, 0.30)
-    };
-
-    let on_click = Rc::clone(&props.on_click);
-    let menu_content = Rc::clone(&props.menu_content);
     let inner_radius = (theme.radius - px(1.0)).max(px(0.0));
-    let main_disabled = props.disabled || props.loading;
+    let on_click = Rc::clone(&props.on_click);
 
-    let main_btn = h_flex()
-        .id(SharedString::from(format!("{prefix}-main")))
-        .w_full()
-        .h(px(32.0))
-        .px_2p5()
-        .gap_1p5()
-        .items_center()
-        .justify_center()
-        .rounded_l(inner_radius)
-        .bg(bg_col)
-        .text_sm()
-        .font_medium()
-        .text_color(fg_col)
-        .when(main_disabled, |el| el.opacity(0.55))
-        .when(!main_disabled, |el| {
-            el.cursor_pointer()
-                .hover(move |s| s.bg(hover_col))
-                .active(move |s| s.bg(active_col))
-                .on_click(move |_, window, cx| on_click(window, cx))
-        })
-        .when_some(props.tooltip, |el, tip| {
-            el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-        })
-        .when(props.loading, |el| {
-            el.child(
-                div()
-                    .id(SharedString::from(format!("{prefix}-loading")))
-                    .test_support()
-                    .flex_shrink_0()
-                    .child(
-                        MaterialSpinner::new(SharedString::from(format!("{prefix}-spinner")))
-                            .with_size(px(14.0))
-                            .color(fg_col),
-                    ),
-            )
-        })
-        .when(!props.loading, |el| {
-            el.when_some(props.icon, |el, ic| {
-                el.child(Icon::new(ic).size(px(14.0)).text_color(fg_col))
-            })
-        })
-        .child(props.label);
+    let with_tone = |btn: Button| match tone {
+        SplitButtonTone::Primary => btn.primary(),
+        SplitButtonTone::Neutral => btn,
+        SplitButtonTone::Risky => btn.custom(risky_variant()),
+    };
 
-    let toggle_btn = {
-        let btn = Button::new(SharedString::from(format!("{prefix}-toggle")))
+    let label = props.label;
+    let main_btn = with_tone(
+        Button::new(SharedString::from(format!("{prefix}-main")))
+            .w_full()
+            .h(px(32.0))
+            .rounded(ButtonRounded::Size(inner_radius))
+            .disabled(props.disabled || props.loading),
+    )
+    .when_some(props.tooltip, |btn, tip| btn.tooltip(tip))
+    .map(|btn| {
+        if props.loading {
+            btn.accessibility_label(label.clone())
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{prefix}-loading")))
+                        .test_support()
+                        .flex_shrink_0()
+                        .child(
+                            MaterialSpinner::new(SharedString::from(format!("{prefix}-spinner")))
+                                .with_size(px(14.0))
+                                .color(fg_col),
+                        ),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(label),
+                )
+        } else {
+            btn.when_some(props.icon, |btn, icon| btn.icon(icon))
+                .label(label)
+        }
+    })
+    .on_click(move |_, window, cx| on_click(window, cx));
+
+    let toggle_btn = with_tone(
+        Button::new(SharedString::from(format!("{prefix}-toggle")))
             .rounded(ButtonRounded::Size(inner_radius))
             .w(px(30.0))
             .h(px(32.0))
             .disabled(props.menu_disabled)
-            .icon(IconName::ChevronDown);
-        if props.risky {
-            btn.custom(
-                ButtonCustomVariant::new(cx)
-                    .color(bg_col)
-                    .foreground(fg_col)
-                    .hover(hover_col)
-                    .active(active_col),
-            )
-        } else {
-            btn.primary()
-        }
-    };
-
+            .accessibility_label(props.menu_label)
+            .icon(IconName::ChevronDown),
+    );
     let right_part = if props.menu_disabled {
         toggle_btn.into_any_element()
     } else {
-        Popover::new(SharedString::from(format!("{prefix}-popover")))
-            .anchor(Anchor::BottomRight)
-            .when_some(props.menu_open, |p, open| p.open(open))
-            .when_some(props.on_menu_open_change, |p, cb| {
-                p.on_open_change(move |open, window, cx| cb(*open, window, cx))
-            })
-            .trigger(toggle_btn)
-            .content(move |_, window, cx| {
-                v_flex()
-                    .w(px(300.0))
-                    .gap_1()
-                    .child(menu_content(window, cx))
+        let menu = props.menu;
+        toggle_btn
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |m, window, cx| {
+                menu(m.min_w(px(300.0)), window, cx)
             })
             .into_any_element()
     };
@@ -168,91 +151,51 @@ pub fn render_split_button(props: SplitButtonProps, cx: &App) -> AnyElement {
         .rounded(theme.radius)
         .border_1()
         .border_color(border_col)
-        .bg(bg_col)
         .child(div().flex_1().min_w_0().child(main_btn))
         .child(div().w(px(1.0)).h(px(32.0)).bg(divider_col).flex_shrink_0())
         .child(right_part)
         .into_any_element()
 }
 
-/// Renders one rich option row inside a [`render_split_button`] menu (bold title, muted help text,
-/// optional checkmark and accent highlight).
-#[allow(clippy::too_many_arguments)]
-pub fn render_split_menu_item(
+/// One rich option of a [`render_split_button`] menu: a bold title over muted help text.
+/// The menu draws the check mark of the current choice.
+pub fn split_menu_item(
     id: impl Into<SharedString>,
     title: impl Into<SharedString>,
     help: impl Into<SharedString>,
     checked: bool,
     disabled: bool,
-    risky: bool,
     on_select: SplitButtonAction,
-    cx: &App,
-) -> AnyElement {
-    let theme = cx.theme();
-    let palette = OxideTheme::read(cx).palette;
-    let title_str: SharedString = title.into();
-    let help_str: SharedString = help.into();
-
-    h_flex()
-        .id(id.into())
-        .w_full()
-        .p_2()
-        .gap_2()
-        .items_start()
-        .rounded(theme.radius)
-        .when(checked, |el| el.bg(palette.tint(palette.accent, 0.12)))
-        .when(disabled, |el| el.opacity(0.55))
-        .when(!disabled, |el| {
-            let hover_bg = if risky {
-                palette.tint(palette.danger, 0.12)
-            } else {
-                palette.element_hover
-            };
-            let active_bg = if risky {
-                palette.tint(palette.danger, 0.22)
-            } else {
-                palette.element_active
-            };
-            el.cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .active(move |s| s.bg(active_bg))
-                .on_click(move |_, window, cx| on_select(window, cx))
-        })
-        .child(
-            div()
-                .w(px(14.0))
-                .pt(px(2.0))
-                .flex_shrink_0()
-                .when(checked, |el| {
-                    el.child(
-                        Icon::new(IconName::Check)
-                            .xsmall()
-                            .text_color(palette.text_accent),
-                    )
-                }),
-        )
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(if risky && !disabled {
-                            palette.error
-                        } else {
-                            palette.text_bright
-                        })
-                        .child(title_str),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.text_muted)
-                        .child(help_str),
-                ),
-        )
-        .into_any_element()
+) -> PopupMenuItem {
+    let id: SharedString = id.into();
+    let title: SharedString = title.into();
+    let help: SharedString = help.into();
+    let a11y = title.clone();
+    PopupMenuItem::element(move |_, cx| {
+        let palette = OxideTheme::read(cx).palette;
+        v_flex()
+            .id(id.clone())
+            .test_support()
+            .flex_1()
+            .min_w_0()
+            .py_1()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(palette.text_bright)
+                    .child(title.clone()),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child(help.clone()),
+            )
+    })
+    .accessibility_label(a11y)
+    .checked(checked)
+    .disabled(disabled)
+    .on_click(move |_, window, cx| on_select(window, cx))
 }
