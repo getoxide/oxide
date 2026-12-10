@@ -233,6 +233,61 @@ fn revealing_a_code_file_shows_it_inside_its_project_or_folder() {
 }
 
 #[test]
+fn deleting_an_entry_moves_it_to_the_trash_and_undo_puts_it_back() {
+    if !support::unix_only("a POSIX shell") {
+        return;
+    }
+    let f = fixture();
+    std::fs::create_dir_all(f.home.join("drafts/old")).unwrap();
+    std::fs::write(f.home.join("drafts/old/note.md"), "synthetic").unwrap();
+    let (terminal, output) = f.terminal();
+    f.run(terminal, &output, &cd(&f.home.join("drafts")), "drafts");
+    let folder = f.folder(terminal);
+
+    let trashed = f
+        .core
+        .trash_terminal_entry(terminal, &folder, "old")
+        .unwrap();
+    assert!(!f.home.join("drafts/old").exists());
+    assert_eq!(names(&f.core, terminal, ""), Vec::<String>::new());
+
+    if trashed.can_restore() {
+        f.core.restore_trashed_entry(&trashed).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(f.home.join("drafts/old/note.md")).unwrap(),
+            "synthetic"
+        );
+        assert_eq!(names(&f.core, terminal, ""), ["old"]);
+    }
+    f.core.close_terminal(terminal).unwrap();
+}
+
+#[test]
+fn trashing_refuses_the_folder_itself_and_paths_that_leave_it() {
+    if !support::unix_only("a POSIX shell") {
+        return;
+    }
+    let f = fixture();
+    std::fs::create_dir_all(f.home.join("inside")).unwrap();
+    std::fs::write(f.home.join("keep.txt"), "").unwrap();
+    let (terminal, output) = f.terminal();
+    f.run(terminal, &output, &cd(&f.home.join("inside")), "in");
+    let folder = f.folder(terminal);
+
+    for path in ["", ".", "..", "../keep.txt", "missing.txt"] {
+        assert!(
+            f.core
+                .trash_terminal_entry(terminal, &folder, path)
+                .is_err(),
+            "trashing {path:?}"
+        );
+    }
+    assert!(f.home.join("keep.txt").exists());
+    assert!(f.home.join("inside").exists());
+    f.core.close_terminal(terminal).unwrap();
+}
+
+#[test]
 fn a_file_is_created_only_in_the_folder_the_caller_saw() {
     if !support::unix_only("a POSIX shell") {
         return;

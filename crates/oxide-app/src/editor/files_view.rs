@@ -6,9 +6,11 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::ContextMenuExt as _;
+use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, scroll::Scrollbar,
     v_flex,
@@ -20,7 +22,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
     UniformListScrollHandle, Window, div, img, px, uniform_list,
 };
-use oxide_core::{FileEntry, FolderWatcher};
+use oxide_core::{FileEntry, FolderWatcher, TrashedItem};
 
 use crate::assets::LucideIcon;
 use crate::bridge::run_core;
@@ -535,34 +537,71 @@ impl FilesView {
         .detach();
     }
 
-    fn delete_entry(&mut self, rel_path: String, cx: &mut Context<Self>) {
+    /// Moves an entry to the system Trash (never deleting it) and offers Undo where the OS can
+    /// put it back (ADR-0031). A failure is reported and leaves the entry where it was.
+    fn trash_entry(&mut self, rel_path: String, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(terminal_id), Some(folder)) = (self.terminal_id, self.folder.clone()) else {
             return;
         };
+        let window_handle = window.window_handle();
         let rel_for_work = rel_path.clone();
         run_core(
             cx,
-            move |core| core.delete_terminal_entry(terminal_id, &folder, &rel_for_work),
+            move |core| core.trash_terminal_entry(terminal_id, &folder, &rel_for_work),
+            move |this, result, cx| {
+                let name = rel_path
+                    .rsplit_once('/')
+                    .map_or(rel_path.as_str(), |(_, name)| name)
+                    .to_string();
+                let note = match result {
+                    Ok(trashed) => {
+                        if this.selected_path.as_deref() == Some(rel_path.as_str()) {
+                            this.selected_path = None;
+                        }
+                        this.expanded.retain(|dir| {
+                            dir != &rel_path && !dir.starts_with(&format!("{rel_path}/"))
+                        });
+                        this.load_dir(parent_of(&rel_path), cx);
+                        this.rewatch(cx);
+                        this.error = None;
+                        cx.notify();
+                        trashed_notification(&name, trashed, cx.entity().downgrade())
+                    }
+                    Err(err) => trash_failed_notification(&name, &err.to_string()),
+                };
+                let _shown = cx.update_window(window_handle, |_, window, cx| {
+                    window.push_notification(note, cx);
+                });
+            },
+        )
+        .detach();
+    }
+
+    /// Puts back an entry [`Self::trash_entry`] trashed, then shows it again if the view still
+    /// shows the folder it was in.
+    fn restore_entry(&mut self, trashed: TrashedItem, window: &mut Window, cx: &mut Context<Self>) {
+        let window_handle = window.window_handle();
+        let original = trashed.original().to_path_buf();
+        run_core(
+            cx,
+            move |core| core.restore_trashed_entry(&trashed),
             move |this, result, cx| match result {
                 Ok(()) => {
-                    if this.selected_path.as_deref() == Some(rel_path.as_str()) {
-                        this.selected_path = None;
-                    }
-                    this.expanded.retain(|dir| {
-                        dir != &rel_path && !dir.starts_with(&format!("{rel_path}/"))
+                    let parent = this.folder.as_deref().and_then(|folder| {
+                        let rel = original.strip_prefix(folder).ok()?.parent()?;
+                        Some(rel.to_string_lossy().replace('\\', "/"))
                     });
-                    let parent = rel_path
-                        .rsplit_once('/')
-                        .map(|(p, _)| p.to_string())
-                        .unwrap_or_default();
-                    this.load_dir(parent, cx);
-                    this.rewatch(cx);
-                    this.error = None;
+                    if let Some(parent) = parent {
+                        this.load_dir(parent, cx);
+                        this.rewatch(cx);
+                    }
                     cx.notify();
                 }
                 Err(err) => {
-                    this.error = Some(err.to_string());
-                    cx.notify();
+                    let message = format!("Couldn't put it back. {err}");
+                    let _shown = cx.update_window(window_handle, |_, window, cx| {
+                        window.push_notification(Notification::error(message), cx);
+                    });
                 }
             },
         )
@@ -1179,10 +1218,11 @@ impl Render for FilesView {
                                                     )),
                                                     "Delete",
                                                     LucideIcon::Trash,
-                                                    move |_, _, cx| {
+                                                    move |_, window, cx| {
                                                         ent_delete.update(cx, |this, cx| {
-                                                            this.delete_entry(
+                                                            this.trash_entry(
                                                                 p_delete.clone(),
+                                                                window,
                                                                 cx,
                                                             );
                                                         });
@@ -1345,4 +1385,253 @@ fn inline_name_row(
             )
         })
         .into_any_element()
+}
+
+fn parent_of(rel_path: &str) -> String {
+    rel_path
+        .rsplit_once('/')
+        .map(|(parent, _)| parent.to_string())
+        .unwrap_or_default()
+}
+
+/// Where trashed items go, in the words of this OS.
+fn trash_name() -> &'static str {
+    if cfg!(windows) {
+        "Recycle Bin"
+    } else {
+        "Trash"
+    }
+}
+
+struct FileTrashedNotification;
+
+/// "Moved "name" to the Trash", with Undo where the OS can put it back.
+fn trashed_notification(
+    name: &str,
+    trashed: TrashedItem,
+    view: gpui_kit::WeakEntity<FilesView>,
+) -> Notification {
+    let note = Notification::new()
+        .id1::<FileTrashedNotification>(SharedString::from(
+            trashed.original().to_string_lossy().into_owned(),
+        ))
+        .message(format!(
+            "Moved \u{201c}{name}\u{201d} to the {}.",
+            trash_name()
+        ));
+    if !trashed.can_restore() {
+        return note;
+    }
+    note.action(move |_, _, cx| {
+        let view = view.clone();
+        let trashed = trashed.clone();
+        Button::new("files-trashed-undo")
+            .label("Undo")
+            .on_click(cx.listener(move |note, _, window, cx| {
+                note.dismiss(window, cx);
+                // Restoring pushes a notification, while this one is being updated right now.
+                let view = view.clone();
+                let trashed = trashed.clone();
+                window.defer(cx, move |window, cx| {
+                    let _restored = view.update(cx, |this, cx| {
+                        this.restore_entry(trashed, window, cx);
+                    });
+                });
+            }))
+    })
+}
+
+/// Why an entry could not be moved to the Trash; it stays where it was.
+fn trash_failed_notification(name: &str, reason: &str) -> Notification {
+    let message: SharedString = reason.to_string().into();
+    Notification::new()
+        .with_type(NotificationType::Error)
+        .title(format!(
+            "Couldn\u{2019}t move \u{201c}{name}\u{201d} to the {}",
+            trash_name()
+        ))
+        .content(move |_, _, _| {
+            div()
+                .id("files-trash-failed")
+                .test_support()
+                .text_sm()
+                .child(message.clone())
+                .into_any_element()
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use crate::storage::UiStorage;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{AnyWindowHandle, Bounds, TestAppContext, WindowBounds, WindowOptions, size};
+    use oxide_core::{Core, ShellKind, TerminalSettings};
+    use std::future::Future as _;
+    use std::sync::Arc;
+
+    struct Setup {
+        _temp: tempfile::TempDir,
+        core: Arc<Core>,
+        home: PathBuf,
+        terminal: u32,
+        handle: AnyWindowHandle,
+        view: Entity<FilesView>,
+    }
+
+    /// A Files view on a real shell in a synthetic home holding `files`.
+    fn setup(cx: &mut TestAppContext, files: &[&str]) -> Setup {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home = temp.path().join("user");
+        std::fs::create_dir_all(&home).unwrap();
+        let home = home.canonicalize().unwrap();
+        for name in files {
+            std::fs::write(home.join(name), "synthetic").unwrap();
+        }
+        let core = Arc::new(Core::open_with_user_home(temp.path().join("oxide"), &home).unwrap());
+        core.set_terminal_settings(TerminalSettings {
+            shell: ShellKind::Bash,
+            load_user_config: false,
+        })
+        .unwrap();
+        let terminal = core.start_block_terminal(None).unwrap().id;
+        let output = core.subscribe_terminal(terminal).unwrap();
+        core.run_terminal_block(terminal, &format!("cd '{}'", home.display()), "ready")
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut seen = String::new();
+        while !seen.contains("ready;end;") {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let chunk = output.recv_timeout(left).expect("the shell answers");
+            seen.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        let folder = core.terminal_place(terminal).unwrap().folder;
+
+        let task = cx.update(|cx| {
+            crate::init_app(&core, UiStorage::in_memory(), cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(640.), px(480.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(|cx| FilesView::new(Rc::new(|_, _, _, _| {}), cx)),
+            )
+        });
+        cx.run_until_parked();
+        let mut task = std::pin::pin!(task);
+        let (handle, view) = match task
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+        {
+            std::task::Poll::Ready(res) => res.expect("open window"),
+            std::task::Poll::Pending => panic!("open_window task did not finish"),
+        };
+        cx.update(|cx| {
+            view.update(cx, |v, cx| {
+                v.set_terminal(Some(terminal), Some(folder), false, cx)
+            });
+        });
+        cx.run_until_parked();
+        Setup {
+            _temp: temp,
+            core,
+            home,
+            terminal,
+            handle,
+            view,
+        }
+    }
+
+    fn listed(cx: &mut TestAppContext, view: &Entity<FilesView>) -> Vec<String> {
+        cx.update(|cx| {
+            view.read(cx)
+                .entries
+                .get("")
+                .map(|entries| entries.iter().map(|e| e.name.clone()).collect())
+                .unwrap_or_default()
+        })
+    }
+
+    fn unique(name: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        format!("oxide-files-test-{}-{nanos}-{name}", std::process::id())
+    }
+
+    #[gpui_kit::test]
+    fn delete_moves_the_file_to_the_trash_and_undo_brings_it_back(cx: &mut TestAppContext) {
+        if cfg!(windows) {
+            return;
+        }
+        let name = unique("draft.txt");
+        let s = setup(cx, &[&name]);
+        assert_eq!(listed(cx, &s.view), std::slice::from_ref(&name));
+
+        cx.update_window(s.handle, |_, window, cx| {
+            s.view
+                .update(cx, |v, cx| v.trash_entry(name.clone(), window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert!(!s.home.join(&name).exists(), "the file left its folder");
+        assert!(
+            listed(cx, &s.view).is_empty(),
+            "the list no longer shows it"
+        );
+        cx.update_window(s.handle, |_, window, cx| {
+            assert_eq!(window.notifications(cx).len(), 1, "one notification");
+            window.render_frame(cx);
+            window.click("files-trashed-undo", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(
+            std::fs::read_to_string(s.home.join(&name)).unwrap(),
+            "synthetic",
+            "Undo put the file back"
+        );
+        assert_eq!(listed(cx, &s.view), [name], "the list shows it again");
+        s.core.close_terminal(s.terminal).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn a_delete_that_fails_says_why_and_leaves_the_list_alone(cx: &mut TestAppContext) {
+        if cfg!(windows) {
+            return;
+        }
+        let name = unique("kept.txt");
+        let s = setup(cx, &[&name]);
+
+        cx.update_window(s.handle, |_, window, cx| {
+            s.view.update(cx, |v, cx| {
+                v.trash_entry("../outside.txt".into(), window, cx)
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        assert!(s.home.join(&name).exists());
+        assert_eq!(listed(cx, &s.view), [name]);
+        cx.update_window(s.handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.notifications(cx).len(), 1, "the failure is reported");
+            assert!(
+                window.try_find("files-trashed-undo").is_none(),
+                "a failure offers no Undo"
+            );
+            assert!(window.try_find("files-trash-failed").is_some());
+        })
+        .unwrap();
+        s.core.close_terminal(s.terminal).unwrap();
+    }
 }
