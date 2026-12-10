@@ -94,8 +94,23 @@ fn resolve(program: &str, home: &Path) -> Option<PathBuf> {
         home.join("tools/language-servers/typescript/node_modules/.bin"),
         home.join("tools/language-servers/bin"),
     ];
-    if let Some(user) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
-        directories.push(PathBuf::from(user).join(".cargo/bin"));
+    let user_home = if cfg!(windows) {
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+    } else {
+        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    };
+    if let Some(user) = user_home {
+        let user = PathBuf::from(user);
+        directories.push(user.join(".cargo/bin"));
+        if !cfg!(windows) {
+            directories.push(user.join(".local/bin"));
+        }
+    }
+    if !cfg!(windows) {
+        directories.extend([
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/opt/homebrew/bin"),
+        ]);
     }
     directories.extend(oxide_platform::system::llvm_dirs());
     directories.extend(std::env::split_paths(
@@ -135,8 +150,16 @@ fn custom_language_label(id: &str) -> String {
 
 pub fn tools(home: &Path) -> Vec<LanguageTool> {
     let saved = configurations(home);
-    let prefix = home
-        .join("tools/language-servers")
+    let python_prefix = home
+        .join("tools")
+        .join("language-servers")
+        .join("python")
+        .to_string_lossy()
+        .replace('"', "");
+    let ts_prefix = home
+        .join("tools")
+        .join("language-servers")
+        .join("typescript")
         .to_string_lossy()
         .replace('"', "");
     let mut list: Vec<LanguageTool> = LANGUAGES
@@ -153,16 +176,13 @@ pub fn tools(home: &Path) -> Vec<LanguageTool> {
             let resolved = resolve(&config.command, home);
             let install_command = match *id {
                 "python" => format!(
-                    "npm install --ignore-scripts --prefix \"{prefix}/python\" pyright@1.1.414"
+                    "npm install --ignore-scripts --prefix \"{python_prefix}\" pyright@1.1.414"
                 ),
                 "typescript" => format!(
-                    "npm install --ignore-scripts --prefix \"{prefix}/typescript\" typescript@6.0.3 typescript-language-server@6.0.2"
+                    "npm install --ignore-scripts --prefix \"{ts_prefix}\" typescript@6.0.3 typescript-language-server@6.0.2"
                 ),
                 "rust" => "rustup component add rust-analyzer".into(),
                 "java" if cfg!(target_os = "macos") => "brew install jdtls".into(),
-                "java" if cfg!(windows) => {
-                    "winget install --id EclipseAdoptium.Temurin.21.JDK".into()
-                }
                 "java" => "Install jdtls from https://github.com/eclipse-jdtls/eclipse.jdt.ls".into(),
                 _ if cfg!(windows) => "winget install --id LLVM.LLVM --exact".into(),
                 _ if cfg!(target_os = "macos") => "brew install llvm".into(),
@@ -335,6 +355,7 @@ impl LanguageServers {
                 tool.name
             ))
         })?;
+        let root = dunce::simplified(root);
         let mut command = oxide_platform::command::resolved_command(&executable);
         command
             .args(tool.config.args)

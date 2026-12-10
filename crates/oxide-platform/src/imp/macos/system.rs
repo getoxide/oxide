@@ -78,41 +78,66 @@ pub fn install_update_package(payload: &[u8], relaunch: bool) -> std::io::Result
         return Err(err);
     }
     if relaunch {
-        let _child = crate::command::os_command("open")
-            .arg("-n")
-            .arg(&app_bundle)
-            .spawn()?;
+        relaunch_after_exit(&app_bundle, std::process::id())?;
     }
     Ok(())
 }
 
+/// Opens `bundle` once process `pid` has exited.
+///
+/// It must not use `open -n`, and must not open the bundle while `pid` still runs: LaunchServices
+/// would then see a second instance next to the running one, and when the old one quits the Dock
+/// keeps the pinned tile closed and shows the new instance as an extra, unpinned icon.
+fn relaunch_after_exit(bundle: &Path, pid: u32) -> std::io::Result<()> {
+    crate::posix::process::spawn_after_exit(
+        pid,
+        &crate::command::os_tool("open"),
+        &[bundle.as_os_str()],
+    )
+}
+
+/// Reopens the app once this process has exited, so the Dock keeps showing one icon.
 pub fn relaunch_current_app() -> std::io::Result<()> {
     if let Some(bundle) = current_app_bundle() {
-        let _child = crate::command::os_command("open")
-            .arg("-n")
-            .arg(bundle)
-            .spawn()?;
-        return Ok(());
+        return relaunch_after_exit(&bundle, std::process::id());
     }
     let exe = std::env::current_exe()?;
     let _child = crate::command::resolved_command(exe).spawn()?;
     Ok(())
 }
 
+fn spawn_detached_reaped(label: &'static str, mut command: std::process::Command) {
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    match command.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                diag::best_effort(label, child.wait());
+            });
+        }
+        Err(err) => diag::best_effort::<(), _>(label, Err(err)),
+    }
+}
+
 /// `open`.
 pub fn open_url(url: &str) {
-    diag::best_effort("open", crate::command::os_command("open").arg(url).spawn());
+    let mut cmd = crate::command::os_command("open");
+    cmd.arg(url);
+    spawn_detached_reaped("open", cmd);
+}
+
+/// Finder.
+pub fn file_manager_name() -> &'static str {
+    "Finder"
 }
 
 /// Shows `path` selected in Finder.
 pub fn reveal_in_file_manager(path: &Path) {
-    diag::best_effort(
-        "open",
-        crate::command::os_command("open")
-            .arg("-R")
-            .arg(path)
-            .spawn(),
-    );
+    let mut cmd = crate::command::os_command("open");
+    cmd.arg("-R").arg(path);
+    spawn_detached_reaped("open", cmd);
 }
 
 /// Shows the "Oxide Dev" icon in the Dock when running a bare development binary with no bundle,

@@ -26,7 +26,7 @@ Each row lists every field name Oxide asks for. A test (`every_json_field_asked_
 
 | Command | Fields requested | Used for |
 | --- | --- | --- |
-| `gh pr list --state open --limit 100 --json …` (`--author @me`, `--search` when set) | `PR_FIELDS`: `number`, `title`, `url`, `state`, `isDraft`, `baseRefName`, `headRefName`, `isCrossRepository`, `author`, `createdAt`, `mergedAt` | Pull request list |
+| `gh pr list --state open --limit 100 --json …` (`--author @me`, `--search` when set) | `PR_FIELDS`: `number`, `title`, `url`, `state`, `isDraft`, `baseRefName`, `headRefName`, `isCrossRepository`, `author`, `createdAt`, `mergedAt`, plus `PR_LIST_EXTRA_FIELDS`: `mergeable`, `mergeStateStatus`, `reviewDecision`, `statusCheckRollup` | Pull request list |
 | `gh pr view <n> --json …` | `PR_FIELDS`, plus `PR_DETAIL_EXTRA_FIELDS`: `body`, `headRefOid`, `comments`, `reviews`, `latestReviews`, `reviewRequests`, `assignees`, `labels`, `additions`, `deletions`, `changedFiles`, `mergeable`, `mergeStateStatus`, `reviewDecision`, `statusCheckRollup` | Pull request detail; `PR_FIELDS` alone for one summary |
 | `gh issue list --limit 100 --state open\|closed --json …` (`--author @me`, `--search` when set) | `ISSUE_FIELDS`: `number`, `title`, `state`, `stateReason`, `author`, `url`, `createdAt`, `comments`, `labels`, `assignees` | Issue list |
 | `gh issue view <n> --json …` | `ISSUE_DETAIL_FIELDS`: `ISSUE_FIELDS` with `body` | Issue detail |

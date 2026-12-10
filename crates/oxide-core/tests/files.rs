@@ -33,13 +33,29 @@ fn names(entries: &[FileEntry]) -> Vec<&str> {
 }
 
 #[test]
-fn lists_checkout_hiding_ignored_files_and_dot_git() {
+fn lists_checkout_including_ignored_entries_but_not_dot_git() {
     let (_dir, core, project) = setup();
     let entries = core.list_dir(project, "").unwrap();
-    // Directories first, then files, each sorted.
-    assert_eq!(names(&entries), vec!["src", ".gitignore", "README.md"]);
+    // Directories first, then files, each sorted; `.gitignore`d `target/` and `a.log` still
+    // exist on disk, so they are listed (a lecture recording ignored by git is still a file).
+    assert_eq!(
+        names(&entries),
+        vec!["src", "target", ".gitignore", "README.md", "a.log"]
+    );
     assert!(entries[0].is_dir);
     assert_eq!(entries[0].path, "src");
+}
+
+#[test]
+fn lists_ignored_files_inside_a_nested_directory() {
+    let (dir, core, project) = setup();
+    let audio = dir.path().join("proj/lessons/audio");
+    fs::create_dir_all(&audio).unwrap();
+    fs::write(dir.path().join("proj/.gitignore"), "lessons/*/\n*.m4a\n").unwrap();
+    fs::write(audio.join("lesson.m4a"), "x").unwrap();
+    let entries = core.list_dir(project, "lessons/audio").unwrap();
+    assert_eq!(names(&entries), vec!["lesson.m4a"]);
+    assert_eq!(entries[0].path, "lessons/audio/lesson.m4a");
 }
 
 #[test]

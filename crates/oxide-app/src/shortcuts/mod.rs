@@ -3,8 +3,13 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use gpui_kit::component::input::{
+    Copy as InputCopy, Cut as InputCut, Paste as InputPaste, Redo as InputRedo,
+    SelectAll as InputSelectAll, Undo as InputUndo,
+};
 use gpui_kit::{
-    Action, App, Global, KeyBinding, KeyBindingContextPredicate, Menu, MenuItem, OsAction, actions,
+    Action, App, Global, KeyBinding, KeyBindingContextPredicate, Keystroke, Menu, MenuItem,
+    OsAction, actions,
 };
 use serde::{Deserialize, Serialize};
 
@@ -64,12 +69,6 @@ actions!(
         CodeBackspace,
         CodeIndent,
         CodeOutdent,
-        Undo,
-        Redo,
-        Cut,
-        Copy,
-        Paste,
-        SelectAll,
         Quit,
         TerminalTab,
         TerminalTabPrev,
@@ -613,6 +612,26 @@ impl ParsedShortcut {
         })
     }
 
+    fn gpui_key_name(&self) -> String {
+        match self.key.as_str() {
+            "Enter" => "enter".to_string(),
+            "Escape" => "escape".to_string(),
+            "Backspace" => "backspace".to_string(),
+            "Delete" => "delete".to_string(),
+            "Tab" => "tab".to_string(),
+            " " => "space".to_string(),
+            "PageUp" => "pageup".to_string(),
+            "PageDown" => "pagedown".to_string(),
+            "Home" => "home".to_string(),
+            "End" => "end".to_string(),
+            "ArrowUp" => "up".to_string(),
+            "ArrowDown" => "down".to_string(),
+            "ArrowLeft" => "left".to_string(),
+            "ArrowRight" => "right".to_string(),
+            other => other.to_ascii_lowercase(),
+        }
+    }
+
     /// Converts to a GPUI [`KeyBinding`] keystroke string (using `secondary-` for `Mod`).
     pub fn to_gpui_keystroke(&self) -> String {
         let mut tokens = Vec::new();
@@ -631,28 +650,39 @@ impl ParsedShortcut {
         if self.mod_key {
             tokens.push("secondary".to_string());
         }
-        let key = match self.key.as_str() {
-            "Enter" => "enter".to_string(),
-            "Escape" => "escape".to_string(),
-            "Backspace" => "backspace".to_string(),
-            "Delete" => "delete".to_string(),
-            "Tab" => "tab".to_string(),
-            " " => "space".to_string(),
-            "PageUp" => "pageup".to_string(),
-            "PageDown" => "pagedown".to_string(),
-            "Home" => "home".to_string(),
-            "End" => "end".to_string(),
-            "ArrowUp" => "up".to_string(),
-            "ArrowDown" => "down".to_string(),
-            "ArrowLeft" => "left".to_string(),
-            "ArrowRight" => "right".to_string(),
-            other => other.to_ascii_lowercase(),
-        };
-        tokens.push(key);
+        tokens.push(self.gpui_key_name());
         tokens.join("-")
     }
 
-    /// Returns `true` if `binding` collides with bare `Ctrl+<letter>` or `Escape` in a Terminal.
+    /// Returns `true` if `keystroke` matches this shortcut on the given OS family.
+    pub fn matches_keystroke(&self, keystroke: &Keystroke, is_mac: bool) -> bool {
+        let want_ctrl = self.ctrl || (!is_mac && self.mod_key);
+        let want_platform = self.meta || (is_mac && self.mod_key);
+        let m = &keystroke.modifiers;
+        if m.control != want_ctrl
+            || m.platform != want_platform
+            || m.alt != self.alt
+            || m.shift != self.shift
+        {
+            return false;
+        }
+        keystroke.key.eq_ignore_ascii_case(&self.gpui_key_name())
+    }
+
+    /// Returns `true` if `other` resolves to the exact same keystroke on the given OS family.
+    pub fn same_on_os(&self, other: &Self, is_mac: bool) -> bool {
+        let want_ctrl_a = self.ctrl || (!is_mac && self.mod_key);
+        let want_plat_a = self.meta || (is_mac && self.mod_key);
+        let want_ctrl_b = other.ctrl || (!is_mac && other.mod_key);
+        let want_plat_b = other.meta || (is_mac && other.mod_key);
+        want_ctrl_a == want_ctrl_b
+            && want_plat_a == want_plat_b
+            && self.alt == other.alt
+            && self.shift == other.shift
+            && self.gpui_key_name() == other.gpui_key_name()
+    }
+
+    /// Returns `true` if `binding` collides with bare `Ctrl+<letter/control>` or `Escape` in a Terminal.
     pub fn is_terminal_conflict(&self, is_mac: bool) -> bool {
         if self.key == "Escape"
             && !self.mod_key
@@ -668,7 +698,10 @@ impl ParsedShortcut {
         has_ctrl
             && !has_other
             && self.key.len() == 1
-            && self.key.chars().all(|c| c.is_ascii_alphabetic())
+            && self
+                .key
+                .chars()
+                .all(|c| c.is_ascii_alphabetic() || matches!(c, '\\' | '[' | ']' | '^' | '_'))
     }
 }
 
@@ -737,12 +770,16 @@ pub fn format_shortcut_parts(binding: &str, is_mac: bool) -> Vec<String> {
             other if other.len() == 1 => other.to_ascii_uppercase(),
             other => other.to_string(),
         }
-    } else if parsed.key == " " {
-        "Space".to_string()
-    } else if parsed.key.len() == 1 {
-        parsed.key.to_ascii_uppercase()
     } else {
-        parsed.key.clone()
+        match parsed.key.as_str() {
+            "ArrowUp" => "Up".to_string(),
+            "ArrowDown" => "Down".to_string(),
+            "ArrowLeft" => "Left".to_string(),
+            "ArrowRight" => "Right".to_string(),
+            " " => "Space".to_string(),
+            other if other.len() == 1 => other.to_ascii_uppercase(),
+            other => other.to_string(),
+        }
     };
 
     let mut parts = Vec::new();
@@ -951,7 +988,10 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         let is_mac = cfg!(target_os = "macos");
         let context_expr: String = match spec.scope {
             ShortcutScope::Global => {
-                if parsed.is_terminal_conflict(is_mac) && !shortcuts.is_explicit_override(spec.id) {
+                if parsed.is_terminal_conflict(is_mac)
+                    && !shortcuts.is_explicit_override(spec.id)
+                    && spec.id != ShortcutActionId::NewTerminalPicker
+                {
                     format!("{WORKSPACE_CONTEXT} && !{TERMINAL_CONTEXT}")
                 } else {
                     WORKSPACE_CONTEXT.to_string()
@@ -1040,7 +1080,21 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         }
     }
 
-    if let Ok(binding) = KeyBinding::load("secondary-q", Box::new(Quit), None, false, None, cx) {
+    let quit_predicate = if cfg!(target_os = "macos") {
+        None
+    } else {
+        KeyBindingContextPredicate::parse(&format!("!{TERMINAL_CONTEXT}"))
+            .ok()
+            .map(Rc::new)
+    };
+    if let Ok(binding) = KeyBinding::load(
+        "secondary-q",
+        Box::new(Quit),
+        quit_predicate,
+        false,
+        None,
+        cx,
+    ) {
         bindings.push(binding);
     }
 
@@ -1077,13 +1131,13 @@ fn build_menus() -> Vec<Menu> {
         Menu {
             name: "Edit".into(),
             items: vec![
-                MenuItem::os_action("Undo", Undo, OsAction::Undo),
-                MenuItem::os_action("Redo", Redo, OsAction::Redo),
+                MenuItem::os_action("Undo", InputUndo, OsAction::Undo),
+                MenuItem::os_action("Redo", InputRedo, OsAction::Redo),
                 MenuItem::separator(),
-                MenuItem::os_action("Cut", Cut, OsAction::Cut),
-                MenuItem::os_action("Copy", Copy, OsAction::Copy),
-                MenuItem::os_action("Paste", Paste, OsAction::Paste),
-                MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+                MenuItem::os_action("Cut", InputCut, OsAction::Cut),
+                MenuItem::os_action("Copy", InputCopy, OsAction::Copy),
+                MenuItem::os_action("Paste", InputPaste, OsAction::Paste),
+                MenuItem::os_action("Select All", InputSelectAll, OsAction::SelectAll),
                 MenuItem::separator(),
                 MenuItem::action("Find", FindInFile),
                 MenuItem::action("Find and Replace", FindAndReplace),
@@ -1194,7 +1248,7 @@ fn is_function_key(key: &str) -> bool {
 
 /// Resolves which top-level macOS menu title should flash for a triggered keystroke/action.
 pub fn menu_title_for_keystroke(
-    keystroke: &gpui_kit::Keystroke,
+    keystroke: &Keystroke,
     action_name: Option<&str>,
 ) -> Option<&'static str> {
     let has_shortcut_modifier = keystroke.modifiers.platform
@@ -1292,20 +1346,20 @@ mod tests {
 
     #[test]
     fn resolves_menu_title_for_mac_shortcuts_and_edit_actions() {
-        let cmd_c = gpui_kit::Keystroke::parse("cmd-c").expect("cmd-c");
+        let cmd_c = Keystroke::parse("cmd-c").expect("cmd-c");
         assert_eq!(
             menu_title_for_keystroke(&cmd_c, Some("input::Copy")),
             Some("Edit")
         );
         assert_eq!(menu_title_for_keystroke(&cmd_c, None), Some("Edit"));
 
-        let cmd_s = gpui_kit::Keystroke::parse("cmd-s").expect("cmd-s");
+        let cmd_s = Keystroke::parse("cmd-s").expect("cmd-s");
         assert_eq!(
             menu_title_for_keystroke(&cmd_s, Some(SaveFile.name())),
             Some("File")
         );
 
-        let plain_a = gpui_kit::Keystroke::parse("a").expect("a");
+        let plain_a = Keystroke::parse("a").expect("a");
         assert_eq!(menu_title_for_keystroke(&plain_a, None), None);
     }
 
@@ -1512,5 +1566,54 @@ mod tests {
         assert_eq!(spec.default_binding, "Mod+Shift+Space");
         let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid Mod+Shift+Space");
         assert_eq!(parsed.to_gpui_keystroke(), "shift-secondary-space");
+    }
+
+    #[test]
+    fn mod_n_matches_ctrl_n_on_non_macos_and_cmd_n_on_macos() {
+        let parsed = ParsedShortcut::parse("Mod+N").expect("valid Mod+N");
+        let ctrl_n = Keystroke::parse("ctrl-n").expect("ctrl-n");
+        let cmd_n = Keystroke::parse("cmd-n").expect("cmd-n");
+
+        assert!(parsed.matches_keystroke(&ctrl_n, false));
+        assert!(!parsed.matches_keystroke(&cmd_n, false));
+        assert!(!parsed.matches_keystroke(&ctrl_n, true));
+        assert!(parsed.matches_keystroke(&cmd_n, true));
+    }
+
+    #[gpui_kit::test]
+    fn new_terminal_picker_is_bound_inside_terminal_context(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(ShortcutsGlobal::from_overrides(BTreeMap::new()));
+            apply_keybindings_and_menus(cx);
+
+            let key_bindings_ref = cx.key_bindings();
+            let key_bindings = key_bindings_ref.borrow();
+            let new_terminal_binding = key_bindings
+                .bindings()
+                .find(|b| b.action().name() == NewTerminalPicker.name())
+                .expect("NewTerminalPicker keybinding registered");
+            let predicate = new_terminal_binding
+                .predicate()
+                .expect("workspace predicate");
+            assert_eq!(predicate.to_string(), WORKSPACE_CONTEXT);
+        });
+    }
+
+    #[test]
+    fn ctrl_backslash_is_a_terminal_conflict_on_linux_and_windows() {
+        let toggle_tools = ParsedShortcut::parse("Mod+\\").expect("valid Mod+\\");
+        assert!(!toggle_tools.is_terminal_conflict(true));
+        assert!(toggle_tools.is_terminal_conflict(false));
+    }
+
+    #[test]
+    fn non_macos_arrow_shortcuts_display_short_names_and_resolve_aliases() {
+        assert_eq!(format_shortcut("Alt+Left", false), "Alt+Left");
+        assert_eq!(format_shortcut("Alt+Up", false), "Alt+Up");
+        let mod_h = ParsedShortcut::parse("Mod+H").expect("Mod+H");
+        let ctrl_h = ParsedShortcut::parse("Ctrl+H").expect("Ctrl+H");
+        assert!(mod_h.same_on_os(&ctrl_h, false));
+        assert!(!mod_h.same_on_os(&ctrl_h, true));
     }
 }

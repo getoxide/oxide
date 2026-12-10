@@ -175,8 +175,7 @@ pub fn create_shell_init_file(
     imp::create_shell_init_file(home, id, shell, load_user_config)
 }
 
-/// The process group to supervise for the shell `shell_pid`, or `None` where the OS has no groups
-/// (Windows contains a shell's tree in a Job Object).
+/// The process group (Unix) or Job Object root PID (Windows) to supervise for `shell_pid`.
 pub fn session_group(shell_pid: u32, master: &dyn MasterPty) -> Option<i32> {
     imp::session_group(shell_pid, master)
 }

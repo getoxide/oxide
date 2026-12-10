@@ -91,10 +91,13 @@ fn home_override() -> Option<std::ffi::OsString> {
 }
 
 fn oxide_home_dir() -> PathBuf {
-    let base = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let base = if cfg!(windows) {
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+    } else {
+        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    }
+    .map(PathBuf::from)
+    .unwrap_or_else(std::env::temp_dir);
     resolve_home(&base, cfg!(debug_assertions), home_override())
 }
 
@@ -142,6 +145,7 @@ fn usable_home_override(path: &Path) -> bool {
 /// Initializes `gpui-kit`, bundled fonts, Oxide globals, theme, shortcuts, and the updater.
 pub fn init_app(core: &Arc<Core>, storage: UiStorage, cx: &mut App) {
     gpui_kit::init(cx);
+    gpui_kit::base::Root::register_plugin(cx, shared::smooth_scroll::SmoothWheelPlugin::new);
     editor::language_rules::register_language_rules(cx);
     register_bundled_fonts(cx);
 
@@ -271,7 +275,16 @@ pub fn run() {
             cx.on_app_quit(move |cx| {
                 CoreGlobal::read(cx).storage.flush_sync();
                 core_on_quit.quit();
+                let restart = core_on_quit.take_update_restart_request();
                 updates::run_staged_install(&core_on_quit, cx);
+                // Windows relaunches through its installer; elsewhere Oxide reopens itself once
+                // this process is gone, so the Dock shows a single icon.
+                if restart && !cfg!(windows) {
+                    diag::best_effort(
+                        "relaunch app",
+                        oxide_platform::system::relaunch_current_app(),
+                    );
+                }
                 async {}
             })
             .detach();

@@ -11,15 +11,42 @@ fn appimage_path() -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
 }
 
+fn clear_appimage_env(command: &mut std::process::Command) {
+    if std::env::var_os("APPIMAGE").is_some() || std::env::var_os("APPDIR").is_some() {
+        command
+            .env_remove("APPIMAGE")
+            .env_remove("APPDIR")
+            .env_remove("LD_LIBRARY_PATH")
+            .env_remove("ARGV0");
+    }
+}
+
+fn spawn_detached_reaped(label: &'static str, mut command: std::process::Command) {
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    match command.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                diag::best_effort(label, child.wait());
+            });
+        }
+        Err(err) => diag::best_effort::<(), _>(label, Err(err)),
+    }
+}
+
 pub fn detected_bundle_kind() -> Option<DetectedBundle> {
     if appimage_path().is_some() {
         return Some(DetectedBundle::AppImage);
     }
     let exe = std::env::current_exe().ok()?;
-    if !exe.starts_with("/usr") {
+    if !exe.starts_with("/usr/bin") {
         return None;
     }
-    if Path::new("/usr/share/oxide/repository/oxide-repository.gpg").exists() {
+    if Path::new("/usr/share/oxide/repository/oxide-repository.gpg").exists()
+        || Path::new("/var/lib/dpkg/info/oxide.list").exists()
+    {
         return Some(DetectedBundle::Deb);
     }
     if Path::new("/etc/yum.repos.d/oxide.repo").exists() || Path::new("/var/lib/rpm").exists() {
@@ -49,7 +76,7 @@ pub fn install_update_package(payload: &[u8], relaunch: bool) -> std::io::Result
     crate::fs::make_executable(temp.path())?;
     temp.persist(&target).map_err(|err| err.error)?;
     if relaunch {
-        let _child = crate::command::resolved_command(&target).spawn()?;
+        crate::posix::process::spawn_after_exit(std::process::id(), &target, &[])?;
     }
     Ok(())
 }
@@ -59,24 +86,37 @@ pub fn relaunch_current_app() -> std::io::Result<()> {
         Some(path) => path,
         None => std::env::current_exe()?,
     };
-    let _child = crate::command::resolved_command(target).spawn()?;
-    Ok(())
+    crate::posix::process::spawn_after_exit(std::process::id(), &target, &[])
 }
 
 /// `xdg-open`.
 pub fn open_url(url: &str) {
-    diag::best_effort(
-        "xdg-open",
-        crate::command::os_command("xdg-open").arg(url).spawn(),
-    );
+    let mut cmd = crate::command::os_command("xdg-open");
+    clear_appimage_env(&mut cmd);
+    cmd.arg(url);
+    spawn_detached_reaped("xdg-open", cmd);
 }
 
-/// Opens the file manager at `path`.
+/// There is no one file manager on Linux.
+pub fn file_manager_name() -> &'static str {
+    "File Manager"
+}
+
+/// Opens the file manager at `path`, or at the folder of a file: `xdg-open` on a file would
+/// launch its application instead.
 pub fn reveal_in_file_manager(path: &Path) {
-    diag::best_effort(
-        "xdg-open",
-        crate::command::os_command("xdg-open").arg(path).spawn(),
-    );
+    let folder = if path.is_dir() {
+        path
+    } else {
+        match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        }
+    };
+    let mut cmd = crate::command::os_command("xdg-open");
+    clear_appimage_env(&mut cmd);
+    cmd.arg(folder);
+    spawn_detached_reaped("xdg-open", cmd);
 }
 
 /// Linux shows no Dock icon.

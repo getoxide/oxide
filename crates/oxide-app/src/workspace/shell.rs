@@ -10,8 +10,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{AppMenuBar, ContextMenuExt as _};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, InteractiveElementExt as _, Selectable as _, Sizable as _,
-    StyledExt as _, WindowExt as _, h_flex, scroll::ScrollableElement as _, v_flex,
+    ActiveTheme as _, Icon, IconName, InteractiveElementExt as _, Sizable as _, StyledExt as _,
+    WindowExt as _, h_flex, scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -48,7 +48,7 @@ use crate::terminal::sidebar_entries::{
 };
 use crate::terminal::status::TerminalStatus;
 use crate::terminal::status_mark::{status_color, status_mark};
-use crate::theme::OxideTheme;
+use crate::theme::{OxidePalette, OxideTheme};
 use crate::updates::{self, UpdatesGlobal};
 
 #[derive(Clone)]
@@ -127,6 +127,8 @@ pub struct WorkspaceShell {
     _window_save_task: Option<gpui_kit::Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
+
+type FocusCallback = Arc<dyn Fn(&mut Window, &mut App)>;
 
 impl WorkspaceShell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -301,6 +303,11 @@ impl WorkspaceShell {
             cx.background_executor().timer(WINDOW_SAVE_DELAY).await;
             let _saved = cx.update(|window, cx| super::window_state::save(window, cx));
         }));
+    }
+
+    /// Quits Oxide through the same prompt as Cmd-Q.
+    pub fn request_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, cx| m.request_quit(window, cx));
     }
 
     pub fn model(&self) -> &Entity<WorkspaceModel> {
@@ -621,12 +628,26 @@ impl WorkspaceShell {
         }
     }
 
+    fn restore_terminal_focus_callback(&self, cx: &Context<Self>) -> FocusCallback {
+        let shell_weak = cx.entity().downgrade();
+        Arc::new(move |window: &mut Window, cx: &mut App| {
+            if let Some(shell) = shell_weak.upgrade() {
+                shell.update(cx, |shell, cx| {
+                    if !shell.focus_active_terminal(window, cx) && window.focused(cx).is_none() {
+                        shell.focus_handle.focus(window, cx);
+                    }
+                });
+            }
+        })
+    }
+
     fn open_new_terminal_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let model = self.model.read(cx);
         let projects = model.projects.clone();
         let current_project = model.selected_project().map(|p| p.id);
         let model_home = self.model.clone();
         let model_proj = self.model.clone();
+        let restore_terminal_focus = self.restore_terminal_focus_callback(cx);
         let callbacks = PickerCallbacks {
             on_open_home: Arc::new(move |_, cx| {
                 model_home.update(cx, |m, cx| m.open_terminal(None, cx));
@@ -634,48 +655,64 @@ impl WorkspaceShell {
             on_open_project: Arc::new(move |project, _, cx| {
                 model_proj.update(cx, |m, cx| m.open_terminal_for_project(project.id, cx));
             }),
+            on_cancel: restore_terminal_focus.clone(),
         };
         let picker =
             cx.new(|cx| NewTerminalPicker::new(projects, current_project, callbacks, window, cx));
         let picker_for_dialog = picker.clone();
         let dialog_id = window.open_dialog(cx, move |dialog, _, _| {
+            let on_close_restore = Arc::clone(&restore_terminal_focus);
             dialog
                 .title("New Terminal")
                 .w(px(520.0))
+                .on_close(move |_, window, cx| {
+                    let restore = Arc::clone(&on_close_restore);
+                    window.defer(cx, move |window, cx| restore(window, cx));
+                })
                 .child(picker_for_dialog.clone())
         });
         picker.read(cx).set_dialog_id(dialog_id);
+        picker.update(cx, |p, cx| p.focus_search(window, cx));
     }
 
-    fn start_rename_tab(&mut self, tab_id: u32, window: &mut Window, cx: &mut Context<Self>) {
-        let current_name = self
+    pub fn start_rename_tab(&mut self, tab_id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(current_name) = self
             .model
             .read(cx)
             .tabs
             .iter()
             .find(|t| t.id == tab_id)
             .map(|t| t.name.clone())
-            .unwrap_or_default();
+        else {
+            return;
+        };
+        let len = current_name.len();
         let input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx);
+            let mut s = InputState::new(window, cx).placeholder("Terminal name");
             s.set_value(current_name, window, cx);
+            s.set_selected_range(0..len, cx);
             s.focus(window, cx);
             s
         });
-        let sub = cx.subscribe(&input, move |this, state, ev: &InputEvent, cx| match ev {
-            InputEvent::PressEnter { .. } => {
-                let next = state.read(cx).value().to_string();
-                this.model
-                    .update(cx, |m, cx| m.rename_terminal(tab_id, &next, cx));
-                this.renaming_tab = None;
-                cx.notify();
-            }
-            InputEvent::Blur => {
-                this.renaming_tab = None;
-                cx.notify();
-            }
-            _ => {}
-        });
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            move |this, state, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } => {
+                    let next = state.read(cx).value().to_string();
+                    this.model
+                        .update(cx, |m, cx| m.rename_terminal(tab_id, &next, cx));
+                    this.renaming_tab = None;
+                    this.focus_active_terminal(window, cx);
+                    cx.notify();
+                }
+                InputEvent::Blur => {
+                    this.renaming_tab = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
         self.renaming_tab = Some((tab_id, input, sub));
         cx.notify();
     }
@@ -825,6 +862,7 @@ impl WorkspaceShell {
     }
 
     fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        super::window_state::save(window, cx);
         self.model.update(cx, |m, cx| m.request_quit(window, cx));
     }
 
@@ -886,6 +924,39 @@ impl WorkspaceShell {
         let model_ctx_close = self.model.clone();
         let folder_ctx = tab.folder.clone();
         let shell_weak = cx.entity().downgrade();
+
+        let rename_input_el = is_renaming
+            .then(|| self.renaming_tab.as_ref().map(|(_, input, _)| input))
+            .flatten()
+            .map(|input| {
+                div()
+                    .id("terminal-rename-input")
+                    .test_support()
+                    .w_full()
+                    .min_w_0()
+                    .h(px(20.0))
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                        if ev.keystroke.key == "escape" {
+                            this.renaming_tab = None;
+                            this.focus_active_terminal(window, cx);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(
+                        Input::new(input)
+                            .xsmall()
+                            .appearance(false)
+                            .bordered(false)
+                            .p_0()
+                            .h(px(20.0))
+                            .text_size(px(14.0))
+                            .line_height(px(20.0))
+                            .font_medium()
+                            .text_color(palette.text_bright),
+                    )
+                    .into_any_element()
+            });
 
         h_flex()
             .id(("sidebar-terminal", tab_id))
@@ -988,7 +1059,7 @@ impl WorkspaceShell {
                 .when_some(project_id, |m, pid| {
                     m.item(context_menu_item(
                         ("ctx-term-reveal", tab_id),
-                        "Reveal folder",
+                        crate::shared::menu::reveal_label(),
                         Some(IconName::ExternalLink),
                         true,
                         move |_, _, cx| {
@@ -1046,24 +1117,7 @@ impl WorkspaceShell {
                     })
                     .into_any_element()
             })
-            .child(if is_renaming {
-                if let Some((_, input, _)) = &self.renaming_tab {
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                            if ev.keystroke.key == "escape" {
-                                this.renaming_tab = None;
-                                cx.notify();
-                                cx.stop_propagation();
-                            }
-                        }))
-                        .child(Input::new(input).xsmall())
-                        .into_any_element()
-                } else {
-                    div().into_any_element()
-                }
-            } else if !indented {
+            .child(if !indented {
                 v_flex()
                     .flex_1()
                     .min_w_0()
@@ -1086,8 +1140,10 @@ impl WorkspaceShell {
                                 .child(sub),
                         )
                     })
-                    .child(
+                    .child(rename_input_el.unwrap_or_else(|| {
                         div()
+                            .id(("sidebar-terminal-title", tab_id))
+                            .test_support()
                             .text_size(px(14.0))
                             .line_height(px(20.0))
                             .font_medium()
@@ -1097,9 +1153,12 @@ impl WorkspaceShell {
                             } else {
                                 palette.text_muted
                             })
-                            .child(title),
-                    )
+                            .child(title)
+                            .into_any_element()
+                    }))
                     .into_any_element()
+            } else if let Some(input_el) = rename_input_el {
+                div().flex_1().min_w_0().child(input_el).into_any_element()
             } else {
                 div()
                     .flex_1()
@@ -1252,7 +1311,7 @@ impl WorkspaceShell {
                                         .separator()
                                         .item(context_menu_item(
                                             ("ctx-proj-reveal", pid),
-                                            "Reveal folder",
+                                            crate::shared::menu::reveal_label(),
                                             Some(IconName::ExternalLink),
                                             true,
                                             move |_, _, cx| {
@@ -1615,37 +1674,43 @@ impl WorkspaceShell {
                     && forced.is_some()
                     && layout_for_project.maximized.is_none(),
                 |col| {
+                    let palette = OxideTheme::read(cx).palette;
                     let m_term = self.model.clone();
                     let m_code = self.model.clone();
                     col.child(
                         h_flex()
+                            .id("narrow-half-switcher")
+                            .test_support()
                             .w_full()
-                            .h(px(28.0))
-                            .px(px(8.0))
-                            .gap(px(4.0))
-                            .items_center()
+                            .h(px(36.0))
+                            .px_2()
+                            .gap_1()
+                            .items_stretch()
+                            .bg(cx.theme().tab_bar)
                             .border_b_1()
                             .border_color(cx.theme().border)
-                            .child(
-                                Button::new("narrow-half-terminal")
-                                    .xsmall()
-                                    .selected(effective_mode == SplitMode::Terminal)
-                                    .label("Terminal")
-                                    .on_click(move |_, _, cx| {
-                                        m_term.update(cx, |m, cx| {
-                                            m.set_last_half(Half::Terminal, cx)
-                                        });
-                                    }),
-                            )
-                            .child(
-                                Button::new("narrow-half-code")
-                                    .xsmall()
-                                    .selected(effective_mode == SplitMode::Code)
-                                    .label("Code")
-                                    .on_click(move |_, _, cx| {
-                                        m_code.update(cx, |m, cx| m.set_last_half(Half::Code, cx));
-                                    }),
-                            ),
+                            .child(render_narrow_half_tab(
+                                "narrow-half-terminal",
+                                LucideIcon::SquareTerminal,
+                                "Terminal",
+                                effective_mode == SplitMode::Terminal,
+                                &palette,
+                                cx,
+                                move |cx| {
+                                    m_term.update(cx, |m, cx| m.set_last_half(Half::Terminal, cx))
+                                },
+                            ))
+                            .child(render_narrow_half_tab(
+                                "narrow-half-code",
+                                LucideIcon::Code,
+                                "Code",
+                                effective_mode == SplitMode::Code,
+                                &palette,
+                                cx,
+                                move |cx| {
+                                    m_code.update(cx, |m, cx| m.set_last_half(Half::Code, cx))
+                                },
+                            )),
                     )
                 },
             )
@@ -1913,6 +1978,21 @@ impl Render for WorkspaceShell {
             oxide_core::UpdateOperation::Downloading { .. }
                 | oxide_core::UpdateOperation::Installing
         );
+        let update_restart_ready = matches!(
+            update_state.operation,
+            oxide_core::UpdateOperation::Installed { .. }
+        );
+        let update_in_app_allowed = update_state.channel == oxide_core::InstallChannel::InApp
+            && update_state.install_location == oxide_core::InstallLocation::Allowed;
+        let update_tooltip = if update_restart_ready {
+            "Restart Oxide to apply the downloaded update"
+        } else if update_in_app_allowed {
+            "Download, verify, and install this update"
+        } else {
+            "View update instructions in Settings"
+        };
+        let settings_view_for_update = self.settings_view.clone();
+        let model_for_update = self.model.clone();
 
         let model_sidebar = self.model.clone();
         let model_settings = self.model.clone();
@@ -1958,6 +2038,8 @@ impl Render for WorkspaceShell {
                     error_text: error_text.as_deref(),
                     update_available_version: update_version.as_deref(),
                     update_installing,
+                    update_restart_ready,
+                    update_tooltip: Some(update_tooltip),
                     menu_bar: if cfg!(target_os = "macos") {
                         None
                     } else {
@@ -1972,13 +2054,27 @@ impl Render for WorkspaceShell {
                     on_toggle_dock: Box::new(move |_, cx| {
                         model_dock.update(cx, |m, cx| m.toggle_tools(cx));
                     }),
-                    on_click_update: Box::new(|_, cx| {
-                        updates::install_now(cx);
+                    on_click_update: Box::new(move |window, cx| {
+                        if update_restart_ready {
+                            updates::restart_to_apply(cx);
+                        } else if update_in_app_allowed {
+                            updates::install_now(cx);
+                        } else {
+                            settings_view_for_update.update(cx, |settings, cx| {
+                                settings.select_section(SettingsSectionId::Updates, window, cx);
+                            });
+                            model_for_update.update(cx, |m, cx| {
+                                if !m.show_settings {
+                                    m.toggle_settings(cx);
+                                }
+                            });
+                        }
                     }),
                     on_dismiss_error: Box::new(move |_, cx| {
                         model_dismiss.update(cx, |m, cx| m.dismiss_open_error(cx));
                     }),
                     on_close_window: Box::new(move |window, cx| {
+                        super::window_state::save(window, cx);
                         model_close.update(cx, |m, cx| m.request_quit(window, cx));
                     }),
                 },
@@ -2018,4 +2114,42 @@ impl Render for WorkspaceShell {
                     }),
             )
     }
+}
+
+fn render_narrow_half_tab(
+    id: &'static str,
+    icon: LucideIcon,
+    label: &'static str,
+    active: bool,
+    palette: &OxidePalette,
+    cx: &App,
+    on_select: impl Fn(&mut App) + 'static,
+) -> impl IntoElement {
+    let element_hover = palette.element_hover;
+    let element_active = palette.element_active;
+    h_flex()
+        .id(id)
+        .test_support()
+        .px_3()
+        .gap_1p5()
+        .items_center()
+        .cursor_pointer()
+        .border_b_2()
+        .border_color(if active {
+            palette.text_accent
+        } else {
+            cx.theme().transparent
+        })
+        .text_sm()
+        .font_medium()
+        .text_color(if active {
+            palette.text_bright
+        } else {
+            cx.theme().muted_foreground
+        })
+        .hover(move |s| s.bg(element_hover).text_color(cx.theme().foreground))
+        .active(move |s| s.bg(element_active))
+        .on_click(move |_, _, cx| on_select(cx))
+        .child(Icon::new(icon).size(px(16.0)))
+        .child(label)
 }

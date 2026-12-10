@@ -1,6 +1,7 @@
 //! Retained [`PullRequestsSurface`] entity for browsing, creating, reviewing, and merging PRs.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,16 +13,17 @@ use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectStat
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Selectable as _, Sizable as _,
-    StyledExt as _, h_flex,
+    Size, StyledExt as _, h_flex,
     scroll::{ScrollableElement as _, Scrollbar},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, AppContext as _, ClipboardItem, Context, Entity,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment, ListState,
+    Animation, AnimationExt as _, AnyElement, AppContext as _, Bounds, ClipboardItem, Context,
+    Entity, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment, ListState,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, TestSupportExt as _, Window, bounce, div, ease_in_out, list, px,
+    Subscription, Task, TestSupportExt as _, Window, bounce, canvas, div, ease_in_out, fill, list,
+    px, size,
 };
 use oxide_core::{
     CheckState, GithubAvailability, IssuesState, MergeMethod, MergeState, PullRequest,
@@ -29,19 +31,22 @@ use oxide_core::{
     PullRequestPhase, ReactionContent,
 };
 
+use super::card_status;
 use super::logic::{
-    CheckCounts, MergeRequirement, MergeRequirementKind, Tone, count_checks, count_deciding_checks,
-    dedupe_checks, default_merge_method, describe_checks, format_create_pr_error,
-    merge_method_help, merge_method_label, merge_requirements, readiness,
+    MergeBox, MergeRowKind, RowState, Tone, Verdict, any_pull_request_left, conflicts_recomputing,
+    count_deciding_checks, dedupe_checks, default_merge_method, format_create_pr_error,
+    mark_conflicts_recomputing, merge_action_label, merge_box_as, merge_method_help,
+    merge_method_label, restore_conflicts,
 };
+use super::merged_pr_linger_duration;
 use crate::assets::LucideIcon;
-use crate::bridge::run_core;
+use crate::bridge::{CoreGlobal, run_core};
 use crate::shared::avatar::render_avatar;
 use crate::shared::github_cache::GithubProjectCache;
 use crate::shared::images::GithubImageCache;
 use crate::shared::loading::{
-    GithubListSkeletonKind, render_compact_spinner, render_github_list_skeleton,
-    render_pr_detail_skeleton, render_title_skeleton,
+    ButtonLoadingExt as _, GithubListSkeletonKind, MaterialSpinner, render_compact_spinner,
+    render_github_list_skeleton, render_pr_detail_skeleton, render_title_skeleton,
 };
 use crate::shared::markdown::{
     MarkdownBlock, MarkdownContext, MarkdownViewCache, cached_markdown_blocks, format_opened_ago,
@@ -61,12 +66,34 @@ const SEARCH_DELAY_MS: u64 = 350;
 const AUTO_REFRESH_SECS: u64 = 60;
 const CHECKS_FAST_POLL_SECS: u64 = 6;
 const UNKNOWN_MERGE_STATE_MAX_POLLS: u32 = 10;
+/// How long the list keeps polling quickly for conflicts GitHub is still computing.
+const CONFLICTS_RECOMPUTE_WINDOW_SECS: u64 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrMode {
     List,
     Detail(u32),
     Create,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MergeActionInFlight {
+    Merging,
+    EnablingAutoMerge,
+    DisablingAutoMerge,
+}
+
+struct RecentlyMergedPr {
+    pr: PullRequest,
+    merged_at: std::time::Instant,
+    duration: Duration,
+    preferred_index: usize,
+    _dismiss_task: Task<()>,
+}
+
+enum PrListEntry<'a> {
+    Open(&'a PullRequest),
+    Merged(&'a RecentlyMergedPr),
 }
 
 fn phase_label(phase: PullRequestPhase) -> &'static str {
@@ -78,19 +105,64 @@ fn phase_label(phase: PullRequestPhase) -> &'static str {
     }
 }
 
-fn render_tone_icon(tone: Tone, size_px: f32, cx: &gpui_kit::App) -> AnyElement {
-    let palette = OxideTheme::read(cx).palette;
-    let (icon, color) = match tone {
-        Tone::Ok => (LucideIcon::CircleCheck, palette.success),
-        Tone::Warn => (LucideIcon::TriangleAlert, palette.warning),
-        Tone::Bad => (LucideIcon::CircleX, palette.error),
-        Tone::Neutral => (LucideIcon::CircleDot, palette.text_disabled),
+pub(super) fn tone_color(tone: Tone, palette: &crate::theme::OxidePalette) -> Hsla {
+    match tone {
+        Tone::Ok => palette.success,
+        Tone::Warn => palette.warning,
+        Tone::Bad => palette.error,
+        Tone::Neutral => palette.text_disabled,
+    }
+}
+
+/// Large state glyph at the right of a merge box row; in-progress is a spinning ring.
+fn render_row_glyph(kind: MergeRowKind, state: RowState, color: Hsla) -> AnyElement {
+    let glyph = match state {
+        RowState::Progress => {
+            return div()
+                .size(px(20.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    MaterialSpinner::new(SharedString::from(format!(
+                        "pr-merge-row-spinner-{kind:?}"
+                    )))
+                    .small()
+                    .color(color),
+                )
+                .into_any_element();
+        }
+        RowState::Done => LucideIcon::CircleCheck,
+        RowState::Failed => LucideIcon::CircleX,
+        RowState::Attention => LucideIcon::TriangleAlert,
+        RowState::NotApplicable => LucideIcon::CircleSlash,
     };
-    Icon::new(icon)
-        .size(px(size_px))
+    Icon::new(glyph)
+        .size(px(20.0))
         .text_color(color)
         .flex_shrink_0()
         .into_any_element()
+}
+
+/// Segments of the continuous CI bar, in order: failed, running, passed, skipped.
+fn ci_bar_segments(
+    checks: &[oxide_core::PullRequestCheck],
+    palette: &crate::theme::OxidePalette,
+) -> Vec<(usize, Hsla)> {
+    let count = |f: fn(CheckState) -> bool| checks.iter().filter(|c| f(c.state)).count();
+    [
+        (count(|s| s == CheckState::Failure), palette.error),
+        (count(|s| s == CheckState::Pending), palette.warning),
+        (count(|s| s == CheckState::Success), palette.success),
+        (
+            count(|s| matches!(s, CheckState::Skipped | CheckState::Neutral)),
+            palette.text_disabled,
+        ),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .collect()
 }
 
 fn check_state_word(state: CheckState) -> &'static str {
@@ -159,10 +231,6 @@ enum PrDetailSlot {
     DescriptionBlock(usize),
     DescriptionFooter,
     MergeBox,
-    ChecksHeader,
-    AttentionCheck(usize),
-    ChecksCompletedToggle,
-    CompletedCheck(usize),
     People,
     ConversationHeader,
     Timeline(usize),
@@ -172,15 +240,13 @@ enum PrDetailSlot {
 
 struct PrDetailCache {
     description_blocks: Arc<[MarkdownBlock]>,
+    /// One entry per job, failed first, then running, passed and skipped.
     deduped_checks: Vec<oxide_core::PullRequestCheck>,
-    attention_checks: Vec<usize>,
-    completed_checks: Vec<usize>,
-    counts: CheckCounts,
-    completed_counts: CheckCounts,
     has_required_checks: bool,
-    inline_completed: bool,
-    reqs: Vec<MergeRequirement>,
-    verdict: (Tone, String),
+    /// Only for live (open or draft) pull requests.
+    merge_box: Option<MergeBox>,
+    /// Open or draft; finished pull requests show the CI row and its jobs only.
+    live: bool,
     conversation_count: usize,
 }
 
@@ -188,28 +254,17 @@ impl PrDetailCache {
     fn from_detail(d: &PullRequestDetail) -> Self {
         let description_blocks = cached_markdown_blocks(&d.body);
         let deduped_checks = dedupe_checks(&d.checks);
-        let counts = count_checks(&d.checks);
         let has_required_checks = d.checks.iter().any(|c| c.required);
-        let mut attention_checks = Vec::new();
-        let mut completed_checks = Vec::new();
-        let mut completed_runs = Vec::new();
-        for (idx, chk) in deduped_checks.iter().enumerate() {
-            if matches!(chk.state, CheckState::Failure | CheckState::Pending) {
-                attention_checks.push(idx);
-            } else {
-                completed_checks.push(idx);
-                completed_runs.push(chk.clone());
-            }
-        }
-        let completed_counts = count_checks(&completed_runs);
-        let inline_completed = attention_checks.is_empty() && completed_checks.len() <= 3;
         let live = matches!(d.phase, PullRequestPhase::Open | PullRequestPhase::Draft);
-        let reqs = if live {
-            merge_requirements(d.phase, &d.checks, d.merge_state, d.review_decision)
-        } else {
-            Vec::new()
-        };
-        let verdict = readiness(d.phase, &d.checks, d.merge_state, d.review_decision);
+        let merge_box = (live || !deduped_checks.is_empty()).then(|| {
+            merge_box_as(
+                d.phase,
+                &d.checks,
+                d.merge_state,
+                d.review_decision,
+                d.viewer_is_admin,
+            )
+        });
         let conversation_count = d
             .timeline
             .iter()
@@ -223,14 +278,9 @@ impl PrDetailCache {
         Self {
             description_blocks,
             deduped_checks,
-            attention_checks,
-            completed_checks,
-            counts,
-            completed_counts,
             has_required_checks,
-            inline_completed,
-            reqs,
-            verdict,
+            merge_box,
+            live,
             conversation_count,
         }
     }
@@ -255,6 +305,7 @@ pub struct PullRequestsSurface {
     error: Option<String>,
     outcome: Option<(&'static str, u32)>,
     _outcome_task: Option<Task<()>>,
+    recently_merged: Vec<RecentlyMergedPr>,
 
     detail: Option<Arc<PullRequestDetail>>,
     detail_cache: Option<PrDetailCache>,
@@ -268,7 +319,10 @@ pub struct PullRequestsSurface {
     _detail_fetch_task: Option<Task<()>>,
     candidates: Option<Arc<PullRequestCandidates>>,
     description_open: bool,
-    checks_completed_open: bool,
+    checks_open: bool,
+    /// Progress of the job list height transition, 0 (closed) to 1 (open).
+    checks_anim: f32,
+    _checks_anim_task: Option<Task<()>>,
     title_expanded: bool,
     copied_link: bool,
     _copy_reset_task: Option<Task<()>>,
@@ -278,6 +332,7 @@ pub struct PullRequestsSurface {
     auto_merge: bool,
     manual_merge_chosen: bool,
     merge_menu_open: bool,
+    merge_in_flight: Option<MergeActionInFlight>,
     comment_input: Entity<TextareaState>,
     comment_preview: bool,
     editing_comment: Option<(String, Entity<TextareaState>)>,
@@ -303,6 +358,16 @@ pub struct PullRequestsSurface {
 
     on_open_issue: Option<OpenIssueCallback>,
     unknown_merge_polls: u32,
+    /// Since when the list waits for GitHub to recompute conflicts; `None` when it does not.
+    conflicts_recompute_since: Option<std::time::Instant>,
+    /// What the conflicts of each card were before they were marked as being recomputed.
+    conflicts_before: HashMap<u32, MergeState>,
+    /// Pull requests whose conflicts GitHub never answered: they keep their last known state.
+    conflicts_gave_up: HashSet<u32>,
+    /// The project, filter and search the shown list belongs to.
+    list_key: Option<(Option<u32>, bool, String)>,
+    /// A background refresh of the list is on its way.
+    list_poll_in_flight: bool,
     _poll_task: Option<Task<()>>,
     _fast_poll_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -424,6 +489,10 @@ impl PullRequestsSurface {
                     if !this.active || this.project_id.is_none() {
                         return;
                     }
+                    if this.mode == PrMode::List {
+                        this.fast_poll_conflicts(cx);
+                        return;
+                    }
                     if let (PrMode::Detail(_), Some(d)) = (this.mode, &this.detail)
                         && matches!(d.phase, PullRequestPhase::Open | PullRequestPhase::Draft)
                     {
@@ -461,6 +530,7 @@ impl PullRequestsSurface {
             error: None,
             outcome: None,
             _outcome_task: None,
+            recently_merged: Vec::new(),
             detail: None,
             detail_cache: None,
             detail_slots: Vec::new(),
@@ -473,7 +543,9 @@ impl PullRequestsSurface {
             _detail_fetch_task: None,
             candidates: None,
             description_open: false,
-            checks_completed_open: false,
+            checks_open: false,
+            checks_anim: 0.0,
+            _checks_anim_task: None,
             title_expanded: false,
             copied_link: false,
             _copy_reset_task: None,
@@ -482,6 +554,7 @@ impl PullRequestsSurface {
             auto_merge: false,
             manual_merge_chosen: false,
             merge_menu_open: false,
+            merge_in_flight: None,
             comment_input,
             comment_preview: false,
             editing_comment: None,
@@ -505,6 +578,11 @@ impl PullRequestsSurface {
             create_body_preview: false,
             on_open_issue: None,
             unknown_merge_polls: 0,
+            conflicts_recompute_since: None,
+            conflicts_before: HashMap::new(),
+            conflicts_gave_up: HashSet::new(),
+            list_key: None,
+            list_poll_in_flight: false,
             _poll_task: Some(poll_task),
             _fast_poll_task: Some(fast_poll_task),
             _subscriptions: subs,
@@ -627,6 +705,9 @@ impl PullRequestsSurface {
         self.candidates = None;
         self.draft = None;
         self.outcome = None;
+        self._outcome_task = None;
+        self.recently_merged.clear();
+        self.merge_in_flight = None;
         self.error = None;
         if let Some(pid) = project_id {
             let (has_data, is_fresh, prefetching) = self.hydrate_from_cache(pid, cx);
@@ -655,21 +736,28 @@ impl PullRequestsSurface {
         };
         match self.mode {
             PrMode::List => {
+                if self.list_poll_in_flight {
+                    return;
+                }
+                self.list_poll_in_flight = true;
                 let mine = self.mine_filter;
                 let search = self.search_input.read(cx).value().trim().to_string();
                 let key = (mine, search.clone());
+                let list_key = (Some(pid), mine, search.clone());
                 run_core(
                     cx,
                     move |core| core.list_pull_requests(pid, mine, &search),
                     move |this, result, cx| {
-                        if let Ok(list) = result {
+                        this.list_poll_in_flight = false;
+                        if let Ok(mut list) = result {
+                            list.retain(|pr| !this.is_recently_merged(pr.number));
                             if let Some(cache) = GithubProjectCache::try_entity(cx) {
                                 cache.update(cx, |c, _| {
                                     c.put_prs_list(pid, key, list.clone());
                                 });
                             }
                             if this.project_id == Some(pid) && this.mode == PrMode::List {
-                                this.prs = list;
+                                this.replace_list(list, list_key, cx);
                                 cx.notify();
                             }
                         }
@@ -699,6 +787,100 @@ impl PullRequestsSurface {
                 .detach();
             }
             PrMode::Create => {}
+        }
+    }
+
+    /// Swaps in a fresh list. When a pull request left it, the others are being compared with a
+    /// new base, so their conflicts show as being recomputed until GitHub answers.
+    fn replace_list(
+        &mut self,
+        list: Vec<PullRequest>,
+        key: (Option<u32>, bool, String),
+        cx: &mut Context<Self>,
+    ) {
+        // Only a list of the same project, filter and search can tell that a pull request left.
+        let left = self.list_key.as_ref() == Some(&key) && any_pull_request_left(&self.prs, &list);
+        if self.list_key.as_ref() != Some(&key) {
+            self.conflicts_recompute_since = None;
+            self.conflicts_before.clear();
+            self.conflicts_gave_up.clear();
+        }
+        let reordered = self.prs.len() != list.len()
+            || self
+                .prs
+                .iter()
+                .zip(&list)
+                .any(|(a, b)| a.number != b.number);
+        self.list_key = Some(key);
+        self.prs = list;
+        self.track_conflicts(left, cx);
+        if reordered {
+            self.pr_list_generation = self.pr_list_generation.wrapping_add(1);
+        }
+    }
+
+    fn track_conflicts(&mut self, left: bool, cx: &mut Context<Self>) {
+        // Cards GitHub never answered for keep their last known state instead of pulsing again.
+        if !self.conflicts_gave_up.is_empty() {
+            let gave_up = std::mem::take(&mut self.conflicts_gave_up);
+            let mut still_waiting = Vec::new();
+            for pr in &mut self.prs {
+                if gave_up.contains(&pr.number)
+                    && let Some(status) = pr.status.as_mut()
+                    && status.merge_state == MergeState::Unknown
+                {
+                    still_waiting.push(pr.number);
+                    status.merge_state = self
+                        .conflicts_before
+                        .get(&pr.number)
+                        .copied()
+                        .unwrap_or(MergeState::Clean);
+                }
+            }
+            self.conflicts_gave_up = still_waiting.into_iter().collect();
+        }
+        if left {
+            let marked = mark_conflicts_recomputing(&mut self.prs);
+            self.conflicts_before.extend(marked);
+            if self.conflicts_recompute_since.is_none() {
+                self.conflicts_recompute_since = Some(cx.background_executor().now());
+            }
+        }
+        if conflicts_recomputing(&self.prs) {
+            if self.conflicts_recompute_since.is_none() {
+                self.conflicts_recompute_since = Some(cx.background_executor().now());
+            }
+        } else {
+            self.conflicts_recompute_since = None;
+            if self.conflicts_gave_up.is_empty() {
+                self.conflicts_before.clear();
+            }
+        }
+    }
+
+    /// One tick of the fast refresh of the list: poll while GitHub recomputes conflicts, and give
+    /// up after a minute, showing the last known state.
+    fn fast_poll_conflicts(&mut self, cx: &mut Context<Self>) {
+        let Some(since) = self.conflicts_recompute_since else {
+            return;
+        };
+        let waited = cx.background_executor().now().duration_since(since);
+        if waited >= Duration::from_secs(CONFLICTS_RECOMPUTE_WINDOW_SECS) {
+            self.conflicts_gave_up.extend(
+                self.prs
+                    .iter()
+                    .filter(|pr| {
+                        pr.status
+                            .as_ref()
+                            .is_some_and(|s| s.merge_state == MergeState::Unknown)
+                    })
+                    .map(|pr| pr.number),
+            );
+            restore_conflicts(&mut self.prs, &self.conflicts_before);
+            self.conflicts_recompute_since = None;
+            cx.notify();
+        } else {
+            self.silent_poll(cx);
         }
     }
 
@@ -750,6 +932,7 @@ impl PullRequestsSurface {
         let mine = self.mine_filter;
         let search = self.search_input.read(cx).value().trim().to_string();
         let key = (mine, search.clone());
+        let list_key = (Some(pid), mine, search.clone());
         self.list_request_id = self.list_request_id.wrapping_add(1);
         let req_id = self.list_request_id;
         self._list_fetch_task = None;
@@ -758,6 +941,7 @@ impl PullRequestsSurface {
             && let Some((cached, at)) = cache.read(cx).get_prs_list(pid, &key).cloned()
         {
             self.prs = cached;
+            self.list_key = Some(list_key.clone());
             self.pr_list_generation = self.pr_list_generation.wrapping_add(1);
             self.loading = false;
             self.awaiting_prefetch = false;
@@ -777,6 +961,10 @@ impl PullRequestsSurface {
             cx,
             move |core| core.list_pull_requests(pid, mine, &search),
             move |this, result, cx| {
+                let result = result.map(|mut list| {
+                    list.retain(|pr| !this.is_recently_merged(pr.number));
+                    list
+                });
                 if let Ok(ref list) = result
                     && let Some(cache) = GithubProjectCache::try_entity(cx)
                 {
@@ -788,8 +976,7 @@ impl PullRequestsSurface {
                 this.loading = false;
                 match result {
                     Ok(list) => {
-                        this.prs = list;
-                        this.pr_list_generation = this.pr_list_generation.wrapping_add(1);
+                        this.replace_list(list, list_key, cx);
                     }
                     Err(err) => this.error = Some(err.to_string()),
                 }
@@ -800,7 +987,9 @@ impl PullRequestsSurface {
 
     pub fn open_detail(&mut self, number: u32, cx: &mut Context<Self>) {
         self.description_open = false;
-        self.checks_completed_open = false;
+        self.checks_open = false;
+        self.checks_anim = 0.0;
+        self._checks_anim_task = None;
         self.title_expanded = false;
         self.auto_merge = false;
         self.manual_merge_chosen = false;
@@ -820,7 +1009,9 @@ impl PullRequestsSurface {
             self.markdown_views.borrow_mut().clear();
             self.title_expanded = false;
             self.description_open = false;
-            self.checks_completed_open = false;
+            self.checks_open = false;
+            self.checks_anim = 0.0;
+            self._checks_anim_task = None;
             self.auto_merge = false;
             self.manual_merge_chosen = false;
             self.merge_menu_open = false;
@@ -945,6 +1136,89 @@ impl PullRequestsSurface {
                 cx.notify();
             });
         }));
+    }
+
+    fn is_recently_merged(&self, number: u32) -> bool {
+        self.recently_merged.iter().any(|m| m.pr.number == number)
+    }
+
+    fn visible_pr_entries(&self) -> Vec<PrListEntry<'_>> {
+        let mut entries: Vec<PrListEntry<'_>> = self
+            .prs
+            .iter()
+            .filter(|pr| !self.is_recently_merged(pr.number))
+            .map(PrListEntry::Open)
+            .collect();
+        for merged in &self.recently_merged {
+            let idx = merged.preferred_index.min(entries.len());
+            entries.insert(idx, PrListEntry::Merged(merged));
+        }
+        entries
+    }
+
+    fn visible_pr_count(&self) -> usize {
+        self.prs
+            .iter()
+            .filter(|pr| !self.is_recently_merged(pr.number))
+            .count()
+            + self.recently_merged.len()
+    }
+
+    fn finish_pr_merge(&mut self, number: u32, cx: &mut Context<Self>) {
+        let existing_index = self.prs.iter().position(|pr| pr.number == number);
+        let snapshot = self
+            .detail
+            .as_ref()
+            .filter(|d| d.pull_request.number == number)
+            .map(|d| d.pull_request.clone())
+            .or_else(|| existing_index.and_then(|idx| self.prs.get(idx).cloned()));
+
+        self.prs.retain(|pr| pr.number != number);
+        self.track_conflicts(true, cx);
+        self.recently_merged.retain(|m| m.pr.number != number);
+
+        let linger_duration = merged_pr_linger_duration(&CoreGlobal::read(cx).storage);
+        if let Some(pid) = self.project_id
+            && let Some(cache) = GithubProjectCache::try_entity(cx)
+        {
+            cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
+        }
+        if !linger_duration.is_zero()
+            && let Some(mut pr) = snapshot
+        {
+            pr.draft = false;
+            let merged_at = cx.background_executor().now();
+            let dismiss_task = cx.spawn(async move |weak, cx| {
+                cx.background_executor().timer(linger_duration).await;
+                let _updated = weak.update(cx, |this, cx| {
+                    this.dismiss_recently_merged(number, cx);
+                });
+            });
+            self.recently_merged.push(RecentlyMergedPr {
+                pr,
+                merged_at,
+                duration: linger_duration,
+                preferred_index: existing_index.unwrap_or(0),
+                _dismiss_task: dismiss_task,
+            });
+        }
+        self.pr_list_generation = self.pr_list_generation.wrapping_add(1);
+
+        self.outcome = None;
+        self._outcome_task = None;
+        self.mode = PrMode::List;
+        self.load_list(cx);
+        cx.notify();
+    }
+
+    fn dismiss_recently_merged(&mut self, number: u32, cx: &mut Context<Self>) {
+        let before = self.recently_merged.len();
+        self.recently_merged.retain(|m| m.pr.number != number);
+        self.prs.retain(|pr| pr.number != number);
+        if self.recently_merged.len() != before {
+            self.pr_list_generation = self.pr_list_generation.wrapping_add(1);
+            cx.notify();
+        }
     }
 
     fn open_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1154,6 +1428,12 @@ impl PullRequestsSurface {
         };
         self.selected_merge_method = Some(method);
         let delete_branch = self.delete_branch_on_merge;
+        self.merge_menu_open = false;
+        self.merge_in_flight = Some(if auto {
+            MergeActionInFlight::EnablingAutoMerge
+        } else {
+            MergeActionInFlight::Merging
+        });
         self.submitting = true;
         self.error = None;
         cx.notify();
@@ -1163,6 +1443,7 @@ impl PullRequestsSurface {
             move |core| core.merge_pull_request(pid, number, method, delete_branch, auto),
             move |this, result, cx| {
                 this.submitting = false;
+                this.merge_in_flight = None;
                 if let Err(err) = result {
                     this.error = Some(err.to_string());
                     cx.notify();
@@ -1170,13 +1451,7 @@ impl PullRequestsSurface {
                     this.auto_merge = true;
                     this.fetch_detail(number, cx);
                 } else {
-                    if let Some(cache) = GithubProjectCache::try_entity(cx) {
-                        cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
-                    }
-                    this.show_outcome("merged", number, cx);
-                    this.mode = PrMode::List;
-                    this.load_list(cx);
-                    cx.notify();
+                    this.finish_pr_merge(number, cx);
                 }
             },
         )
@@ -1187,6 +1462,8 @@ impl PullRequestsSurface {
         let Some(pid) = self.project_id else {
             return;
         };
+        self.merge_menu_open = false;
+        self.merge_in_flight = Some(MergeActionInFlight::DisablingAutoMerge);
         self.submitting = true;
         self.error = None;
         cx.notify();
@@ -1196,6 +1473,7 @@ impl PullRequestsSurface {
             move |core| core.disable_pull_request_auto_merge(pid, number),
             move |this, result, cx| {
                 this.submitting = false;
+                this.merge_in_flight = None;
                 if let Err(err) = result {
                     this.error = Some(err.to_string());
                     cx.notify();
@@ -1377,6 +1655,38 @@ impl PullRequestsSurface {
         }
     }
 
+    /// Opens or closes the job list with a single eased height transition (about 250 ms).
+    fn toggle_checks(&mut self, cx: &mut Context<Self>) {
+        self.checks_open = !self.checks_open;
+        let target = if self.checks_open { 1.0_f32 } else { 0.0 };
+        let mut last = std::time::Instant::now();
+        self._checks_anim_task = Some(cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let done = weak
+                    .update(cx, |this, cx| {
+                        let now = std::time::Instant::now();
+                        let step = now.duration_since(last).as_secs_f32() / 0.25;
+                        last = now;
+                        this.checks_anim = if target > this.checks_anim {
+                            (this.checks_anim + step).min(target)
+                        } else {
+                            (this.checks_anim - step).max(target)
+                        };
+                        this.remeasure_slot(PrDetailSlot::MergeBox);
+                        cx.notify();
+                        this.checks_anim == target
+                    })
+                    .unwrap_or(true);
+                if done {
+                    break;
+                }
+            }
+        }));
+    }
+
     fn remeasure_slot(&mut self, slot: PrDetailSlot) {
         if let Some(ix) = self.detail_slots.iter().position(|&s| s == slot) {
             self.detail_list_state.remeasure_items(ix..ix + 1);
@@ -1423,29 +1733,8 @@ impl PullRequestsSurface {
             slots.push(PrDetailSlot::DescriptionFooter);
         }
 
-        if !cache.reqs.is_empty() {
+        if cache.merge_box.is_some() {
             slots.push(PrDetailSlot::MergeBox);
-        }
-
-        if !cache.deduped_checks.is_empty() {
-            slots.push(PrDetailSlot::ChecksHeader);
-            for idx in 0..cache.attention_checks.len() {
-                slots.push(PrDetailSlot::AttentionCheck(idx));
-            }
-            if !cache.completed_checks.is_empty() {
-                if cache.inline_completed {
-                    for idx in 0..cache.completed_checks.len() {
-                        slots.push(PrDetailSlot::CompletedCheck(idx));
-                    }
-                } else {
-                    slots.push(PrDetailSlot::ChecksCompletedToggle);
-                    if self.checks_completed_open {
-                        for idx in 0..cache.completed_checks.len() {
-                            slots.push(PrDetailSlot::CompletedCheck(idx));
-                        }
-                    }
-                }
-            }
         }
 
         slots.push(PrDetailSlot::People);
@@ -1676,9 +1965,14 @@ impl Render for PullRequestsSurface {
                     Button::new("prs-retry-auth")
                         .outline()
                         .small()
-                        .loading(self.loading)
                         .disabled(self.loading)
-                        .label("Refresh")
+                        .material_loading(
+                            "prs-retry-auth-spinner",
+                            self.loading,
+                            None,
+                            "Refresh",
+                            Size::Small,
+                        )
                         .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                 )
                 .into_any_element();
@@ -1732,7 +2026,7 @@ impl Render for PullRequestsSurface {
                                             ),
                                     ),
                             )
-                            .when(self.loading && !self.prs.is_empty(), |row| {
+                            .when(self.loading && self.visible_pr_count() > 0, |row| {
                                 row.child(
                                     div()
                                         .id("prs-list-refresh-spinner")
@@ -1778,8 +2072,10 @@ impl Render for PullRequestsSurface {
                     })
                     .child({
                         let outcome = self.outcome;
-                        let show_skeleton = self.loading && self.prs.is_empty();
-                        let show_empty = !self.loading && self.prs.is_empty();
+                        let visible_count = self.visible_pr_count();
+                        let has_visible_prs = visible_count > 0;
+                        let show_skeleton = self.loading && !has_visible_prs;
+                        let show_empty = !self.loading && !has_visible_prs;
                         if show_skeleton || show_empty {
                             v_flex()
                                 .id("prs-list-scroll")
@@ -1844,7 +2140,7 @@ impl Render for PullRequestsSurface {
                                 })
                                 .into_any_element()
                         } else {
-                            let total_rows = usize::from(outcome.is_some()) + self.prs.len();
+                            let total_rows = usize::from(outcome.is_some()) + visible_count;
                             if self.pr_list_synced_generation != self.pr_list_generation
                                 || self.pr_list_state.item_count() != total_rows
                             {
@@ -1920,15 +2216,106 @@ impl PullRequestsSurface {
         }
 
         let pr_ix = ix - usize::from(has_outcome);
-        let Some(pr) = self.prs.get(pr_ix) else {
+        let entries = self.visible_pr_entries();
+        let Some(entry) = entries.get(pr_ix) else {
             return div().id(("pr-list-missing", ix)).into_any_element();
         };
+        let (pr, merged_info) = match entry {
+            PrListEntry::Open(pr) => (*pr, None),
+            PrListEntry::Merged(merged) => (&merged.pr, Some((merged.merged_at, merged.duration))),
+        };
+        let is_merged = merged_info.is_some();
         let number = pr.number;
-        let (pr_icon, pr_color) = if pr.draft {
+        let (pr_icon, pr_color) = if is_merged {
+            (LucideIcon::GitMerge, palette.hint)
+        } else if pr.draft {
             (LucideIcon::GitPullRequestDraft, palette.text_disabled)
         } else {
             (LucideIcon::GitPullRequest, palette.success)
         };
+        let status = card_status::status_box(pr).filter(|_| !is_merged);
+        let card_border = if is_merged {
+            palette.tint(palette.hint, 0.35)
+        } else {
+            palette.border
+        };
+
+        let row_body = h_flex()
+            .w_full()
+            .px_3()
+            .py_2p5()
+            .gap_2p5()
+            .items_start()
+            .when_some(status.as_ref(), |row, mb| {
+                row.child(card_status::accent_bar(mb, &palette))
+            })
+            .child(
+                div().pt(px(2.0)).child(
+                    Icon::new(pr_icon)
+                        .size(px(16.0))
+                        .text_color(pr_color)
+                        .flex_shrink_0(),
+                ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_semibold()
+                            .text_color(palette.text_bright)
+                            .child(pr.title.clone()),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .items_center()
+                            .text_xs()
+                            .text_color(palette.text_muted)
+                            .child(div().font_family(mono_font).child(format!("#{number}")))
+                            .when(is_merged, |row| {
+                                row.child("·").child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "pr-row-merged-badge-{number}"
+                                        )))
+                                        .test_support()
+                                        .font_semibold()
+                                        .text_color(palette.hint)
+                                        .child("Merged"),
+                                )
+                            })
+                            .child("·")
+                            .child(render_avatar(&pr.author, 16.0, pid, cx))
+                            .child(pr.author.clone())
+                            .when(!pr.created_at.is_empty(), |row| {
+                                row.child("·").child(format_relative_iso(&pr.created_at))
+                            })
+                            .when(!is_merged && pr.draft, |row| {
+                                row.child(
+                                    div()
+                                        .h(px(18.0))
+                                        .px(px(7.0))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(palette.element_border)
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.0))
+                                        .text_color(palette.text_muted)
+                                        .child("Draft"),
+                                )
+                            }),
+                    )
+                    .child(render_branch_pair(&pr.head, &pr.base, cx)),
+            )
+            .when_some(status.as_ref(), |row, mb| {
+                row.child(card_status::glyph_strip(number, mb, &palette))
+            });
 
         div()
             .id(("pr-list-slot", number as usize))
@@ -1937,76 +2324,31 @@ impl PullRequestsSurface {
             .when(is_first, |d| d.pt_2p5())
             .pb(if is_last { px(10.0) } else { px(8.0) })
             .child(
-                h_flex()
+                v_flex()
                     .id(SharedString::from(format!("pr-row-{number}")))
                     .test_support()
                     .w_full()
-                    .px_3()
-                    .py_2p5()
-                    .gap_2p5()
-                    .items_start()
                     .rounded(radius)
                     .border_1()
-                    .border_color(palette.border)
+                    .border_color(card_border)
                     .bg(palette.surface)
+                    .overflow_hidden()
                     .cursor_pointer()
                     .hover(|el| el.bg(palette.elevated).border_color(palette.element_border))
                     .active(|el| el.bg(palette.element_active))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_detail(number, cx);
                     }))
-                    .child(
-                        div().pt(px(2.0)).child(
-                            Icon::new(pr_icon)
-                                .size(px(16.0))
-                                .text_color(pr_color)
-                                .flex_shrink_0(),
-                        ),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_semibold()
-                                    .text_color(palette.text_bright)
-                                    .child(pr.title.clone()),
-                            )
-                            .child(
-                                h_flex()
-                                    .flex_wrap()
-                                    .gap_1p5()
-                                    .items_center()
-                                    .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .child(div().font_family(mono_font).child(format!("#{number}")))
-                                    .child("·")
-                                    .child(render_avatar(&pr.author, 16.0, pid, cx))
-                                    .child(pr.author.clone())
-                                    .when(!pr.created_at.is_empty(), |row| {
-                                        row.child("·").child(format_relative_iso(&pr.created_at))
-                                    })
-                                    .when(pr.draft, |row| {
-                                        row.child(
-                                            div()
-                                                .h(px(18.0))
-                                                .px(px(7.0))
-                                                .rounded_full()
-                                                .border_1()
-                                                .border_color(palette.element_border)
-                                                .flex()
-                                                .items_center()
-                                                .text_size(px(11.0))
-                                                .text_color(palette.text_muted)
-                                                .child("Draft"),
-                                        )
-                                    }),
-                            )
-                            .child(render_branch_pair(&pr.head, &pr.base, cx)),
-                    ),
+                    .child(row_body)
+                    .when_some(merged_info, |card, (merged_at, duration)| {
+                        card.child(render_merged_countdown_bar(
+                            number,
+                            merged_at,
+                            duration,
+                            palette.tint(palette.hint, 0.16),
+                            palette.hint,
+                        ))
+                    }),
             )
             .into_any_element()
     }
@@ -2197,16 +2539,20 @@ impl PullRequestsSurface {
                             .primary()
                             .small()
                             .w_full()
-                            .loading(self.submitting)
                             .disabled(!can_create)
-                            .icon(LucideIcon::GitPullRequest)
-                            .label(if self.submitting {
-                                "Creating…"
-                            } else if self.create_draft_flag {
-                                "Create draft pull request"
-                            } else {
-                                "Create pull request"
-                            })
+                            .material_loading(
+                                "pr-create-submit-spinner",
+                                self.submitting,
+                                Some(LucideIcon::GitPullRequest),
+                                if self.submitting {
+                                    "Creating…"
+                                } else if self.create_draft_flag {
+                                    "Create draft pull request"
+                                } else {
+                                    "Create pull request"
+                                },
+                                Size::Small,
+                            )
                             .on_click(cx.listener(|this, _, _, cx| this.submit_create(cx))),
                     ),
             )
@@ -2492,11 +2838,11 @@ impl PullRequestsSurface {
             }
             self.sync_detail_slots();
 
-            let (verdict_tone, _verdict_label) = self
+            let verdict = self
                 .detail_cache
                 .as_ref()
-                .map(|c| c.verdict.clone())
-                .unwrap_or_else(|| readiness(d.phase, &d.checks, d.merge_state, d.review_decision));
+                .and_then(|c| c.merge_box.as_ref().map(|m| m.verdict))
+                .unwrap_or(Verdict::Ready);
 
             let callbacks = self.timeline_callbacks(cx);
             let list_state = self.detail_list_state.clone();
@@ -2521,7 +2867,7 @@ impl PullRequestsSurface {
                 .child(Scrollbar::vertical(&list_state));
 
             // Sticky footer (.pr-merge)
-            let footer = self.render_merge_footer(number, &d, verdict_tone, cx);
+            let footer = self.render_merge_footer(number, &d, verdict, cx);
 
             v_flex()
                 .id("pr-detail-loaded")
@@ -2790,286 +3136,12 @@ impl PullRequestsSurface {
                 )
                 .into_any_element(),
 
-            PrDetailSlot::MergeBox => div()
-                .id(("pr-slot-merge", number as usize))
-                .w_full()
-                .px_3()
-                .pb_3()
-                .child(
-                    v_flex()
-                        .w_full()
-                        .rounded(radius_lg)
-                        .border_1()
-                        .border_color(palette.border)
-                        .bg(palette.surface)
-                        .overflow_hidden()
-                        .children(cache.reqs.iter().enumerate().map(|(idx, req)| {
-                            h_flex()
-                                .w_full()
-                                .px_3()
-                                .py_2p5()
-                                .gap_2p5()
-                                .items_start()
-                                .when(idx > 0, |r| r.border_t_1().border_color(palette.border))
-                                .when(req.tone == Tone::Bad, |r| {
-                                    r.bg(palette.tint(palette.error, 0.07))
-                                })
-                                .child(
-                                    div()
-                                        .pt(px(1.0))
-                                        .child(render_tone_icon(req.tone, 15.0, cx)),
-                                )
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap(px(2.0))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_semibold()
-                                                .text_color(palette.text_bright)
-                                                .child(req.title.clone()),
-                                        )
-                                        .when_some(
-                                            req.detail.as_ref().filter(|_| req.tone != Tone::Ok),
-                                            |c, detail_txt| {
-                                                c.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(palette.text_muted)
-                                                        .child(detail_txt.clone()),
-                                                )
-                                            },
-                                        ),
-                                )
-                                .when(req.kind == MergeRequirementKind::Behind, |r| {
-                                    r.child(
-                                        Button::new("pr-update-branch")
-                                            .outline()
-                                            .xsmall()
-                                            .loading(self.submitting)
-                                            .disabled(self.submitting)
-                                            .label(if self.submitting {
-                                                "Updating…"
-                                            } else {
-                                                "Update branch"
-                                            })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.update_branch(number, cx);
-                                            })),
-                                    )
-                                })
-                        })),
-                )
-                .into_any_element(),
-
-            PrDetailSlot::ChecksHeader => {
-                let summary = describe_checks(cache.counts, " · ");
-                let segments = [
-                    (cache.counts.failing, palette.error),
-                    (cache.counts.neutral, palette.text_muted),
-                    (cache.counts.skipped, palette.text_disabled),
-                    (cache.counts.pending, palette.warning),
-                    (cache.counts.passing, palette.success),
-                ];
-                let has_rows =
-                    !cache.attention_checks.is_empty() || !cache.completed_checks.is_empty();
-                div()
-                    .id(("pr-slot-chk-hdr", number as usize))
-                    .w_full()
-                    .px_3()
-                    .when(!has_rows, |el| el.pb_3())
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .px_3()
-                            .py_2p5()
-                            .gap_2p5()
-                            .items_center()
-                            .rounded_t(radius_lg)
-                            .when(!has_rows, |el| el.rounded_b(radius_lg).border_b_1())
-                            .border_t_1()
-                            .border_l_1()
-                            .border_r_1()
-                            .border_color(palette.border)
-                            .bg(palette.surface)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .text_color(palette.text_bright)
-                                    .child("Checks"),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .child(summary),
-                            )
-                            .child(
-                                h_flex()
-                                    .w(px(96.0))
-                                    .h(px(6.0))
-                                    .gap(px(2.0))
-                                    .rounded_full()
-                                    .overflow_hidden()
-                                    .flex_shrink_0()
-                                    .children(segments.into_iter().filter(|(n, _)| *n > 0).map(
-                                        |(n, color)| {
-                                            div()
-                                                .h_full()
-                                                .min_w(px(6.0))
-                                                .flex_grow(n as f32)
-                                                .bg(color)
-                                        },
-                                    )),
-                            ),
-                    )
-                    .into_any_element()
-            }
-
-            PrDetailSlot::AttentionCheck(attn_idx) => {
-                let Some(&chk_idx) = cache.attention_checks.get(attn_idx) else {
-                    return div().id(("pr-slot-chk-attn", attn_idx)).into_any_element();
-                };
-                let chk = &cache.deduped_checks[chk_idx];
-                let is_last = attn_idx + 1 == cache.attention_checks.len()
-                    && cache.completed_checks.is_empty();
-                div()
-                    .id(("pr-slot-chk-attn", attn_idx))
-                    .w_full()
-                    .px_3()
-                    .when(is_last, |el| el.pb_3())
-                    .child(
-                        div()
-                            .w_full()
-                            .border_l_1()
-                            .border_r_1()
-                            .border_color(palette.border)
-                            .bg(palette.surface)
-                            .when(is_last, |el| {
-                                el.rounded_b(radius_lg).border_b_1().overflow_hidden()
-                            })
-                            .child(self.render_check_row(
-                                &format!("pr-chk-attn-{attn_idx}"),
-                                chk,
-                                cache.has_required_checks && !chk.required,
-                                cx,
-                            )),
-                    )
-                    .into_any_element()
-            }
-
-            PrDetailSlot::ChecksCompletedToggle => {
-                let completed_label = if !cache.attention_checks.is_empty() {
-                    describe_checks(cache.completed_counts, " · ")
-                } else if cache.completed_counts.passing == cache.completed_checks.len() {
-                    format!("All {} passed", cache.completed_checks.len())
-                } else {
-                    format!(
-                        "All {} completed: {}",
-                        cache.completed_checks.len(),
-                        describe_checks(cache.completed_counts, " · ")
-                    )
-                };
-                let is_last = !self.checks_completed_open;
-                div()
-                    .id(("pr-slot-chk-tog", number as usize))
-                    .w_full()
-                    .px_3()
-                    .when(is_last, |el| el.pb_3())
-                    .child(
-                        h_flex()
-                            .id("pr-checks-completed-toggle")
-                            .w_full()
-                            .min_h(px(36.0))
-                            .px_3()
-                            .gap_2p5()
-                            .items_center()
-                            .border_t_1()
-                            .border_l_1()
-                            .border_r_1()
-                            .border_color(palette.border)
-                            .bg(palette.surface)
-                            .when(is_last, |el| el.rounded_b(radius_lg).border_b_1())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(palette.elevated))
-                            .active(|s| s.bg(palette.element_active))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.checks_completed_open = !this.checks_completed_open;
-                                this.sync_detail_slots();
-                                this.remeasure_slot(PrDetailSlot::ChecksCompletedToggle);
-                                cx.notify();
-                            }))
-                            .child(
-                                Icon::new(LucideIcon::CircleCheck)
-                                    .size(px(14.0))
-                                    .text_color(
-                                        if cache.completed_counts.passing
-                                            == cache.completed_checks.len()
-                                        {
-                                            palette.success
-                                        } else {
-                                            palette.text_muted
-                                        },
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .child(completed_label),
-                            )
-                            .child(
-                                Icon::new(if self.checks_completed_open {
-                                    IconName::ChevronUp
-                                } else {
-                                    IconName::ChevronDown
-                                })
-                                .xsmall()
-                                .text_color(palette.text_disabled),
-                            ),
-                    )
-                    .into_any_element()
-            }
-
-            PrDetailSlot::CompletedCheck(done_idx) => {
-                let Some(&chk_idx) = cache.completed_checks.get(done_idx) else {
-                    return div().id(("pr-slot-chk-done", done_idx)).into_any_element();
-                };
-                let chk = &cache.deduped_checks[chk_idx];
-                let is_last = done_idx + 1 == cache.completed_checks.len();
-                div()
-                    .id(("pr-slot-chk-done", done_idx))
-                    .w_full()
-                    .px_3()
-                    .when(is_last, |el| el.pb_3())
-                    .child(
-                        div()
-                            .w_full()
-                            .border_l_1()
-                            .border_r_1()
-                            .border_color(palette.border)
-                            .bg(palette.surface)
-                            .when(is_last, |el| {
-                                el.rounded_b(radius_lg).border_b_1().overflow_hidden()
-                            })
-                            .child(self.render_check_row(
-                                &format!("pr-chk-done-{done_idx}"),
-                                chk,
-                                cache.has_required_checks && !chk.required,
-                                cx,
-                            )),
-                    )
-                    .into_any_element()
-            }
+            PrDetailSlot::MergeBox => match cache.merge_box.as_ref() {
+                Some(mb) => self.render_merge_box_card(number, mb, cache, cx),
+                None => div()
+                    .id(("pr-slot-merge", number as usize))
+                    .into_any_element(),
+            },
 
             PrDetailSlot::People => {
                 let live = matches!(d.phase, PullRequestPhase::Open | PullRequestPhase::Draft);
@@ -3396,11 +3468,242 @@ impl PullRequestsSurface {
             .into_any_element()
     }
 
+    fn render_merge_box_card(
+        &self,
+        number: u32,
+        mb: &MergeBox,
+        cache: &PrDetailCache,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = OxideTheme::read(cx).palette;
+        let radius_lg = cx.theme().radius_lg;
+        let verdict_color = tone_color(mb.verdict.tone(), &palette);
+        let verdict_icon = match mb.verdict {
+            Verdict::Ready => LucideIcon::CircleCheck,
+            Verdict::Waiting => LucideIcon::Clock,
+            Verdict::Blocked => LucideIcon::CircleX,
+            Verdict::Draft => LucideIcon::GitPullRequestDraft,
+        };
+
+        const JOB_ROW_HEIGHT: f32 = 36.0;
+        let eased = {
+            let t = self.checks_anim.clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let job_count = cache.deduped_checks.len();
+        let list_height = JOB_ROW_HEIGHT * job_count as f32 * eased;
+
+        let live = cache.live;
+        let header = h_flex()
+            .w_full()
+            .px_3()
+            .py_3()
+            .gap_3()
+            .items_center()
+            .bg(palette.tint(verdict_color, 0.08))
+            .child(
+                Icon::new(verdict_icon)
+                    .size(px(28.0))
+                    .text_color(verdict_color)
+                    .flex_shrink_0(),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(18.0))
+                            .font_bold()
+                            .text_color(if mb.verdict == Verdict::Draft {
+                                palette.text_bright
+                            } else {
+                                verdict_color
+                            })
+                            .child(mb.headline.clone()),
+                    )
+                    .when(!mb.summary.is_empty(), |c| {
+                        c.child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text_muted)
+                                .child(mb.summary.clone()),
+                        )
+                    }),
+            );
+
+        let rows = mb
+            .rows
+            .iter()
+            .filter(|row| live || row.kind == MergeRowKind::Ci)
+            .map(|row| {
+                let color = tone_color(row.state.tone(), &palette);
+                let category = match row.kind {
+                    MergeRowKind::Ci => LucideIcon::ListChecks,
+                    MergeRowKind::Conflicts => LucideIcon::GitMerge,
+                    MergeRowKind::Review => LucideIcon::Eye,
+                };
+                let is_ci = row.kind == MergeRowKind::Ci;
+                let expandable = is_ci && job_count > 0;
+                let tinted = !matches!(row.state, RowState::NotApplicable);
+                let row_id = match row.kind {
+                    MergeRowKind::Ci => "pr-merge-row-ci",
+                    MergeRowKind::Conflicts => "pr-merge-row-conflicts",
+                    MergeRowKind::Review => "pr-merge-row-review",
+                };
+                let show_detail = row.state != RowState::Done;
+                let counts = is_ci.then(|| ci_bar_segments(&cache.deduped_checks, &palette));
+                h_flex()
+                    .id(row_id)
+                    .group("pr-merge-row")
+                    .w_full()
+                    .px_3()
+                    .py_2p5()
+                    .gap_2p5()
+                    .items_start()
+                    .border_t_1()
+                    .border_color(palette.border)
+                    .when(tinted, |r| r.bg(palette.tint(color, 0.06)))
+                    .when(expandable, |r| {
+                        r.cursor_pointer()
+                            .hover(|s| s.bg(palette.tint(color, 0.12)))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_checks(cx)))
+                    })
+                    .child(
+                        div()
+                            .pt(px(1.0))
+                            .child(Icon::new(category).size(px(16.0)).text_color(color)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(palette.text_bright)
+                                    .child(row.title.clone()),
+                            )
+                            .when_some(row.detail.as_ref().filter(|_| show_detail), |c, detail| {
+                                c.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .child(detail.clone()),
+                                )
+                            })
+                            .when_some(counts.filter(|segs| !segs.is_empty()), |c, segs| {
+                                c.child(
+                                    h_flex()
+                                        .w_full()
+                                        .h(px(6.0))
+                                        .mt_1()
+                                        .rounded_full()
+                                        .overflow_hidden()
+                                        .bg(palette.element)
+                                        .children(segs.into_iter().map(|(n, seg_color)| {
+                                            div().h_full().flex_grow(n as f32).bg(seg_color)
+                                        })),
+                                )
+                            })
+                            .when(row.behind, |c| {
+                                c.child(
+                                    div().pt_1().child(
+                                        Button::new("pr-update-branch")
+                                            .outline()
+                                            .xsmall()
+                                            .disabled(self.submitting)
+                                            .material_loading(
+                                                "pr-update-branch-spinner",
+                                                self.submitting,
+                                                None,
+                                                if self.submitting {
+                                                    "Updating…"
+                                                } else {
+                                                    "Update branch"
+                                                },
+                                                Size::XSmall,
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.update_branch(number, cx);
+                                            })),
+                                    ),
+                                )
+                            }),
+                    )
+                    .when(expandable, |r| {
+                        r.child(
+                            div()
+                                .pt(px(2.0))
+                                .opacity(0.0)
+                                .group_hover("pr-merge-row", |s| s.opacity(1.0))
+                                .child(
+                                    Icon::new(if self.checks_open {
+                                        IconName::ChevronUp
+                                    } else {
+                                        IconName::ChevronDown
+                                    })
+                                    .xsmall()
+                                    .text_color(palette.text_muted),
+                                ),
+                        )
+                    })
+                    .child(render_row_glyph(row.kind, row.state, color))
+                    .into_any_element()
+            });
+
+        let jobs = (list_height > 0.0).then(|| {
+            v_flex()
+                .w_full()
+                .h(px(list_height))
+                .overflow_hidden()
+                .children(cache.deduped_checks.iter().enumerate().map(|(idx, chk)| {
+                    div()
+                        .h(px(JOB_ROW_HEIGHT))
+                        .overflow_hidden()
+                        .child(self.render_check_row(
+                            &format!("pr-chk-{idx}"),
+                            chk,
+                            cache.has_required_checks && !chk.required,
+                            cx,
+                        ))
+                }))
+        });
+
+        let mut rows: Vec<AnyElement> = rows.collect();
+        let mut card_rows: Vec<AnyElement> = Vec::with_capacity(4);
+        // The job list opens right under the CI row (the first row).
+        let rest = rows.split_off(1);
+        card_rows.extend(rows);
+        card_rows.extend(jobs.map(|j| j.into_any_element()));
+        card_rows.extend(rest);
+
+        div()
+            .id(("pr-slot-merge", number as usize))
+            .w_full()
+            .px_3()
+            .pb_3()
+            .child(
+                v_flex()
+                    .w_full()
+                    .rounded(radius_lg)
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
+                    .overflow_hidden()
+                    .when(live, |c| c.child(header))
+                    .children(card_rows),
+            )
+            .into_any_element()
+    }
+
     fn render_merge_footer(
         &self,
         number: u32,
         d: &PullRequestDetail,
-        verdict_tone: Tone,
+        verdict: Verdict,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = OxideTheme::read(cx).palette;
@@ -3471,20 +3774,6 @@ impl PullRequestsSurface {
                 .border_color(palette.border)
                 .child(
                     h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(palette.text_muted)
-                        .child(
-                            Icon::new(LucideIcon::GitPullRequestDraft)
-                                .size(px(14.0))
-                                .text_color(palette.text_disabled),
-                        )
-                        .child("Draft: not ready for review yet"),
-                )
-                .child(
-                    h_flex()
                         .w_full()
                         .gap_2()
                         .items_center()
@@ -3495,13 +3784,18 @@ impl PullRequestsSurface {
                                 .small()
                                 .flex_1()
                                 .h(px(32.0))
-                                .loading(self.submitting)
                                 .disabled(self.submitting)
-                                .label(if self.submitting {
-                                    "Marking ready…"
-                                } else {
-                                    "Ready for review"
-                                })
+                                .material_loading(
+                                    "pr-ready-btn-spinner",
+                                    self.submitting,
+                                    None,
+                                    if self.submitting {
+                                        "Marking ready…"
+                                    } else {
+                                        "Ready for review"
+                                    },
+                                    Size::Small,
+                                )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.set_draft_flag(number, false, cx);
                                 })),
@@ -3538,17 +3832,30 @@ impl PullRequestsSurface {
         let auto = self.auto_merge || (can_auto_merge && !self.manual_merge_chosen);
         let checks_running = count_deciding_checks(&d.checks).pending > 0;
         let waiting_for_checks = !auto && checks_running;
-        let risky = verdict_tone == Tone::Bad && !auto && !waiting_for_checks;
+        let risky = verdict == Verdict::Blocked && !auto && !waiting_for_checks;
 
-        let (main_label, main_icon): (SharedString, LucideIcon) = if self.auto_merge {
-            ("Disable auto-merge".into(), LucideIcon::GitMerge)
-        } else if auto {
-            ("Merge when ready".into(), LucideIcon::GitMerge)
-        } else if checks_running {
-            ("Waiting for checks".into(), LucideIcon::Clock)
-        } else {
-            (merge_method_label(method).into(), LucideIcon::GitMerge)
-        };
+        let (main_label, main_icon): (SharedString, LucideIcon) =
+            if let Some(in_flight) = self.merge_in_flight {
+                let text = match in_flight {
+                    MergeActionInFlight::Merging => "Merging…",
+                    MergeActionInFlight::EnablingAutoMerge => "Enabling auto-merge…",
+                    MergeActionInFlight::DisablingAutoMerge => "Disabling auto-merge…",
+                };
+                (text.into(), LucideIcon::GitMerge)
+            } else if self.auto_merge {
+                ("Disable auto-merge".into(), LucideIcon::GitMerge)
+            } else if auto {
+                ("Merge when ready".into(), LucideIcon::GitMerge)
+            } else {
+                (
+                    merge_action_label(verdict, method).into(),
+                    if verdict == Verdict::Waiting {
+                        LucideIcon::Clock
+                    } else {
+                        LucideIcon::GitMerge
+                    },
+                )
+            };
 
         let entity_merge = cx.entity();
         let entity_menu = cx.entity();
@@ -3584,7 +3891,7 @@ impl PullRequestsSurface {
                                     label: main_label,
                                     icon: Some(main_icon),
                                     disabled: submitting || (!auto && (checks_running || !can_merge)),
-                                    loading: false,
+                                    loading: self.merge_in_flight.is_some(),
                                     menu_disabled: submitting,
                                     risky,
                                     menu_open: Some(self.merge_menu_open),
@@ -3720,6 +4027,58 @@ impl PullRequestsSurface {
     }
 }
 
+fn merged_countdown_remaining(elapsed: Duration, duration: Duration) -> f32 {
+    if duration.is_zero() {
+        return 0.0;
+    }
+    (1.0 - elapsed.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0)
+}
+
+fn render_merged_countdown_bar(
+    number: u32,
+    merged_at: std::time::Instant,
+    duration: Duration,
+    track_color: Hsla,
+    fill_color: Hsla,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(format!(
+            "pr-row-merged-progress-{number}"
+        )))
+        .test_support()
+        .w_full()
+        .h(px(3.0))
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| {
+                    window.paint_quad(fill(bounds, track_color));
+                    let elapsed = cx
+                        .background_executor()
+                        .now()
+                        .saturating_duration_since(merged_at);
+                    let remaining = if cx.reduce_motion() {
+                        1.0
+                    } else {
+                        merged_countdown_remaining(elapsed, duration)
+                    };
+                    let fill_width = bounds.size.width * remaining;
+                    if fill_width > px(0.0) {
+                        window.paint_quad(fill(
+                            Bounds::new(bounds.origin, size(fill_width, bounds.size.height)),
+                            fill_color,
+                        ));
+                    }
+                    if !cx.reduce_motion() && elapsed < duration {
+                        window.request_animation_frame();
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
 fn render_branch_pair(head: &str, base: &str, cx: &gpui_kit::App) -> AnyElement {
     let theme = cx.theme();
     let palette = OxideTheme::read(cx).palette;
@@ -3779,6 +4138,7 @@ mod tests {
             cross_repository: false,
             author: format!("author-{number}"),
             created_at: "2026-01-01T00:00:00Z".to_string(),
+            status: None,
         }
     }
 
@@ -3801,6 +4161,7 @@ mod tests {
             default_merge_method: Some(MergeMethod::Squash),
             delete_branch_on_merge: false,
             viewer_can_merge: true,
+            viewer_is_admin: false,
             changed_files: 1,
             node_id: format!("PR_node_{number}"),
             participants: vec![],
@@ -4014,6 +4375,195 @@ mod tests {
             assert!(!state.detail_loading);
             assert!(window.try_find("pr-detail-skeleton").is_none());
             assert!(window.try_find("pr-detail-loaded").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn merge_split_button_shows_material_spinner_while_merging(cx: &mut gpui_kit::TestAppContext) {
+        let (_temp, handle, surface) = setup_surface(cx);
+        let d1 = sample_pr_detail(10, "PR Ten", "Body ten");
+
+        cx.update_window(handle, |_, window, cx| {
+            GithubProjectCache::try_entity(cx)
+                .expect("cache global")
+                .update(cx, |cache, _| {
+                    cache.put_state(
+                        1,
+                        IssuesState {
+                            availability: GithubAvailability::Ready,
+                            guidance: None,
+                        },
+                    );
+                    cache.put_prs_list(1, (false, String::new()), vec![sample_pr(10, "PR Ten")]);
+                    cache.put_pr_detail(1, 10, d1);
+                });
+
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+                s.open_detail(10, cx);
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("pr-merge-split-loading").is_none());
+
+            surface.update(cx, |s, cx| {
+                s.submitting = true;
+                s.merge_in_flight = Some(MergeActionInFlight::Merging);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("pr-merge-split-loading").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn merged_pr_lingers_as_purple_card_with_progress_bar_then_disappears(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_temp, handle, surface) = setup_surface(cx);
+        let d1 = sample_pr_detail(10, "PR Ten", "Body ten");
+
+        cx.update_window(handle, |_, window, cx| {
+            GithubProjectCache::try_entity(cx)
+                .expect("cache global")
+                .update(cx, |cache, _| {
+                    cache.put_state(
+                        1,
+                        IssuesState {
+                            availability: GithubAvailability::Ready,
+                            guidance: None,
+                        },
+                    );
+                    cache.put_prs_list(1, (false, String::new()), vec![sample_pr(10, "PR Ten")]);
+                    cache.put_pr_detail(1, 10, d1);
+                });
+
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+                s.open_detail(10, cx);
+            });
+            window.render_frame(cx);
+
+            surface.update(cx, |s, cx| {
+                s.finish_pr_merge(10, cx);
+            });
+            window.render_frame(cx);
+
+            let state = surface.read(cx);
+            assert_eq!(state.mode, PrMode::List);
+            assert!(state.outcome.is_none());
+            assert_eq!(state.visible_pr_count(), 1);
+            assert!(window.try_find("pr-list-outcome").is_none());
+            assert!(window.try_find("pr-row-10").is_some());
+            assert!(window.try_find("pr-row-merged-badge-10").is_some());
+            assert!(window.try_find("pr-row-merged-progress-10").is_some());
+
+            // Stale GitHub list responses should not duplicate or resurrect the merged PR.
+            surface.update(cx, |s, cx| {
+                s.prs.push(sample_pr(10, "PR Ten"));
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(surface.read(cx).visible_pr_count(), 1);
+        })
+        .unwrap();
+
+        // Advance past the default 5-second linger duration and verify the card disappears.
+        cx.background_executor.advance_clock(
+            Duration::from_secs(super::super::DEFAULT_MERGED_PR_LINGER_SECS)
+                + Duration::from_millis(50),
+        );
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let state = surface.read(cx);
+            assert_eq!(state.visible_pr_count(), 0);
+            assert!(window.try_find("pr-row-10").is_none());
+            assert!(window.try_find("pr-row-merged-badge-10").is_none());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn merged_countdown_remaining_drains_from_right_to_left() {
+        let dur = Duration::from_secs(5);
+        assert!((merged_countdown_remaining(Duration::ZERO, dur) - 1.0).abs() < 1e-6);
+        assert!((merged_countdown_remaining(Duration::from_millis(2500), dur) - 0.5).abs() < 1e-6);
+        assert!(merged_countdown_remaining(dur, dur).abs() < 1e-6);
+        assert!(merged_countdown_remaining(Duration::from_secs(9), dur).abs() < 1e-6);
+        assert!(merged_countdown_remaining(Duration::from_secs(1), Duration::ZERO).abs() < 1e-6);
+    }
+
+    #[gpui_kit::test]
+    fn merged_pr_lingers_for_configured_duration_and_respects_immediate_mode(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_temp, handle, surface) = setup_surface(cx);
+        let d1 = sample_pr_detail(10, "PR Ten", "Body ten");
+        let d2 = sample_pr_detail(11, "PR Eleven", "Body eleven");
+
+        cx.update_window(handle, |_, window, cx| {
+            let storage = CoreGlobal::read(cx).storage.clone();
+            super::super::set_merged_pr_linger_secs(&storage, 10);
+
+            GithubProjectCache::try_entity(cx)
+                .expect("cache global")
+                .update(cx, |cache, _| {
+                    cache.put_state(
+                        1,
+                        IssuesState {
+                            availability: GithubAvailability::Ready,
+                            guidance: None,
+                        },
+                    );
+                    cache.put_prs_list(
+                        1,
+                        (false, String::new()),
+                        vec![sample_pr(10, "PR Ten"), sample_pr(11, "PR Eleven")],
+                    );
+                    cache.put_pr_detail(1, 10, d1);
+                    cache.put_pr_detail(1, 11, d2);
+                });
+
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+                s.open_detail(10, cx);
+                s.finish_pr_merge(10, cx);
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("pr-row-merged-badge-10").is_some());
+        })
+        .unwrap();
+
+        // Still visible after 5 seconds when configured to 10 seconds.
+        cx.background_executor.advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("pr-row-merged-badge-10").is_some());
+        })
+        .unwrap();
+
+        // Disappears after the remaining 5+ seconds.
+        cx.background_executor
+            .advance_clock(Duration::from_secs(5) + Duration::from_millis(50));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("pr-row-10").is_none());
+
+            // Immediate mode (0s) removes the merged PR right away.
+            let storage = CoreGlobal::read(cx).storage.clone();
+            super::super::set_merged_pr_linger_secs(&storage, 0);
+            surface.update(cx, |s, cx| {
+                s.open_detail(11, cx);
+                s.finish_pr_merge(11, cx);
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("pr-row-11").is_none());
+            assert!(window.try_find("pr-row-merged-badge-11").is_none());
         })
         .unwrap();
     }

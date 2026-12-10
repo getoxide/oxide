@@ -36,6 +36,7 @@ describe("Linux desktop entry and nfpm configs", () => {
       "Name=Oxide",
       "Exec=oxide-app",
       "Icon=oxide-app",
+      "StartupWMClass=com.getoxide.oxide",
       "Type=Application",
       "Terminal=false",
       "Categories=Development;",
@@ -82,7 +83,7 @@ describe("Linux desktop entry and nfpm configs", () => {
     assert.match(rpm, /postinstall: .*crates\/oxide-app\/linux\/rpm\/post\.sh/);
     assert.match(rpm, /preremove: .*crates\/oxide-app\/linux\/rpm\/preun\.sh/);
     assert.doesNotMatch(rpm, /oxide-repository\.gpg/);
-    for (const dep of ["libxkbcommon", "wayland-libs", "vulkan-loader", "fontconfig", "dbus-libs"]) {
+    for (const dep of ["libxkbcommon", "libwayland-client", "vulkan-loader", "fontconfig", "dbus-libs"]) {
       assert.ok(rpm.includes(dep), `.rpm missing GPUI runtime dep ${dep}`);
     }
     assert.doesNotMatch(rpm, /webkit|gtk/i, ".rpm must not depend on webkit or GTK");

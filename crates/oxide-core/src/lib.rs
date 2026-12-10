@@ -57,11 +57,11 @@ pub use github::{
     CheckState, GithubAccountStatus, GithubAvailability, GithubRepository, IssueCloseReason,
     IssueDetail, IssueEdit, IssueSummary, IssueTemplateFile, IssuesState, LinkedIssue, MergeMethod,
     MergeState, PullRequest, PullRequestCandidates, PullRequestCheck, PullRequestDetail,
-    PullRequestDraft, PullRequestEdit, PullRequestInput, PullRequestLabel, PullRequestPhase,
-    PullRequestReviewer, ReactionContent, ReactionGroup, ReviewDecision, ReviewState, SignedImage,
-    TimelineAction, TimelineClosed, TimelineComment, TimelineCommit, TimelineForcePush,
-    TimelineItem, TimelineLabel, TimelineMerge, TimelinePerson, TimelineReference, TimelineRename,
-    TimelineReview,
+    PullRequestDraft, PullRequestEdit, PullRequestInput, PullRequestLabel, PullRequestListStatus,
+    PullRequestPhase, PullRequestReviewer, ReactionContent, ReactionGroup, ReviewDecision,
+    ReviewState, SignedImage, TimelineAction, TimelineClosed, TimelineComment, TimelineCommit,
+    TimelineForcePush, TimelineItem, TimelineLabel, TimelineMerge, TimelinePerson,
+    TimelineReference, TimelineRename, TimelineReview,
 };
 pub use language_server::{LanguageServerConfig, LanguageServerSummary, LanguageTool};
 pub use oxide_platform::{AvailableShell, ShellKind};
@@ -216,6 +216,9 @@ impl Core {
         })?;
         // A schema without Projects (a test's own migrations) groups no Terminal; with the app's
         // own schema, failing to read the Projects fails the open.
+        if migrations.is_none() {
+            normalize_verbatim_project_paths(&db);
+        }
         let rows = match migrations {
             None => known_project_rows(&db)?,
             Some(_) => known_project_rows(&db).unwrap_or_default(),
@@ -223,10 +226,7 @@ impl Core {
         let known_projects = Arc::new(Mutex::new(Arc::new(known_projects(rows))));
         Ok(Self {
             home,
-            user_home: std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
-                .map(PathBuf::from)
-                .unwrap_or_default(),
+            user_home: user_home_dir(),
             db: Mutex::new(db),
             processes,
             terminals: Mutex::new(HashMap::new()),
@@ -353,7 +353,7 @@ impl Core {
             .fail_install(&redact::redact_url_credentials(reason))
     }
 
-    /// Whether quitting must now run the staged installer (Windows, after "Later" or "Restart now").
+    /// Whether quitting must now run the staged installer (Windows, after the update's automatic restart or "Restart to apply").
     pub fn staged_update_due_at_quit(&self) -> bool {
         self.updates.staged_install_due_at_quit()
     }
@@ -394,7 +394,8 @@ impl Core {
     /// Shows the Project's folder in Finder.
     pub fn reveal_in_finder(&self, project_id: u32) -> Result<()> {
         let path = self.checkout_path(project_id)?;
-        self.system().reveal_in_finder(Path::new(&path));
+        self.system()
+            .reveal_in_finder(dunce::simplified(Path::new(&path)));
         Ok(())
     }
 
@@ -730,13 +731,14 @@ impl Core {
             let db = self.db.lock_recover();
             let tx = db::write_transaction(&db)?;
             for path in &found {
-                let name = path
+                let simplified = dunce::simplified(path);
+                let name = simplified
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                    .unwrap_or_else(|| simplified.to_string_lossy().into_owned());
                 tx.execute(
                     "INSERT OR IGNORE INTO projects (name, path) VALUES (?1, ?2)",
-                    (name, path.to_string_lossy()),
+                    (name, simplified.to_string_lossy()),
                 )?;
             }
             tx.commit()?;
@@ -759,11 +761,12 @@ impl Core {
                 canonical.display()
             )));
         }
-        let name = canonical
+        let simplified = dunce::simplified(&canonical);
+        let name = simplified
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| canonical.to_string_lossy().into_owned());
-        let path = canonical.to_string_lossy();
+            .unwrap_or_else(|| simplified.to_string_lossy().into_owned());
+        let path = simplified.to_string_lossy();
         let id = {
             let db = self.db.lock_recover();
             db.execute(
@@ -938,14 +941,14 @@ impl Core {
     }
 
     /// The children of one directory of the Project's folder (`""` is the
-    /// root), without `.git` or gitignored entries.
+    /// root), without `.git`; gitignored entries are listed.
     pub fn list_dir(&self, project_id: u32, path: &str) -> Result<Vec<FileEntry>> {
         files::list_dir(Path::new(&self.checkout_path(project_id)?), path)
     }
 
     /// The children of one directory of the Terminal's folder (`""` is the folder itself),
-    /// without `.git` or gitignored entries. `path` is resolved inside the folder and may not
-    /// leave it.
+    /// without `.git`; gitignored entries are listed. `path` is resolved inside the folder and
+    /// may not leave it.
     pub fn list_terminal_dir(&self, terminal_id: u32, path: &str) -> Result<FolderListing> {
         let folder = self.terminal(terminal_id)?.live_cwd();
         let entries = files::list_dir(Path::new(&folder), path)?;
@@ -1013,6 +1016,28 @@ impl Core {
         Ok(files::watch_folders(Path::new(&folder), dirs))
     }
 
+    /// Watches `dirs` inside Project `project_id` (`""` is the checkout root), each without its
+    /// subfolders, so open editor tabs can detect on-disk changes.
+    pub fn watch_project_folders(
+        &self,
+        project_id: u32,
+        dirs: &[String],
+    ) -> Result<Option<FolderWatcher>> {
+        let root = self.checkout_path(project_id)?;
+        Ok(files::watch_folders(Path::new(&root), dirs))
+    }
+
+    /// Watches `dirs` inside an absolute folder `folder` (`""` is `folder` itself), each without
+    /// its subfolders, so open editor tabs outside any Project can detect on-disk changes.
+    pub fn watch_folder_paths(
+        &self,
+        folder: &str,
+        dirs: &[String],
+    ) -> Result<Option<FolderWatcher>> {
+        let root = resolve_folder_root(folder)?;
+        Ok(files::watch_folders(&root, dirs))
+    }
+
     /// Where a file of a Terminal's folder should open in Code: inside the innermost Project
     /// holding it, or directly in the Terminal's folder when outside every Project.
     /// `path` is resolved inside the folder and may not leave it.
@@ -1070,7 +1095,24 @@ impl Core {
     /// Shows the Terminal's folder in the OS file manager. Opens something outside the app.
     pub fn reveal_terminal_folder(&self, terminal_id: u32) -> Result<()> {
         let folder = self.terminal(terminal_id)?.live_cwd();
-        self.system().reveal_in_finder(Path::new(&folder));
+        self.system()
+            .reveal_in_finder(dunce::simplified(Path::new(&folder)));
+        Ok(())
+    }
+
+    /// Shows one entry of the Terminal's folder, selected, in the OS file manager. Opens something
+    /// outside the app. `path` is resolved inside the folder and may not leave it;
+    /// `expected_folder` is the folder the caller showed, like `create_terminal_file`.
+    pub fn reveal_terminal_entry(
+        &self,
+        terminal_id: u32,
+        expected_folder: &str,
+        path: &str,
+    ) -> Result<()> {
+        let folder = self.terminal_folder(terminal_id, expected_folder)?;
+        let full = files::resolve(Path::new(&folder), path)?;
+        // `resolve` canonicalizes; on Windows that is a `\\?\` path Explorer's `/select` ignores.
+        self.system().reveal_in_finder(dunce::simplified(&full));
         Ok(())
     }
 
@@ -1551,10 +1593,60 @@ impl Core {
     }
 
     fn expand_home(&self, root: &str) -> PathBuf {
-        match root.strip_prefix("~") {
-            Some("") => self.user_home.clone(),
-            Some(rest) if rest.starts_with('/') => self.user_home.join(&rest[1..]),
-            _ => PathBuf::from(root),
+        expand_home_for(&self.user_home, root)
+    }
+}
+
+fn user_home_dir() -> PathBuf {
+    let raw = if cfg!(windows) {
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+    } else {
+        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    };
+    raw.map(PathBuf::from).unwrap_or_default()
+}
+
+fn expand_home_for(user_home: &Path, root: &str) -> PathBuf {
+    match root.strip_prefix('~') {
+        Some("") => user_home.to_path_buf(),
+        Some(rest) if rest.starts_with('/') || rest.starts_with('\\') => user_home.join(&rest[1..]),
+        _ => PathBuf::from(root),
+    }
+}
+
+/// Strips legacy Windows `\\?\` verbatim prefixes from `projects.path` when no row already holds
+/// the simplified path, so existing databases get clean paths for Explorer, Git, and LSPs.
+fn normalize_verbatim_project_paths(db: &Connection) {
+    let Ok(mut stmt) = db.prepare("SELECT id, path FROM projects WHERE path LIKE '\\\\?\\\\%'")
+    else {
+        return;
+    };
+    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?))) else {
+        return;
+    };
+    let candidates: Vec<(u32, String)> = rows.flatten().collect();
+    for (id, raw) in candidates {
+        let simplified = dunce::simplified(Path::new(&raw))
+            .to_string_lossy()
+            .into_owned();
+        if simplified == raw {
+            continue;
+        }
+        let exists = db
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM projects WHERE path = ?1)",
+                [&simplified],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(true);
+        if !exists {
+            diag::best_effort(
+                "normalize verbatim project path",
+                db.execute(
+                    "UPDATE projects SET path = ?1 WHERE id = ?2",
+                    (simplified, id),
+                ),
+            );
         }
     }
 }
@@ -1606,5 +1698,22 @@ fn resolve_folder_root(folder: &str) -> Result<PathBuf> {
 impl Drop for Core {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_home_handles_forward_and_backslash_separators() {
+        let home = Path::new("/Users/ada");
+        assert_eq!(expand_home_for(home, "~"), home);
+        assert_eq!(expand_home_for(home, "~/Projects"), home.join("Projects"));
+        assert_eq!(expand_home_for(home, r"~\Projects"), home.join("Projects"));
+        assert_eq!(
+            expand_home_for(home, "~other/Projects"),
+            PathBuf::from("~other/Projects")
+        );
     }
 }

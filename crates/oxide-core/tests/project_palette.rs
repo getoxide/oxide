@@ -229,6 +229,6 @@ fn reveal_in_finder_reveals_the_checkout() {
 
     assert_eq!(
         f.system.revealed.lock().unwrap().as_slice(),
-        [repo.canonicalize().unwrap()]
+        [dunce::canonicalize(&repo).unwrap()]
     );
 }

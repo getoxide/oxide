@@ -15,7 +15,7 @@ use gpui_kit::component::input::{
     Escape as InputEscape, GoToDefinition as EditorGoToDefinition, GutterDecorationCollection,
     GutterStyle, IndentInline, Input, InputEditsEvent, InputEvent, InputState, OutdentInline,
     OverviewRulerDecorationCollection, Position as EditorPosition, RangeDecoration,
-    RangeDecorationCollection, RangeDecorationStyle, Rope, TabSize, TextDecoration,
+    RangeDecorationCollection, RangeDecorationStyle, Rope, RopeExt as _, TabSize, TextDecoration,
     TextDecorationCollection, ToggleCodeActions,
 };
 use gpui_kit::component::menu::ContextMenuExt as _;
@@ -24,7 +24,7 @@ use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, Size,
     StyledExt as _, WindowExt as _, h_flex, scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -39,7 +39,7 @@ use gpui_kit::{
 use lsp_types::{
     DiagnosticSeverity as LspSeverity, Documentation, SignatureHelp, SignatureHelpTriggerKind,
 };
-use oxide_core::{BinaryFileRead, ProjectTrustState, diag};
+use oxide_core::{BinaryFileRead, FolderWatcher, ProjectTrustState, diag};
 
 use super::completions::{
     OxideCompositeCompletionProvider, SnippetRegistry, highlight_completion_match,
@@ -82,6 +82,7 @@ use super::preview_render::human_readable_size;
 use super::preview_state::{
     LocalMarkdownImage, LocalMermaidDiagram, PreviewState, RasterLoad, RasterPreviewError,
 };
+use super::scroll_filter::{CodeScrollFilterElement, CodeScrollFilterState};
 use super::settings::{
     AutoIndentOption, CodeEditorSettings, LineNumbersOption, RenderWhitespaceOption,
     TAB_SIZE_OPTIONS, WordWrapOption,
@@ -98,6 +99,7 @@ use crate::shared::images::{
     DecodedRasterImage, decode_raster_image, open_local_image_lightbox,
     open_local_rendered_image_lightbox,
 };
+use crate::shared::loading::ButtonLoadingExt as _;
 use crate::shared::markdown::{
     MarkdownImageContext, MarkdownSegment, MarkdownSegmentId, MarkdownViewCache,
     cached_local_markdown_segments, markdown_segment_ids, markdown_text_view_style,
@@ -132,6 +134,7 @@ struct EditorTab {
     loading: bool,
     saved_content: String,
     dirty: bool,
+    externally_modified: bool,
     binary: bool,
     truncated: bool,
     size: u64,
@@ -988,6 +991,11 @@ pub struct CodeWorkbenchView {
     _signature_help_task: Task<()>,
     signature_help_seq: u64,
     active_modal_dialog: Option<(EditorModalKind, DialogId)>,
+    watcher: Option<FolderWatcher>,
+    watch_generation: u64,
+    _watch_poll: Task<()>,
+    disk_check_generation: u64,
+    trackpad_scroll_filter: Rc<RefCell<CodeScrollFilterState>>,
 }
 
 impl CodeWorkbenchView {
@@ -1085,6 +1093,28 @@ impl CodeWorkbenchView {
             _signature_help_task: Task::ready(()),
             signature_help_seq: 0,
             active_modal_dialog: None,
+            watcher: None,
+            watch_generation: 0,
+            _watch_poll: cx.spawn(async move |weak, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    let Ok(()) = weak.update(cx, |this, cx| {
+                        if this
+                            .watcher
+                            .as_ref()
+                            .is_some_and(FolderWatcher::take_changed)
+                        {
+                            this.check_open_tabs_on_disk(cx);
+                        }
+                    }) else {
+                        break;
+                    };
+                }
+            }),
+            disk_check_generation: 0,
+            trackpad_scroll_filter: Rc::new(RefCell::new(CodeScrollFilterState::default())),
         }
     }
 
@@ -1609,6 +1639,7 @@ impl CodeWorkbenchView {
             loading: true,
             saved_content: String::new(),
             dirty: false,
+            externally_modified: false,
             binary: false,
             truncated: false,
             size: 0,
@@ -1653,6 +1684,7 @@ impl CodeWorkbenchView {
         self.active_path = Some(rel_path.clone());
         self.save_error = None;
         self.persist_open_tabs(cx);
+        self.rewatch_open_tabs(cx);
         cx.notify();
 
         if let Some(format) = capability.image_format() {
@@ -1686,6 +1718,7 @@ impl CodeWorkbenchView {
                         tab.preview_state.content = fc.content.clone();
                         tab.refresh_delimited_table();
                         tab.dirty = false;
+                        tab.externally_modified = false;
                         let editor_state = tab.editor_state.clone();
                         let content_for_editor = fc.content.clone();
                         let effective_lang = tab.effective_language();
@@ -3055,6 +3088,7 @@ impl CodeWorkbenchView {
                         tab.saved_content = current.clone();
                         let now_value = tab.editor_text(cx);
                         tab.dirty = now_value != tab.saved_content;
+                        tab.externally_modified = false;
                         let effective_lang = tab.effective_language();
                         let srv = this.server_language_for(&effective_lang);
                         this.lsp.did_save(&path_owned, srv.as_deref(), &current, cx);
@@ -3166,7 +3200,179 @@ impl CodeWorkbenchView {
             };
         }
         self.persist_open_tabs(cx);
+        self.rewatch_open_tabs(cx);
         cx.notify();
+    }
+
+    fn rewatch_open_tabs(&mut self, cx: &mut Context<Self>) {
+        self.watch_generation += 1;
+        let mut dirs: Vec<String> = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                tab.path
+                    .rsplit_once('/')
+                    .map(|(dir, _)| dir.to_string())
+                    .unwrap_or_default()
+            })
+            .collect();
+        dirs.sort_unstable();
+        dirs.dedup();
+        if dirs.is_empty() {
+            self.watcher = None;
+            return;
+        }
+        let generation = self.watch_generation;
+        let project_id = self.project_id;
+        let root_path = self.root_path.clone();
+        run_core(
+            cx,
+            move |core| match project_id {
+                Some(pid) => core.watch_project_folders(pid, &dirs),
+                None => core.watch_folder_paths(&root_path, &dirs),
+            },
+            move |this, result, _| {
+                if this.watch_generation == generation {
+                    this.watcher = result.ok().flatten();
+                }
+            },
+        )
+        .detach();
+    }
+
+    fn check_open_tabs_on_disk(&mut self, cx: &mut Context<Self>) {
+        let tabs_to_check: Vec<(String, String)> = self
+            .tabs
+            .iter()
+            .filter(|t| !t.loading && !t.binary)
+            .map(|t| (t.path.clone(), t.saved_content.clone()))
+            .collect();
+        if tabs_to_check.is_empty() {
+            return;
+        }
+        self.disk_check_generation += 1;
+        let generation = self.disk_check_generation;
+        let project_id = self.project_id;
+        let root_path = self.root_path.clone();
+        run_core(
+            cx,
+            move |core| {
+                let mut results = Vec::with_capacity(tabs_to_check.len());
+                for (path, saved_content) in tabs_to_check {
+                    let read_res = match project_id {
+                        Some(pid) => core.read_file(pid, &path),
+                        None => core.read_folder_file(&root_path, &path),
+                    };
+                    if let Ok(fc) = read_res {
+                        let modified = !fc.binary && fc.content != saved_content;
+                        results.push((path, saved_content, modified));
+                    }
+                }
+                Ok::<_, oxide_core::Error>(results)
+            },
+            move |this, result, cx| {
+                if this.disk_check_generation != generation {
+                    return;
+                }
+                let Ok(updates) = result else {
+                    return;
+                };
+                let mut changed = false;
+                for (path, checked_saved, modified) in updates {
+                    if let Some(tab) = this.tabs.iter_mut().find(|t| t.path == path)
+                        && !tab.loading
+                        && tab.saved_content == checked_saved
+                        && tab.externally_modified != modified
+                    {
+                        tab.externally_modified = modified;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+    }
+
+    pub fn reload_tab(&mut self, rel_path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.path == rel_path) else {
+            return;
+        };
+        if tab.loading {
+            return;
+        }
+        tab.loading = true;
+        tab.externally_modified = false;
+        self.save_error = None;
+        cx.notify();
+
+        let rel_path = rel_path.to_string();
+        let path_for_work = rel_path.clone();
+        let project_id = self.project_id;
+        let root_path = self.root_path.clone();
+        let window_handle = window.window_handle();
+        run_core(
+            cx,
+            move |core| match project_id {
+                Some(pid) => core.read_file(pid, &path_for_work),
+                None => core.read_folder_file(&root_path, &path_for_work),
+            },
+            move |this, result, cx| {
+                let key = this.dirty_key(&rel_path);
+                let Some(tab) = this.tabs.iter_mut().find(|t| t.path == rel_path) else {
+                    return;
+                };
+                tab.loading = false;
+                match result {
+                    Ok(fc) => {
+                        tab.binary = fc.binary;
+                        tab.truncated = fc.truncated;
+                        tab.size = fc.size;
+                        tab.line_ending = LineEnding::detect(&fc.content);
+                        tab.saved_content = fc.content.clone();
+                        tab.last_text = fc.content.clone();
+                        tab.dirty = false;
+                        tab.externally_modified = false;
+                        CoreGlobal::read(cx).core.set_editor_dirty(key, false);
+
+                        let editor_state = tab.editor_state.clone();
+                        let content_for_editor = fc.content.clone();
+                        let effective_lang = tab.effective_language();
+                        let srv = this.server_language_for(&effective_lang);
+                        let _updated = window_handle.update(cx, |_, window, cx| {
+                            editor_state.update(cx, |s, cx| {
+                                let prev_pos = s.cursor_position();
+                                s.set_value(content_for_editor, window, cx);
+                                let line_count = s.text().lines_len();
+                                let line = prev_pos.line.min(line_count.saturating_sub(1) as u32);
+                                let line_len = s.text().line_len(line as usize) as u32;
+                                let pos =
+                                    EditorPosition::new(line, prev_pos.character.min(line_len));
+                                s.set_cursor_position(pos, window, cx);
+                            });
+                        });
+                        this.sync_tab_visuals(&rel_path, true, true, cx);
+                        if !fc.binary && this.trust_state == ProjectTrustState::Trusted {
+                            this.lsp
+                                .did_change(&rel_path, srv.as_deref(), fc.content, cx, |v| {
+                                    &mut v.lsp
+                                });
+                            this.sync_lsp_to_tabs(cx);
+                        }
+                        if !fc.binary {
+                            this.schedule_syntax_diagnostics(&rel_path, cx);
+                        }
+                    }
+                    Err(err) => {
+                        this.save_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            },
+        )
+        .detach();
     }
 
     fn close_other_tabs(&mut self, keep_path: &str, cx: &mut Context<Self>) {
@@ -3207,7 +3413,12 @@ impl CodeWorkbenchView {
         Some((segments, symbol_chain))
     }
 
-    fn render_editor(tab: &EditorTab, settings: &CodeEditorSettings, cx: &App) -> AnyElement {
+    fn render_editor(
+        tab: &EditorTab,
+        settings: &CodeEditorSettings,
+        trackpad_scroll_filter: &Rc<RefCell<CodeScrollFilterState>>,
+        cx: &App,
+    ) -> AnyElement {
         let palette = OxideTheme::read(cx).palette;
         let paste_state = tab.editor_state.clone();
         let format_on_paste = settings.format_on_paste;
@@ -3219,7 +3430,8 @@ impl CodeWorkbenchView {
             .flex_1()
             .min_h_0()
             .w_full()
-            .child(
+            .child(CodeScrollFilterElement::new(
+                trackpad_scroll_filter,
                 Editor::new(&tab.editor_state)
                     .bordered(false)
                     .appearance(false)
@@ -3258,7 +3470,7 @@ impl CodeWorkbenchView {
                     })
                     .h_full()
                     .w_full(),
-            )
+            ))
             .into_any_element()
     }
 
@@ -3274,7 +3486,7 @@ impl CodeWorkbenchView {
             return None;
         };
         let preview = self.render_active_dual_mode_preview(view, cx)?;
-        let editor = Self::render_editor(tab, &self.settings, cx);
+        let editor = Self::render_editor(tab, &self.settings, &self.trackpad_scroll_filter, cx);
         let prefix = kind.element_prefix();
         let split_id = format!("{prefix}-split");
         let resizable_id = format!("{prefix}-split-resizable");
@@ -4837,13 +5049,13 @@ impl CodeWorkbenchView {
         cx: &mut Context<Self>,
     ) {
         let mods = &ev.keystroke.modifiers;
-        if mods.control || mods.platform || mods.alt || mods.function {
+        if mods.platform || mods.function || (mods.control && !mods.alt) {
             return;
         }
         let Some(key_char) = ev.keystroke.key_char.as_deref() else {
             return;
         };
-        if key_char.is_empty() {
+        if key_char.is_empty() || key_char.chars().any(char::is_control) {
             return;
         }
         let Some((lang, active_path)) = self
@@ -5436,6 +5648,9 @@ impl Render for CodeWorkbenchView {
         let theme = cx.theme();
         let palette = OxideTheme::read(cx).palette;
         let active_tab = self.active_tab();
+        let active_externally_modified = active_tab
+            .filter(|tab| tab.externally_modified && !tab.loading)
+            .map(|tab| (tab.path.clone(), tab.dirty));
         let active_is_raster =
             active_tab.is_some_and(|tab| tab.preview_capability.is_preview_only());
         let active_line_ending = active_tab
@@ -5916,9 +6131,14 @@ impl Render for CodeWorkbenchView {
                                     Button::new("lsp-install-notice-btn")
                                         .primary()
                                         .xsmall()
-                                        .loading(self.installing_language.is_some())
                                         .disabled(self.installing_language.is_some())
-                                        .label("Install support")
+                                        .material_loading(
+                                            "lsp-install-notice-spinner",
+                                            self.installing_language.is_some(),
+                                            None,
+                                            "Install support",
+                                            Size::XSmall,
+                                        )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.install_language_support(srv_install.clone(), cx);
                                         })),
@@ -5935,6 +6155,70 @@ impl Render for CodeWorkbenchView {
                                                 &true,
                                             );
                                             cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            // External file modification banner
+            .when_some(active_externally_modified, |this, (mod_path, mod_dirty)| {
+                let reload_path = mod_path.clone();
+                let dismiss_path = mod_path;
+                let notice = if mod_dirty {
+                    "This file was modified on disk. Reloading will discard your unsaved changes."
+                } else {
+                    "This file was modified on disk."
+                };
+                this.child(
+                    h_flex()
+                        .id("code-externally-modified-banner")
+                        .test_support()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .child(notice),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    Button::new("code-reload-modified-btn")
+                                        .primary()
+                                        .xsmall()
+                                        .label("Reload")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.reload_tab(&reload_path, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("code-dismiss-modified-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::Close)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(tab) =
+                                                this.tabs.iter_mut().find(|t| t.path == dismiss_path)
+                                            {
+                                                tab.externally_modified = false;
+                                                cx.notify();
+                                            }
                                         })),
                                 ),
                         ),
@@ -6084,7 +6368,12 @@ impl Render for CodeWorkbenchView {
                                             .child("File truncated at 1 MiB (read-only)."),
                                     )
                                 })
-                                .child(Self::render_editor(tab, &self.settings, cx))
+                                .child(Self::render_editor(
+                                    tab,
+                                    &self.settings,
+                                    &self.trackpad_scroll_filter,
+                                    cx,
+                                ))
                                 .into_any_element()
                         }
                     } else {
@@ -6918,9 +7207,14 @@ impl Render for CodeWorkbenchView {
                                                                                     Button::new("lsp-pop-install")
                                                                                         .primary()
                                                                                         .xsmall()
-                                                                                        .loading(installing)
                                                                                         .disabled(installing)
-                                                                                        .label("Install support")
+                                                                                        .material_loading(
+                                                                                            "lsp-pop-install-spinner",
+                                                                                            installing,
+                                                                                            None,
+                                                                                            "Install support",
+                                                                                            Size::XSmall,
+                                                                                        )
                                                                                         .on_click(move |_, _, cx| {
                                                                                             v_inst.update(cx, |this, cx| {
                                                                                                 this.install_language_support(
@@ -7278,5 +7572,110 @@ mod tests {
             assert!(m.apply_search_results(gen2, vec!["src/gamma.rs".to_string()]));
             assert_eq!(m.results, vec!["src/gamma.rs".to_string()]);
         });
+    }
+
+    #[gpui_kit::test]
+    async fn externally_modified_file_shows_reload_button_and_reloads_content(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).expect("mkdir");
+        std::fs::write(repo.join("src/notes.txt"), "hello v1\n").expect("write v1");
+
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let project = core
+            .add_project(repo.to_str().unwrap())
+            .expect("add project");
+        let storage = crate::storage::UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::init_app(&core, storage, cx);
+        });
+
+        let (handle, view) = {
+            use std::future::Future as _;
+            let pid = project.id;
+            let ppath = project.path;
+            let task = cx.update(|cx| {
+                gpui_kit::open_window(
+                    gpui_kit::WindowOptions {
+                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(
+                            gpui_kit::Bounds::new(
+                                Default::default(),
+                                gpui_kit::size(px(1000.0), px(700.0)),
+                            ),
+                        )),
+                        ..Default::default()
+                    },
+                    cx,
+                    move |_, cx| {
+                        cx.new(|cx| CodeWorkbenchView::new(pid, ppath, Rc::new(|_, _| {}), cx))
+                    },
+                )
+            });
+            cx.run_until_parked();
+            let mut task = std::pin::pin!(task);
+            match task
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            {
+                std::task::Poll::Ready(res) => res.expect("open test window"),
+                std::task::Poll::Pending => panic!("open_window pending"),
+            }
+        };
+        let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+        let window = &mut window;
+
+        view.update_in(window, |v, window, cx| {
+            v.open_file("src/notes.txt".to_string(), true, window, cx);
+        });
+        window.run_until_parked();
+
+        view.read_with(window, |v, cx| {
+            let tab = v.active_tab().expect("active tab");
+            assert_eq!(tab.editor_state.read(cx).value(), "hello v1\n");
+            assert!(!tab.externally_modified);
+        });
+        window.update(|win, cx| {
+            win.render_frame(cx);
+            assert!(win.try_find("code-reload-modified-btn").is_none());
+        });
+
+        // Modify the file on disk externally and check for disk changes.
+        std::fs::write(repo.join("src/notes.txt"), "hello v2\n").expect("write v2");
+        view.update(window, |v, cx| {
+            v.check_open_tabs_on_disk(cx);
+        });
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| {
+            let tab = v.active_tab().expect("active tab");
+            assert!(tab.externally_modified);
+        });
+
+        // Clicking the Reload button updates the editor content and hides the banner.
+        cx.update_window(handle, |_, win, cx| {
+            win.render_frame(cx);
+            assert!(win.try_find("code-reload-modified-btn").is_some());
+            win.click("code-reload-modified-btn", cx);
+        })
+        .expect("update window");
+        cx.run_until_parked();
+
+        view.read_with(window, |v, cx| {
+            let tab = v.active_tab().expect("active tab");
+            assert!(
+                !tab.externally_modified,
+                "reload button should have cleared externally_modified"
+            );
+            assert_eq!(tab.editor_state.read(cx).value(), "hello v2\n");
+            assert!(!tab.dirty);
+        });
+        cx.update_window(handle, |_, win, cx| {
+            win.render_frame(cx);
+            assert!(win.try_find("code-reload-modified-btn").is_none());
+        })
+        .expect("update window");
     }
 }

@@ -392,3 +392,47 @@ fn the_previous_versions_selected_project_is_read_back_once_known() {
         "a value Oxide never wrote"
     );
 }
+
+#[test]
+fn bash_block_terminal_keeps_pty_echo_enabled_for_commands() {
+    if cfg!(windows) {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let core = Core::open(tmp.path()).unwrap();
+    core.set_terminal_settings(oxide_core::TerminalSettings {
+        shell: oxide_platform::ShellKind::Bash,
+        load_user_config: false,
+    })
+    .unwrap();
+    let terminal = core.start_block_terminal(None).unwrap();
+    let rx = core.subscribe_terminal(terminal.id).unwrap();
+
+    let mut seen = String::new();
+    let read_until =
+        |rx: &crossbeam_channel::Receiver<Vec<u8>>, seen: &mut String, needle: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !seen.contains(needle) {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for {needle:?} in {seen:?}"
+                );
+                let chunk = rx.recv_timeout(remaining).unwrap();
+                seen.push_str(&String::from_utf8_lossy(&chunk));
+            }
+        };
+
+    read_until(&rx, &mut seen, "\x1b]633;Oxide;prompt;");
+    core.run_terminal_block(terminal.id, "stty -a", "echo-check")
+        .unwrap();
+    read_until(&rx, &mut seen, "\x1b]633;Oxide;echo-check;end;0;");
+
+    let start = seen.find("\x1b]633;Oxide;echo-check;start\x07").unwrap();
+    let block_output = &seen[start..];
+    assert!(
+        !block_output.contains(" -echo "),
+        "bash block terminal left PTY echo disabled (-echo), which breaks ssh remote echo: {block_output:?}"
+    );
+    core.close_terminal(terminal.id).unwrap();
+}

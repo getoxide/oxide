@@ -28,6 +28,57 @@ use url::Url;
 use super::navigation::{DocumentSymbolItem, flatten_document_symbols};
 use crate::bridge::{CoreGlobal, bridge_channel};
 
+fn simplify_verbatim_path(path: &Path) -> std::path::PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        std::path::PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(local) = raw.strip_prefix(r"\\?\") {
+        std::path::PathBuf::from(local)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+pub fn canonical_uri_key(uri: &str) -> String {
+    let Ok(parsed) = Url::parse(uri) else {
+        return uri.to_string();
+    };
+    if parsed.scheme() != "file" {
+        return uri.to_string();
+    }
+    if let Ok(path) = parsed.to_file_path() {
+        let simplified = simplify_verbatim_path(&path);
+        if let Ok(normalized) = Url::from_file_path(&simplified) {
+            let mut s = normalized.as_str().to_string();
+            normalize_windows_drive_uri_inplace(&mut s);
+            return s;
+        }
+    }
+    let mut s = parsed.as_str().to_string();
+    normalize_windows_drive_uri_inplace(&mut s);
+    s
+}
+
+fn normalize_windows_drive_uri_inplace(uri: &mut String) {
+    if let Some(rest) = uri.strip_prefix("file:///") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 4
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b'%'
+            && bytes[2] == b'3'
+            && matches!(bytes[3], b'a' | b'A')
+        {
+            let drive = (bytes[0] as char).to_ascii_uppercase();
+            let tail = &rest[4..];
+            *uri = format!("file:///{drive}:{tail}");
+        } else if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let drive = (bytes[0] as char).to_ascii_uppercase();
+            let tail = &rest[2..];
+            *uri = format!("file:///{drive}:{tail}");
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LanguageServerStatus {
     Ready,
@@ -686,7 +737,8 @@ impl LspManager {
     }
 
     pub fn diagnostics_for_uri(&self, uri: &str) -> &[Diagnostic] {
-        self.diagnostics.get(uri).map(Vec::as_slice).unwrap_or(&[])
+        let key = canonical_uri_key(uri);
+        self.diagnostics.get(&key).map(Vec::as_slice).unwrap_or(&[])
     }
 
     fn resolve_diagnostic_path(&self, uri: &str) -> String {
@@ -699,12 +751,15 @@ impl LspManager {
                     .ok()
                     .and_then(|u| u.to_file_path().ok())
                     .map(|p| {
+                        let simplified_p = simplify_verbatim_path(&p);
                         let rel = canonical_root
                             .as_ref()
                             .ok()
-                            .and_then(|root| p.strip_prefix(root).ok())
-                            .or_else(|| p.strip_prefix(&self.root_path).ok())
-                            .unwrap_or(&p);
+                            .and_then(|root| {
+                                simplified_p.strip_prefix(simplify_verbatim_path(root)).ok()
+                            })
+                            .or_else(|| simplified_p.strip_prefix(&self.root_path).ok())
+                            .unwrap_or(&simplified_p);
                         rel.to_string_lossy().replace('\\', "/")
                     })
                     .unwrap_or_else(|| uri.to_string())
@@ -734,9 +789,17 @@ impl LspManager {
 
     pub fn file_uri(&self, rel_path: &str) -> String {
         let full = Path::new(&self.root_path).join(rel_path);
-        Url::from_file_path(&full)
-            .map(|u| u.to_string())
-            .unwrap_or_else(|()| format!("file://{}", full.to_string_lossy()))
+        let simplified = simplify_verbatim_path(&full);
+        Url::from_file_path(&simplified)
+            .map(|u| canonical_uri_key(u.as_str()))
+            .unwrap_or_else(|()| {
+                let raw = simplified.to_string_lossy().replace('\\', "/");
+                if raw.starts_with('/') {
+                    format!("file://{raw}")
+                } else {
+                    format!("file:///{raw}")
+                }
+            })
     }
 
     /// Resolves a `file://` URI to a relative path inside `root_path`.
@@ -909,11 +972,12 @@ impl LspManager {
     pub fn did_close(&mut self, rel_path: &str, server_lang: Option<&str>, cx: &App) {
         self.debounce_tasks.remove(rel_path);
         let uri = self.file_uri(rel_path);
+        let key = canonical_uri_key(&uri);
         self.doc_sync.lock_recover().remove(&uri);
         self.opened_uris.remove(&uri);
-        self.diagnostics.remove(&uri);
-        self.diagnostic_paths.remove(&uri);
-        self.shared_diagnostics.lock_recover().remove(&uri);
+        self.diagnostics.remove(&key);
+        self.diagnostic_paths.remove(&key);
+        self.shared_diagnostics.lock_recover().remove(&key);
         let Some(server_lang) = server_lang else {
             return;
         };
@@ -1002,9 +1066,17 @@ impl LspManager {
         (self.on_update)(cx);
 
         let project_id = self.project_id;
-        let root_uri = Url::from_file_path(&self.root_path)
-            .map(|u| u.to_string())
-            .unwrap_or_else(|()| format!("file://{}", self.root_path));
+        let root_simplified = simplify_verbatim_path(Path::new(&self.root_path));
+        let root_uri = Url::from_file_path(&root_simplified)
+            .map(|u| canonical_uri_key(u.as_str()))
+            .unwrap_or_else(|()| {
+                let raw = root_simplified.to_string_lossy().replace('\\', "/");
+                if raw.starts_with('/') {
+                    format!("file://{raw}")
+                } else {
+                    format!("file:///{raw}")
+                }
+            });
         let core = Arc::clone(&CoreGlobal::read(cx).core);
         let lang_for_bg = language.clone();
 
@@ -1221,14 +1293,13 @@ impl LspManager {
             && let Some(diags_val) = params.get("diagnostics")
             && let Ok(diags) = serde_json::from_value::<Vec<Diagnostic>>(diags_val.clone())
         {
-            if !self.diagnostic_paths.contains_key(uri) {
+            let key = canonical_uri_key(uri);
+            if !self.diagnostic_paths.contains_key(&key) {
                 let resolved = self.resolve_diagnostic_path(uri);
-                self.diagnostic_paths.insert(uri.to_string(), resolved);
+                self.diagnostic_paths.insert(key.clone(), resolved);
             }
-            self.diagnostics.insert(uri.to_string(), diags.clone());
-            self.shared_diagnostics
-                .lock_recover()
-                .insert(uri.to_string(), diags);
+            self.diagnostics.insert(key.clone(), diags.clone());
+            self.shared_diagnostics.lock_recover().insert(key, diags);
             (self.on_update)(cx);
         }
     }
@@ -1800,10 +1871,11 @@ impl CodeActionProvider for OxideLspProvider {
             offset_to_lsp_position(&text, range.start),
             offset_to_lsp_position(&text, range.end),
         );
+        let key = canonical_uri_key(&self.uri);
         let overlapping_diagnostics: Vec<Diagnostic> = self
             .diagnostics
             .lock_recover()
-            .get(&self.uri)
+            .get(&key)
             .map(|diags| {
                 diags
                     .iter()
@@ -2288,6 +2360,22 @@ mod tests {
                 status: LanguageServerStatus::Stopped,
                 message: Some("TypeScript language server stopped unexpectedly.".to_string()),
             }
+        );
+    }
+
+    #[test]
+    fn canonical_uri_key_normalizes_windows_drive_case_and_percent_encoded_colon() {
+        assert_eq!(
+            canonical_uri_key("file:///c%3A/Users/alice/repo/src/main.ts"),
+            "file:///C:/Users/alice/repo/src/main.ts"
+        );
+        assert_eq!(
+            canonical_uri_key("file:///c:/Users/alice/repo/src/main.ts"),
+            "file:///C:/Users/alice/repo/src/main.ts"
+        );
+        assert_eq!(
+            canonical_uri_key("file:///Users/alice/repo/src/main.rs"),
+            "file:///Users/alice/repo/src/main.rs"
         );
     }
 }

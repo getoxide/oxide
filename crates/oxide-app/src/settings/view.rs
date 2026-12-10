@@ -7,7 +7,6 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
     Icon, IconName, IndexPath, Sizable as _, h_flex, scroll::ScrollableElement as _, v_flex,
 };
@@ -35,6 +34,10 @@ use crate::editor::settings::{
     AutoIndentOption, CodeEditorSettings, LINE_HEIGHT_OPTIONS, LineNumbersOption,
     RenderWhitespaceOption, TAB_SIZE_OPTIONS, WordWrapOption,
 };
+use crate::pull_requests::{
+    MERGED_PR_LINGER_OPTIONS, merged_pr_linger_secs, set_merged_pr_linger_secs,
+};
+use crate::shared::loading::MaterialSpinner;
 use crate::shortcuts::{
     ParsedShortcut, SHORTCUT_SPECS, ShortcutActionId, ShortcutCategory, ShortcutScope,
     ShortcutsGlobal, format_shortcut, format_shortcut_parts,
@@ -80,6 +83,41 @@ const SYSTEM_MONO_FONT: &str = if cfg!(target_os = "macos") {
 } else {
     "DejaVu Sans Mono"
 };
+
+fn resolved_system_font(role: FontRole, system_fonts: Option<&Vec<String>>) -> &'static str {
+    if cfg!(target_os = "macos") || cfg!(windows) {
+        return match role {
+            FontRole::Ui | FontRole::Surfaces => SYSTEM_UI_FONT,
+            FontRole::Code | FontRole::Terminal => SYSTEM_MONO_FONT,
+        };
+    }
+    let candidates: &[&str] = match role {
+        FontRole::Ui | FontRole::Surfaces => &[
+            "Cantarell",
+            "Adwaita Sans",
+            "Noto Sans",
+            "Ubuntu",
+            "DejaVu Sans",
+        ],
+        FontRole::Code | FontRole::Terminal => &[
+            "DejaVu Sans Mono",
+            "Liberation Mono",
+            "Noto Sans Mono",
+            "Ubuntu Mono",
+        ],
+    };
+    if let Some(installed) = system_fonts {
+        for &candidate in candidates {
+            if installed.iter().any(|f| f.eq_ignore_ascii_case(candidate)) {
+                return candidate;
+            }
+        }
+    }
+    match role {
+        FontRole::Ui | FontRole::Surfaces => SYSTEM_UI_FONT,
+        FontRole::Code | FontRole::Terminal => SYSTEM_MONO_FONT,
+    }
+}
 
 #[derive(Clone)]
 struct SelectOption {
@@ -236,6 +274,7 @@ pub struct SettingsView {
     terminal_settings: TerminalSettings,
     terminal_error: Option<String>,
     shell_select: SelectEntity,
+    merged_pr_linger_select: SelectEntity,
 
     code_settings: CodeEditorSettings,
     code_selects: CodeSelects,
@@ -266,12 +305,16 @@ pub struct SettingsView {
 }
 
 /// The two fonts Oxide recommends for a role: its bundled font and the platform's system font.
-fn recommended_fonts(role: FontRole) -> [(&'static str, &'static str); 2] {
+fn recommended_fonts(
+    role: FontRole,
+    system_fonts: Option<&Vec<String>>,
+) -> [(&'static str, &'static str); 2] {
+    let sys = resolved_system_font(role, system_fonts);
     match role {
-        FontRole::Ui | FontRole::Surfaces => [("Inter", "Inter"), ("System", SYSTEM_UI_FONT)],
+        FontRole::Ui | FontRole::Surfaces => [("Inter", "Inter"), ("System", sys)],
         FontRole::Code | FontRole::Terminal => [
             ("JetBrains Mono", "JetBrains Mono"),
-            ("System monospace", SYSTEM_MONO_FONT),
+            ("System monospace", sys),
         ],
     }
 }
@@ -282,7 +325,7 @@ fn font_options(
     show_all: bool,
     system_fonts: Option<&Vec<String>>,
 ) -> Vec<SelectOption> {
-    let mut options: Vec<SelectOption> = recommended_fonts(role)
+    let mut options: Vec<SelectOption> = recommended_fonts(role, system_fonts)
         .into_iter()
         .map(|(label, family)| SelectOption::new(label, family))
         .collect();
@@ -388,6 +431,20 @@ fn line_height_value(height: f32) -> SharedString {
     SharedString::from(format!("{height:.1}"))
 }
 
+fn merged_pr_linger_options() -> Vec<SelectOption> {
+    MERGED_PR_LINGER_OPTIONS
+        .iter()
+        .map(|&secs| {
+            let label = if secs == 0 {
+                "Immediately".to_string()
+            } else {
+                format!("{secs} seconds")
+            };
+            SelectOption::new(label, secs.to_string())
+        })
+        .collect()
+}
+
 fn new_select(
     options: Vec<SelectOption>,
     selected: &str,
@@ -472,6 +529,13 @@ impl SettingsView {
         ];
 
         let shell_select = new_select(Vec::new(), "", false, window, cx);
+        let merged_pr_linger_select = new_select(
+            merged_pr_linger_options(),
+            &merged_pr_linger_secs(&storage).to_string(),
+            false,
+            window,
+            cx,
+        );
 
         let s = &code_settings;
         let code_selects = CodeSelects {
@@ -606,6 +670,17 @@ impl SettingsView {
             }
         }));
 
+        subscriptions.push(
+            cx.subscribe(&merged_pr_linger_select, |_, _, ev: &SelectEv, cx| {
+                if let SelectEvent::Confirm(Some(val)) = ev
+                    && let Ok(secs) = val.parse::<u64>()
+                {
+                    let storage = CoreGlobal::read(cx).storage.clone();
+                    set_merged_pr_linger_secs(&storage, secs);
+                }
+            }),
+        );
+
         subscriptions.push(cx.subscribe_in(
             &code_selects.tab_size,
             window,
@@ -670,6 +745,7 @@ impl SettingsView {
             terminal_settings: TerminalSettings::default(),
             terminal_error: None,
             shell_select,
+            merged_pr_linger_select,
             code_settings,
             code_selects,
             language_tools,
@@ -1000,16 +1076,22 @@ impl SettingsView {
             return;
         }
         let m = &ev.keystroke.modifiers;
-        let has_mod = if cfg!(target_os = "macos") {
-            m.platform
-        } else {
-            m.control
-        };
+        let is_mac = cfg!(target_os = "macos");
         let mut parts = Vec::new();
-        if has_mod {
-            parts.push("Mod".to_string());
-        } else if m.control {
-            parts.push("Ctrl".to_string());
+        if is_mac {
+            if m.platform {
+                parts.push("Mod".to_string());
+            }
+            if m.control {
+                parts.push("Ctrl".to_string());
+            }
+        } else {
+            if m.control {
+                parts.push("Mod".to_string());
+            }
+            if m.platform {
+                parts.push("Meta".to_string());
+            }
         }
         if m.alt {
             parts.push("Alt".to_string());
@@ -1025,17 +1107,21 @@ impl SettingsView {
         let candidate = parts.join("+");
 
         let shortcuts = cx.global::<ShortcutsGlobal>().clone();
-        if let Some((other_id, _)) = shortcuts
-            .resolved
-            .iter()
-            .find(|(id, b)| **id != target_id && b.eq_ignore_ascii_case(&candidate))
-        {
+        let candidate_parsed = ParsedShortcut::parse(&candidate);
+        if let Some((other_id, _)) = shortcuts.resolved.iter().find(|(id, b)| {
+            **id != target_id
+                && (b.eq_ignore_ascii_case(&candidate)
+                    || candidate_parsed.as_ref().is_some_and(|cp| {
+                        ParsedShortcut::parse(b).is_some_and(|op| cp.same_on_os(&op, is_mac))
+                    }))
+        }) {
             let other_label = SHORTCUT_SPECS
                 .iter()
                 .find(|s| s.id == *other_id)
                 .map(|s| s.label)
                 .unwrap_or("another action");
-            self.shortcut_error = Some(format!("{candidate} is already bound to {other_label}."));
+            let formatted = format_shortcut(&candidate, is_mac);
+            self.shortcut_error = Some(format!("{formatted} is already bound to {other_label}."));
             cx.notify();
             return;
         }
@@ -1309,8 +1395,12 @@ impl SettingsView {
             ),
             controls()
                 .when(self.system_fonts_loading, |el| {
-                    el.child(Spinner::new().xsmall())
-                        .child(note_text(p, "Loading fonts…", 200.0))
+                    el.child(
+                        MaterialSpinner::new("settings-fonts-spinner")
+                            .xsmall()
+                            .color(p.text_muted),
+                    )
+                    .child(note_text(p, "Loading fonts…", 200.0))
                 })
                 .when(self.show_all_fonts && self.fonts_error.is_some(), |el| {
                     el.child(note_text(p, self.fonts_error.clone().unwrap_or_default(), 260.0))
@@ -1857,7 +1947,12 @@ impl SettingsView {
                 let id = spec.id;
                 let binding = shortcuts.binding(id).to_string();
                 let recording = self.recording_shortcut == Some(id);
-                let is_custom = binding != spec.default_binding;
+                let parsed_binding = ParsedShortcut::parse(&binding);
+                let is_custom = match (&parsed_binding, ParsedShortcut::parse(spec.default_binding))
+                {
+                    (Some(cur), Some(def)) => !cur.same_on_os(&def, is_mac),
+                    _ => binding != spec.default_binding,
+                };
                 let parts = format_shortcut_parts(&binding, is_mac);
                 let duplicates: Vec<&str> = if binding.is_empty() {
                     Vec::new()
@@ -1866,7 +1961,11 @@ impl SettingsView {
                         .iter()
                         .filter(|other| {
                             other.id != id
-                                && shortcuts.binding(other.id).eq_ignore_ascii_case(&binding)
+                                && (shortcuts.binding(other.id).eq_ignore_ascii_case(&binding)
+                                    || parsed_binding.as_ref().is_some_and(|cur| {
+                                        ParsedShortcut::parse(shortcuts.binding(other.id))
+                                            .is_some_and(|other_p| cur.same_on_os(&other_p, is_mac))
+                                    }))
                         })
                         .map(|other| other.label)
                         .collect()
@@ -1874,7 +1973,9 @@ impl SettingsView {
                 let terminal_conflict = !binding.is_empty()
                     && ParsedShortcut::parse(&binding)
                         .is_some_and(|parsed| parsed.is_terminal_conflict(is_mac))
-                    && (is_custom || spec.scope != ShortcutScope::Code);
+                    && (is_custom
+                        || (spec.scope != ShortcutScope::Code
+                            && id != ShortcutActionId::NewTerminalPicker));
                 let cat = category.label();
                 rows.push(
                     h_flex()
@@ -2213,6 +2314,24 @@ impl SettingsView {
             .w_full()
             .gap(px(10.0))
             .child(card(p, vec![account_row]))
+            .child(group_title(p, "Pull requests"))
+            .child(card(
+                p,
+                vec![
+                    div()
+                        .id("settings-merged-pr-linger")
+                        .test_support()
+                        .w_full()
+                        .child(Self::select_row(
+                            p,
+                            "Keep merged PR in list",
+                            Some("How long a merged pull request stays visible in the list before disappearing."),
+                            &self.merged_pr_linger_select,
+                            148.0,
+                        ))
+                        .into_any_element(),
+                ],
+            ))
             .child(group_title(p, "CLI tools"))
             .child(card(p, tool_rows))
             .when(self.installing_tool.is_some(), |col| {
@@ -2405,13 +2524,7 @@ impl SettingsView {
                             "Restart to apply",
                             ButtonKind::Primary,
                             false,
-                            Box::new(|_, _, cx| {
-                                oxide_core::diag::best_effort(
-                                    "relaunch app",
-                                    oxide_platform::system::relaunch_current_app(),
-                                );
-                                cx.quit();
-                            }),
+                            Box::new(|_, _, cx| updates::restart_to_apply(cx)),
                         )))
                     }),
             ));

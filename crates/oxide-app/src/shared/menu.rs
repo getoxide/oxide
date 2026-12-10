@@ -68,6 +68,12 @@ fn build_context_menu_item(
     .on_click(on_click)
 }
 
+/// The label of the "show in the file manager" action: "Reveal in Finder", "Reveal in File
+/// Explorer" or "Reveal in File Manager", whichever the OS has.
+pub fn reveal_label() -> SharedString {
+    format!("Reveal in {}", oxide_platform::system::file_manager_name()).into()
+}
+
 /// Builds a [`PopupMenuItem`] with pointer cursor, hover highlight, and pressed
 /// (`active`) visual feedback matching the rest of Oxide.
 pub fn context_menu_item(

@@ -10,8 +10,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::storage::UiStorage;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{
-    Enter as InputEnter, Escape as InputEscape, IndentInline, Input, InputEvent, InputState,
-    MoveDown, MoveRight, MoveUp, OutdentInline, Position, Textarea, TextareaState,
+    Copy as InputCopy, Enter as InputEnter, Escape as InputEscape, IndentInline, Input, InputEvent,
+    InputState, MoveDown, MoveRight, MoveUp, OutdentInline, Paste as InputPaste, Position,
+    Textarea, TextareaState,
 };
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
@@ -52,7 +53,10 @@ use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, bridge_byte_channel_until_end, bridge_channel, run_core};
 use crate::editor::files_view::DraggedFilePath;
 use crate::shared::menu::context_menu_item;
-use crate::shortcuts::{TERMINAL_CONTEXT, TerminalTab, TerminalTabPrev};
+use crate::shortcuts::{
+    ParsedShortcut, ShortcutActionId, ShortcutsGlobal, TERMINAL_CONTEXT, TerminalTab,
+    TerminalTabPrev,
+};
 use crate::storage::keys;
 use crate::theme::{OxidePalette, OxideTheme, mix_hsla};
 use crate::workspace::model::RunningProgram;
@@ -2110,7 +2114,8 @@ impl TerminalSessionView {
 
         if (m.platform || (m.control && m.shift)) && !m.alt && key.eq_ignore_ascii_case("v") {
             let pty_active = self.running || alt_screen;
-            if self.paste_from_clipboard(window, cx, false) || pty_active {
+            let allow_composer_text = m.control && m.shift;
+            if self.paste_from_clipboard(window, cx, allow_composer_text) || pty_active {
                 cx.stop_propagation();
                 return;
             }
@@ -2155,19 +2160,55 @@ impl TerminalSessionView {
             return;
         }
 
-        // Let Cmd/Ctrl-+/-/0 reach GPUI's keybinding dispatcher instead of `translate_pty_key`
-        // (on Windows/Linux Ctrl+- would otherwise be swallowed as 0x1f).
-        let is_zoom_mod = if cfg!(target_os = "macos") {
-            m.platform && !m.control && !m.alt
-        } else {
-            m.control && !m.platform && !m.alt
-        };
-        if is_zoom_mod && (matches!(key, "+" | "=") || (!m.shift && matches!(key, "-" | "0"))) {
+        // Let active Terminal zoom shortcuts reach GPUI's keybinding dispatcher instead of
+        // `translate_pty_key` (on Windows/Linux Ctrl+- would otherwise be swallowed as 0x1f).
+        if let Some(shortcuts) = cx.try_global::<ShortcutsGlobal>() {
+            let is_mac = cfg!(target_os = "macos");
+            let matches_zoom = [
+                ShortcutActionId::TerminalZoomIn,
+                ShortcutActionId::TerminalZoomOut,
+                ShortcutActionId::TerminalZoomReset,
+            ]
+            .into_iter()
+            .any(|id| {
+                ParsedShortcut::parse(shortcuts.binding(id)).is_some_and(|mut parsed| {
+                    if parsed.matches_keystroke(&event.keystroke, is_mac) {
+                        return true;
+                    }
+                    if id == ShortcutActionId::TerminalZoomIn && parsed.key == "+" && !parsed.shift
+                    {
+                        for (alt_key, alt_shift) in [("=", false), ("=", true), ("+", true)] {
+                            parsed.key = alt_key.to_string();
+                            parsed.shift = alt_shift;
+                            if parsed.matches_keystroke(&event.keystroke, is_mac) {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                })
+            });
+            if matches_zoom {
+                return;
+            }
+        }
+
+        // Let the New Terminal shortcut reach GPUI's keybinding dispatcher instead of
+        // `translate_pty_key` (on Windows/Linux Ctrl+N would otherwise be swallowed as 0x0e).
+        if let Some(shortcuts) = cx.try_global::<ShortcutsGlobal>()
+            && let Some(parsed) =
+                ParsedShortcut::parse(shortcuts.binding(ShortcutActionId::NewTerminalPicker))
+            && parsed.matches_keystroke(&event.keystroke, cfg!(target_os = "macos"))
+        {
             return;
         }
 
         if (self.running || alt_screen)
-            && let Some(bytes) = translate_pty_key(event, self.active_application_cursor())
+            && let Some(bytes) = translate_pty_key(
+                event,
+                self.active_application_cursor(),
+                window.capslock().on,
+            )
         {
             self.write_bytes(bytes, cx);
             self.scroll_handle.scroll_to_bottom();
@@ -2594,7 +2635,7 @@ fn xterm_modifier_code(m: &gpui_kit::Modifiers) -> Option<u8> {
     (code > 1).then_some(code)
 }
 
-fn translate_pty_key(event: &KeyDownEvent, app_cursor: bool) -> Option<Vec<u8>> {
+fn translate_pty_key(event: &KeyDownEvent, app_cursor: bool, capslock: bool) -> Option<Vec<u8>> {
     let m = &event.keystroke.modifiers;
     let key = event.keystroke.key.as_str();
     if m.control && !m.platform && !m.alt {
@@ -2685,11 +2726,13 @@ fn translate_pty_key(event: &KeyDownEvent, app_cursor: bool) -> Option<Vec<u8>> 
         "f10" => Some(b"\x1b[21~".to_vec()),
         "f11" => Some(b"\x1b[23~".to_vec()),
         "f12" => Some(b"\x1b[24~".to_vec()),
-        _ => event
-            .keystroke
-            .key_char
-            .as_ref()
-            .map(|s| s.as_bytes().to_vec()),
+        _ => event.keystroke.key_char.as_ref().map(|s| {
+            if capslock && !m.shift && !m.control && !m.platform && !m.alt {
+                s.to_uppercase().into_bytes()
+            } else {
+                s.as_bytes().to_vec()
+            }
+        }),
     }
 }
 
@@ -2898,6 +2941,16 @@ impl Render for TerminalSessionView {
             }))
             .on_action(cx.listener(|this, _: &TerminalTabPrev, window, cx| {
                 this.on_tab(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &InputCopy, _, cx| {
+                if this.copy_selection(cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &InputPaste, window, cx| {
+                if this.paste_from_clipboard(window, cx, true) {
+                    cx.stop_propagation();
+                }
             }))
             .on_action(cx.listener(|_, action: &InputEnter, _, cx| {
                 if !action.shift {
@@ -4156,33 +4209,34 @@ mod tests {
         };
 
         assert_eq!(
-            translate_pty_key(&make_event("c", true, false, false), false),
+            translate_pty_key(&make_event("c", true, false, false), false, false),
             Some(vec![0x03])
         );
         assert_eq!(
-            translate_pty_key(&make_event("r", true, false, false), false),
+            translate_pty_key(&make_event("r", true, false, false), false, false),
             Some(vec![0x12])
         );
         assert_eq!(
-            translate_pty_key(&make_event("up", false, false, false), false),
+            translate_pty_key(&make_event("up", false, false, false), false, false),
             Some(b"\x1b[A".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("up", false, false, false), true),
+            translate_pty_key(&make_event("up", false, false, false), true, false),
             Some(b"\x1bOA".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("up", true, false, false), false),
+            translate_pty_key(&make_event("up", true, false, false), false, false),
             Some(b"\x1b[1;5A".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("enter", false, false, true), false),
+            translate_pty_key(&make_event("enter", false, false, true), false, false),
             Some(b"\x1b\r".to_vec())
         );
         // Italian macOS Option++ produces ']', Option+Shift++ produces '}'.
         assert_eq!(
             translate_pty_key(
                 &make_event_with_char("+", Some("]"), false, true, false),
+                false,
                 false
             ),
             Some(b"]".to_vec())
@@ -4190,6 +4244,7 @@ mod tests {
         assert_eq!(
             translate_pty_key(
                 &make_event_with_char("+", Some("}"), false, true, true),
+                false,
                 false
             ),
             Some(b"}".to_vec())
@@ -4198,13 +4253,51 @@ mod tests {
         assert_eq!(
             translate_pty_key(
                 &make_event_with_char("b", Some("∫"), false, true, false),
+                false,
                 false
             ),
             Some(b"\x1bb".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("b", false, true, false), false),
+            translate_pty_key(&make_event("b", false, true, false), false, false),
             Some(b"\x1bb".to_vec())
+        );
+        // Caps Lock uppercases letters when Shift/Ctrl/Alt are not held (macOS key_char stays lowercase).
+        assert_eq!(
+            translate_pty_key(
+                &make_event_with_char("a", Some("a"), false, false, false),
+                false,
+                true
+            ),
+            Some(b"A".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(
+                &make_event_with_char("è", Some("è"), false, false, false),
+                false,
+                true
+            ),
+            Some("È".as_bytes().to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(
+                &make_event_with_char("1", Some("1"), false, false, false),
+                false,
+                true
+            ),
+            Some(b"1".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(
+                &make_event_with_char("a", Some("a"), false, false, true),
+                false,
+                true
+            ),
+            Some(b"a".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("c", true, false, false), false, true),
+            Some(vec![0x03])
         );
     }
 

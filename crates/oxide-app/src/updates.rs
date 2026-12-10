@@ -66,7 +66,12 @@ fn install_location() -> oxide_core::InstallLocation {
     let Ok(exe) = std::env::current_exe() else {
         return oxide_core::InstallLocation::Allowed;
     };
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let home = if cfg!(windows) {
+        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+    } else {
+        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    }
+    .map(std::path::PathBuf::from);
     oxide_core::InstallLocation::detect(bundle_kind(), &exe, home.as_deref())
 }
 
@@ -261,6 +266,7 @@ pub fn install_now(cx: &mut App) {
     let feed = global.feed.clone();
     let current = global.current.clone();
     let staged = Arc::clone(&global.staged);
+    let core_after_install = Arc::clone(&core);
 
     global.model.clone().update(cx, |_, cx| {
         cx.spawn(async move |this, cx: &mut AsyncApp| {
@@ -300,9 +306,39 @@ pub fn install_now(cx: &mut App) {
             global.model.update(cx, |model: &mut UpdateModel, cx| {
                 model.set_state(finished, cx)
             });
+            // The update is in: restart by itself, asking first only when quitting would lose
+            // unsaved files or running programs.
+            cx.update(|cx| restart_with(&core_after_install, cx));
         })
         .detach();
     });
+}
+
+/// "Restart to apply": quits through the usual quit flow (which asks about unsaved files and
+/// running programs) and reopens Oxide once it is gone.
+pub fn restart_to_apply(cx: &mut App) {
+    let core = Arc::clone(&CoreGlobal::read(cx).core);
+    restart_with(&core, cx);
+}
+
+fn restart_with(core: &Core, cx: &mut App) {
+    if !core.request_update_restart() {
+        return;
+    }
+    // Not `dispatch_action`: it needs a focused window and drops the quit when Oxide is in the
+    // background, which is where it usually is after a long download.
+    let shell = cx
+        .windows()
+        .into_iter()
+        .find_map(|window| window.downcast::<crate::workspace::shell::WorkspaceShell>());
+    let asked = shell.is_some_and(|shell| {
+        shell
+            .update(cx, |shell, window, cx| shell.request_quit(window, cx))
+            .is_ok()
+    });
+    if !asked {
+        core.cancel_update_restart_request();
+    }
 }
 
 /// Runs a staged Windows installer on quit after [`Core::quit`] has closed all shells.

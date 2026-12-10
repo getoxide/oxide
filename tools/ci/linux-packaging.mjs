@@ -85,7 +85,7 @@ const PACKAGE_DEPENDS = {
   rpm: [
     "libxkbcommon",
     "libxkbcommon-x11",
-    "wayland-libs",
+    "libwayland-client",
     "libxcb",
     "libX11",
     "vulkan-loader",
@@ -104,7 +104,7 @@ export function desktopEntry() {
     "Exec=oxide-app",
     "Icon=oxide-app",
     "Name=Oxide",
-    "StartupWMClass=oxide-app",
+    "StartupWMClass=com.getoxide.oxide",
     "Terminal=false",
     "Type=Application",
     "",

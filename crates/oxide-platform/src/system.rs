@@ -20,7 +20,7 @@ pub fn detected_bundle_kind() -> Option<DetectedBundle> {
 
 /// Installs a verified update package payload and optionally relaunches the updated app.
 ///
-/// - macOS: unpacks `.app.tar.gz`, atomically replaces the current `.app` bundle, and relaunches if requested.
+/// - macOS: unpacks `.app.tar.gz` and atomically replaces the current `.app` bundle. Callers pass `relaunch: false` and reopen through [`relaunch_current_app`] once they have exited.
 /// - Linux: atomically replaces `$APPIMAGE` and relaunches if requested.
 /// - Windows: writes the verified NSIS installer to a private temp file and launches it with `/P /UPDATE` (and `/R` when `relaunch` is true).
 pub fn install_update_package(payload: &[u8], relaunch: bool) -> std::io::Result<()> {
@@ -41,7 +41,9 @@ pub(crate) fn windows_update_args(relaunch: bool) -> &'static [&'static str] {
     }
 }
 
-/// Spawns a fresh instance of the currently running application.
+/// Reopens the currently running application once this process has exited, so two instances never
+/// overlap (on macOS an overlap leaves the pinned Dock icon closed next to an extra one). The caller
+/// must exit right after. Windows has no caller: its installer relaunches Oxide.
 pub fn relaunch_current_app() -> std::io::Result<()> {
     imp::relaunch_current_app()
 }
@@ -51,9 +53,15 @@ pub fn open_url(url: &str) {
     imp::open_url(url);
 }
 
-/// Shows `path` in the file manager (selected in Finder and Explorer; its folder elsewhere).
+/// Shows `path` in the file manager (selected in Finder and Explorer; a file's folder elsewhere,
+/// a folder itself opened).
 pub fn reveal_in_file_manager(path: &Path) {
     imp::reveal_in_file_manager(path);
+}
+
+/// The file manager's name for menu labels: "Finder", "File Explorer", or "File Manager".
+pub fn file_manager_name() -> &'static str {
+    imp::file_manager_name()
 }
 
 /// Shows the "Oxide Dev" icon in the Dock when running a bare development binary with no bundle,

@@ -66,6 +66,11 @@ pub fn open_url(url: &str) {
     }
 }
 
+/// File Explorer.
+pub fn file_manager_name() -> &'static str {
+    "File Explorer"
+}
+
 /// Shows `path` selected in Explorer.
 pub fn reveal_in_file_manager(path: &Path) {
     use std::os::windows::process::CommandExt;

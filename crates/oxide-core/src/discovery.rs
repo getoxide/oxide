@@ -29,12 +29,19 @@ const SKIPPED: &[&str] = &[
 pub fn default_roots(user_home: &Path) -> Vec<PathBuf> {
     [
         "Developer",
+        "developer",
         "Projects",
+        "projects",
         "Code",
+        "code",
         "dev",
         "src",
         "workspace",
+        "Workspace",
         "repos",
+        "Repos",
+        "source/repos",
+        "Documents/GitHub",
     ]
     .iter()
     .map(|folder| user_home.join(folder))
@@ -50,6 +57,7 @@ pub fn find_repositories(roots: &[PathBuf]) -> Vec<PathBuf> {
         .par_iter()
         .filter_map(|root| root.canonicalize().ok())
         .flat_map_iter(|root| walk(&root, 0, &visited))
+        .map(|path| dunce::simplified(&path).to_path_buf())
         .collect();
     found.sort();
     found.dedup();

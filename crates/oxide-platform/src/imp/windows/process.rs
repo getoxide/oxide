@@ -41,7 +41,7 @@ pub fn group_alive(pgid: i32) -> bool {
 
 /// Whether the single process `pid` still exists.
 pub fn process_alive(pid: i32) -> bool {
-    job::group_alive(pid)
+    job::process_alive(pid)
 }
 
 /// Terminates the job of `pgid`, then waits up to five seconds for it to empty. `reap` runs on
@@ -106,7 +106,7 @@ mod job {
     use std::mem::{size_of, zeroed};
     use std::ptr::{null, null_mut};
     use std::sync::{Mutex, OnceLock};
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, WAIT_TIMEOUT};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
@@ -138,7 +138,10 @@ mod job {
             ));
         }
         if jobs().lock_recover().contains_key(&pid) {
-            return Ok(());
+            if group_alive(pid) {
+                return Ok(());
+            }
+            close_job(pid);
         }
         // SAFETY: every Win32 call in this block gets a handle created here, is checked for
         // null or failure before use, and the handles are closed on every exit path. The zeroed
@@ -254,9 +257,11 @@ mod job {
             .into_iter()
             .filter(|(pid, _, _)| descendants.contains(pid))
             .map(|(_, _, name)| {
-                name.strip_suffix(".exe")
-                    .map(str::to_string)
-                    .unwrap_or(name)
+                if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
+                    name[..name.len() - 4].to_string()
+                } else {
+                    name
+                }
             })
             .collect())
     }
@@ -385,10 +390,20 @@ mod job {
         }
         // SAFETY: `OpenProcess` takes plain values; the handle is checked for null and closed
         // once.
+        process_alive(pid)
+    }
+
+    pub(super) fn process_alive(pid: i32) -> bool {
+        if pid <= 0 {
+            return false;
+        }
+        // SAFETY: `OpenProcess` takes plain values; the handle is checked for null and closed
+        // once.
         unsafe {
             let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid as u32);
             if process.is_null() {
-                return false;
+                return io::Error::last_os_error().raw_os_error()
+                    == Some(ERROR_ACCESS_DENIED as i32);
             }
             let alive = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
             CloseHandle(process);
@@ -443,13 +458,20 @@ mod job {
         if let Some(identity) = identity {
             return identity.image.eq_ignore_ascii_case(&actual_identity.image);
         }
+        fn strip_exe(name: &str) -> &str {
+            if name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".exe") {
+                &name[..name.len() - 4]
+            } else {
+                name
+            }
+        }
         let actual_name = actual_identity
             .image
             .rsplit(['\\', '/'])
             .next()
             .unwrap_or(&actual_identity.image);
         let wanted = executable.rsplit(['\\', '/']).next().unwrap_or(executable);
-        actual_name.eq_ignore_ascii_case(wanted)
+        strip_exe(actual_name).eq_ignore_ascii_case(strip_exe(wanted))
     }
 
     pub(super) fn process_identity(pid: i32) -> Option<ProcessIdentity> {

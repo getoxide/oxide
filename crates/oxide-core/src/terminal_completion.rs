@@ -30,8 +30,15 @@ pub fn complete(
     if line.len() > 64 * 1024 || cursor > line.encode_utf16().count() {
         return Err(Error::Terminal("Invalid completion position.".into()));
     }
-    // A shell that can complete for itself (PowerShell) is asked; any other gets files and PATH
-    // commands, without evaluating anything.
+    // A shell that can complete for itself (PowerShell) is asked only when idle at its prompt;
+    // any other (or any running block) gets files and PATH commands without writing to the PTY.
+    if session.runs_block() {
+        return Ok(TerminalCompletion {
+            replacement_index: cursor,
+            replacement_length: 0,
+            matches: Vec::new(),
+        });
+    }
     static SEQUENCE: AtomicU32 = AtomicU32::new(1);
     let token = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let Some(script) = oxide_platform::terminal::completion_script(token, line, cursor) else {
@@ -126,8 +133,12 @@ fn path_completion(
         .map(|(a, b)| (format!("{a}/"), b))
         .unwrap_or((String::new(), word.as_str()));
     let directory = if let Some(relative) = parent.strip_prefix("~/") {
-        std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
+        let home = if cfg!(windows) {
+            std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+        } else {
+            std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        };
+        home.map(std::path::PathBuf::from)
             .unwrap_or_default()
             .join(relative)
     } else {
@@ -138,7 +149,7 @@ fn path_completion(
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with(prefix) && (prefix.starts_with('.') || !name.starts_with('.')) {
-                let directory = entry.file_type().is_ok_and(|t| t.is_dir());
+                let directory = entry.path().is_dir();
                 let text = format!("{parent}{name}{}", if directory { "/" } else { "" });
                 let text = if text
                     .chars()
@@ -168,7 +179,7 @@ fn path_completion(
                     let name = entry.file_name().to_string_lossy().into_owned();
                     if name.starts_with(prefix)
                         && (prefix.starts_with('.') || !name.starts_with('.'))
-                        && entry.file_type().is_ok_and(|t| t.is_file())
+                        && entry.path().is_file()
                     {
                         matches.push(TerminalMatch {
                             text: name.clone(),
