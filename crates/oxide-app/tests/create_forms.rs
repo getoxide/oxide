@@ -8,6 +8,7 @@
     reason = "integration tests: a failed unwrap or panic is a test failure"
 )]
 
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Bounds, Pixels, TestAppContext, px};
 
@@ -160,5 +161,50 @@ fn a_missing_required_field_is_explained_under_it_until_it_is_filled(cx: &mut Te
             window.try_find("issue-form-error-0").is_none(),
             "the error goes once the field is filled"
         );
+    });
+}
+
+#[gpui_kit::test]
+fn going_back_to_the_templates_with_text_asks_before_discarding(cx: &mut TestAppContext) {
+    let f = open_panel(cx, &templates_state());
+    open_bug_form(&f, cx);
+    type_into(&f, cx, "issue-create-title-input", "Crash on start");
+
+    f.update(cx, |window, cx| window.click("issue-create-back", cx));
+    cx.run_until_parked();
+    f.update(cx, |window, cx| {
+        assert!(window.has_active_dialog(cx), "Templates asks first");
+    });
+    f.update(cx, |window, cx| window.click("cancel", cx));
+    cx.run_until_parked();
+    f.update(cx, |window, cx| {
+        assert!(!window.has_active_dialog(cx));
+        assert!(
+            window.try_find("issue-create-title-input").is_some(),
+            "Keep editing stays on the form"
+        );
+    });
+
+    f.update(cx, |window, cx| window.click("issue-create-back", cx));
+    cx.run_until_parked();
+    f.update(cx, |window, cx| window.click("ok", cx));
+    cx.run_until_parked();
+    f.update(cx, |window, _| {
+        assert!(
+            window.try_find("issue-tpl-0").is_some(),
+            "Discard goes back to the templates"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn going_back_to_the_templates_from_an_untouched_form_does_not_ask(cx: &mut TestAppContext) {
+    let f = open_panel(cx, &templates_state());
+    open_bug_form(&f, cx);
+    f.update(cx, |window, cx| window.click("issue-create-back", cx));
+    cx.run_until_parked();
+    f.update(cx, |window, cx| {
+        assert!(!window.has_active_dialog(cx));
+        assert!(window.try_find("issue-tpl-0").is_some());
     });
 }

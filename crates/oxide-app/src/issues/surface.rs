@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::collapsible::Collapsible;
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
@@ -237,6 +237,9 @@ pub struct IssuesSurface {
     form_subscriptions: Vec<Subscription>,
     /// Create was pressed, so missing required fields show their error under the field.
     create_attempted: bool,
+    /// The title, body and answers the chosen template started with, to tell whether the
+    /// form holds text of the user's.
+    create_baseline: (String, String, FormAnswers),
 
     on_open_pr: Option<OpenPrCallback>,
     _poll_task: Option<Task<()>>,
@@ -397,6 +400,7 @@ impl IssuesSurface {
             form_textareas: HashMap::new(),
             form_subscriptions: Vec::new(),
             create_attempted: false,
+            create_baseline: Default::default(),
             on_open_pr: None,
             _poll_task: Some(poll_task),
             _subscriptions: subs,
@@ -1013,8 +1017,48 @@ impl IssuesSurface {
             self.create_labels.clear();
             self.create_assignees.clear();
         }
+        self.create_baseline = (
+            tpl.as_ref().map(|t| t.title.clone()).unwrap_or_default(),
+            tpl.as_ref().map(|t| t.body.clone()).unwrap_or_default(),
+            self.form_answers.clone(),
+        );
         self.chosen_template = Some(tpl);
         cx.notify();
+    }
+
+    /// Whether the New issue form holds text the user wrote, which going back would lose.
+    fn create_form_has_text(&self, cx: &gpui_kit::App) -> bool {
+        let (title, body, answers) = &self.create_baseline;
+        self.create_title_input.read(cx).value().trim() != title.trim()
+            || self.create_body_input.read(cx).value().trim() != body.trim()
+            || self.form_answers != *answers
+    }
+
+    /// Leaves the form for the template list, asking first when that would lose text.
+    fn back_to_templates(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.create_form_has_text(cx) {
+            self.chosen_template = None;
+            cx.notify();
+            return;
+        }
+        let surface = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let surface = surface.clone();
+            alert
+                .confirm()
+                .title("Discard this issue?")
+                .description("The text you wrote is lost.")
+                .ok_text("Discard")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("Keep editing")
+                .on_ok(move |_, _, cx| {
+                    let _discarded = surface.update(cx, |this, cx| {
+                        this.chosen_template = None;
+                        cx.notify();
+                    });
+                    true
+                })
+        });
     }
 
     fn submit_create(&mut self, cx: &mut Context<Self>) {
@@ -2557,13 +2601,13 @@ impl IssuesSurface {
                             .icon(IconName::ArrowLeft)
                             .label(if has_templates { "Templates" } else { "Issues" })
                             .disabled(self.submitting)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 if has_templates {
-                                    this.chosen_template = None;
+                                    this.back_to_templates(window, cx);
                                 } else {
                                     this.mode = IssuesMode::List;
+                                    cx.notify();
                                 }
-                                cx.notify();
                             })),
                     )
                     .child(
