@@ -105,6 +105,8 @@ jobs:
       - run: node tools/checks/platform-layer.mjs
       # docs/adr/README.md: ADR numbers are unique.
       - run: node tools/checks/adr-numbers.mjs
+      # ADR-0030: spacing, text sizes and radii stay on the UI scale.
+      - run: node tools/checks/ui-scale.mjs
 
   rust:
     name: rust (${{ matrix.label }})
