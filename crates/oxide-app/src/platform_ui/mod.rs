@@ -17,9 +17,10 @@ use gpui_kit::{
 use crate::assets::LucideIcon;
 use crate::shared::loading::ButtonLoadingExt as _;
 use crate::shortcuts::{ShortcutActionId, ShortcutsGlobal};
+use crate::theme::scale::{ButtonRole, chrome, icon, radius, space, text};
 
-/// Trailing inset of the macOS titlebar buttons, matching the traffic lights' leading margin.
-const TRAILING_INSET: f32 = 10.0;
+/// The widest an open error may get before it truncates (its tooltip shows all of it).
+const ERROR_MAX_WIDTH: f32 = 320.0;
 
 pub type TitlebarAction = Box<dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App) + 'static>;
 
@@ -59,7 +60,9 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
     let on_close_window = Rc::new(props.on_close_window);
 
     let mut bar = TitleBar::new()
-        .when(cfg!(target_os = "macos"), |b| b.h(px(40.0)))
+        .when(cfg!(target_os = "macos"), |b| {
+            b.h(chrome::MAC_TITLEBAR_HEIGHT)
+        })
         .bg(cx.theme().title_bar)
         .border_b_1()
         .border_color(cx.theme().title_bar_border);
@@ -78,26 +81,25 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
             // gpui-kit pads only the leading edge (for the traffic lights). On macOS nothing
             // follows our trailing buttons, so inset them to mirror the traffic lights' margin;
             // elsewhere the window controls sit to the right and provide the separation.
-            .when(cfg!(target_os = "macos"), |row| row.pr(px(TRAILING_INSET)))
+            .when(cfg!(target_os = "macos"), |row| row.pr(space::SM))
             .justify_between()
             .items_center()
-            .gap_2()
+            .gap(space::SM)
             .child(
                 h_flex()
                     .flex_1()
                     .min_w_0()
                     .h_full()
                     .items_center()
-                    .gap_2()
+                    .gap(space::SM)
                     .when(!props.sidebar_visible, |row| {
                         let on_toggle = on_toggle_sidebar.clone();
                         row.child(
                             Button::new("titlebar-show-sidebar")
                                 .ghost()
-                                .small()
-                                .size(px(26.0))
+                                .with_size(ButtonRole::Toolbar.size())
                                 .occlude()
-                                .icon(Icon::new(IconName::PanelLeftOpen).size(px(16.0)))
+                                .icon(Icon::new(IconName::PanelLeftOpen).size(icon::MD))
                                 .tooltip(show_sidebar_tip)
                                 .on_click(move |_, window, cx| {
                                     on_toggle(window, cx);
@@ -113,7 +115,7 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
             .child(
                 h_flex()
                     .items_center()
-                    .gap_1p5()
+                    .gap(space::XS)
                     .when_some(props.error_text, |row, err| {
                         let on_dismiss = on_dismiss_error.clone();
                         let err_str = err.to_string();
@@ -122,17 +124,17 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                                 .id("titlebar-error")
                                 .occlude()
                                 .items_center()
-                                .gap_1()
-                                .px_2()
-                                .py_0p5()
-                                .rounded(cx.theme().radius)
+                                .gap(space::XS)
+                                .px(space::SM)
+                                .py(space::XXS)
+                                .rounded(radius::MD)
                                 .bg(cx.theme().danger.opacity(0.12))
                                 .child(
                                     div()
                                         .id("titlebar-error-text")
-                                        .text_xs()
+                                        .text_size(text::XS)
                                         .text_color(cx.theme().danger)
-                                        .max_w(px(320.))
+                                        .max_w(px(ERROR_MAX_WIDTH))
                                         .truncate()
                                         .tooltip(move |window, cx| {
                                             gpui_kit::component::tooltip::Tooltip::new(
@@ -143,9 +145,10 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                                         .child(err.to_string()),
                                 )
                                 .child(
+                                    // Inside the error, so the error stays as tall as a toolbar button.
                                     Button::new("titlebar-error-dismiss")
                                         .ghost()
-                                        .xsmall()
+                                        .with_size(ButtonRole::DenseToolbar.size())
                                         .icon(IconName::Close)
                                         .on_click(move |_, window, cx| {
                                             on_dismiss(window, cx);
@@ -166,9 +169,10 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                             .update_tooltip
                             .unwrap_or("Download, verify, and install this update");
                         row.child(
+                            // Routine news: outlined, not the filled primary (ADR-0030, rule 5).
                             Button::new("titlebar-update")
-                                .primary()
-                                .xsmall()
+                                .outline()
+                                .with_size(ButtonRole::Toolbar.size())
                                 .occlude()
                                 .disabled(props.update_installing)
                                 .material_loading(
@@ -188,11 +192,10 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                         let on_settings = on_toggle_settings.clone();
                         Button::new("titlebar-open-settings")
                             .ghost()
-                            .small()
-                            .size(px(26.0))
+                            .with_size(ButtonRole::Toolbar.size())
                             .occlude()
                             .selected(props.settings_open)
-                            .icon(Icon::new(LucideIcon::Settings).size(px(16.0)))
+                            .icon(Icon::new(LucideIcon::Settings).size(icon::MD))
                             .tooltip(open_settings_tip)
                             .on_click(move |_, window, cx| {
                                 on_settings(window, cx);
@@ -202,8 +205,7 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                         let on_dock = on_toggle_dock.clone();
                         Button::new("titlebar-toggle-dock")
                             .ghost()
-                            .small()
-                            .size(px(26.0))
+                            .with_size(ButtonRole::Toolbar.size())
                             .occlude()
                             .selected(props.dock_visible)
                             .icon(
@@ -212,7 +214,7 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                                 } else {
                                     IconName::PanelRightOpen
                                 })
-                                .size(px(16.0)),
+                                .size(icon::MD),
                             )
                             .tooltip(toggle_dock_tip)
                             .on_click(move |_, window, cx| {

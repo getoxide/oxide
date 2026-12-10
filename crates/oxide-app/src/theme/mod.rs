@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::storage::{UiStorage, keys};
 
+pub mod scale;
+
 pub const DEFAULT_UI_FONT: &str = "Inter";
 pub const DEFAULT_MONO_FONT: &str = "JetBrains Mono";
 pub const DEFAULT_TERMINAL_FONT_SIZE: u16 = 13;
