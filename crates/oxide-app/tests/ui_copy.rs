@@ -188,7 +188,7 @@ fn user_text() -> Vec<Literal> {
         .collect()
 }
 
-fn assert_none(rule: &str, offenders: Vec<String>) {
+fn assert_none(rule: &str, offenders: &[String]) {
     assert!(
         offenders.is_empty(),
         "{rule}:\n  {}",
@@ -205,11 +205,11 @@ fn contains_word(text: &str, word: &str) -> bool {
 fn the_ui_says_language_server_not_lsp() {
     assert_none(
         "write \"language server\", not \"LSP\"",
-        user_text()
+        &user_text()
             .iter()
             .filter(|lit| contains_word(&lit.text, "LSP"))
             .map(Literal::at)
-            .collect(),
+            .collect::<Vec<_>>(),
     );
 }
 
@@ -217,11 +217,11 @@ fn the_ui_says_language_server_not_lsp() {
 fn no_tooltip_says_click_to() {
     assert_none(
         "describe the result, not the gesture: no \"Click to…\"",
-        user_text()
+        &user_text()
             .iter()
             .filter(|lit| lit.text.contains("Click to"))
             .map(Literal::at)
-            .collect(),
+            .collect::<Vec<_>>(),
     );
 }
 
@@ -235,7 +235,7 @@ fn appears_mid_sentence(text: &str, needle: &str) -> bool {
 
 #[test]
 fn pull_requests_and_the_right_panel_have_one_name_each() {
-    let offenders = user_text()
+    let offenders: Vec<String> = user_text()
         .iter()
         .filter(|lit| {
             let text = &lit.text;
@@ -255,7 +255,7 @@ fn pull_requests_and_the_right_panel_have_one_name_each() {
         .collect();
     assert_none(
         "write \"Pull requests\" for the tab, \"pull request\" in sentences and \"Issues and pull requests\" for the right panel",
-        offenders,
+        &offenders,
     );
 }
 
@@ -351,7 +351,7 @@ fn title_case_words(text: &str) -> Vec<String> {
 
 #[test]
 fn labels_menu_items_and_buttons_are_sentence_case() {
-    let offenders = user_text()
+    let offenders: Vec<String> = user_text()
         .iter()
         .filter(|lit| is_label_position(&lit.context) || lit.text.ends_with('…'))
         .filter_map(|lit| {
@@ -359,12 +359,12 @@ fn labels_menu_items_and_buttons_are_sentence_case() {
             (!words.is_empty()).then(|| format!("{} ({})", lit.at(), words.join(", ")))
         })
         .collect();
-    assert_none("write labels in sentence case", offenders);
+    assert_none("write labels in sentence case", &offenders);
 }
 
 #[test]
 fn routine_messages_end_without_an_exclamation_mark_and_use_one_ellipsis_character() {
-    let offenders = user_text()
+    let offenders: Vec<String> = user_text()
         .iter()
         .filter(|lit| {
             (is_label_position(&lit.context) && lit.text.trim_end().ends_with('!'))
@@ -374,7 +374,7 @@ fn routine_messages_end_without_an_exclamation_mark_and_use_one_ellipsis_charact
         .collect();
     assert_none(
         "no \"!\" in routine feedback, and \"…\" instead of three periods",
-        offenders,
+        &offenders,
     );
 }
 
@@ -388,7 +388,7 @@ const BROWSER_LINK_CALLS: &[&str] = &[
 
 #[test]
 fn the_pointing_hand_only_appears_over_links_that_open_a_browser() {
-    let mut offenders = Vec::new();
+    let mut offenders: Vec<String> = Vec::new();
     for (name, source) in app_sources() {
         let lines: Vec<&str> = source.lines().collect();
         for (index, line) in lines.iter().enumerate() {
@@ -404,6 +404,6 @@ fn the_pointing_hand_only_appears_over_links_that_open_a_browser() {
     }
     assert_none(
         "in-app commands are buttons: the pointing hand is only for browser links",
-        offenders,
+        &offenders,
     );
 }
