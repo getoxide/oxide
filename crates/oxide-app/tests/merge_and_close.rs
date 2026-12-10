@@ -258,6 +258,29 @@ fn merge_button_and_method_menu_work_from_the_keyboard(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn a_disabled_merge_explains_why_on_hover_and_next_to_it(cx: &mut TestAppContext) {
+    let f = open_panel(
+        cx,
+        prs_state(&[pr_json(5, "Add the parser", "feat/parser", "DIRTY")]),
+    );
+    open_pr(&f, cx, 5);
+    f.update(cx, |window, _| {
+        let main = window.find("pr-merge-split-main");
+        let reason = "This branch has conflicts with main. Resolve them to merge.";
+        assert_eq!(main.description(), Some(reason), "the hover tooltip says why");
+        let note = window.find("pr-merge-disabled-reason");
+        assert!(note.visible(), "the reason is written next to the button");
+        assert!(
+            note.bounds().top() >= main.bounds().bottom() - px(1.),
+            "the reason sits under the merge button"
+        );
+    });
+    f.update(cx, |window, cx| window.click("pr-merge-split-main", cx));
+    cx.run_until_parked();
+    f.update(cx, |window, cx| assert!(!window.has_active_dialog(cx), "Merge is disabled"));
+}
+
+#[gpui_kit::test]
 fn merge_asks_for_confirmation_and_merges_only_after_merge_is_pressed(cx: &mut TestAppContext) {
     let f = open_panel(
         cx,

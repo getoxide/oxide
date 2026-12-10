@@ -35,7 +35,7 @@ use super::card_status;
 use super::logic::{
     MergeBox, MergeRowKind, RowState, Tone, Verdict, any_pull_request_left, conflicts_recomputing,
     count_deciding_checks, dedupe_checks, default_merge_method, format_create_pr_error,
-    mark_conflicts_recomputing, merge_action_label, merge_box_as, merge_confirmation, merge_method_help,
+    mark_conflicts_recomputing, merge_action_label, merge_box_as, merge_confirmation, merge_disabled_reason, merge_method_help,
     merge_method_label, restore_conflicts,
 };
 use super::merged_pr_linger_duration;
@@ -3864,6 +3864,7 @@ impl PullRequestsSurface {
         let auto = self.auto_merge || (can_auto_merge && !self.manual_merge_chosen);
         let checks_running = count_deciding_checks(&d.checks).pending > 0;
         let waiting_for_checks = !auto && checks_running;
+        let submitting_now = self.submitting;
         let risky = verdict == Verdict::Blocked && !auto && !waiting_for_checks;
 
         let (main_label, main_icon): (SharedString, LucideIcon) =
@@ -3888,6 +3889,10 @@ impl PullRequestsSurface {
                     },
                 )
             };
+
+        let disabled_reason = (!submitting_now && !auto)
+            .then(|| merge_disabled_reason(d.merge_state, checks_running, &d.pull_request.base))
+            .flatten();
 
         let entity_merge = cx.entity();
         let entity_menu = cx.entity();
@@ -3932,8 +3937,8 @@ impl PullRequestsSurface {
                                     menu_label: "Merge options".into(),
                                     tooltip: if auto_merge_on {
                                         Some("Disable auto-merge for this pull request".into())
-                                    } else if waiting_for_checks {
-                                        Some("Waiting for checks to finish".into())
+                                    } else if let Some(reason) = disabled_reason.clone() {
+                                        Some(reason.into())
                                     } else {
                                         auto.then(|| {
                                             "Merge by itself once the required checks pass".into()
@@ -4008,6 +4013,17 @@ impl PullRequestsSurface {
                             )),
                     ),
             )
+            .when_some(disabled_reason, |col, reason| {
+                col.child(
+                    div()
+                        .id("pr-merge-disabled-reason")
+                        .test_support()
+                        .w_full()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child(reason),
+                )
+            })
             .into_any_element()
     }
 }
