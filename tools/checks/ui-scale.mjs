@@ -7,7 +7,13 @@
 // text size and corner radius, as `px(N)`, `rems(N)` or a GPUI shorthand such as `.gap_1p5()`.
 // Lengths are compared in pixels at the default UI font (1 rem = 16 px). A length named by a
 // token (`crate::theme::scale`) is not a literal, so it always passes.
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+
+/** The sources scanned: the app's UI code. */
+export const SCANNED = "crates/oxide-app/src";
+export const BASELINE_FILE = "tools/checks/ui-scale-baseline.json";
 
 /** The scale, in pixels at the default UI font. 0 is "none" and always allowed. */
 export const SCALE = {
@@ -64,4 +70,76 @@ export function findOffScale(source) {
     check("radius", match.index, RADIUS_SHORTHAND[match[1]]);
   }
   return found.sort((a, b) => a.index - b.index).map(({ line, kind, value }) => ({ line, kind, value }));
+}
+
+function* rustFiles(directory) {
+  // A directory that cannot be read must fail the check, not pass it.
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    if (entry.isDirectory()) yield* rustFiles(join(directory, entry.name));
+    else if (entry.name.endsWith(".rs")) yield join(directory, entry.name);
+  }
+}
+
+/** Every app source with off-scale values, as `{ [file]: [{ line, kind, value }] }`, files in path order. */
+export function scanOffScale(root) {
+  const files = {};
+  for (const path of [...rustFiles(join(root, SCANNED))].sort()) {
+    const found = findOffScale(readFileSync(path, "utf8"));
+    if (found.length > 0) files[relative(root, path).split(sep).join("/")] = found;
+  }
+  return files;
+}
+
+/**
+ * Compares counts to the baseline. `grew` lists files above their allowance (a file not in the
+ * baseline allows none); `shrunk` lists files whose entry must be lowered or removed.
+ */
+export function compareBaseline(scanned, baseline) {
+  const grew = [];
+  const shrunk = [];
+  for (const [file, found] of Object.entries(scanned)) {
+    const allowed = baseline[file] ?? 0;
+    if (found.length > allowed) grew.push({ file, allowed, found: found.length, values: found });
+  }
+  for (const [file, allowed] of Object.entries(baseline)) {
+    const count = scanned[file]?.length ?? 0;
+    if (count < allowed) shrunk.push({ file, allowed, found: count });
+  }
+  return { grew, shrunk };
+}
+
+const HOW_TO_FIX =
+  "Use the tokens in crates/oxide-app/src/theme/scale.rs: spacing 2/4/8/12/16/24/32 px, text 12/14/16/18/20 px, radii 4/6/8 px or fully round. A value off the scale needs a reason in review. See ADR-0030.";
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const root = fileURLToPath(new URL("../../", import.meta.url));
+  const github = process.env.GITHUB_ACTIONS === "true";
+  const report = (message, file, line) => console.error(github && file ? `::error file=${file}${line ? `,line=${line}` : ""}::${message}` : message);
+  const scanned = scanOffScale(root);
+  const baseline = JSON.parse(readFileSync(join(root, BASELINE_FILE), "utf8"));
+
+  if (process.argv.includes("--write-baseline")) {
+    const { grew } = compareBaseline(scanned, baseline);
+    for (const { file, allowed, found } of grew) {
+      console.error(`${file} has ${found} off-scale values, above its baseline of ${allowed}. The baseline only shrinks: use the scale tokens.`);
+    }
+    if (grew.length > 0) process.exit(1);
+    const next = Object.fromEntries(Object.entries(scanned).map(([file, found]) => [file, found.length]));
+    writeFileSync(join(root, BASELINE_FILE), `${JSON.stringify(next, null, 2)}\n`);
+    console.log(`Baseline written: ${Object.keys(next).length} files, ${Object.values(next).reduce((sum, count) => sum + count, 0)} off-scale values.`);
+    process.exit(0);
+  }
+
+  const { grew, shrunk } = compareBaseline(scanned, baseline);
+  for (const { file, allowed, found, values } of grew) {
+    for (const { line, kind, value } of values) {
+      report(`${file}:${line}: ${kind} ${value} px is off the UI scale (${found} in this file, baseline ${allowed}). ${HOW_TO_FIX}`, file, line);
+    }
+  }
+  for (const { file, allowed, found } of shrunk) {
+    report(`${file} now has ${found} off-scale values, below its baseline of ${allowed}. Lower the baseline so it cannot grow back: node tools/checks/ui-scale.mjs --write-baseline`, BASELINE_FILE);
+  }
+  const failed = grew.length > 0 || shrunk.length > 0;
+  if (!failed) console.log("Spacing, text sizes and radii stay on the UI scale (or within the baseline).");
+  process.exitCode = failed ? 1 : 0;
 }

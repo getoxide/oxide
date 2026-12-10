@@ -1,6 +1,19 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { findOffScale } from "./ui-scale.mjs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { compareBaseline, findOffScale, scanOffScale } from "./ui-scale.mjs";
+
+function repo(t, files) {
+  const root = mkdtempSync(join(tmpdir(), "oxide-ui-scale-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), text);
+  }
+  return root;
+}
 
 const found = (source) => findOffScale(source).map(({ line, kind, value }) => `${line}:${kind}:${value}`);
 
@@ -41,4 +54,33 @@ test("comments, strings and named tokens are not literals", () => {
     "/* .rounded_xs() */",
   ].join("\n");
   assert.deepEqual(found(source), []);
+});
+
+test("only the app's sources are scanned", (t) => {
+  const root = repo(t, {
+    "crates/oxide-app/src/workspace/shell.rs": ".gap(px(6.0))\n.p(px(8.0))\n",
+    "crates/oxide-app/src/theme/scale.rs": ".p(px(8.0))\n",
+    "crates/oxide-core/src/lib.rs": ".gap(px(6.0))\n",
+    "crates/oxide-app/tests/ui.rs": ".gap(px(6.0))\n",
+  });
+  assert.deepEqual(Object.keys(scanOffScale(root)), ["crates/oxide-app/src/workspace/shell.rs"]);
+});
+
+test("an off-scale value in a file outside the baseline fails, and the baseline only shrinks", () => {
+  const scanned = {
+    "crates/oxide-app/src/workspace/shell.rs": [{ line: 3, kind: "spacing", value: 6 }],
+    "crates/oxide-app/src/issues/mod.rs": [{ line: 9, kind: "text", value: 13 }],
+  };
+  const { grew, shrunk } = compareBaseline(scanned, {
+    "crates/oxide-app/src/workspace/shell.rs": 1,
+    "crates/oxide-app/src/settings/mod.rs": 4,
+  });
+  assert.deepEqual(grew.map(({ file, allowed, found }) => [file, allowed, found]), [["crates/oxide-app/src/issues/mod.rs", 0, 1]]);
+  assert.deepEqual(shrunk.map(({ file, allowed, found }) => [file, allowed, found]), [["crates/oxide-app/src/settings/mod.rs", 4, 0]]);
+});
+
+test("a file that gains a value above its baseline fails", () => {
+  const scanned = { "crates/oxide-app/src/a.rs": [{ line: 1, kind: "spacing", value: 6 }, { line: 2, kind: "spacing", value: 10 }] };
+  const { grew } = compareBaseline(scanned, { "crates/oxide-app/src/a.rs": 1 });
+  assert.equal(grew.length, 1);
 });
