@@ -8185,7 +8185,7 @@ fn context_menu_escape_returns_focus_to_its_row(cx: &mut TestAppContext) {
     draw_frames(cx, handle);
     cx.update_window(handle, |_, window, _| {
         assert!(
-            window.try_find_by_label("Rename").is_some(),
+            window.try_find_by_label("Rename…").is_some(),
             "the row's context menu must open"
         );
     })
@@ -8195,7 +8195,7 @@ fn context_menu_escape_returns_focus_to_its_row(cx: &mut TestAppContext) {
     draw_frames(cx, handle);
     cx.update_window(handle, |_, window, _| {
         assert!(
-            window.try_find_by_label("Rename").is_none(),
+            window.try_find_by_label("Rename…").is_none(),
             "Esc must close the context menu"
         );
         assert_eq!(

@@ -20,7 +20,7 @@ pub enum SidebarMenuItem {
 impl SidebarMenuItem {
     pub fn label(self) -> SharedString {
         match self {
-            Self::Rename => "Rename".into(),
+            Self::Rename => "Rename…".into(),
             Self::NewTerminalHere => "New terminal here".into(),
             Self::AddAsProject => "Add as Project".into(),
             Self::Reveal => crate::shared::menu::reveal_label(),
@@ -116,7 +116,7 @@ mod tests {
         assert_eq!(
             row,
             [
-                "Rename",
+                "Rename…",
                 "New terminal here",
                 &reveal,
                 "Copy path",

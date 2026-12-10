@@ -769,7 +769,7 @@ impl WorkspaceShell {
         let dialog_id = window.open_dialog(cx, move |dialog, _, _| {
             let on_close_restore = Arc::clone(&restore_terminal_focus);
             dialog
-                .title("New Terminal")
+                .title("New terminal")
                 .w(px(520.0))
                 .on_close(move |_, window, cx| {
                     let restore = Arc::clone(&on_close_restore);
@@ -1604,7 +1604,7 @@ impl WorkspaceShell {
         let palette = OxideTheme::read(cx).palette;
         let shortcuts = cx.global::<ShortcutsGlobal>();
         let new_tip =
-            shortcuts.title_with_shortcut("New terminal", ShortcutActionId::NewTerminalPicker);
+            shortcuts.title_with_shortcut("New terminal…", ShortcutActionId::NewTerminalPicker);
         let model_for_reset = self.model.clone();
         let model_for_files_reset = self.model.clone();
         let model_for_files_drag = self.model.clone();
@@ -1708,7 +1708,7 @@ impl WorkspaceShell {
                                     .text_size(text::SM)
                                     .font_medium()
                                     .icon(IconName::Plus)
-                                    .label("New terminal")
+                                    .label("New terminal…")
                                     .tooltip(new_tip)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_new_terminal_picker(window, cx);

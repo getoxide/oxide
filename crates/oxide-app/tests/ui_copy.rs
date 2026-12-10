@@ -18,6 +18,8 @@ struct Literal {
     line: usize,
     text: String,
     source_line: String,
+    /// The literal's line and the three before it, where a call that spans lines names its role.
+    context: String,
 }
 
 impl Literal {
@@ -136,6 +138,8 @@ fn literals_of(file: &str, source: &str) -> Vec<Literal> {
                     line: start_line,
                     text: source[start..j.min(bytes.len())].to_string(),
                     source_line: lines.get(start_line - 1).unwrap_or(&"").to_string(),
+                    context: lines[start_line.saturating_sub(4)..start_line.min(lines.len())]
+                        .join("\n"),
                 });
                 i = j + 1;
             }
@@ -286,11 +290,24 @@ fn title_case_words(text: &str) -> Vec<String> {
 fn labels_menu_items_and_buttons_are_sentence_case() {
     let offenders = user_text()
         .iter()
-        .filter(|lit| is_label_position(&lit.source_line) || lit.text.ends_with('…'))
+        .filter(|lit| is_label_position(&lit.context) || lit.text.ends_with('…'))
         .filter_map(|lit| {
             let words = title_case_words(&lit.text);
             (!words.is_empty()).then(|| format!("{} ({})", lit.at(), words.join(", ")))
         })
         .collect();
     assert_none("write labels in sentence case", offenders);
+}
+
+#[test]
+fn routine_messages_end_without_an_exclamation_mark_and_use_one_ellipsis_character() {
+    let offenders = user_text()
+        .iter()
+        .filter(|lit| {
+            (is_label_position(&lit.context) && lit.text.trim_end().ends_with('!'))
+                || lit.text.contains("...")
+        })
+        .map(Literal::at)
+        .collect();
+    assert_none("no \"!\" in routine feedback, and \"…\" instead of three periods", offenders);
 }

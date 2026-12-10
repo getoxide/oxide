@@ -982,7 +982,7 @@ impl Render for FilesView {
                                             .ghost()
                                             .xsmall()
                                             .icon(IconName::Plus)
-                                            .tooltip("New file")
+                                            .tooltip("New file…")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.start_new_file(window, cx);
                                             })),
@@ -1403,7 +1403,7 @@ impl Render for FilesView {
                                                             IconName::Copy
                                                         })
                                                         .tooltip(if is_copied {
-                                                            "Copied!"
+                                                            "Copied"
                                                         } else {
                                                             "Copy path"
                                                         })
