@@ -188,6 +188,75 @@ fn painted_text(window: &gpui_kit::Window) -> String {
         .join("\n")
 }
 
+/// Moves focus with `key` (Tab or Shift-Tab) until the element `id` has keyboard focus.
+fn tab_to(f: &Fixture, cx: &mut TestAppContext, key: &str, id: &'static str) {
+    for _ in 0..60 {
+        let focused = f.update(cx, |window, _| {
+            window.try_find(id).and_then(|e| e.focused()) == Some(true)
+        });
+        if focused {
+            return;
+        }
+        f.update(cx, |window, cx| window.press(key, cx));
+        cx.run_until_parked();
+    }
+    panic!("{key} never reached {id}");
+}
+
+#[gpui_kit::test]
+fn merge_button_and_method_menu_work_from_the_keyboard(cx: &mut TestAppContext) {
+    let f = open_panel(
+        cx,
+        prs_state(&[pr_json(5, "Add the parser", "feat/parser", "CLEAN")]),
+    );
+    open_pr(&f, cx, 5);
+    let before = f.update(cx, |window, _| {
+        window.find("pr-merge-split-main").label().unwrap().to_string()
+    });
+
+    // The Terminal composer keeps Tab for the shell, so the panel after it is reached
+    // backwards from the titlebar.
+    f.update(cx, |window, cx| window.press("tab", cx));
+    tab_to(&f, cx, "shift-tab", "pr-merge-split-main");
+    f.update(cx, |window, cx| window.press("tab", cx));
+    cx.run_until_parked();
+    f.update(cx, |window, _| {
+        assert_eq!(
+            window.find("pr-merge-split-toggle").focused(),
+            Some(true),
+            "Tab moves from the merge button to its method menu"
+        );
+    });
+
+    f.update(cx, |window, cx| window.press("enter", cx));
+    cx.run_until_parked();
+    f.update(cx, |window, _| {
+        assert!(window.try_find("pr-method-opt-0").is_some(), "Enter opens the method menu");
+    });
+    // The first method is the current one; ↓ moves past it to the next, Enter picks that.
+    for key in ["down", "down", "enter"] {
+        f.update(cx, |window, cx| window.press(key, cx));
+        cx.run_until_parked();
+    }
+    let after = f.update(cx, |window, _| {
+        assert!(window.try_find("pr-method-opt-0").is_none(), "choosing closes the menu");
+        window.find("pr-merge-split-main").label().unwrap().to_string()
+    });
+    assert_ne!(after, before, "↓ and Enter choose another merge method");
+
+    f.update(cx, |window, cx| window.press("shift-tab", cx));
+    cx.run_until_parked();
+    f.update(cx, |window, _| {
+        assert_eq!(window.find("pr-merge-split-main").focused(), Some(true));
+    });
+    f.update(cx, |window, cx| window.press("space", cx));
+    cx.run_until_parked();
+    f.update(cx, |window, cx| {
+        assert!(window.has_active_dialog(cx), "Space on Merge opens the confirmation");
+    });
+    assert!(f.calls_starting(&["pr", "merge"]).is_empty());
+}
+
 #[gpui_kit::test]
 fn merge_asks_for_confirmation_and_merges_only_after_merge_is_pressed(cx: &mut TestAppContext) {
     let f = open_panel(
