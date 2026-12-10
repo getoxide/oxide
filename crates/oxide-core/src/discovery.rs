@@ -10,12 +10,10 @@ use std::sync::Mutex;
 use rayon::prelude::*;
 
 /// How many folders below a scan root are looked into (the root is depth 0).
-const MAX_DEPTH: usize = 5;
+const MAX_DEPTH: usize = 4;
 
-/// Dependency, build, and OS application-data folders; nothing worth finding lives in them.
+/// Dependency and build folders; nothing worth finding lives in them.
 const SKIPPED: &[&str] = &[
-    "AppData",
-    "Library",
     "node_modules",
     "target",
     "build",
@@ -27,14 +25,27 @@ const SKIPPED: &[&str] = &[
     "Pods",
 ];
 
-/// Scan root for repository discovery: the user's home directory, so repositories
-/// in any folder (such as `Documents`, `Desktop`, `source/repos`, or custom paths)
-/// are found without manual configuration.
+/// Conventional project folders, resolved against the user's home without configuration.
 pub fn default_roots(user_home: &Path) -> Vec<PathBuf> {
-    if user_home.as_os_str().is_empty() {
-        return Vec::new();
-    }
-    vec![user_home.to_path_buf()]
+    [
+        "Developer",
+        "developer",
+        "Projects",
+        "projects",
+        "Code",
+        "code",
+        "dev",
+        "src",
+        "workspace",
+        "Workspace",
+        "repos",
+        "Repos",
+        "source/repos",
+        "Documents/GitHub",
+    ]
+    .iter()
+    .map(|folder| user_home.join(folder))
+    .collect()
 }
 
 /// Canonical (symlink-resolved) paths of every repository under `roots`, sorted.
