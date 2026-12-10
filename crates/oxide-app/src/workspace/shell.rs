@@ -129,8 +129,6 @@ pub struct WorkspaceShell {
     settings_view: Entity<SettingsView>,
     menu_bar: Entity<AppMenuBar>,
     renaming_tab: Option<RenamingTab>,
-    /// The Terminal whose sidebar row is under the pointer.
-    hovered_terminal: Option<u32>,
     /// Scrolls the Terminals view; brings a new or newly selected Terminal into view.
     sidebar_scroll: ScrollHandle,
     /// The Terminal the Terminals view last scrolled to.
@@ -309,7 +307,6 @@ impl WorkspaceShell {
             settings_view,
             menu_bar,
             renaming_tab: None,
-            hovered_terminal: None,
             sidebar_scroll: ScrollHandle::new(),
             sidebar_scrolled_to: Cell::new(None),
             last_synced: None,
@@ -1034,6 +1031,7 @@ impl WorkspaceShell {
             .as_ref()
             .is_some_and(|renaming| renaming.tab_id == tab_id);
         let title = terminal_display_title(tab);
+        let title_text = title.clone();
         let menu_items = terminal_row_menu(
             project_id.is_some(),
             tab.folder.is_some(),
@@ -1041,7 +1039,6 @@ impl WorkspaceShell {
         );
         let agent = tab.running.as_ref().and_then(|running| running.agent);
         let status = tab.status;
-        let is_hovered = self.hovered_terminal == Some(tab_id);
 
         let model_select = self.model.clone();
         let model_close = self.model.clone();
@@ -1101,17 +1098,6 @@ impl WorkspaceShell {
         h_flex()
             .id(("sidebar-terminal", tab_id))
             .test_support()
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                let next = if *hovered {
-                    Some(tab_id)
-                } else {
-                    this.hovered_terminal.filter(|id| *id != tab_id)
-                };
-                if this.hovered_terminal != next {
-                    this.hovered_terminal = next;
-                    cx.notify();
-                }
-            }))
             .relative()
             .w_full()
             .min_h(px(30.0))
@@ -1215,29 +1201,28 @@ impl WorkspaceShell {
                     .child(title_el),
             )
             .child(
-                // The close button takes room only under the pointer, so the status mark sits at
-                // the row's edge. A hover style can't do this: it repaints but doesn't lay out.
                 h_flex()
                     .gap_1()
                     .items_center()
                     .when_some(status, |el, status| {
                         el.child(status_mark(status, tab_id, &palette))
                     })
-                    .when(is_hovered, |el| {
-                        el.child(
-                            Button::new(("sidebar-close-terminal", tab_id))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Close)
-                                .tooltip("Close terminal")
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    model_close.update(cx, |m, cx| {
-                                        m.request_close_terminal(tab_id, window, cx)
-                                    });
-                                }),
-                        )
-                    }),
+                    // Always there, so it can be found and hit without hovering first; quiet
+                    // until the pointer reaches it.
+                    .child(
+                        Button::new(("sidebar-close-terminal", tab_id))
+                            .ghost()
+                            .with_size(ButtonRole::Toolbar.size())
+                            .icon(Icon::new(IconName::Close).text_color(palette.text_disabled))
+                            .accessibility_label(format!("Close terminal \"{title_text}\""))
+                            .tooltip("Close terminal")
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                model_close.update(cx, |m, cx| {
+                                    m.request_close_terminal(tab_id, window, cx)
+                                });
+                            }),
+                    ),
             )
     }
 
@@ -1256,7 +1241,6 @@ impl WorkspaceShell {
         let group_status = folded
             .then(|| TerminalStatus::most_urgent(tabs.iter().filter_map(|t| t.status)))
             .flatten();
-        let group_name: SharedString = format!("sidebar-group-{pid}").into();
         let model_fold = self.model.clone();
         let model_new = self.model.clone();
         let model_menu = self.model.clone();
@@ -1270,7 +1254,6 @@ impl WorkspaceShell {
             .role(Role::Button)
             .aria_label(SharedString::from(project.name.clone()))
             .aria_expanded(!folded)
-            .group(group_name.clone())
             .relative()
             .w_full()
             .mt(space::XS)
@@ -1381,27 +1364,23 @@ impl WorkspaceShell {
                             div()
                                 .text_size(text::XS)
                                 .text_color(palette.text_disabled)
-                                .group_hover(group_name.clone(), |s| s.opacity(0.0))
                                 .child(format!("{count}")),
                         )
                     })
+                    // Always there, so it can be found and hit without hovering first.
                     .child(
-                        div()
-                            .opacity(0.0)
-                            .group_hover(group_name, |s| s.opacity(1.0))
-                            .child(
-                                Button::new(("group-new", pid))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Plus)
-                                    .tooltip(SidebarMenuItem::NewTerminalHere.label())
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        model_new.update(cx, |m, cx| {
-                                            m.open_terminal_for_project(pid, cx);
-                                        });
-                                    }),
-                            ),
+                        Button::new(("group-new", pid))
+                            .ghost()
+                            .with_size(ButtonRole::Toolbar.size())
+                            .icon(Icon::new(IconName::Plus).text_color(palette.text_disabled))
+                            .accessibility_label(format!("New terminal in {}", project.name))
+                            .tooltip(SidebarMenuItem::NewTerminalHere.label())
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                model_new.update(cx, |m, cx| {
+                                    m.open_terminal_for_project(pid, cx);
+                                });
+                            }),
                     ),
             )
             .into_any_element()

@@ -106,3 +106,71 @@ fn clicking_elsewhere_during_a_rename_keeps_the_typed_name(cx: &mut TestAppConte
     })
     .unwrap();
 }
+
+/// A window with a Project `demo` holding one Terminal.
+fn open_with_project(
+    cx: &mut TestAppContext,
+) -> (
+    tempfile::TempDir,
+    AnyWindowHandle,
+    Entity<WorkspaceShell>,
+    u32,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo = temp.path().join("demo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let core = Arc::new(Core::open(temp.path().join("oxide")).expect("open core"));
+    let project = core
+        .add_project(repo.to_str().unwrap())
+        .expect("add project");
+    let (handle, shell) = open_window(cx, &core);
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.load_projects(cx);
+            m.open_terminal(Some(project.id), cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    (temp, handle, shell, project.id)
+}
+
+#[gpui_kit::test]
+fn row_close_and_group_new_are_named_24_px_targets_without_hover(cx: &mut TestAppContext) {
+    let (_temp, handle, shell, project_id) = open_with_project(cx);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tab = shell
+            .read(cx)
+            .model()
+            .read(cx)
+            .tabs
+            .iter()
+            .find(|t| t.project_id == Some(project_id))
+            .expect("project terminal")
+            .clone();
+
+        let close = window.find(("sidebar-close-terminal", tab.id));
+        assert!(
+            close.visible(),
+            "the row's close button shows without hover"
+        );
+        assert!(close.bounds().size.width >= px(24.) && close.bounds().size.height >= px(24.));
+        assert_eq!(
+            close.label(),
+            Some(format!("Close terminal \"{}\"", tab.name).as_str())
+        );
+
+        let new = window.find(("group-new", project_id));
+        assert!(
+            new.visible(),
+            "the group's new terminal button shows without hover"
+        );
+        assert!(new.bounds().size.width >= px(24.) && new.bounds().size.height >= px(24.));
+        assert_eq!(new.label(), Some("New terminal in demo"));
+    })
+    .unwrap();
+}
