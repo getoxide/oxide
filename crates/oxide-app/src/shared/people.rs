@@ -106,6 +106,7 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
             Some(render_user_picker_popover(
                 format!("{id_prefix}-reviewers"),
                 "Request review from",
+                "Edit reviewers",
                 pid,
                 busy,
                 Arc::clone(cand),
@@ -148,6 +149,7 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
         Some(render_user_picker_popover(
             format!("{id_prefix}-assignees"),
             "Assign up to 10 people",
+            "Edit assignees",
             pid,
             busy,
             Arc::clone(cand),
@@ -298,6 +300,7 @@ fn render_picker_header(title: &'static str, busy: bool, cx: &App) -> AnyElement
 fn render_user_picker_popover(
     id_prefix: String,
     title: &'static str,
+    trigger_name: &'static str,
     project_id: Option<u32>,
     busy: bool,
     candidates: Arc<PullRequestCandidates>,
@@ -312,8 +315,8 @@ fn render_user_picker_popover(
         .ghost()
         .xsmall()
         .icon(LucideIcon::Settings)
-        .accessibility_label(format!("Edit {}", title.to_lowercase()))
-        .tooltip(format!("Edit {}", title.to_lowercase()));
+        .accessibility_label(trigger_name)
+        .tooltip(trigger_name);
 
     Popover::new(SharedString::from(format!("{id_prefix}-popover")))
         .anchor(Anchor::TopRight)

@@ -66,9 +66,44 @@ fn unnamed(window: &Window, screen: &str) -> Vec<String> {
         .collect()
 }
 
+/// The visible actionable elements of the last frame smaller than 24×24 px.
+fn too_small(window: &Window, screen: &str) -> Vec<String> {
+    window
+        .elements()
+        .into_iter()
+        .filter(|element| element.visible())
+        .filter(|element| {
+            element
+                .role()
+                .is_some_and(|role| ACTIONABLE.contains(&role))
+        })
+        .filter(|element| {
+            let size = element.bounds().size;
+            size.width < gpui_kit::px(24.) || size.height < gpui_kit::px(24.)
+        })
+        .map(|element| {
+            let id = element
+                .path()
+                .last()
+                .map(|id| format!("{id:?}"))
+                .unwrap_or_default();
+            format!(
+                "{screen}: {:?} {id} {:?} {:?}",
+                element.role(),
+                element.label(),
+                element.bounds().size
+            )
+        })
+        .collect()
+}
+
 fn scan(f: &Fixture, cx: &mut TestAppContext, screen: &str, found: &mut Vec<String>) {
     cx.run_until_parked();
     found.extend(f.update(cx, |window, _| unnamed(window, screen)));
+    let small = f.update(cx, |window, _| too_small(window, screen));
+    for s in small {
+        eprintln!("SMALL {s}");
+    }
 }
 
 fn state() -> serde_json::Value {
@@ -87,10 +122,18 @@ fn every_actionable_element_has_an_accessible_name(cx: &mut TestAppContext) {
     scan(&f, cx, "main window and issues", &mut found);
     open_issue(&f, cx, 7);
     scan(&f, cx, "issue detail", &mut found);
+    // A name says what the button does, not the picker's heading.
+    f.update(cx, |window, _| {
+        assert!(window.try_find_by_label("Edit assignees").is_some());
+        assert!(window.try_find_by_label("Edit labels").is_some());
+    });
 
     // The Pull requests Surface, its list and a detail.
     open_pr(&f, cx, 12);
     scan(&f, cx, "pull request detail", &mut found);
+    f.update(cx, |window, _| {
+        assert!(window.try_find_by_label("Edit reviewers").is_some());
+    });
     f.update(cx, |window, cx| window.press("escape", cx));
     scan(&f, cx, "pull request list", &mut found);
 
