@@ -96,7 +96,7 @@ pub fn language_display_label(language: &str) -> &'static str {
         "proto" => "Protobuf",
         "cmake" => "CMake",
         "diff" => "Diff",
-        _ => "Plain Text",
+        _ => "Plain text",
     }
 }
 

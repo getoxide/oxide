@@ -1241,7 +1241,7 @@ impl Render for FilesView {
                                                     SharedString::from(format!(
                                                         "ctx-file-new-file-{p_new_file}"
                                                     )),
-                                                    "New File…",
+                                                    "New file…",
                                                     Some(IconName::Plus),
                                                     true,
                                                     move |_, window, cx| {
@@ -1259,7 +1259,7 @@ impl Render for FilesView {
                                                     SharedString::from(format!(
                                                         "ctx-file-new-folder-{p_new_dir}"
                                                     )),
-                                                    "New Folder…",
+                                                    "New folder…",
                                                     Some(IconName::Folder),
                                                     true,
                                                     move |_, window, cx| {

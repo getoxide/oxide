@@ -1709,11 +1709,11 @@ impl CodeWorkbenchView {
             alert
                 .title("Trust this Project?")
                 .description(
-                    "Trusting enables language servers, which may run build scripts, proc macros, and workspace plugins from this repository. Restricted Mode keeps plain syntax highlighting without running workspace code.",
+                    "Trusting enables language servers, which may run build scripts, proc macros, and workspace plugins from this repository. Restricted mode keeps plain syntax highlighting without running workspace code.",
                 )
                 .confirm()
                 .ok_text("Trust Project")
-                .cancel_text("Continue in Restricted Mode")
+                .cancel_text("Continue in restricted mode")
                 .on_ok(move |_, _, cx| {
                     entity_ok.update(cx, |this, cx| this.trust_project(cx));
                     true
@@ -3173,7 +3173,7 @@ impl CodeWorkbenchView {
         let dialog_id = window.open_dialog(cx, move |dialog, _, _| {
             let weak_close = weak_close.clone();
             dialog
-                .title("Go to Line")
+                .title("Go to line")
                 .w(px(460.))
                 .on_close(move |_, _, cx| {
                     let _updated = weak_close.update(cx, |this, _| {
@@ -3235,7 +3235,7 @@ impl CodeWorkbenchView {
         let dialog_id = window.open_dialog(cx, move |dialog, _, _| {
             let weak_close = weak_close.clone();
             dialog
-                .title("Go to Symbol in File")
+                .title("Go to symbol in file")
                 .w(px(560.))
                 .on_close(move |_, _, cx| {
                     let _updated = weak_close.update(cx, |this, _| {
@@ -3539,7 +3539,7 @@ impl CodeWorkbenchView {
             return;
         };
         if !rename_ok {
-            self.save_error = Some("Language server does not support Rename Symbol".to_string());
+            self.save_error = Some("The language server can’t rename symbols.".to_string());
             cx.notify();
             return;
         }
@@ -3676,7 +3676,7 @@ impl CodeWorkbenchView {
             &new_name,
             cx,
         ) else {
-            self.save_error = Some("Language server does not support Rename Symbol".to_string());
+            self.save_error = Some("The language server can’t rename symbols.".to_string());
             cx.notify();
             return;
         };
@@ -5313,7 +5313,7 @@ impl Render for CodeWorkbenchView {
                                                 .text_xs()
                                                 .font_semibold()
                                                 .text_color(theme.foreground)
-                                                .child("Rename Symbol"),
+                                                .child("Rename symbol"),
                                         )
                                         .child(
                                             div()
@@ -5758,7 +5758,7 @@ impl Render for CodeWorkbenchView {
                 let lang_label = active_lang
                     .as_deref()
                     .map(language_display_label)
-                    .unwrap_or("Plain Text");
+                    .unwrap_or("Plain text");
                 let lang_btn_text = if self.trust_state != ProjectTrustState::Trusted
                     && srv_opt.is_some()
                 {

@@ -237,3 +237,60 @@ fn pull_requests_and_the_right_panel_have_one_name_each() {
         offenders,
     );
 }
+
+/// Words that keep their capital inside a sentence: product and platform names, Oxide's domain
+/// objects and views (GLOSSARY.md), and key names.
+const PROPER_NOUNS: &[&str] = &[
+    "Oxide", "GitHub", "Git", "CLI", "Project", "Terminal", "Home", "Code", "Files", "Issues",
+    "Settings", "Quick", "Open", "Trash", "Finder", "Explorer", "Recycle", "Bin", "macOS", "Linux",
+    "Windows", "PowerShell", "Markdown", "Enter", "Esc", "Shift", "Ctrl", "Cmd", "Alt",
+    "Option", "Ln", "Col", "MiB", "Pull", "Applications", "Recheck", "Light", "Dark", "System",
+];
+
+/// Whether `line` puts a literal where a label, menu item, button, title, tooltip or placeholder
+/// takes its text.
+fn is_label_position(line: &str) -> bool {
+    [
+        ".label(", "label: ", "label(p,", ".tooltip(", "Tooltip::new(", ".title(", "_text(",
+        ".placeholder(", "group_title(", "MenuItem::", "menu_item", "PopupMenuItem::new(",
+        "title_with_shortcut(", ".child(\"",
+    ]
+    .iter()
+    .any(|marker| line.contains(marker))
+}
+
+/// The capitalised words of `text` that are not the first word of a sentence nor a proper noun.
+fn title_case_words(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for sentence in text.split(['.', '?', '!', ':', '·', '\n', '(']) {
+        let without_placeholders: String = sentence
+            .split('{')
+            .map(|part| part.split_once('}').map_or(part, |(_, rest)| rest))
+            .collect::<Vec<_>>()
+            .join(" ");
+        for word in without_placeholders.split_whitespace().skip(1) {
+            let word = word.trim_matches(|c: char| !c.is_alphanumeric());
+            let mut chars = word.chars();
+            let capitalised = chars.next().is_some_and(char::is_uppercase)
+                && chars.next().is_some_and(char::is_lowercase);
+            let singular = word.strip_suffix('s').unwrap_or(word);
+            if capitalised && !PROPER_NOUNS.contains(&word) && !PROPER_NOUNS.contains(&singular) {
+                found.push(word.to_string());
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn labels_menu_items_and_buttons_are_sentence_case() {
+    let offenders = user_text()
+        .iter()
+        .filter(|lit| is_label_position(&lit.source_line) || lit.text.ends_with('…'))
+        .filter_map(|lit| {
+            let words = title_case_words(&lit.text);
+            (!words.is_empty()).then(|| format!("{} ({})", lit.at(), words.join(", ")))
+        })
+        .collect();
+    assert_none("write labels in sentence case", offenders);
+}
