@@ -131,7 +131,7 @@ fn open_issue(f: &Fixture, cx: &mut TestAppContext, number: u32) {
     });
 }
 
-fn open_panel(cx: &mut TestAppContext, state: serde_json::Value) -> Fixture {
+fn open_panel(cx: &mut TestAppContext, state: &serde_json::Value) -> Fixture {
     use std::future::Future as _;
 
     let temp = tempfile::tempdir().expect("tempdir");
@@ -250,7 +250,7 @@ fn tab_to(f: &Fixture, cx: &mut TestAppContext, key: &str, id: &'static str) {
 fn merge_button_and_method_menu_work_from_the_keyboard(cx: &mut TestAppContext) {
     let f = open_panel(
         cx,
-        prs_state(&[pr_json(5, "Add the parser", "feat/parser", "CLEAN")]),
+        &prs_state(&[pr_json(5, "Add the parser", "feat/parser", "CLEAN")]),
     );
     open_pr(&f, cx, 5);
     let before = f.update(cx, |window, _| {
@@ -321,7 +321,7 @@ fn merge_button_and_method_menu_work_from_the_keyboard(cx: &mut TestAppContext) 
 fn a_disabled_merge_explains_why_on_hover_and_next_to_it(cx: &mut TestAppContext) {
     let f = open_panel(
         cx,
-        prs_state(&[pr_json(5, "Add the parser", "feat/parser", "DIRTY")]),
+        &prs_state(&[pr_json(5, "Add the parser", "feat/parser", "DIRTY")]),
     );
     open_pr(&f, cx, 5);
     f.update(cx, |window, _| {
@@ -361,7 +361,7 @@ fn notification_count(f: &Fixture, cx: &mut TestAppContext) -> usize {
 fn closing_a_pull_request_runs_at_once_and_offers_reopen(cx: &mut TestAppContext) {
     let f = open_panel(
         cx,
-        prs_state(&[pr_json(5, "Add the parser", "feat/parser", "CLEAN")]),
+        &prs_state(&[pr_json(5, "Add the parser", "feat/parser", "CLEAN")]),
     );
     open_pr(&f, cx, 5);
     f.update(cx, |window, _| {
@@ -418,7 +418,7 @@ fn closing_a_pull_request_runs_at_once_and_offers_reopen(cx: &mut TestAppContext
 fn merge_asks_for_confirmation_and_merges_only_after_merge_is_pressed(cx: &mut TestAppContext) {
     let f = open_panel(
         cx,
-        prs_state(&[pr_json(5, "Add the parser", "feat/parser", "CLEAN")]),
+        &prs_state(&[pr_json(5, "Add the parser", "feat/parser", "CLEAN")]),
     );
     open_pr(&f, cx, 5);
 
@@ -459,7 +459,7 @@ fn merge_asks_for_confirmation_and_merges_only_after_merge_is_pressed(cx: &mut T
 
 #[gpui_kit::test]
 fn closing_an_issue_runs_at_once_and_offers_reopen(cx: &mut TestAppContext) {
-    let f = open_panel(cx, issues_state(&[issue_json(1, "Parser drops comments")]));
+    let f = open_panel(cx, &issues_state(&[issue_json(1, "Parser drops comments")]));
     open_issue(&f, cx, 1);
     f.update(cx, |window, _| {
         assert_eq!(
@@ -507,7 +507,7 @@ fn closing_an_issue_runs_at_once_and_offers_reopen(cx: &mut TestAppContext) {
 fn a_close_reason_applies_only_to_the_issue_it_was_chosen_for(cx: &mut TestAppContext) {
     let f = open_panel(
         cx,
-        issues_state(&[
+        &issues_state(&[
             issue_json(1, "Parser drops comments"),
             issue_json(2, "Lexer is slow"),
         ]),
