@@ -9181,6 +9181,9 @@ fn open_twelve_tabs(
     let project = core
         .add_project(repo_dir.to_str().expect("utf8 path"))
         .expect("add project");
+    // Restricted mode: no trust prompt over the tabs.
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
     let (wb, mut window) =
         open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
     window.update(|win, cx| {
@@ -9286,5 +9289,54 @@ fn every_tab_has_a_named_close_button_of_at_least_24_px(cx: &mut TestAppContext)
                 "the close button is at least 24x24, got {size:?}"
             );
         }
+    });
+}
+
+fn make_tab_dirty(
+    window: &mut gpui_kit::VisualTestContext,
+    wb: &Entity<CodeWorkbenchView>,
+    name: &str,
+) {
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file(name.to_string(), true, win, cx)
+        });
+        let editor_state = wb.read(cx).active_editor_state().expect("editor").clone();
+        editor_state.update(cx, |state, cx| {
+            state.replace_all("fn changed() {}\n", win, cx);
+        });
+    });
+    window.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn close_all_tabs_reports_the_unsaved_tabs_it_kept_open(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+
+    let (_temp, wb, mut window) = open_twelve_tabs(cx);
+    let window = &mut window;
+    make_tab_dirty(window, &wb, "bravo_module.rs");
+    make_tab_dirty(window, &wb, "lima_module.rs");
+    settle_frames(window);
+
+    window.update(|win, cx| win.right_click(("code-tab", 11usize), cx));
+    settle_frames(window);
+    window.update(|win, cx| {
+        let item = win.find_by_label("Close all");
+        let id = item.path().last().cloned().expect("menu item id");
+        win.click(id, cx);
+    });
+    settle_frames(window);
+
+    window.read_entity(&wb, |view, _| {
+        assert_eq!(view.dirty_count(), 2, "the unsaved tabs stay open");
+    });
+    window.update(|win, cx| {
+        assert_eq!(win.notifications(cx).len(), 1, "one report");
+        assert_eq!(
+            win.find("code-tabs-kept-open").label(),
+            Some("bravo_module.rs, lima_module.rs"),
+            "the report names the tabs that stayed open"
+        );
     });
 }

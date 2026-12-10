@@ -18,6 +18,7 @@ use gpui_kit::component::input::{
     TextDecorationCollection, ToggleCodeActions,
 };
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _};
+use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableMask;
 use gpui_kit::component::status_bar::StatusBar;
@@ -2849,27 +2850,34 @@ impl CodeWorkbenchView {
             })
     }
 
-    fn close_other_tabs(&mut self, keep_path: &str, cx: &mut Context<Self>) {
-        let to_close: Vec<String> = self
+    fn close_other_tabs(&mut self, keep_path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_clean_tabs(|path| path != keep_path, window, cx);
+    }
+
+    fn close_all_clean_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_clean_tabs(|_| true, window, cx);
+    }
+
+    /// Closes the tabs `include` picks that have no unsaved changes, then reports the ones with
+    /// unsaved changes that stayed open, so none is skipped silently.
+    fn close_clean_tabs(
+        &mut self,
+        include: impl Fn(&str) -> bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (kept, to_close): (Vec<&EditorTab>, Vec<&EditorTab>) = self
             .tabs
             .iter()
-            .filter(|t| t.path != keep_path && !t.dirty)
-            .map(|t| t.path.clone())
-            .collect();
+            .filter(|t| include(&t.path))
+            .partition(|t| t.dirty);
+        let kept: Vec<String> = kept.iter().map(|t| tab_file_name(&t.path)).collect();
+        let to_close: Vec<String> = to_close.iter().map(|t| t.path.clone()).collect();
         for p in to_close {
             self.force_close_tab(&p, cx);
         }
-    }
-
-    fn close_all_clean_tabs(&mut self, cx: &mut Context<Self>) {
-        let to_close: Vec<String> = self
-            .tabs
-            .iter()
-            .filter(|t| !t.dirty)
-            .map(|t| t.path.clone())
-            .collect();
-        for p in to_close {
-            self.force_close_tab(&p, cx);
+        if !kept.is_empty() {
+            report_tabs_kept_open(&kept, window, cx);
         }
     }
 
@@ -4751,9 +4759,9 @@ impl Render for CodeWorkbenchView {
                                             "Close others",
                                             None,
                                             true,
-                                            move |_, _, cx| {
+                                            move |_, window, cx| {
                                                 e2.update(cx, |this, cx| {
-                                                    this.close_other_tabs(&pc2, cx);
+                                                    this.close_other_tabs(&pc2, window, cx);
                                                 });
                                             },
                                         ))
@@ -4762,9 +4770,9 @@ impl Render for CodeWorkbenchView {
                                             "Close all",
                                             None,
                                             true,
-                                            move |_, _, cx| {
+                                            move |_, window, cx| {
                                                 e3.update(cx, |this, cx| {
-                                                    this.close_all_clean_tabs(cx);
+                                                    this.close_all_clean_tabs(window, cx);
                                                 });
                                             },
                                         ))
@@ -6315,6 +6323,35 @@ fn count_hidden_items(handle: &ScrollHandle) -> usize {
                 || item.right() + offset > viewport.right() + px(0.5)
         })
         .count()
+}
+
+fn tab_file_name(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).to_string()
+}
+
+/// Tells which tabs with unsaved changes a Close all or Close others left open.
+fn report_tabs_kept_open(names: &[String], window: &mut Window, cx: &mut App) {
+    let title = if names.len() == 1 {
+        "1 tab with unsaved changes stayed open".to_string()
+    } else {
+        format!("{} tabs with unsaved changes stayed open", names.len())
+    };
+    let list: SharedString = names.join(", ").into();
+    window.push_notification(
+        Notification::new()
+            .with_type(NotificationType::Warning)
+            .title(title)
+            .content(move |_, _, _| {
+                div()
+                    .id("code-tabs-kept-open")
+                    .aria_label(list.clone())
+                    .test_support()
+                    .text_sm()
+                    .child(list.clone())
+                    .into_any_element()
+            }),
+        cx,
+    );
 }
 
 /// The accessible name of the tab overflow button.
