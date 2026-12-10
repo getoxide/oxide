@@ -227,6 +227,8 @@ struct QuickOpenModal {
     results: Vec<String>,
     selected: usize,
     search_generation: u64,
+    /// A search without the cached index runs in the background.
+    searching: bool,
     cached_files: Option<Vec<(String, String)>>,
     on_pick: QuickOpenPickCallback,
     on_goto_line: Option<GoToLineCallback>,
@@ -285,6 +287,7 @@ impl QuickOpenModal {
             results: Vec::new(),
             selected: 0,
             search_generation: 0,
+            searching: false,
             cached_files: None,
             on_pick,
             on_goto_line,
@@ -353,7 +356,15 @@ impl QuickOpenModal {
         }
         self.results = results.into_iter().take(QUICK_OPEN_MAX_RESULTS).collect();
         self.selected = 0;
+        self.searching = false;
         true
+    }
+
+    /// Whether a search has finished and found no file.
+    fn found_nothing(&self) -> bool {
+        self.results.is_empty()
+            && !self.searching
+            && (self.cached_files.is_some() || self.search_generation > 0)
     }
 
     fn refresh(&mut self, query: String, cx: &mut Context<Self>) {
@@ -376,6 +387,7 @@ impl QuickOpenModal {
         let project_id = self.project_id;
         let root_path = self.root_path.clone();
         let core = std::sync::Arc::clone(&CoreGlobal::read(cx).core);
+        self.searching = true;
         self._search_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(QUICK_OPEN_DEBOUNCE_MS))
@@ -411,6 +423,7 @@ impl Render for QuickOpenModal {
         };
         let active_path = self.active_path.clone();
         let results = self.results.clone();
+        let found_nothing = self.found_nothing();
         let selected = self.selected;
         let dialog_id = Rc::clone(&self.dialog_id);
         v_flex()
@@ -504,6 +517,16 @@ impl Render for QuickOpenModal {
                                     .child(label),
                             ),
                     )
+                    .into_any_element()
+            } else if found_nothing {
+                div()
+                    .id("quick-open-empty")
+                    .test_support()
+                    .px(space::SM)
+                    .py(space::SM)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("No files match")
                     .into_any_element()
             } else {
                 v_flex()
@@ -4685,6 +4708,8 @@ impl Render for CodeWorkbenchView {
             self.active_path.as_deref(),
         );
         let diag_count = filtered_diags.len();
+        let problems_empty = filtered_diags.is_empty();
+        let all_diags_empty = all_diags.is_empty();
 
         let show_install_notice = self.trust_state == ProjectTrustState::Trusted
             && active_server_lang.as_deref().is_some_and(|srv| {
@@ -5516,6 +5541,22 @@ impl Render for CodeWorkbenchView {
                                         })),
                                 ),
                         )
+                        .when(problems_empty, |el| {
+                            el.child(
+                                div()
+                                    .id("problems-empty")
+                                    .test_support()
+                                    .px(space::MD)
+                                    .py(space::SM)
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(if all_diags_empty {
+                                        "No problems in this workspace."
+                                    } else {
+                                        "No problems match these filters."
+                                    }),
+                            )
+                        })
                         .child(
                             v_flex()
                                 .id("problems-list")
@@ -6776,6 +6817,71 @@ mod tests {
             .expect("canonical")
             .join("assets/logo.png");
         assert_eq!(system.revealed.lock_recover().as_slice(), [file]);
+    }
+
+    #[gpui_kit::test]
+    async fn quick_open_with_no_match_says_no_files_match(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir");
+        std::fs::write(repo.join("alpha.rs"), "fn a() {}\n").expect("write alpha");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let project = core
+            .add_project(repo.to_str().unwrap())
+            .expect("add project");
+        cx.update(|cx| crate::init_app(&core, crate::storage::UiStorage::in_memory(), cx));
+        let (modal, window) = cx.add_window_view(|window, cx| {
+            QuickOpenModal::new(
+                Some(project.id),
+                project.path.clone(),
+                None,
+                Rc::new(|_, _, _| {}),
+                None,
+                window,
+                cx,
+            )
+        });
+        window.run_until_parked();
+        window.update(|win, cx| {
+            win.render_frame(cx);
+            assert!(win.try_find("quick-open-empty").is_none(), "files match");
+        });
+
+        modal.update(window, |m, cx| m.refresh("zzz_nothing".to_string(), cx));
+        window.run_until_parked();
+        window.update(|win, cx| {
+            win.render_frame(cx);
+            assert!(win.try_find("quick-open-empty").is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn an_empty_problems_panel_says_there_are_no_problems(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir");
+        std::fs::write(repo.join("notes.txt"), "hello\n").expect("write notes");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let project = core
+            .add_project(repo.to_str().unwrap())
+            .expect("add project");
+        cx.update(|cx| crate::init_app(&core, crate::storage::UiStorage::in_memory(), cx));
+        let (handle, view) = open_workbench_window(cx, project, 1000.);
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_file("notes.txt".to_string(), true, window, cx);
+                v.set_problems_open(true, cx);
+            });
+        })
+        .expect("update window");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("problems-empty").is_some());
+        })
+        .expect("update window");
     }
 
     #[gpui_kit::test]
