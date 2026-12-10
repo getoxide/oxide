@@ -1130,6 +1130,25 @@ impl Core {
         }
     }
 
+    /// Shows one file of the Project's folder, selected, in the OS file manager. Opens something
+    /// outside the app. `path` is resolved inside the folder and may not leave it.
+    pub fn reveal_project_file(&self, project_id: u32, path: &str) -> Result<()> {
+        let root = PathBuf::from(self.checkout_path(project_id)?);
+        let full = files::resolve(&root, path)?;
+        // `resolve` canonicalizes; on Windows that is a `\\?\` path Explorer's `/select` ignores.
+        self.system().reveal_in_finder(dunce::simplified(&full));
+        Ok(())
+    }
+
+    /// Shows one file inside an absolute folder (for Terminals outside any Project), selected, in
+    /// the OS file manager. `path` is resolved inside the folder and may not leave it.
+    pub fn reveal_folder_file(&self, folder: &str, path: &str) -> Result<()> {
+        let root = resolve_folder_root(folder)?;
+        let full = files::resolve(&root, path)?;
+        self.system().reveal_in_finder(dunce::simplified(&full));
+        Ok(())
+    }
+
     /// A file of the Project's folder, read and bounded by Core. Capped at 1 MiB.
     pub fn read_file(&self, project_id: u32, path: &str) -> Result<FileContent> {
         files::read_file(Path::new(&self.checkout_path(project_id)?), path)

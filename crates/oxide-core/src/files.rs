@@ -297,10 +297,7 @@ pub fn list_dir(root: &Path, relative: &str) -> Result<Vec<FileEntry>> {
 fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let (mut left, mut right) = (a, b);
-    loop {
-        let (Some(l), Some(r)) = (left.chars().next(), right.chars().next()) else {
-            break;
-        };
+    while let (Some(l), Some(r)) = (left.chars().next(), right.chars().next()) {
         let order = if l.is_ascii_digit() && r.is_ascii_digit() {
             let l_len = left.len() - left.trim_start_matches(|c: char| c.is_ascii_digit()).len();
             let r_len = right.len() - right.trim_start_matches(|c: char| c.is_ascii_digit()).len();
