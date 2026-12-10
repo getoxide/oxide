@@ -17,14 +17,19 @@ use gpui_kit::component::input::{
     RangeDecorationCollection, RangeDecorationStyle, Rope, RopeExt as _, TabSize, TextDecoration,
     TextDecorationCollection, ToggleCodeActions,
 };
-use gpui_kit::component::menu::ContextMenuExt as _;
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _};
+use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::popover::Popover;
+use gpui_kit::component::scroll::ScrollableMask;
 use gpui_kit::component::status_bar::StatusBar;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, Size,
-    StyledExt as _, WindowExt as _, h_flex, scroll::ScrollableElement as _, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, InteractiveElementExt as _,
+    Selectable as _, Sizable as _, Size, StyledExt as _, WindowExt as _, h_flex,
+    scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{Anchor, Pixels, ScrollHandle, canvas};
 use gpui_kit::{
     App, AppContext as _, ClipboardItem, Context, Entity, EntityInputHandler as _, FocusHandle,
     Focusable as _, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement,
@@ -93,7 +98,7 @@ use crate::shortcuts::{
 };
 use crate::storage::keys;
 use crate::theme::OxideTheme;
-use crate::theme::scale::chrome;
+use crate::theme::scale::{ButtonRole, chrome, icon, space};
 
 struct EditorTab {
     path: String,
@@ -910,6 +915,14 @@ pub struct CodeWorkbenchView {
     _watch_poll: Task<()>,
     disk_check_generation: u64,
     trackpad_scroll_filter: Rc<RefCell<CodeScrollFilterState>>,
+    /// Scroll position of the tab strip, so the active tab can be scrolled into view.
+    tab_strip_scroll: ScrollHandle,
+    /// The tab last scrolled into view; a different active tab scrolls the strip again.
+    revealed_tab: Option<String>,
+    /// How many tabs are not fully visible in the strip, measured after the last layout.
+    hidden_tab_count: Rc<Cell<usize>>,
+    /// Width of the tab strip at the last layout.
+    tab_strip_width: Rc<Cell<Pixels>>,
 }
 
 impl CodeWorkbenchView {
@@ -1022,6 +1035,10 @@ impl CodeWorkbenchView {
             }),
             disk_check_generation: 0,
             trackpad_scroll_filter: Rc::new(RefCell::new(CodeScrollFilterState::default())),
+            tab_strip_scroll: ScrollHandle::new(),
+            revealed_tab: None,
+            hidden_tab_count: Rc::new(Cell::new(0)),
+            tab_strip_width: Rc::new(Cell::new(px(0.))),
         }
     }
 
@@ -2508,14 +2525,22 @@ impl CodeWorkbenchView {
             let id_discard = Rc::clone(&dialog_id_build);
             let id_save = Rc::clone(&dialog_id_build);
             dialog
-                .title("Unsaved changes")
-                .description(format!(
-                    "\"{file_name}\" has unsaved changes. Save before closing?"
-                ))
+                .title(format!("Close \"{file_name}\"?"))
+                .description("Your changes will be lost if you don't save them.")
                 .footer(
                     h_flex()
-                        .gap(px(8.0))
-                        .justify_end()
+                        .w_full()
+                        .gap(space::SM)
+                        .child(
+                            Button::new("tab-close-discard")
+                                .outline()
+                                .label("Don't save")
+                                .on_click(move |_, window, cx| {
+                                    ed.update(cx, |this, cx| this.force_close_tab(&pd, cx));
+                                    close_dialog_slot(&id_discard, window, cx);
+                                }),
+                        )
+                        .child(div().flex_1())
                         .child(
                             Button::new("tab-close-cancel")
                                 .ghost()
@@ -2525,18 +2550,9 @@ impl CodeWorkbenchView {
                                 }),
                         )
                         .child(
-                            Button::new("tab-close-discard")
-                                .danger()
-                                .label("Discard")
-                                .on_click(move |_, window, cx| {
-                                    ed.update(cx, |this, cx| this.force_close_tab(&pd, cx));
-                                    close_dialog_slot(&id_discard, window, cx);
-                                }),
-                        )
-                        .child(
                             Button::new("tab-close-save")
                                 .primary()
-                                .label("Save & Close")
+                                .label("Save")
                                 .on_click(move |_, window, cx| {
                                     es.update(cx, |this, cx| {
                                         this.save_file(&ps, true, window, cx);
@@ -2743,27 +2759,124 @@ impl CodeWorkbenchView {
         .detach();
     }
 
-    fn close_other_tabs(&mut self, keep_path: &str, cx: &mut Context<Self>) {
-        let to_close: Vec<String> = self
+    /// Scrolls the tab strip to the active tab once each time another tab becomes active.
+    fn reveal_active_tab(&mut self) {
+        if self.revealed_tab == self.active_path {
+            return;
+        }
+        if let Some(active) = self.active_path.as_deref()
+            && let Some(idx) = self.tabs.iter().position(|t| t.path == active)
+        {
+            self.tab_strip_scroll.scroll_to_item(idx);
+        }
+        self.revealed_tab = self.active_path.clone();
+    }
+
+    /// After the strip is laid out, counts the tabs that are not fully in view and re-renders
+    /// when that count changes, so the overflow button follows the layout.
+    /// A narrower strip (the overflow button or Save appeared) scrolls the active tab back
+    /// into view.
+    fn measure_hidden_tabs(&self, cx: &Context<Self>) -> impl IntoElement {
+        let handle = self.tab_strip_scroll.clone();
+        let hidden = Rc::clone(&self.hidden_tab_count);
+        let strip_width = Rc::clone(&self.tab_strip_width);
+        let active_idx = self
+            .active_path
+            .as_deref()
+            .and_then(|active| self.tabs.iter().position(|t| t.path == active));
+        let entity_id = cx.entity_id();
+        canvas(
+            move |_, _, cx| {
+                let width = handle.bounds().size.width;
+                let resized = strip_width.replace(width) != width;
+                if resized && let Some(idx) = active_idx {
+                    handle.scroll_to_item(idx);
+                }
+                let count = count_hidden_items(&handle);
+                if hidden.replace(count) != count || resized {
+                    cx.notify(entity_id);
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_0()
+    }
+
+    fn render_tab_overflow_menu(
+        &self,
+        hidden_tabs: usize,
+        entity: &Entity<Self>,
+    ) -> impl IntoElement {
+        let items: Vec<(String, String, bool)> = self
             .tabs
             .iter()
-            .filter(|t| t.path != keep_path && !t.dirty)
-            .map(|t| t.path.clone())
+            .map(|tab| {
+                let name = tab.path.rsplit('/').next().unwrap_or(&tab.path).to_string();
+                let active = self.active_path.as_deref() == Some(tab.path.as_str());
+                (tab.path.clone(), name, active)
+            })
             .collect();
+        let entity = entity.clone();
+        Button::new("code-tab-overflow")
+            .ghost()
+            .with_size(ButtonRole::DenseToolbar.size())
+            .label(format!("+{hidden_tabs}"))
+            .dropdown_caret(true)
+            .accessibility_label(hidden_tabs_label(hidden_tabs))
+            .tooltip("Show all tabs")
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                menu = menu.scrollable(true);
+                for (idx, (path, name, active)) in items.iter().enumerate() {
+                    let entity = entity.clone();
+                    let path = path.clone();
+                    menu = menu.item(
+                        context_menu_item(
+                            ("code-tab-menu-item", idx),
+                            name.clone(),
+                            None,
+                            false,
+                            move |_, window, cx| {
+                                entity.update(cx, |this, cx| {
+                                    this.open_file(path.clone(), true, window, cx);
+                                });
+                            },
+                        )
+                        .checked(*active),
+                    );
+                }
+                menu
+            })
+    }
+
+    fn close_other_tabs(&mut self, keep_path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_clean_tabs(|path| path != keep_path, window, cx);
+    }
+
+    fn close_all_clean_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_clean_tabs(|_| true, window, cx);
+    }
+
+    /// Closes the tabs `include` picks that have no unsaved changes, then reports the ones with
+    /// unsaved changes that stayed open, so none is skipped silently.
+    fn close_clean_tabs(
+        &mut self,
+        include: impl Fn(&str) -> bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (kept, to_close): (Vec<&EditorTab>, Vec<&EditorTab>) = self
+            .tabs
+            .iter()
+            .filter(|t| include(&t.path))
+            .partition(|t| t.dirty);
+        let kept: Vec<String> = kept.iter().map(|t| tab_file_name(&t.path)).collect();
+        let to_close: Vec<String> = to_close.iter().map(|t| t.path.clone()).collect();
         for p in to_close {
             self.force_close_tab(&p, cx);
         }
-    }
-
-    fn close_all_clean_tabs(&mut self, cx: &mut Context<Self>) {
-        let to_close: Vec<String> = self
-            .tabs
-            .iter()
-            .filter(|t| !t.dirty)
-            .map(|t| t.path.clone())
-            .collect();
-        for p in to_close {
-            self.force_close_tab(&p, cx);
+        if !kept.is_empty() {
+            report_tabs_kept_open(&kept, window, cx);
         }
     }
 
@@ -4490,6 +4603,8 @@ impl Render for CodeWorkbenchView {
 
         let on_toggle_maximize = Rc::clone(&self.on_toggle_maximize);
         let entity = cx.entity();
+        self.reveal_active_tab();
+        let hidden_tabs = self.hidden_tab_count.get();
 
         v_flex()
             .id(("code-workbench", self.project_id.unwrap_or(0)))
@@ -4563,11 +4678,22 @@ impl Render for CodeWorkbenchView {
                     .bg(theme.tab_bar)
                     .child(
                         h_flex()
+                            .id("code-tab-strip-frame")
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .items_stretch()
+                            .overflow_x_hidden()
+                            .child(
+                        h_flex()
                             .id("code-tab-strip")
                             .flex_1()
                             .min_w_0()
                             .items_stretch()
-                            .overflow_x_scrollbar()
+                            .overflow_x_scroll()
+                            .lock_scroll_axis()
+                            .track_scroll(&self.tab_strip_scroll)
+                            .test_support()
                             .children(self.tabs.iter().enumerate().map(|(idx, tab)| {
                                 let path = tab.path.clone();
                                 let name =
@@ -4578,19 +4704,23 @@ impl Render for CodeWorkbenchView {
                                 let p_select = path.clone();
                                 let p_close = path.clone();
                                 let p_ctx = path;
-                                let tab_group: SharedString = format!("code-tab-grp-{idx}").into();
+                                let close_label = format!("Close tab \"{name}\"");
+                                let tab_tooltip: SharedString = tab.path.clone().into();
                                 let ent_ctx = entity.clone();
 
                                 h_flex()
                                     .id(("code-tab", idx))
-                                    .group(tab_group.clone())
                                     .relative()
-                                    .px_3()
-                                    .gap_2()
+                                    .pl(space::MD)
+                                    .pr(space::XS)
+                                    .gap(space::XS)
                                     .items_center()
                                     .border_r_1()
                                     .border_color(theme.border)
                                     .cursor_pointer()
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(tab_tooltip.clone()).build(window, cx)
+                                    })
                                     .when(is_active, |el| el.bg(theme.tab_active))
                                     .when(!is_active, |el| el.hover(|h| h.bg(theme.list_hover)))
                                     .active(|h| h.bg(palette.element_active))
@@ -4604,6 +4734,7 @@ impl Render for CodeWorkbenchView {
                                             );
                                         },
                                     ))
+                                    .test_support()
                                     .context_menu(move |menu, _, _| {
                                         let pc1 = p_ctx.clone();
                                         let pc2 = p_ctx.clone();
@@ -4627,9 +4758,9 @@ impl Render for CodeWorkbenchView {
                                             "Close others",
                                             None,
                                             true,
-                                            move |_, _, cx| {
+                                            move |_, window, cx| {
                                                 e2.update(cx, |this, cx| {
-                                                    this.close_other_tabs(&pc2, cx);
+                                                    this.close_other_tabs(&pc2, window, cx);
                                                 });
                                             },
                                         ))
@@ -4638,9 +4769,9 @@ impl Render for CodeWorkbenchView {
                                             "Close all",
                                             None,
                                             true,
-                                            move |_, _, cx| {
+                                            move |_, window, cx| {
                                                 e3.update(cx, |this, cx| {
-                                                    this.close_all_clean_tabs(cx);
+                                                    this.close_all_clean_tabs(window, cx);
                                                 });
                                             },
                                         ))
@@ -4681,33 +4812,29 @@ impl Render for CodeWorkbenchView {
                                             .child(name),
                                     )
                                     .child(
-                                        div()
-                                            .when(!is_active, |d| {
-                                                d.opacity(0.0)
-                                                    .group_hover(tab_group, |s| s.opacity(1.0))
-                                            })
-                                            .child(
-                                                Button::new(("code-tab-close", idx))
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .icon(IconName::Close)
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            cx.stop_propagation();
-                                                            this.request_close_tab(
-                                                                &p_close, window, cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            ),
+                                        Button::new(("code-tab-close", idx))
+                                            .ghost()
+                                            .with_size(ButtonRole::Toolbar.size())
+                                            .icon(Icon::new(IconName::Close).size(icon::SM))
+                                            .accessibility_label(close_label)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.request_close_tab(&p_close, window, cx);
+                                            })),
                                     )
                             })),
+                            )
+                            .child(ScrollableMask::vertical_wheel(&self.tab_strip_scroll))
+                            .child(self.measure_hidden_tabs(cx)),
                     )
                     .child(
                         h_flex()
                             .px_1p5()
                             .gap_1()
                             .items_center()
+                            .when(hidden_tabs > 0, |el| {
+                                el.child(self.render_tab_overflow_menu(hidden_tabs, &entity))
+                            })
                             .when(self.is_active_dirty(), |el| {
                                 el.child(
                                     div().id("code-save-btn").test_support().child(
@@ -6178,6 +6305,60 @@ impl Render for CodeWorkbenchView {
                     )
                 },
             )
+    }
+}
+
+/// Counts the children of a horizontal scroller that are not fully inside its viewport.
+fn count_hidden_items(handle: &ScrollHandle) -> usize {
+    let viewport = handle.bounds();
+    if viewport.size.width <= px(0.) {
+        return 0;
+    }
+    let offset = handle.offset().x;
+    (0..handle.children_count())
+        .filter_map(|ix| handle.bounds_for_item(ix))
+        .filter(|item| {
+            item.left() + offset < viewport.left() - px(0.5)
+                || item.right() + offset > viewport.right() + px(0.5)
+        })
+        .count()
+}
+
+fn tab_file_name(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).to_string()
+}
+
+/// Tells which tabs with unsaved changes a Close all or Close others left open.
+fn report_tabs_kept_open(names: &[String], window: &mut Window, cx: &mut App) {
+    let title = if names.len() == 1 {
+        "1 tab with unsaved changes stayed open".to_string()
+    } else {
+        format!("{} tabs with unsaved changes stayed open", names.len())
+    };
+    let list: SharedString = names.join(", ").into();
+    window.push_notification(
+        Notification::new()
+            .with_type(NotificationType::Warning)
+            .title(title)
+            .content(move |_, _, _| {
+                div()
+                    .id("code-tabs-kept-open")
+                    .aria_label(list.clone())
+                    .test_support()
+                    .text_sm()
+                    .child(list.clone())
+                    .into_any_element()
+            }),
+        cx,
+    );
+}
+
+/// The accessible name of the tab overflow button.
+fn hidden_tabs_label(count: usize) -> String {
+    if count == 1 {
+        "1 more tab".to_string()
+    } else {
+        format!("{count} more tabs")
     }
 }
 

@@ -9440,3 +9440,246 @@ fn a_package_install_explains_the_command_and_types_it_in_a_terminal(cx: &mut Te
     })
     .unwrap();
 }
+
+const TWELVE_TABS: [&str; 12] = [
+    "alpha_module.rs",
+    "bravo_module.rs",
+    "charlie_module.rs",
+    "delta_module.rs",
+    "echo_module.rs",
+    "foxtrot_module.rs",
+    "golf_module.rs",
+    "hotel_module.rs",
+    "india_module.rs",
+    "juliet_module.rs",
+    "kilo_module.rs",
+    "lima_module.rs",
+];
+
+/// Opens a Code workbench on a synthetic Project with the twelve files of `TWELVE_TABS` open.
+fn open_twelve_tabs(
+    cx: &mut TestAppContext,
+) -> (
+    tempfile::TempDir,
+    Entity<CodeWorkbenchView>,
+    gpui_kit::VisualTestContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("tab-overflow");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    for name in TWELVE_TABS {
+        std::fs::write(repo_dir.join(name), "fn main() {}\n").expect("write file");
+    }
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    // Restricted mode: no trust prompt over the tabs.
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            for name in TWELVE_TABS {
+                view.open_file(name.to_string(), true, win, cx);
+            }
+        });
+    });
+    settle_frames(&mut window);
+    (temp, wb, window)
+}
+
+/// The tab strip measures itself after layout and re-renders when it changed, which takes a
+/// few frames to settle.
+fn settle_frames(window: &mut gpui_kit::VisualTestContext) {
+    for _ in 0..4 {
+        window.run_until_parked();
+        window.update(|win, cx| win.render_frame(cx));
+    }
+}
+
+fn assert_tab_fully_visible(window: &mut gpui_kit::VisualTestContext, idx: usize) {
+    window.update(|win, _| {
+        let strip = win.find("code-tab-strip").bounds();
+        let tab = win.find(("code-tab", idx)).bounds();
+        assert!(
+            tab.left() >= strip.left() && tab.right() <= strip.right(),
+            "tab {idx} at {:?}..{:?} is inside the strip {:?}..{:?}",
+            tab.left(),
+            tab.right(),
+            strip.left(),
+            strip.right()
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn with_twelve_open_files_the_active_tab_stays_visible_and_the_row_shows_more_tabs(
+    cx: &mut TestAppContext,
+) {
+    let (_temp, wb, mut window) = open_twelve_tabs(cx);
+    let window = &mut window;
+
+    // The last opened file is active: the strip has scrolled to it.
+    assert_tab_fully_visible(window, 11);
+    window.update(|win, _| {
+        let more = win.find("code-tab-overflow");
+        let label = more.label().expect("the overflow button is named");
+        assert!(
+            label.ends_with("more tabs"),
+            "the overflow button says how many tabs are out of view, got {label:?}"
+        );
+    });
+
+    // Activating the first file brings it back into view.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file(TWELVE_TABS[0].to_string(), true, win, cx);
+        });
+    });
+    settle_frames(window);
+    assert_tab_fully_visible(window, 0);
+}
+
+#[gpui_kit::test]
+fn a_few_open_files_show_no_overflow_button(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("few-tabs");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write file");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, win, cx)
+        });
+    });
+    settle_frames(&mut window);
+    window.update(|win, _| assert!(win.try_find("code-tab-overflow").is_none()));
+}
+
+#[gpui_kit::test]
+fn every_tab_has_a_named_close_button_of_at_least_24_px(cx: &mut TestAppContext) {
+    let (_temp, _wb, mut window) = open_twelve_tabs(cx);
+    window.update(|win, _| {
+        // An inactive tab, in view: its close button is there without hovering.
+        let close = win.find_by_label("Close tab \"lima_module.rs\"");
+        assert!(
+            close.visible(),
+            "the close button of the active tab is shown"
+        );
+        let inactive = win.find_by_label("Close tab \"kilo_module.rs\"");
+        assert!(inactive.visible(), "an inactive tab shows its close button");
+        for button in [close, inactive] {
+            let size = button.bounds().size;
+            assert!(
+                size.width >= px(24.) && size.height >= px(24.),
+                "the close button is at least 24x24, got {size:?}"
+            );
+        }
+    });
+}
+
+fn make_tab_dirty(
+    window: &mut gpui_kit::VisualTestContext,
+    wb: &Entity<CodeWorkbenchView>,
+    name: &str,
+) {
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file(name.to_string(), true, win, cx)
+        });
+        let editor_state = wb.read(cx).active_editor_state().expect("editor").clone();
+        editor_state.update(cx, |state, cx| {
+            state.replace_all("fn changed() {}\n", win, cx);
+        });
+    });
+    window.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn close_all_tabs_reports_the_unsaved_tabs_it_kept_open(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+
+    let (_temp, wb, mut window) = open_twelve_tabs(cx);
+    let window = &mut window;
+    make_tab_dirty(window, &wb, "bravo_module.rs");
+    make_tab_dirty(window, &wb, "lima_module.rs");
+    settle_frames(window);
+
+    window.update(|win, cx| win.right_click(("code-tab", 11usize), cx));
+    settle_frames(window);
+    window.update(|win, cx| {
+        let item = win.find_by_label("Close all");
+        let id = item.path().last().cloned().expect("menu item id");
+        win.click(id, cx);
+    });
+    settle_frames(window);
+
+    window.read_entity(&wb, |view, _| {
+        assert_eq!(view.dirty_count(), 2, "the unsaved tabs stay open");
+    });
+    window.update(|win, cx| {
+        assert_eq!(win.notifications(cx).len(), 1, "one report");
+        assert_eq!(
+            win.find("code-tabs-kept-open").label(),
+            Some("bravo_module.rs, lima_module.rs"),
+            "the report names the tabs that stayed open"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn closing_an_unsaved_tab_asks_by_file_name_with_save_dont_save_and_cancel(
+    cx: &mut TestAppContext,
+) {
+    let (temp, wb, mut window) = open_twelve_tabs(cx);
+    let window = &mut window;
+    make_tab_dirty(window, &wb, "lima_module.rs");
+    settle_frames(window);
+
+    window.update(|win, cx| {
+        let close = win.find_by_label("Close tab \"lima_module.rs\"");
+        let id = close.path().last().cloned().expect("close button id");
+        win.click(id, cx);
+    });
+    settle_frames(window);
+
+    window.update(|win, _| {
+        assert!(
+            win.try_find_by_label("Close \"lima_module.rs\"?").is_some(),
+            "the dialog is titled with the file name"
+        );
+        for (id, label) in [
+            ("tab-close-save", "Save"),
+            ("tab-close-discard", "Don't save"),
+            ("tab-close-cancel", "Cancel"),
+        ] {
+            assert_eq!(
+                win.find(id).label(),
+                Some(label),
+                "the dialog offers {label}"
+            );
+        }
+    });
+
+    window.update(|win, cx| {
+        win.click("tab-close-discard", cx);
+    });
+    settle_frames(window);
+    window.read_entity(&wb, |view, _| {
+        assert_eq!(view.dirty_count(), 0, "Don't save closes the tab");
+        assert_ne!(view.active_path(), Some("lima_module.rs"));
+    });
+    let on_disk = std::fs::read_to_string(temp.path().join("tab-overflow/lima_module.rs"))
+        .expect("read file");
+    assert_eq!(
+        on_disk, "fn main() {}\n",
+        "Don't save leaves the file as it was"
+    );
+}
