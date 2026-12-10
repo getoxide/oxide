@@ -8,7 +8,7 @@ Delete in the Files view removed files permanently on the first click (#770, UX-
 
 ## Decision
 
-Delete moves the item to the operating system's Trash (Recycle Bin on Windows) at once, through a platform contract (`oxide_platform::fs::move_to_trash` and `restore_from_trash`), and shows a notification with Undo. Undo moves the item back from the location the OS reports for the trashed item, and refuses, leaving both in place, when something now sits at the original path. If an OS cannot report or restore that location, Undo on that OS is not offered and the item stays recoverable from the system Trash. Oxide never deletes permanently from the Files view; a failure to trash is reported and leaves the item where it was.
+Delete moves the item to the operating system's Trash (Recycle Bin on Windows) at once, through a platform contract (`oxide_platform::fs::move_to_trash` and `restore_from_trash`), and shows a notification with Undo. Undo moves the item back from the location the OS reports for the trashed item, and refuses, leaving both in place, when something now sits at the original path. If an OS cannot report or restore that location, Undo on that OS is not offered and the item stays recoverable from the system Trash. Oxide never deletes permanently from the Files view; a failure to trash is reported and leaves the item where it was. The one exception is the user's own choice on Windows: for an item the Recycle Bin cannot take (a network share, an item too large for it), the system asks before it deletes permanently (`FOF_WANTNUKEWARNING`), and declining leaves the item in place. Without that flag Windows would delete such an item silently.
 
 Per OS:
 

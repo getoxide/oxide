@@ -263,6 +263,46 @@ fn deleting_an_entry_moves_it_to_the_trash_and_undo_puts_it_back() {
 }
 
 #[test]
+fn trashing_a_symlink_trashes_the_link_and_keeps_its_target() {
+    if !support::unix_only("a POSIX shell and symlinks") {
+        return;
+    }
+    let f = fixture();
+    std::fs::create_dir_all(f.home.join("linked/src")).unwrap();
+    std::fs::write(f.home.join("linked/src/main.rs"), "synthetic").unwrap();
+    support::symlink(Path::new("src"), &f.home.join("linked/link"));
+    let (terminal, output) = f.terminal();
+    f.run(terminal, &output, &cd(&f.home.join("linked")), "linked");
+    let folder = f.folder(terminal);
+
+    let trashed = f
+        .core
+        .trash_terminal_entry(terminal, &folder, "link")
+        .unwrap();
+    assert!(
+        std::fs::symlink_metadata(f.home.join("linked/link")).is_err(),
+        "the link is gone"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.home.join("linked/src/main.rs")).unwrap(),
+        "synthetic",
+        "the target stays in place"
+    );
+    assert_eq!(trashed.original().file_name().unwrap(), "link");
+
+    if trashed.can_restore() {
+        f.core.restore_trashed_entry(&trashed).unwrap();
+        assert!(
+            std::fs::symlink_metadata(f.home.join("linked/link"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+    f.core.close_terminal(terminal).unwrap();
+}
+
+#[test]
 fn trashing_refuses_the_folder_itself_and_paths_that_leave_it() {
     if !support::unix_only("a POSIX shell") {
         return;

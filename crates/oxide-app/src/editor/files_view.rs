@@ -580,7 +580,7 @@ impl FilesView {
         .detach();
     }
 
-    /// Moves an entry to the system Trash (never deleting it) and offers Undo where the OS can
+    /// Moves an entry to the system Trash (Oxide never deletes it permanently) and offers Undo where the OS can
     /// put it back (ADR-0031). A failure is reported and leaves the entry where it was.
     fn trash_entry(&mut self, rel_path: String, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(terminal_id), Some(folder)) = (self.terminal_id, self.folder.clone()) else {

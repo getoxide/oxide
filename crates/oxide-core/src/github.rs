@@ -1001,7 +1001,7 @@ fn describe_failure(output: &str) -> Error {
     {
         return Error::Github(CRASH_GUIDANCE.into());
     }
-    if lower.contains("rate limit") {
+    if lower.contains("rate limit exceeded") || lower.contains("secondary rate limit") {
         return Error::GithubTransient(RATE_LIMIT_GUIDANCE.into());
     }
     if UNREACHABLE_MARKERS.iter().any(|m| lower.contains(m)) {

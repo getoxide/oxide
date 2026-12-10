@@ -2043,8 +2043,8 @@ impl Render for IssuesSurface {
                                     .selected(mine_filter)
                                     .toggled(mine_filter)
                                     .when(mine_filter, |b| b.icon(IconName::Check))
-                                    .label("Mine")
-                                    .tooltip("Only issues assigned to me")
+                                    .label("Assigned")
+                                    .tooltip("Only issues assigned to you")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.mine_filter = !this.mine_filter;
                                         this.load_list(cx);

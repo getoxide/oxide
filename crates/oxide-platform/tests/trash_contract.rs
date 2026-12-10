@@ -21,10 +21,7 @@ fn unique(name: &str) -> String {
 /// A folder outside the system temporary folder, on the volume of the user's home, so every OS
 /// has a Trash for it (Linux keeps no Trash on a tmpfs `/tmp`).
 fn scratch() -> tempfile::TempDir {
-    let base = std::env::current_dir()
-        .unwrap()
-        .join("target")
-        .join("trash-tests");
+    let base = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("trash-tests");
     std::fs::create_dir_all(&base).unwrap();
     tempfile::tempdir_in(base).unwrap()
 }

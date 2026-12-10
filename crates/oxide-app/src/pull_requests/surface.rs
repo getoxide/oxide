@@ -1499,6 +1499,7 @@ impl PullRequestsSurface {
         &mut self,
         number: u32,
         method: MergeMethod,
+        auto: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1511,6 +1512,7 @@ impl PullRequestsSurface {
             &d.pull_request.head,
             method,
             self.delete_branch_on_merge,
+            auto,
         );
         let surface = cx.entity().downgrade();
         window.open_alert_dialog(cx, move |alert, _, _| {
@@ -1523,7 +1525,7 @@ impl PullRequestsSurface {
                 .cancel_text("Cancel")
                 .on_ok(move |_, _, cx| {
                     let _merged = surface.update(cx, |this, cx| {
-                        this.merge_pr(number, method, false, cx);
+                        this.merge_pr(number, method, auto, cx);
                     });
                     true
                 })
@@ -4013,10 +4015,8 @@ impl PullRequestsSurface {
                             entity_merge.update(cx, |this, cx| {
                                 if auto_merge_on {
                                     this.disable_auto_merge(number, cx);
-                                } else if auto {
-                                    this.merge_pr(number, method, true, cx);
                                 } else {
-                                    this.confirm_merge(number, method, window, cx);
+                                    this.confirm_merge(number, method, auto, window, cx);
                                 }
                             });
                         }),

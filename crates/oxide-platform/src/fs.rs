@@ -63,7 +63,8 @@ impl TrashedItem {
     }
 
     /// Whether [`restore_from_trash`] can put the item back: false on Windows, whose Recycle Bin
-    /// does not report where a recycled item went (ADR-0031).
+    /// does not report where a recycled item went (ADR-0031), and on macOS in the rare case where
+    /// Finder trashes the item without reporting where it went.
     pub fn can_restore(&self) -> bool {
         self.location.is_some()
     }
@@ -79,7 +80,7 @@ pub struct TrashLocation {
     pub(crate) info: Option<PathBuf>,
 }
 
-/// Moves the file, symlink or folder at `path` to the system Trash, never deleting it: the
+/// Moves the file, symlink or folder at `path` to the system Trash, never deleting it itself: the
 /// Trash of the user (macOS, through Finder's own call), the freedesktop.org Trash of the user's
 /// home or of the item's volume (Linux), the Recycle Bin (Windows, where the system asks before
 /// it deletes an item that cannot be recycled). A symlink is trashed, not what it points to. On

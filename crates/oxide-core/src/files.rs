@@ -188,10 +188,16 @@ pub fn rename_entry(root: &Path, from: &str, to: &str) -> Result<()> {
     })
 }
 
-/// Moves a file, symlink, or directory tree inside `root` to the system Trash, never deleting
-/// it, and returns what [`restore_trashed`] needs to put it back.
+/// Moves a file, symlink, or directory tree inside `root` to the system Trash and returns what
+/// [`restore_trashed`] needs to put it back. A symlink is trashed itself, never what it points to:
+/// only its parent folder is resolved. Oxide never deletes permanently; on Windows only the user
+/// can, by accepting the system's prompt for an item the Recycle Bin cannot take (ADR-0031).
 pub fn trash_entry(root: &Path, relative: &str) -> Result<TrashedItem> {
-    let path = resolve_non_root(root, relative)?;
+    let path = resolve_new_target(root, relative)?;
+    std::fs::symlink_metadata(&path).map_err(|source| Error::Io {
+        path: path.clone(),
+        source,
+    })?;
     oxide_platform::fs::move_to_trash(&path).map_err(|source| Error::Io { path, source })
 }
 
