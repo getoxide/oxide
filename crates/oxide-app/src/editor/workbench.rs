@@ -246,6 +246,10 @@ struct QuickOpenModal {
 }
 
 impl QuickOpenModal {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the workspace it searches, then one callback per way it can end"
+    )]
     fn new(
         project_id: Option<u32>,
         root_path: String,
@@ -4743,7 +4747,6 @@ fn readable_size(bytes: u64) -> String {
 
 /// A one-line banner above the editor: its message, the action right after it and, at the far
 /// edge, the button that dismisses it. `danger` paints it as an error.
-#[allow(clippy::too_many_arguments)]
 fn code_banner(
     id: &'static str,
     message_id: &'static str,
@@ -5338,7 +5341,7 @@ impl Render for CodeWorkbenchView {
                                         .text_color(theme.muted_foreground)
                                         .child(format!(
                                             "Binary file · {}",
-                                            readable_size(tab.size as u64)
+                                            readable_size(tab.size)
                                         )),
                                 )
                                 .child(
