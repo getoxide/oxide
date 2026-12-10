@@ -45,8 +45,7 @@ pub fn entry_name_problem(
         }
     }
     let taken = siblings.iter().any(|sibling| {
-        !renaming.is_some_and(|own| same_name(&sibling.name, own))
-            && same_name(&sibling.name, name)
+        !renaming.is_some_and(|own| same_name(&sibling.name, own)) && same_name(&sibling.name, name)
     });
     taken.then(|| format!("\u{201c}{name}\u{201d} already exists in this folder."))
 }
@@ -99,7 +98,10 @@ mod tests {
 
     #[test]
     fn a_new_name_in_the_folder_is_fine() {
-        assert_eq!(entry_name_problem("notes.md", &entries(&["todo.md"]), None), None);
+        assert_eq!(
+            entry_name_problem("notes.md", &entries(&["todo.md"]), None),
+            None
+        );
         assert_eq!(entry_name_problem("", &entries(&["todo.md"]), None), None);
     }
 
@@ -120,8 +122,14 @@ mod tests {
     #[test]
     fn a_rename_may_keep_its_own_name_or_change_its_case() {
         let siblings = entries(&["todo.md", "done.md"]);
-        assert_eq!(entry_name_problem("todo.md", &siblings, Some("todo.md")), None);
-        assert_eq!(entry_name_problem("Todo.md", &siblings, Some("todo.md")), None);
+        assert_eq!(
+            entry_name_problem("todo.md", &siblings, Some("todo.md")),
+            None
+        );
+        assert_eq!(
+            entry_name_problem("Todo.md", &siblings, Some("todo.md")),
+            None
+        );
         assert!(entry_name_problem("done.md", &siblings, Some("todo.md")).is_some());
     }
 

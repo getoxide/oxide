@@ -322,9 +322,7 @@ fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
             return order;
         }
     }
-    left.len()
-        .cmp(&right.len())
-        .then_with(|| a.cmp(b))
+    left.len().cmp(&right.len()).then_with(|| a.cmp(b))
 }
 
 /// Up to [`MAX_FILE_BYTES`] of a file, as text. Binary files return no content.
@@ -446,16 +444,34 @@ mod tests {
     fn lists_folders_first_then_names_in_natural_order() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        for name in ["note-10.md", "Note-3.md", "note-2.md", "alpha.txt", "note-1.md"] {
+        for name in [
+            "note-10.md",
+            "Note-3.md",
+            "note-2.md",
+            "alpha.txt",
+            "note-1.md",
+        ] {
             create_file(root, name).unwrap();
         }
         create_dir(root, "v10").unwrap();
         create_dir(root, "v9").unwrap();
 
-        let names: Vec<String> = list_dir(root, "").unwrap().into_iter().map(|e| e.name).collect();
+        let names: Vec<String> = list_dir(root, "")
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
         assert_eq!(
             names,
-            ["v9", "v10", "alpha.txt", "note-1.md", "note-2.md", "Note-3.md", "note-10.md"]
+            [
+                "v9",
+                "v10",
+                "alpha.txt",
+                "note-1.md",
+                "note-2.md",
+                "Note-3.md",
+                "note-10.md"
+            ]
         );
     }
 
