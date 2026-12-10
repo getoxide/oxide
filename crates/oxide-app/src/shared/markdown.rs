@@ -28,6 +28,7 @@ use super::images::{
 use super::loading::render_image_loading_placeholder;
 use crate::assets::LucideIcon;
 use crate::theme::contrast::{MIN_TEXT, contrast_ratio, over};
+use crate::theme::scale::ButtonRole;
 use crate::theme::{OxidePalette, OxideTheme, mix_hsla};
 use crate::workspace::model::WorkspaceModel;
 
@@ -1155,7 +1156,7 @@ fn render_markdown_image(
                 .child(
                     Button::new(SharedString::from(format!("{base_id}-img-open-{seg_idx}")))
                         .ghost()
-                        .xsmall()
+                        .with_size(ButtonRole::Toolbar.size())
                         .icon(IconName::ExternalLink)
                         .label("Open image")
                         .on_click(move |_, window, cx| {
@@ -1167,7 +1168,7 @@ fn render_markdown_image(
                     row.child(
                         Button::new(SharedString::from(format!("{base_id}-img-retry-{seg_idx}")))
                             .ghost()
-                            .xsmall()
+                            .with_size(ButtonRole::Toolbar.size())
                             .label("Retry")
                             .on_click(move |_, _, cx| {
                                 retry_cached_image(pid, retry_url.clone(), retry_fetch.clone(), cx);

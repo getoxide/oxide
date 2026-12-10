@@ -13,6 +13,7 @@ use oxide_core::{ReactionContent, ReactionGroup};
 
 use crate::assets::LucideIcon;
 use crate::theme::OxideTheme;
+use crate::theme::scale::ButtonRole;
 
 pub const ALL_REACTIONS: &[(ReactionContent, &str, &str)] = &[
     (ReactionContent::ThumbsUp, "👍", "Thumbs up"),
@@ -149,7 +150,7 @@ pub fn render_reaction_bar(
                 .trigger(
                     Button::new(trigger_id)
                         .ghost()
-                        .xsmall()
+                        .with_size(ButtonRole::Toolbar.size())
                         .rounded_full()
                         .icon(LucideIcon::FaceSlightlySmiling)
                         .tooltip("Add reaction"),
@@ -171,7 +172,7 @@ pub fn render_reaction_bar(
                                 let btn = Button::new(SharedString::from(format!(
                                     "{prefix}-add-react-{idx}"
                                 )))
-                                .xsmall()
+                                .with_size(ButtonRole::Toolbar.size())
                                 .tooltip(label);
                                 let btn = if already_reacted {
                                     btn.primary()

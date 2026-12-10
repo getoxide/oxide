@@ -25,6 +25,7 @@ use oxide_core::SignedImage;
 use crate::assets::LucideIcon;
 use crate::bridge::CoreGlobal;
 use crate::theme::OxideTheme;
+use crate::theme::scale::ButtonRole;
 use crate::workspace::model::WorkspaceModel;
 
 /// Maximum concurrent `fetch_github_image` calls (each holds a blocking thread & HTTP request).
@@ -788,7 +789,7 @@ impl Render for ImageLightboxView {
                                     .border_color(palette.border)
                                     .child(
                                         Button::new("lightbox-zoom-out")
-                                            .xsmall()
+                                            .with_size(ButtonRole::Toolbar.size())
                                             .ghost()
                                             .icon(IconName::Minus)
                                             .tooltip("Zoom out (-)")
@@ -798,7 +799,7 @@ impl Render for ImageLightboxView {
                                     )
                                     .child(
                                         Button::new("lightbox-zoom-readout")
-                                            .xsmall()
+                                            .with_size(ButtonRole::Toolbar.size())
                                             .ghost()
                                             .label(format!("{zoom_pct}%"))
                                             .tooltip("Reset to fit (0)")
@@ -808,7 +809,7 @@ impl Render for ImageLightboxView {
                                     )
                                     .child(
                                         Button::new("lightbox-zoom-in")
-                                            .xsmall()
+                                            .with_size(ButtonRole::Toolbar.size())
                                             .ghost()
                                             .icon(IconName::Plus)
                                             .tooltip("Zoom in (+)")
@@ -819,7 +820,7 @@ impl Render for ImageLightboxView {
                             )
                             .child(
                                 Button::new("lightbox-fit")
-                                    .xsmall()
+                                    .with_size(ButtonRole::Toolbar.size())
                                     .outline()
                                     .selected(is_fit)
                                     .label("Fit")
@@ -830,7 +831,7 @@ impl Render for ImageLightboxView {
                             )
                             .child(
                                 Button::new("lightbox-zoom-100")
-                                    .xsmall()
+                                    .with_size(ButtonRole::Toolbar.size())
                                     .outline()
                                     .selected(is_100)
                                     .label("100%")
@@ -848,7 +849,7 @@ impl Render for ImageLightboxView {
                             .flex_shrink_0()
                             .child(
                                 Button::new("lightbox-open-browser")
-                                    .xsmall()
+                                    .with_size(ButtonRole::Toolbar.size())
                                     .ghost()
                                     .icon(IconName::ExternalLink)
                                     .label("Open in browser")
@@ -861,7 +862,7 @@ impl Render for ImageLightboxView {
                             .child(div().w(px(1.0)).h(px(16.0)).bg(palette.border))
                             .child(
                                 Button::new("lightbox-close")
-                                    .xsmall()
+                                    .with_size(ButtonRole::Toolbar.size())
                                     .ghost()
                                     .icon(IconName::Close)
                                     .tooltip("Close (Esc)")

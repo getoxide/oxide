@@ -1994,7 +1994,7 @@ impl Render for IssuesSurface {
                                     .trigger(
                                         Button::new("issues-filter-state")
                                             .outline()
-                                            .small()
+                                            .with_size(ButtonRole::Toolbar.size())
                                             .icon(IconName::ChevronDown)
                                             .label(if closed_filter { "Closed" } else { "Open" })
                                             .tooltip("Which issues to show"),
@@ -2039,7 +2039,7 @@ impl Render for IssuesSurface {
                             .child(
                                 Button::new("issues-filter-mine")
                                     .outline()
-                                    .small()
+                                    .with_size(ButtonRole::Toolbar.size())
                                     .selected(mine_filter)
                                     .toggled(mine_filter)
                                     .when(mine_filter, |b| b.icon(IconName::Check))
@@ -2056,7 +2056,7 @@ impl Render for IssuesSurface {
                                     // at the panel's minimum width.
                                     Button::new("issues-new-btn-inner")
                                         .outline()
-                                        .small()
+                                        .with_size(ButtonRole::Toolbar.size())
                                         .icon(IconName::Plus)
                                         .accessibility_label("New issue")
                                         .tooltip("New issue")
@@ -2124,7 +2124,7 @@ impl Render for IssuesSurface {
                                                 col.child(
                                                     Button::new("issues-empty-clear")
                                                         .outline()
-                                                        .small()
+                                                        .with_size(ButtonRole::Toolbar.size())
                                                         .label(clear_label)
                                                         .on_click(cx.listener(
                                                             |this, _, window, cx| {
@@ -4218,7 +4218,7 @@ impl IssuesSurface {
                     .child(
                         Button::new("issue-comment-submit")
                             .outline()
-                            .small()
+                            .with_size(ButtonRole::Toolbar.size())
                             .disabled(self.submitting || !has_comment_draft)
                             .material_loading(
                                 "issue-comment-submit-spinner",

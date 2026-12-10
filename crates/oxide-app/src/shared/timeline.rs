@@ -28,6 +28,7 @@ use super::people::render_review_state_icon;
 use super::reactions::{ReactionToggleCallback, render_reaction_bar};
 use crate::assets::LucideIcon;
 use crate::theme::OxideTheme;
+use crate::theme::scale::ButtonRole;
 use crate::workspace::model::WorkspaceModel;
 
 pub type CommentIdCallback = Arc<dyn Fn(String, &mut App) + Send + Sync>;
@@ -193,7 +194,7 @@ pub fn render_timeline_item(
                                         "{id_prefix}-edit-{idx}"
                                     )))
                                     .ghost()
-                                    .xsmall()
+                                    .with_size(ButtonRole::Toolbar.size())
                                     .icon(LucideIcon::Pencil)
                                     .tooltip("Edit comment")
                                     .on_click(move |_, window, cx| {
@@ -210,7 +211,7 @@ pub fn render_timeline_item(
                                         "{id_prefix}-del-{idx}"
                                     )))
                                     .ghost()
-                                    .xsmall()
+                                    .with_size(ButtonRole::Toolbar.size())
                                     .icon(LucideIcon::Trash)
                                     .tooltip("Delete comment")
                                     .on_click(move |_, window, cx| {
@@ -278,7 +279,7 @@ pub fn render_timeline_item(
                                     "{id_prefix}-edit-cancel-{idx}"
                                 )))
                                 .ghost()
-                                .xsmall()
+                                .with_size(ButtonRole::Toolbar.size())
                                 .label("Cancel")
                                 .on_click(move |_, _, cx| on_cancel(cx)),
                             )
@@ -287,7 +288,7 @@ pub fn render_timeline_item(
                                     "{id_prefix}-edit-save-{idx}"
                                 )))
                                 .primary()
-                                .xsmall()
+                                .with_size(ButtonRole::Toolbar.size())
                                 .disabled(props.submitting)
                                 .material_loading(
                                     SharedString::from(format!(

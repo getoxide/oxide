@@ -61,7 +61,7 @@ use crate::shortcuts::{
     TerminalTabPrev,
 };
 use crate::storage::keys;
-use crate::theme::scale::{chrome, icon, radius, space, text};
+use crate::theme::scale::{ButtonRole, chrome, icon, radius, space, text};
 use crate::theme::{OxidePalette, OxideTheme, mix_hsla};
 use crate::workspace::model::RunningProgram;
 use crate::workspace::session::{
@@ -2457,7 +2457,7 @@ impl TerminalSessionView {
                         .trigger(
                             Button::new("terminal-branch-chip")
                                 .outline()
-                                .xsmall()
+                                .with_size(ButtonRole::Toolbar.size())
                                 .disabled(trigger_disabled)
                                 .h(px(20.))
                                 .px_2()
@@ -3498,7 +3498,7 @@ impl Render for TerminalSessionView {
                         .child("Shell exited.")
                         .child(
                             Button::new(("restart-shell", self.tab_id))
-                                .small()
+                                .with_size(ButtonRole::Toolbar.size())
                                 .outline()
                                 .label("Start a new shell")
                                 .on_click(cx.listener(|this, _, _, cx| {

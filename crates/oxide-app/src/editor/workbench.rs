@@ -5079,7 +5079,7 @@ impl Render for CodeWorkbenchView {
                                     div().id("code-save-btn").test_support().child(
                                         Button::new("code-save-btn-inner")
                                             .primary()
-                                            .xsmall()
+                                            .with_size(ButtonRole::DenseToolbar.size())
                                             .label("Save")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.save_active(window, cx);
@@ -5090,7 +5090,7 @@ impl Render for CodeWorkbenchView {
                             .child(
                                 Button::new("code-maximize-toggle")
                                     .ghost()
-                                    .xsmall()
+                                    .with_size(ButtonRole::DenseToolbar.size())
                                     .selected(self.maximized_code)
                                     .icon(if self.maximized_code {
                                         IconName::Minimize
@@ -5473,7 +5473,7 @@ impl Render for CodeWorkbenchView {
                             .child(
                                 Button::new("code-empty-find-file")
                                     .outline()
-                                    .small()
+                                    .with_size(ButtonRole::Toolbar.size())
                                     .label("Find file")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.toggle_quick_open(window, cx);
@@ -5518,7 +5518,7 @@ impl Render for CodeWorkbenchView {
                                                     div().id("problems-filter-all").test_support().child(
                                                         Button::new("problems-filter-all-btn")
                                                             .ghost()
-                                                            .xsmall()
+                                                            .with_size(ButtonRole::DenseToolbar.size())
                                                             .selected(
                                                                 self.problems_severity_filter
                                                                     == ProblemsSeverityFilter::All,
@@ -5538,7 +5538,7 @@ impl Render for CodeWorkbenchView {
                                                         .child(
                                                             Button::new("problems-filter-errors-btn")
                                                                 .ghost()
-                                                                .xsmall()
+                                                                .with_size(ButtonRole::DenseToolbar.size())
                                                                 .selected(
                                                                     self.problems_severity_filter
                                                                         == ProblemsSeverityFilter::Errors,
@@ -5562,7 +5562,7 @@ impl Render for CodeWorkbenchView {
                                                                 "problems-filter-warnings-btn",
                                                             )
                                                             .ghost()
-                                                            .xsmall()
+                                                            .with_size(ButtonRole::DenseToolbar.size())
                                                             .selected(
                                                                 self.problems_severity_filter
                                                                     == ProblemsSeverityFilter::Warnings,
@@ -5584,7 +5584,7 @@ impl Render for CodeWorkbenchView {
                                                         .child(
                                                             Button::new("problems-filter-info-btn")
                                                                 .ghost()
-                                                                .xsmall()
+                                                                .with_size(ButtonRole::DenseToolbar.size())
                                                                 .selected(
                                                                     self.problems_severity_filter
                                                                         == ProblemsSeverityFilter::Info,
@@ -5608,7 +5608,7 @@ impl Render for CodeWorkbenchView {
                                                     div().id("problems-scope-all").test_support().child(
                                                         Button::new("problems-scope-all-btn")
                                                             .ghost()
-                                                            .xsmall()
+                                                            .with_size(ButtonRole::DenseToolbar.size())
                                                             .selected(
                                                                 self.problems_scope_filter
                                                                     == ProblemsScopeFilter::AllFiles,
@@ -5630,7 +5630,7 @@ impl Render for CodeWorkbenchView {
                                                                 "problems-scope-current-btn",
                                                             )
                                                             .ghost()
-                                                            .xsmall()
+                                                            .with_size(ButtonRole::DenseToolbar.size())
                                                             .selected(
                                                                 self.problems_scope_filter
                                                                     == ProblemsScopeFilter::CurrentFile,
@@ -5650,7 +5650,7 @@ impl Render for CodeWorkbenchView {
                                 .child(
                                     Button::new("problems-close")
                                         .ghost()
-                                        .xsmall()
+                                        .with_size(ButtonRole::DenseToolbar.size())
                                         .icon(IconName::Close)
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.problems_open = false;
@@ -5798,7 +5798,7 @@ impl Render for CodeWorkbenchView {
                                 div().id("code-problems-toggle").test_support().child(
                                     Button::new("code-problems-toggle-inner")
                                         .ghost()
-                                        .xsmall()
+                                        .with_size(ButtonRole::DenseToolbar.size())
                                         .accessibility_label(format!(
                                             "Problems: {error_count} errors, {warn_count} warnings"
                                         ))
@@ -5873,7 +5873,7 @@ impl Render for CodeWorkbenchView {
                                         .trigger(
                                             Button::new("code-indentation-btn")
                                                 .ghost()
-                                                .xsmall()
+                                                .with_size(ButtonRole::DenseToolbar.size())
                                                 .label(indent_label),
                                         )
                                         .content(move |_, _, cx| {
@@ -5894,7 +5894,7 @@ impl Render for CodeWorkbenchView {
                                                         .child(
                                                             Button::new("indent-mode-spaces")
                                                                 .outline()
-                                                                .xsmall()
+                                                                .with_size(ButtonRole::DenseToolbar.size())
                                                                 .flex_1()
                                                                 .selected(insert_spaces)
                                                                 .label("Spaces")
@@ -5911,7 +5911,7 @@ impl Render for CodeWorkbenchView {
                                                         .child(
                                                             Button::new("indent-mode-tabs")
                                                                 .outline()
-                                                                .xsmall()
+                                                                .with_size(ButtonRole::DenseToolbar.size())
                                                                 .flex_1()
                                                                 .selected(!insert_spaces)
                                                                 .label("Tabs")
@@ -5943,7 +5943,7 @@ impl Render for CodeWorkbenchView {
                                                             };
                                                             Button::new(id)
                                                                 .outline()
-                                                                .xsmall()
+                                                                .with_size(ButtonRole::DenseToolbar.size())
                                                                 .flex_1()
                                                                 .selected(current_tab_size == size)
                                                                 .label(size.to_string())
@@ -5999,7 +5999,7 @@ impl Render for CodeWorkbenchView {
                                     .trigger(
                                         Button::new("code-language-btn")
                                             .ghost()
-                                            .xsmall()
+                                            .with_size(ButtonRole::DenseToolbar.size())
                                             .icon(LucideIcon::Code)
                                             .label(lang_btn_text),
                                     )
@@ -6255,7 +6255,7 @@ impl Render for CodeWorkbenchView {
                                                                                 b.child(
                                                                                     Button::new("lsp-pop-install")
                                                                                         .outline()
-                                                                                        .xsmall()
+                                                                                        .with_size(ButtonRole::DenseToolbar.size())
                                                                                         .disabled(installing)
                                                                                         .material_loading(
                                                                                             "lsp-pop-install-spinner",
@@ -6280,7 +6280,7 @@ impl Render for CodeWorkbenchView {
                                                                             |b| b.child(
                                                                             Button::new("lsp-pop-restart")
                                                                                 .outline()
-                                                                                .xsmall()
+                                                                                .with_size(ButtonRole::DenseToolbar.size())
                                                                                 .icon(LucideIcon::RotateCcw)
                                                                                 .label("Restart")
                                                                                 .on_click(move |_, _, cx| {
@@ -6359,7 +6359,7 @@ impl Render for CodeWorkbenchView {
                                                             .child(if is_trusted {
                                                                 Button::new("lsp-pop-restrict")
                                                                     .outline()
-                                                                    .xsmall()
+                                                                    .with_size(ButtonRole::DenseToolbar.size())
                                                                     .label("Restrict")
                                                                     .on_click(move |_, _, cx| {
                                                                         v_trust.update(cx, |this, cx| {
@@ -6370,7 +6370,7 @@ impl Render for CodeWorkbenchView {
                                                             } else {
                                                                 Button::new("lsp-pop-trust")
                                                                     .primary()
-                                                                    .xsmall()
+                                                                    .with_size(ButtonRole::DenseToolbar.size())
                                                                     .label("Trust")
                                                                     .on_click(move |_, _, cx| {
                                                                         v_trust.update(cx, |this, cx| {

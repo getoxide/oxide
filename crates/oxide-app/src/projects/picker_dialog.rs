@@ -29,6 +29,7 @@ use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core};
 use crate::shared::loading::{ButtonLoadingExt as _, MaterialSpinner};
 use crate::terminal::sidebar_entries::readable_path;
+use crate::theme::scale::ButtonRole;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PickerStep {
@@ -810,7 +811,7 @@ impl Render for NewTerminalPicker {
                             .child(
                                 Button::new("picker-back")
                                     .ghost()
-                                    .xsmall()
+                                    .with_size(ButtonRole::Toolbar.size())
                                     .label("Back")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.back_to_browse(window, cx);
@@ -836,7 +837,7 @@ impl Render for NewTerminalPicker {
                             )
                             .child(
                                 Button::new("picker-choose-parent")
-                                    .small()
+                                    .with_size(ButtonRole::Toolbar.size())
                                     .label("Choose folder…")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.pick_folder_into(
@@ -857,7 +858,7 @@ impl Render for NewTerminalPicker {
                         h_flex().justify_end().child(
                             Button::new("picker-create-submit")
                                 .primary()
-                                .small()
+                                .with_size(ButtonRole::Toolbar.size())
                                 .material_loading(
                                     "picker-create-submit-spinner",
                                     self.busy,
@@ -880,7 +881,7 @@ impl Render for NewTerminalPicker {
                             .child(
                                 Button::new("picker-back-clone")
                                     .ghost()
-                                    .xsmall()
+                                    .with_size(ButtonRole::Toolbar.size())
                                     .label("Back")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.back_to_browse(window, cx);
@@ -906,7 +907,7 @@ impl Render for NewTerminalPicker {
                             )
                             .child(
                                 Button::new("picker-clone-parent")
-                                    .small()
+                                    .with_size(ButtonRole::Toolbar.size())
                                     .label("Choose folder…")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.pick_folder_into(
@@ -927,7 +928,7 @@ impl Render for NewTerminalPicker {
                         h_flex().justify_end().child(
                             Button::new("picker-clone-submit")
                                 .primary()
-                                .small()
+                                .with_size(ButtonRole::Toolbar.size())
                                 .material_loading(
                                     "picker-clone-submit-spinner",
                                     self.busy,
@@ -955,7 +956,7 @@ impl Render for NewTerminalPicker {
                             .child(
                                 Button::new("picker-back-gh")
                                     .ghost()
-                                    .xsmall()
+                                    .with_size(ButtonRole::Toolbar.size())
                                     .label("Back")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.back_to_browse(window, cx);
@@ -977,7 +978,7 @@ impl Render for NewTerminalPicker {
                             )
                             .child(
                                 Button::new("picker-gh-parent")
-                                    .small()
+                                    .with_size(ButtonRole::Toolbar.size())
                                     .label("Choose folder…")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.pick_folder_into(

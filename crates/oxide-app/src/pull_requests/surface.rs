@@ -2133,7 +2133,7 @@ impl Render for PullRequestsSurface {
                             .child(
                                 Button::new("prs-filter-mine")
                                     .outline()
-                                    .small()
+                                    .with_size(ButtonRole::Toolbar.size())
                                     .selected(self.mine_filter)
                                     .toggled(self.mine_filter)
                                     .when(self.mine_filter, |b| b.icon(IconName::Check))
@@ -2150,7 +2150,7 @@ impl Render for PullRequestsSurface {
                                     // at the panel's minimum width.
                                     Button::new("prs-new-btn-inner")
                                         .outline()
-                                        .small()
+                                        .with_size(ButtonRole::Toolbar.size())
                                         .icon(IconName::Plus)
                                         .accessibility_label("New pull request")
                                         .tooltip("New pull request")
@@ -2220,7 +2220,7 @@ impl Render for PullRequestsSurface {
                                                 col.child(
                                                     Button::new("prs-empty-clear")
                                                         .outline()
-                                                        .small()
+                                                        .with_size(ButtonRole::Toolbar.size())
                                                         .label(clear_label)
                                                         .on_click(cx.listener(
                                                             |this, _, window, cx| {
@@ -3444,7 +3444,7 @@ impl PullRequestsSurface {
                     .child(
                         Button::new("pr-comment-submit")
                             .outline()
-                            .small()
+                            .with_size(ButtonRole::Toolbar.size())
                             .disabled(self.submitting || !has_comment_draft)
                             .label("Comment")
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -3828,7 +3828,7 @@ impl PullRequestsSurface {
                     row.child(
                         Button::new("pr-reopen-btn")
                             .outline()
-                            .small()
+                            .with_size(ButtonRole::Toolbar.size())
                             .disabled(self.submitting)
                             .material_loading(
                                 "pr-reopen-btn-spinner",

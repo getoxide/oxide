@@ -32,7 +32,7 @@ use crate::editor::file_icons::{file_icon_path, folder_icon_path};
 use crate::shared::menu::{context_menu_item, context_menu_item_lucide, copied_path, reveal_label};
 use crate::terminal::sidebar_entries::readable_path;
 use crate::theme::OxideTheme;
-use crate::theme::scale::{space, text};
+use crate::theme::scale::{ButtonRole, space, text};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RowKind {
@@ -975,7 +975,7 @@ impl Render for FilesView {
                                     div().id("files-new-file").test_support().child(
                                         Button::new("files-new-file-btn")
                                             .ghost()
-                                            .xsmall()
+                                            .with_size(ButtonRole::Toolbar.size())
                                             .icon(IconName::Plus)
                                             .tooltip("New file…")
                                             .on_click(cx.listener(|this, _, window, cx| {
@@ -986,7 +986,7 @@ impl Render for FilesView {
                                 .child(
                                     Button::new("files-reveal-project")
                                         .ghost()
-                                        .xsmall()
+                                        .with_size(ButtonRole::Toolbar.size())
                                         .icon(IconName::FolderOpen)
                                         .tooltip(reveal_label())
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1390,7 +1390,7 @@ impl Render for FilesView {
                                                 el.child(
                                                     Button::new(copy_btn_id)
                                                         .ghost()
-                                                        .xsmall()
+                                                        .with_size(ButtonRole::Toolbar.size())
                                                         .icon(if is_copied {
                                                             IconName::Check
                                                         } else {
