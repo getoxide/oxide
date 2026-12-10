@@ -43,7 +43,6 @@ pub type MouseTrackState = Rc<RefCell<TerminalMouseTrack>>;
 pub struct TerminalLineCache {
     font_key: Option<(SharedString, Pixels, FontWeight)>,
     selection: Option<((u32, u16), (u32, u16))>,
-    failed: bool,
     soften_default_fg: bool,
     is_dark: bool,
     cursor: Option<(u32, u16)>,
@@ -80,7 +79,6 @@ pub struct TerminalGridElement {
     id: ElementId,
     screen: Rc<RefCell<vt100::Screen>>,
     soften_default_fg: bool,
-    failed: bool,
     show_cursor: bool,
     fill_height: bool,
     measure_only: bool,
@@ -104,7 +102,6 @@ impl TerminalGridElement {
             id: id.into(),
             screen,
             soften_default_fg: false,
-            failed: false,
             show_cursor: false,
             fill_height: false,
             measure_only: false,
@@ -157,11 +154,6 @@ impl TerminalGridElement {
 
     pub fn soften_default_fg(mut self, soften: bool) -> Self {
         self.soften_default_fg = soften;
-        self
-    }
-
-    pub fn failed(mut self, failed: bool) -> Self {
-        self.failed = failed;
         self
     }
 
@@ -736,11 +728,7 @@ impl Element for TerminalGridElement {
             return;
         }
         let palette = OxideTheme::read(cx).palette;
-        let bg_default = if self.failed {
-            palette.terminal_failed_bg
-        } else {
-            palette.terminal_bg
-        };
+        let bg_default = palette.terminal_bg;
         let fg_default = if self.soften_default_fg {
             palette.terminal_soft_fg
         } else {
@@ -788,7 +776,6 @@ impl Element for TerminalGridElement {
             let mut guard = cache.borrow_mut();
             if guard.font_key.as_ref() != Some(&font_key)
                 || guard.selection != self.selection
-                || guard.failed != self.failed
                 || guard.soften_default_fg != self.soften_default_fg
                 || guard.is_dark != palette.is_dark
                 || guard.cursor != active_cursor
@@ -797,7 +784,6 @@ impl Element for TerminalGridElement {
                 guard.rows.clear();
                 guard.font_key = Some(font_key);
                 guard.selection = self.selection;
-                guard.failed = self.failed;
                 guard.soften_default_fg = self.soften_default_fg;
                 guard.is_dark = palette.is_dark;
                 guard.cursor = active_cursor;

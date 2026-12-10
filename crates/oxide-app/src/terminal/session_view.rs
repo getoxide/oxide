@@ -40,6 +40,7 @@ use super::block_parser::{
 use super::branch_chip::{
     BranchBadgeKind, BranchTone, branch_chip_view, checks_remote, choice_state,
 };
+use super::command_outcome::CommandOutcome;
 use super::completion_menu::CompletionMenu;
 use super::grid_element::{
     LineShapeCache, MouseTrackState, TerminalGridElement, TerminalLineCache, TerminalMouseKind,
@@ -58,7 +59,8 @@ use crate::shortcuts::{
     TerminalTabPrev,
 };
 use crate::storage::keys;
-use crate::theme::scale::{chrome, icon, space, text};
+use crate::shared::loading::MaterialSpinner;
+use crate::theme::scale::{chrome, icon, radius, space, text};
 use crate::theme::{OxidePalette, OxideTheme, mix_hsla};
 use crate::workspace::model::RunningProgram;
 use crate::workspace::session::{
@@ -2865,7 +2867,6 @@ impl Render for TerminalSessionView {
         let view_entity = cx.entity();
         let palette = OxideTheme::read(cx).palette;
         let terminal_bg = palette.terminal_bg;
-        let terminal_failed_bg = palette.terminal_failed_bg;
         let suggestion = self.inline_suggestion(cx);
         let mono_font = cx.theme().mono_font_family.clone();
         let term_font_size = f32::from(
@@ -2885,7 +2886,12 @@ impl Render for TerminalSessionView {
         }
         let composer_focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
         let line_strong = palette.element_border;
-        let failed_text = mix_hsla(palette.text_bright, palette.error, 0.85);
+        let block_font = BlockFont {
+            family: mono_font.clone(),
+            size: term_font_size,
+            line_height: term_line_height,
+        };
+        let now = now_ms();
         let blocks_closed = self.closed;
 
         v_flex()
@@ -3199,20 +3205,7 @@ impl Render for TerminalSessionView {
                             .children(self.blocks.iter().enumerate().map(|(ix, block)| {
                                 let is_running = block.started && !block.ended && !blocks_closed;
                                 let finished = block.ended || (blocks_closed && block.started);
-                                // Ended without a zero exit status, or the shell went away before it reported one.
-                                // Leaving an agent CLI (Claude Code, Codex, …) or anything else with Ctrl+C is
-                                // how one ends it, not a failure. If an agent command failed without ever
-                                // entering the alternate screen (e.g. command not found), show the error.
-                                const WINDOWS_CTRL_C_EXIT: i32 = -1073741510; // 0xC000013A
-                                let ctrl_c_exit = matches!(
-                                    block.exit_code,
-                                    Some(130) | Some(WINDOWS_CTRL_C_EXIT)
-                                );
-                                let agent_ran = block.agent.is_some()
-                                    && (block.exit_code == Some(0)
-                                        || ctrl_c_exit
-                                        || block.used_alt_screen);
-                                let quiet_exit = ctrl_c_exit || agent_ran;
+                                let agent_ran = agent_ran(block);
                                 // A finished agent session that left no main-screen output shows
                                 // one line; if it printed output (e.g. a resume command), keep it visible.
                                 let ended_agent = ended_agent_banner(
@@ -3221,46 +3214,14 @@ impl Render for TerminalSessionView {
                                     agent_ran,
                                     block.has_visible_output,
                                 );
-                                let failed = finished && block.exit_code != Some(0) && !quiet_exit;
+                                let progress = block_progress(block, blocks_closed, now);
+                                let failed = progress.is_failure();
                                 let screen = block.screen_cache.clone().unwrap_or_else(|| {
                                     let guard = oxide_core::LockExt::lock_recover(&*block.parser);
                                     Rc::new(RefCell::new(guard.screen().clone()))
                                 });
-                                let rail_color = if failed {
-                                    palette.error
-                                } else if is_running {
-                                    palette.text_accent
-                                } else {
-                                    cx.theme().transparent
-                                };
-                                let status_text = if !finished {
-                                    String::new()
-                                } else {
-                                    let end = if block.completed_at_ms > 0 {
-                                        block.completed_at_ms
-                                    } else {
-                                        block.at_ms
-                                    };
-                                    let dur = format_block_duration((end - block.at_ms).max(0));
-                                    match block.exit_code {
-                                        Some(0) => dur,
-                                        Some(_) if quiet_exit => dur,
-                                        Some(code) => format!("exit {code} · {dur}"),
-                                        None => format!("shell exited · {dur}"),
-                                    }
-                                };
-                                let prompt_color = if failed {
-                                    failed_text
-                                } else if is_running {
-                                    palette.text_accent
-                                } else {
-                                    mix_hsla(palette.text_disabled, palette.text_accent, 0.55)
-                                };
-                                let status_color = if failed {
-                                    failed_text
-                                } else {
-                                    palette.text_disabled
-                                };
+                                let rail_color = block_rail_color(&progress, &palette, cx);
+                                let prompt_color = block_prompt_color(&progress, &palette);
                                 // Where the last session's blocks end and the new shell begins.
                                 let show_restored_divider = block.restored
                                     && !self.blocks.get(ix + 1).is_some_and(|next| next.restored);
@@ -3285,7 +3246,6 @@ impl Render for TerminalSessionView {
                                             .when(top_border, |el| {
                                                 el.border_t_1().border_color(palette.border)
                                             })
-                                            .when(failed, |el| el.bg(terminal_failed_bg))
                                             .child(
                                                 div()
                                                     .absolute()
@@ -3360,42 +3320,13 @@ impl Render for TerminalSessionView {
                                                 ))
                                             })
                                             .occlude(true)
-                                            .child(
-                                                // The $ hangs in the gutter, so the command keeps its output's text edge.
-                                                h_flex()
-                                                    .items_baseline()
-                                                    .gap(px(8.))
-                                                    .pl(px(14.))
-                                                    .pr(px(20.))
-                                                    .py(px(8.))
-                                                    .font_family(mono_font.clone())
-                                                    .text_size(px(term_font_size))
-                                                    .child(
-                                                        div()
-                                                            .flex_none()
-                                                            .w(px(8.))
-                                                            .mr(px(4.))
-                                                            .text_color(prompt_color)
-                                                            .child("$"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .font_semibold()
-                                                            .text_color(palette.text_bright)
-                                                            .child(block.command.clone()),
-                                                    )
-                                                    .when(!status_text.is_empty(), |row| {
-                                                        row.child(
-                                                            div()
-                                                                .flex_none()
-                                                                .text_size(px(11.))
-                                                                .text_color(status_color)
-                                                                .child(status_text),
-                                                        )
-                                                    }),
-                                            )
+                                            .child(render_command_line(
+                                                block.command.clone().into(),
+                                                &progress,
+                                                prompt_color,
+                                                &block_font,
+                                                &palette,
+                                            ))
                                             .when_some(ended_agent, |el, agent| {
                                                 el.child(
                                                     h_flex()
@@ -3431,7 +3362,6 @@ impl Render for TerminalSessionView {
                                                     .content_rows(block.content_rows)
                                                     .soften_default_fg(!is_running)
                                                     .show_cursor(is_running)
-                                                    .failed(failed)
                                                     .selection(block.selection)
                                                     .drag_anchor(anchor)
                                                     .line_cache(Rc::clone(&block.line_cache))
@@ -3726,6 +3656,221 @@ impl Render for TerminalSessionView {
     }
 }
 
+/// Where a Command block is: typed but not started by the shell yet, running, or ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockProgress {
+    Waiting,
+    Running { elapsed_ms: i64 },
+    Ended { outcome: CommandOutcome, duration_ms: i64 },
+}
+
+impl BlockProgress {
+    fn is_failure(self) -> bool {
+        matches!(self, Self::Ended { outcome, .. } if outcome.is_failure())
+    }
+}
+
+/// Leaving an agent CLI (Claude Code, Codex, …) with Ctrl+C or from its own screen is how one
+/// ends it. If an agent command failed without ever entering the alternate screen (e.g. command
+/// not found), it failed like any other.
+fn agent_ran(block: &CommandBlock) -> bool {
+    block.agent.is_some()
+        && (block.exit_code == Some(0)
+            || CommandOutcome::of_exit(block.exit_code) == CommandOutcome::Interrupted
+            || block.used_alt_screen)
+}
+
+/// A block ends when the shell reports its exit status, or when the shell itself goes away.
+fn block_progress(block: &CommandBlock, shell_closed: bool, now: i64) -> BlockProgress {
+    let finished = block.ended || (shell_closed && block.started);
+    if !finished {
+        return if block.started {
+            BlockProgress::Running {
+                elapsed_ms: (now - block.at_ms).max(0),
+            }
+        } else {
+            BlockProgress::Waiting
+        };
+    }
+    let end = if block.completed_at_ms > 0 {
+        block.completed_at_ms
+    } else {
+        block.at_ms
+    };
+    let outcome = if agent_ran(block) {
+        CommandOutcome::Succeeded
+    } else {
+        CommandOutcome::of_exit(block.exit_code)
+    };
+    BlockProgress::Ended {
+        outcome,
+        duration_ms: (end - block.at_ms).max(0),
+    }
+}
+
+/// The block's left edge: red marks a failure, the accent a running command.
+fn block_rail_color(progress: &BlockProgress, palette: &OxidePalette, cx: &App) -> Hsla {
+    if progress.is_failure() {
+        palette.error
+    } else if matches!(progress, BlockProgress::Running { .. }) {
+        palette.text_accent
+    } else {
+        cx.theme().transparent
+    }
+}
+
+fn block_prompt_color(progress: &BlockProgress, palette: &OxidePalette) -> Hsla {
+    if progress.is_failure() {
+        failed_text_color(palette)
+    } else if matches!(progress, BlockProgress::Running { .. }) {
+        palette.text_accent
+    } else {
+        mix_hsla(palette.text_disabled, palette.text_accent, 0.55)
+    }
+}
+
+fn failed_text_color(palette: &OxidePalette) -> Hsla {
+    mix_hsla(palette.text_bright, palette.error, 0.85)
+}
+
+/// How long a running command has run, to the second.
+fn format_elapsed(ms: i64) -> String {
+    let secs = ms.max(0) / 1000;
+    if secs < 60 {
+        format!("{secs} s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+/// The font of a Command block's text, the Terminal's own.
+#[derive(Clone)]
+struct BlockFont {
+    family: SharedString,
+    size: f32,
+    line_height: f32,
+}
+
+/// A Command block's command line: the prompt, the command, how it ended (an `exit N` badge for
+/// a failure) and, at the end, a spinner with the elapsed time or how long it ran. The prompt sits
+/// on the command's first line, however many lines the command has.
+fn render_command_line(
+    command: SharedString,
+    progress: &BlockProgress,
+    prompt_color: Hsla,
+    font: &BlockFont,
+    palette: &OxidePalette,
+) -> Div {
+    let line = px(font.line_height);
+    let note = match progress {
+        BlockProgress::Ended { outcome, .. } => outcome.label().map(|l| (l, outcome.is_failure())),
+        _ => None,
+    };
+    let trailing: Option<AnyElement> = match progress {
+        BlockProgress::Waiting => None,
+        BlockProgress::Running { elapsed_ms } => {
+            let elapsed = format_elapsed(*elapsed_ms);
+            Some(
+                h_flex()
+                    .gap(space::XS)
+                    .items_center()
+                    .child(
+                        MaterialSpinner::new("terminal-block-spinner")
+                            .with_size(gpui_kit::component::Size::XSmall)
+                            .color(palette.text_accent),
+                    )
+                    .child(
+                        div()
+                            .id("terminal-block-elapsed")
+                            .test_support()
+                            .aria_label(elapsed.clone())
+                            .child(elapsed),
+                    )
+                    .into_any_element(),
+            )
+        }
+        BlockProgress::Ended { duration_ms, .. } => {
+            Some(div().child(format_block_duration(*duration_ms)).into_any_element())
+        }
+    };
+    // The $ hangs in the gutter, so the command keeps its output's text edge.
+    h_flex()
+        .w_full()
+        .items_start()
+        .gap(space::SM)
+        .pl(px(14.))
+        .pr(px(20.))
+        .py(space::SM)
+        .font_family(font.family.clone())
+        .text_size(px(font.size))
+        .line_height(line)
+        .child(
+            div()
+                .id("terminal-block-prompt")
+                .test_support()
+                .flex_none()
+                .w(space::SM)
+                .mr(space::XS)
+                .text_color(prompt_color)
+                .child("$"),
+        )
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .items_start()
+                .gap(space::SM)
+                .child(
+                    div()
+                        .id("terminal-block-command")
+                        .test_support()
+                        .min_w_0()
+                        .font_semibold()
+                        .text_color(palette.text_bright)
+                        .child(command),
+                )
+                .when_some(note, |row, (label, failed)| {
+                    row.child(
+                        h_flex().flex_none().h(line).items_center().child(
+                            div()
+                                .id(if failed {
+                                    "terminal-block-failed"
+                                } else {
+                                    "terminal-block-ended"
+                                })
+                                .test_support()
+                                .aria_label(label.clone())
+                                .text_size(text::XS)
+                                .line_height(text::MD)
+                                .when(failed, |badge| {
+                                    badge
+                                        .px(space::XS)
+                                        .rounded(radius::SM)
+                                        .border_1()
+                                        .border_color(palette.error)
+                                        .text_color(failed_text_color(palette))
+                                })
+                                .when(!failed, |note| note.text_color(palette.text_muted))
+                                .child(label),
+                        ),
+                    )
+                }),
+        )
+        .when_some(trailing, |row, trailing| {
+            row.child(
+                h_flex()
+                    .flex_none()
+                    .h(line)
+                    .items_center()
+                    .text_size(text::XS)
+                    .text_color(palette.text_disabled)
+                    .child(trailing),
+            )
+        })
+}
+
 fn history_popup_layout(pane_width: f32, cursor_col: u32, char_width: f32) -> (f32, f32) {
     const TEXT_ORIGIN_X: f32 = 34.0;
     const EDGE_MARGIN: f32 = 14.0;
@@ -3935,6 +4080,42 @@ mod tests {
             *seen.lock_recover(),
             [Some(TerminalStatus::NeedsInput), None]
         );
+    }
+
+    /// The outcome notes the blocks show, by the id that says whether they are failures.
+    fn block_outcome_notes(
+        window: &mut gpui_kit::VisualTestContext,
+    ) -> (Vec<String>, Vec<String>) {
+        use gpui_kit::test::TestWindowExt as _;
+        window.update(|window, cx| {
+            window.render_frame(cx);
+            let labels = |id: &'static str| -> Vec<String> {
+                window
+                    .find_all(id)
+                    .iter()
+                    .filter_map(|e| e.label().map(str::to_string))
+                    .collect()
+            };
+            (labels("terminal-block-failed"), labels("terminal-block-ended"))
+        })
+    }
+
+    #[gpui_kit::test]
+    async fn exit_and_ctrl_c_end_a_block_without_marking_it_failed(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        start_and_wait(&view, window, "false");
+        end_block(&view, window, "false", 1);
+        start_and_wait(&view, window, "sleep");
+        end_block(&view, window, "sleep", 130);
+        start_and_wait(&view, window, "exit");
+        view.update(window, |v, cx| v.shell_exited(cx));
+        window.run_until_parked();
+
+        let (failed, ended) = block_outcome_notes(window);
+        assert_eq!(failed, ["exit 1"]);
+        assert_eq!(ended, ["interrupted", "shell exited"]);
     }
 
     #[gpui_kit::test]
