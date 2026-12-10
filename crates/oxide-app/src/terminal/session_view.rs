@@ -41,7 +41,6 @@ use super::branch_chip::{
     BranchBadgeKind, BranchTone, branch_chip_view, checks_remote, choice_state,
 };
 use super::command_outcome::CommandOutcome;
-use gpui_kit::component::kbd::Kbd;
 use super::completion_menu::CompletionMenu;
 use super::grid_element::{
     LineShapeCache, MouseTrackState, TerminalGridElement, TerminalLineCache, TerminalMouseKind,
@@ -54,13 +53,13 @@ use super::status::{self, Report, Reports, TerminalStatus};
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, bridge_byte_channel_until_end, bridge_channel, run_core};
 use crate::editor::files_view::DraggedFilePath;
+use crate::shared::loading::MaterialSpinner;
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
     ParsedShortcut, ShortcutActionId, ShortcutsGlobal, TERMINAL_CONTEXT, TerminalTab,
     TerminalTabPrev,
 };
 use crate::storage::keys;
-use crate::shared::loading::MaterialSpinner;
 use crate::theme::scale::{chrome, icon, radius, space, text};
 use crate::theme::{OxidePalette, OxideTheme, mix_hsla};
 use crate::workspace::model::RunningProgram;
@@ -68,6 +67,7 @@ use crate::workspace::session::{
     SESSION_BLOCKS, SESSION_OUTPUT, TerminalSession as PersistedTerminalSession,
     TerminalSessionBlock, restore_session_enabled,
 };
+use gpui_kit::component::kbd::Kbd;
 
 /// Above this many branches the branch menu gets a filter field.
 const BRANCH_FILTER_FROM: usize = 8;
@@ -3520,7 +3520,7 @@ impl Render for TerminalSessionView {
                         .min_h(px(crate::workspace::WORKSPACE_FOOTER_HEIGHT))
                         .flex_none()
                         .pl(px(14.))
-                        .pr(px(20.))
+                        .pr(space::LG)
                         .gap(space::SM)
                         .items_center()
                         .border_t_1()
@@ -3728,8 +3728,13 @@ impl Render for TerminalSessionView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockProgress {
     Waiting,
-    Running { elapsed_ms: i64 },
-    Ended { outcome: CommandOutcome, duration_ms: i64 },
+    Running {
+        elapsed_ms: i64,
+    },
+    Ended {
+        outcome: CommandOutcome,
+        duration_ms: i64,
+    },
 }
 
 impl BlockProgress {
@@ -3865,9 +3870,11 @@ fn render_command_line(
                     .into_any_element(),
             )
         }
-        BlockProgress::Ended { duration_ms, .. } => {
-            Some(div().child(format_block_duration(*duration_ms)).into_any_element())
-        }
+        BlockProgress::Ended { duration_ms, .. } => Some(
+            div()
+                .child(format_block_duration(*duration_ms))
+                .into_any_element(),
+        ),
     };
     // The $ hangs in the gutter, so the command keeps its output's text edge.
     h_flex()
@@ -4170,9 +4177,7 @@ mod tests {
     }
 
     /// The outcome notes the blocks show, by the id that says whether they are failures.
-    fn block_outcome_notes(
-        window: &mut gpui_kit::VisualTestContext,
-    ) -> (Vec<String>, Vec<String>) {
+    fn block_outcome_notes(window: &mut gpui_kit::VisualTestContext) -> (Vec<String>, Vec<String>) {
         use gpui_kit::test::TestWindowExt as _;
         window.update(|window, cx| {
             window.render_frame(cx);
@@ -4183,7 +4188,10 @@ mod tests {
                     .filter_map(|e| e.label().map(str::to_string))
                     .collect()
             };
-            (labels("terminal-block-failed"), labels("terminal-block-ended"))
+            (
+                labels("terminal-block-failed"),
+                labels("terminal-block-ended"),
+            )
         })
     }
 
@@ -4234,7 +4242,11 @@ mod tests {
             assert!(scope.try_find("terminal-block-elapsed").is_some());
 
             let hint = window.find(("terminal-running-hint", 104u32));
-            assert!(hint.label().is_some_and(|l| l.contains("^C")), "{:?}", hint.label());
+            assert!(
+                hint.label().is_some_and(|l| l.contains("^C")),
+                "{:?}",
+                hint.label()
+            );
             assert!(
                 hint.bounds().size.height >= px(crate::workspace::WORKSPACE_FOOTER_HEIGHT),
                 "{:?}",

@@ -25,7 +25,7 @@ The overlay opened by New terminal (the sidebar's top button, ⌘N on macOS, Ctr
 _Avoid_: Project palette, Project switcher, quick open
 
 **Command block**:
-One command entered in a Terminal, grouped with its output and exit status. It belongs to a persistent shell session, so its working directory and shell variables carry into the next Command block.
+One command entered in a Terminal, grouped with its output and exit status. It belongs to a persistent shell session, so its working directory and shell variables carry into the next Command block. While it runs its command line stays at the top with a spinner and elapsed time; a failure is marked by the block edge and an `exit N` badge; `exit` and Ctrl+C are not failures.
 _Avoid_: Turn, Thread, agent message
 
 ## Layout

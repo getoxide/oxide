@@ -19,8 +19,8 @@ use gpui_kit::{
 
 use super::block_parser::{CommandHistory, history_matches};
 use super::command_outcome::CommandOutcome;
-use gpui_kit::TestSupportExt as _;
 use crate::theme::OxideTheme;
+use gpui_kit::TestSupportExt as _;
 
 const ROW_HEIGHT: f32 = 32.0;
 const MAX_LIST_HEIGHT: f32 = 260.0;

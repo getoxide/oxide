@@ -62,14 +62,24 @@ mod tests {
         let cases = [
             (Some(0), CommandOutcome::Succeeded, None, false),
             (Some(2), CommandOutcome::Failed(2), Some("exit 2"), true),
-            (Some(130), CommandOutcome::Interrupted, Some("interrupted"), false),
+            (
+                Some(130),
+                CommandOutcome::Interrupted,
+                Some("interrupted"),
+                false,
+            ),
             (
                 Some(-1_073_741_510),
                 CommandOutcome::Interrupted,
                 Some("interrupted"),
                 false,
             ),
-            (None, CommandOutcome::ShellExited, Some("shell exited"), false),
+            (
+                None,
+                CommandOutcome::ShellExited,
+                Some("shell exited"),
+                false,
+            ),
         ];
         for (code, outcome, label, failure) in cases {
             let got = CommandOutcome::of_exit(code);
