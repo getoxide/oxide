@@ -8577,3 +8577,62 @@ fn the_titlebar_and_the_window_title_name_the_selected_terminal_and_its_project(
     });
     assert_eq!(window.window_title().as_deref(), Some("Oxide"));
 }
+
+#[gpui_kit::test]
+fn the_terminal_half_header_names_the_terminal_and_its_folder_on_the_code_tab_row_line(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("acme-web");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write file");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |win, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(win, cx))
+    });
+    let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let window = &mut window;
+
+    shell.update(window, |s, cx| {
+        s.model().update(cx, |m, cx| {
+            m.open_terminal(Some(project.id), cx);
+            let tab_id = m.selected_tab_id.expect("active terminal tab");
+            m.rename_terminal(tab_id, "Deploy", cx);
+        })
+    });
+    window.run_until_parked();
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert_eq!(win.find("terminal-header-name").label(), Some("Deploy"));
+        assert_eq!(
+            win.find("terminal-header-folder").label(),
+            Some(project.path.as_str())
+        );
+    });
+
+    window.update(|win, cx| {
+        shell.update(cx, |s, cx| {
+            s.open_file_in_project(project.id, "main.rs".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let header = win.find("terminal-header").bounds();
+        let tabs = win.find("code-tab-row").bounds();
+        assert_eq!(header.top(), tabs.top(), "both halves start on one line");
+        assert_eq!(
+            header.size.height, tabs.size.height,
+            "the Terminal header is as tall as the Code tab row"
+        );
+        assert!(
+            header.right() <= tabs.left(),
+            "the header sits in the Terminal half"
+        );
+    });
+}

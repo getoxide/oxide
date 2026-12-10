@@ -93,6 +93,7 @@ use crate::shortcuts::{
 };
 use crate::storage::keys;
 use crate::theme::OxideTheme;
+use crate::theme::scale::chrome;
 
 struct EditorTab {
     path: String,
@@ -4488,11 +4489,13 @@ impl Render for CodeWorkbenchView {
             .min_w_0()
             .min_h_0()
             .bg(theme.background)
-            // Tab bar (VS Code style, 36px)
+            // Tab bar, on the same line as the Terminal header.
             .child(
                 h_flex()
+                    .id("code-tab-row")
+                    .test_support()
                     .w_full()
-                    .h(px(36.0))
+                    .h(chrome::PANE_HEADER_HEIGHT)
                     .items_stretch()
                     .justify_between()
                     .border_b_1()

@@ -24,9 +24,9 @@ use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp, ClipboardEntry, ClipboardItem,
     Context, Div, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable as _, Hsla, Image,
     ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement as _, Render, Rgba, ScrollHandle, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, TestSupportExt as _, Window, div, img,
-    prelude::FluentBuilder as _, px,
+    ParentElement as _, Render, Rgba, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    div, img, prelude::FluentBuilder as _, px, relative,
 };
 use oxide_core::{BranchChoice, TerminalBranch, TerminalPlace, diag};
 
@@ -58,6 +58,7 @@ use crate::shortcuts::{
     TerminalTabPrev,
 };
 use crate::storage::keys;
+use crate::theme::scale::{chrome, icon, space, text};
 use crate::theme::{OxidePalette, OxideTheme, mix_hsla};
 use crate::workspace::model::RunningProgram;
 use crate::workspace::session::{
@@ -487,6 +488,8 @@ pub struct TerminalSessionView {
     branch_loading: bool,
     branch_error: Option<String>,
     branch_popover_open: bool,
+    /// The Terminal's name, as the sidebar shows it; the shell keeps it current.
+    title: SharedString,
     branch_filter: Entity<InputState>,
     fullscreen_parser: vt100::Parser<TerminalQueryHandler>,
     /// The full-screen parser's screen as last drawn; cleared when it changes.
@@ -785,6 +788,7 @@ impl TerminalSessionView {
             branch_loading: false,
             branch_error: None,
             branch_popover_open: false,
+            title: SharedString::default(),
             branch_filter,
             fullscreen_parser: vt100::Parser::new_with_callbacks(
                 nz(pty_rows),
@@ -863,6 +867,15 @@ impl TerminalSessionView {
     pub fn has_input_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus_handle.is_focused(window)
             || self.composer.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    /// Names the Terminal in the header, as the sidebar names it.
+    pub fn set_title(&mut self, title: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let title = title.into();
+        if title != self.title {
+            self.title = title;
+            cx.notify();
+        }
     }
 
     pub fn shell_id(&self) -> Option<u32> {
@@ -2335,7 +2348,9 @@ impl TerminalSessionView {
         }
     }
 
-    fn render_prompt_context(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The Terminal half's header: the Terminal's name, its folder and its branch, on the same
+    /// line as the Code half's tab row.
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let chip = branch_chip_view(self.branch.as_ref());
         let palette = OxideTheme::read(cx).palette;
         let mono = cx.theme().mono_font_family.clone();
@@ -2354,35 +2369,47 @@ impl TerminalSessionView {
         let popover_open = self.branch_popover_open;
 
         h_flex()
+            .id("terminal-header")
+            .test_support()
             .w_full()
             .min_w_0()
-            .gap(px(6.))
+            .h(chrome::PANE_HEADER_HEIGHT)
+            .flex_none()
+            .px(space::MD)
+            .gap(space::SM)
             .items_center()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().tab_bar)
             .child(
-                h_flex()
+                Icon::new(LucideIcon::SquareTerminal)
+                    .size(icon::SM)
+                    .text_color(palette.text_muted),
+            )
+            .child(
+                div()
+                    .id("terminal-header-name")
+                    .test_support()
+                    .aria_label(self.title.clone())
+                    .flex_shrink_0()
+                    .max_w(relative(0.5))
+                    .truncate()
+                    .text_size(text::SM)
+                    .font_semibold()
+                    .text_color(palette.text_bright)
+                    .child(self.title.clone()),
+            )
+            .child(
+                div()
+                    .id("terminal-header-folder")
+                    .test_support()
+                    .aria_label(self.cwd.clone())
                     .min_w_0()
-                    .h(px(20.))
-                    .px(px(7.))
-                    .gap(px(5.))
-                    .items_center()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(palette.border)
-                    .bg(palette.surface)
-                    .child(
-                        Icon::new(IconName::Folder)
-                            .with_size(px(12.))
-                            .text_color(palette.text_muted),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(mono.clone())
-                            .text_size(px(11.))
-                            .text_color(palette.text_muted)
-                            .child(self.cwd.clone()),
-                    ),
+                    .truncate()
+                    .font_family(mono.clone())
+                    .text_size(text::XS)
+                    .text_color(palette.text_muted)
+                    .child(self.cwd.clone()),
             )
             .when_some(chip, |row, chip| {
                 let tone = branch_tone_color(chip.state.tone, &palette);
@@ -2990,6 +3017,7 @@ impl Render for TerminalSessionView {
             .on_drop(cx.listener(Self::on_drop_sidebar_file))
             .size_full()
             .bg(terminal_bg)
+            .child(self.render_header(cx))
             .when_some(self.error.as_ref(), |col, err| {
                 col.child(
                     div()
@@ -3542,7 +3570,6 @@ impl Render for TerminalSessionView {
                         .gap(px(6.))
                         .border_t_1()
                         .border_color(palette.border)
-                        .child(self.render_prompt_context(cx))
                         .child(
                             h_flex()
                                 .w_full()

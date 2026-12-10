@@ -517,6 +517,8 @@ impl WorkspaceShell {
         if let Some(command) = typed {
             entity.update(cx, |view, cx| view.type_command(&command, window, cx));
         }
+        let title = terminal_display_title(tab);
+        entity.update(cx, |view, cx| view.set_title(title, cx));
         self.terminal_views.insert(tab_id, entity.clone());
         entity
     }
@@ -561,9 +563,26 @@ impl WorkspaceShell {
         }
     }
 
+    /// Names each Terminal view's header as its sidebar row is named.
+    fn sync_terminal_titles(&mut self, cx: &mut Context<Self>) {
+        let titles: Vec<(u32, String)> = self
+            .model
+            .read(cx)
+            .tabs
+            .iter()
+            .map(|tab| (tab.id, terminal_display_title(tab)))
+            .collect();
+        for (tab_id, title) in titles {
+            if let Some(view) = self.terminal_views.get(&tab_id) {
+                view.update(cx, |view, cx| view.set_title(title, cx));
+            }
+        }
+    }
+
     fn sync_children(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_files_view(cx);
         self.sync_window_title(window, cx);
+        self.sync_terminal_titles(cx);
         let (
             tab_ids,
             selected_tab,
