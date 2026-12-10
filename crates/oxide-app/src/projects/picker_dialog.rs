@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dialog::DialogId;
+use gpui_kit::component::dialog::{Cancel, Confirm, DialogId};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, Size, StyledExt as _, WindowExt as _, h_flex,
@@ -28,6 +28,27 @@ use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core};
 use crate::shared::loading::{ButtonLoadingExt as _, MaterialSpinner};
 use crate::terminal::sidebar_entries::readable_path;
+
+/// The field a picker error is about: it is shown under that field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickerField {
+    /// The list of places, for errors of Add local folder.
+    Places,
+    /// The new Project's name.
+    Name,
+    /// The Git URL to clone.
+    Url,
+    /// The parent folder a Project is created or cloned in.
+    Parent,
+    /// The GitHub repository search and its results.
+    Github,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FieldError {
+    field: PickerField,
+    message: String,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PickerStep {
@@ -57,7 +78,7 @@ pub struct NewTerminalPicker {
     step: PickerStep,
     highlight_ix: usize,
     busy: bool,
-    error: Option<String>,
+    error: Option<FieldError>,
     parent_dir: String,
     search_input: Entity<InputState>,
     name_input: Entity<InputState>,
@@ -122,6 +143,7 @@ impl NewTerminalPicker {
                         // The first row is the best one: the current Project, else Home, else
                         // the best match.
                         this.highlight_ix = 0;
+                        this.clear_error(PickerField::Places);
                         cx.notify();
                     }
                     InputEvent::PressEnter { .. } => {
@@ -130,16 +152,30 @@ impl NewTerminalPicker {
                     _ => {}
                 },
             ),
-            cx.subscribe_in(&name_input, window, |this, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit_new_project(window, cx);
-                }
-            }),
-            cx.subscribe_in(&url_input, window, |this, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit_clone_url(window, cx);
-                }
-            }),
+            cx.subscribe_in(
+                &name_input,
+                window,
+                |this, _, event, window, cx| match event {
+                    InputEvent::PressEnter { .. } => this.submit_new_project(window, cx),
+                    InputEvent::Change => {
+                        this.clear_error(PickerField::Name);
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            ),
+            cx.subscribe_in(
+                &url_input,
+                window,
+                |this, _, event, window, cx| match event {
+                    InputEvent::PressEnter { .. } => this.submit_clone_url(window, cx),
+                    InputEvent::Change => {
+                        this.clear_error(PickerField::Url);
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            ),
             cx.subscribe_in(
                 &github_query_input,
                 window,
@@ -150,6 +186,7 @@ impl NewTerminalPicker {
                         this.search_github(query, cx);
                     }
                     InputEvent::Change => {
+                        this.clear_error(PickerField::Github);
                         let query = state.read(cx).value().to_string();
                         this.github_search_debounce = Some(cx.spawn(async move |weak, cx| {
                             cx.background_executor()
@@ -198,6 +235,60 @@ impl NewTerminalPicker {
             .read(cx)
             .focus_handle(cx)
             .focus(window, cx);
+    }
+
+    fn set_error(&mut self, field: PickerField, message: impl Into<String>) {
+        self.error = Some(FieldError {
+            field,
+            message: message.into(),
+        });
+    }
+
+    /// Clears the error shown under `field`, once the user changes that field.
+    fn clear_error(&mut self, field: PickerField) {
+        if self
+            .error
+            .as_ref()
+            .is_some_and(|error| error.field == field)
+        {
+            self.error = None;
+        }
+    }
+
+    /// The error under `field`, if it has one.
+    fn render_field_error(
+        &self,
+        field: PickerField,
+        id: &'static str,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let error = self.error.as_ref().filter(|error| error.field == field)?;
+        Some(
+            div()
+                .id(id)
+                .test_support()
+                .text_xs()
+                .text_color(cx.theme().danger)
+                .child(error.message.clone())
+                .into_any_element(),
+        )
+    }
+
+    /// Sets the parent folder a Project is created or cloned in.
+    fn set_parent_dir(&mut self, path: String, cx: &mut Context<Self>) {
+        self.parent_dir = path;
+        self.clear_error(PickerField::Parent);
+        cx.notify();
+    }
+
+    /// Leaves a form for the list of places, keeping what the user typed in it.
+    fn back_to_browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.step = PickerStep::Browse;
+        self.search_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+        cx.notify();
     }
 
     fn close_self(&self, window: &mut Window, cx: &mut App) {
@@ -320,7 +411,7 @@ impl NewTerminalPicker {
                                 });
                             }
                             Err(err) => {
-                                this.error = Some(err.to_string());
+                                this.set_error(PickerField::Places, err.to_string());
                                 cx.notify();
                             }
                         }
@@ -334,8 +425,16 @@ impl NewTerminalPicker {
     fn submit_new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let parent = self.parent_dir.trim().to_string();
         let name = self.name_input.read(cx).value().trim().to_string();
-        if parent.is_empty() || name.is_empty() {
-            self.error = Some("Choose a parent folder and enter a project name.".to_string());
+        if name.is_empty() {
+            self.set_error(PickerField::Name, "Enter a name for the new Project.");
+            cx.notify();
+            return;
+        }
+        if parent.is_empty() {
+            self.set_error(
+                PickerField::Parent,
+                "Choose the folder to create the Project in.",
+            );
             cx.notify();
             return;
         }
@@ -358,7 +457,7 @@ impl NewTerminalPicker {
                         });
                     }
                     Err(err) => {
-                        this.error = Some(err.to_string());
+                        this.set_error(PickerField::Name, err.to_string());
                         cx.notify();
                     }
                 }
@@ -370,8 +469,16 @@ impl NewTerminalPicker {
     fn submit_clone_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let parent = self.parent_dir.trim().to_string();
         let url = self.url_input.read(cx).value().trim().to_string();
-        if parent.is_empty() || url.is_empty() {
-            self.error = Some("Enter a Git URL and choose a parent folder.".to_string());
+        if url.is_empty() {
+            self.set_error(
+                PickerField::Url,
+                "Enter a Git URL, such as https://github.com/owner/repo.git.",
+            );
+            cx.notify();
+            return;
+        }
+        if parent.is_empty() {
+            self.set_error(PickerField::Parent, "Choose the folder to clone into.");
             cx.notify();
             return;
         }
@@ -394,7 +501,7 @@ impl NewTerminalPicker {
                         });
                     }
                     Err(err) => {
-                        this.error = Some(err.to_string());
+                        this.set_error(PickerField::Url, err.to_string());
                         cx.notify();
                     }
                 }
@@ -421,7 +528,7 @@ impl NewTerminalPicker {
                 this.github_loading = false;
                 match result {
                     Ok(repos) => this.github_repos = repos,
-                    Err(err) => this.error = Some(err.to_string()),
+                    Err(err) => this.set_error(PickerField::Github, err.to_string()),
                 }
                 cx.notify();
             });
@@ -437,7 +544,7 @@ impl NewTerminalPicker {
     ) {
         let parent = self.parent_dir.trim().to_string();
         if parent.is_empty() {
-            self.error = Some("Choose a parent folder first.".to_string());
+            self.set_error(PickerField::Parent, "Choose the folder to clone into.");
             cx.notify();
             return;
         }
@@ -460,7 +567,7 @@ impl NewTerminalPicker {
                         });
                     }
                     Err(err) => {
-                        this.error = Some(err.to_string());
+                        this.set_error(PickerField::Github, err.to_string());
                         cx.notify();
                     }
                 }
@@ -559,12 +666,7 @@ impl NewTerminalPicker {
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.step != PickerStep::Browse {
             if event.keystroke.key == "escape" {
-                self.step = PickerStep::Browse;
-                self.search_input
-                    .read(cx)
-                    .focus_handle(cx)
-                    .focus(window, cx);
-                cx.notify();
+                self.back_to_browse(window, cx);
                 cx.stop_propagation();
             }
             return;
@@ -636,20 +738,28 @@ impl Render for NewTerminalPicker {
             .test_support()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            // Enter belongs to the picker: its fields act on it (open a place, run an action,
+            // submit a form), so the dialog must not also take it as a confirmation and close.
+            .on_action(cx.listener(|_, _: &Confirm, _, _| {}))
+            // Esc in a form goes back to the list; on the list it closes the picker.
+            .on_action(cx.listener(|this, _: &Cancel, window, cx| {
+                if this.step == PickerStep::Browse {
+                    cx.propagate();
+                } else {
+                    this.back_to_browse(window, cx);
+                }
+            }))
             .w_full()
             .gap_3()
-            .when_some(self.error.as_ref(), |col, err| {
-                col.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().danger)
-                        .child(err.clone()),
-                )
-            })
             .child(match self.step {
                 PickerStep::Browse => v_flex()
                     .gap_2()
                     .child(Input::new(&self.search_input).id("picker-search"))
+                    .children(self.render_field_error(
+                        PickerField::Places,
+                        "picker-places-error",
+                        cx,
+                    ))
                     .when(self.busy, |col| {
                         col.child(
                             h_flex()
@@ -726,16 +836,16 @@ impl Render for NewTerminalPicker {
                                     .xsmall()
                                     .label("Back")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.step = PickerStep::Browse;
-                                        this.search_input
-                                            .read(cx)
-                                            .focus_handle(cx)
-                                            .focus(window, cx);
-                                        cx.notify();
+                                        this.back_to_browse(window, cx);
                                     })),
                             ),
                     )
                     .child(Input::new(&self.name_input).id("picker-new-project-name"))
+                    .children(self.render_field_error(
+                        PickerField::Name,
+                        "picker-new-project-name-error",
+                        cx,
+                    ))
                     .child(
                         h_flex()
                             .justify_between()
@@ -745,7 +855,7 @@ impl Render for NewTerminalPicker {
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
                                     .truncate()
-                                    .child(format!("In: {}", self.parent_dir)),
+                                    .child(format!("In: {}", readable_path(&self.parent_dir))),
                             )
                             .child(
                                 Button::new("picker-choose-parent")
@@ -756,14 +866,16 @@ impl Render for NewTerminalPicker {
                                             "Choose parent folder",
                                             window,
                                             cx,
-                                            |this, path, _, cx| {
-                                                this.parent_dir = path;
-                                                cx.notify();
-                                            },
+                                            |this, path, _, cx| this.set_parent_dir(path, cx),
                                         );
                                     })),
                             ),
                     )
+                    .children(self.render_field_error(
+                        PickerField::Parent,
+                        "picker-new-project-parent-error",
+                        cx,
+                    ))
                     .child(
                         h_flex().justify_end().child(
                             Button::new("picker-create-submit")
@@ -794,16 +906,16 @@ impl Render for NewTerminalPicker {
                                     .xsmall()
                                     .label("Back")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.step = PickerStep::Browse;
-                                        this.search_input
-                                            .read(cx)
-                                            .focus_handle(cx)
-                                            .focus(window, cx);
-                                        cx.notify();
+                                        this.back_to_browse(window, cx);
                                     })),
                             ),
                     )
                     .child(Input::new(&self.url_input).id("picker-clone-url"))
+                    .children(self.render_field_error(
+                        PickerField::Url,
+                        "picker-clone-url-error",
+                        cx,
+                    ))
                     .child(
                         h_flex()
                             .justify_between()
@@ -813,7 +925,7 @@ impl Render for NewTerminalPicker {
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
                                     .truncate()
-                                    .child(format!("Into: {}", self.parent_dir)),
+                                    .child(format!("Into: {}", readable_path(&self.parent_dir))),
                             )
                             .child(
                                 Button::new("picker-clone-parent")
@@ -824,14 +936,16 @@ impl Render for NewTerminalPicker {
                                             "Choose parent folder",
                                             window,
                                             cx,
-                                            |this, path, _, cx| {
-                                                this.parent_dir = path;
-                                                cx.notify();
-                                            },
+                                            |this, path, _, cx| this.set_parent_dir(path, cx),
                                         );
                                     })),
                             ),
                     )
+                    .children(self.render_field_error(
+                        PickerField::Parent,
+                        "picker-clone-parent-error",
+                        cx,
+                    ))
                     .child(
                         h_flex().justify_end().child(
                             Button::new("picker-clone-submit")
@@ -867,16 +981,12 @@ impl Render for NewTerminalPicker {
                                     .xsmall()
                                     .label("Back")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.step = PickerStep::Browse;
-                                        this.search_input
-                                            .read(cx)
-                                            .focus_handle(cx)
-                                            .focus(window, cx);
-                                        cx.notify();
+                                        this.back_to_browse(window, cx);
                                     })),
                             ),
                     )
                     .child(Input::new(&self.github_query_input).id("picker-gh-search"))
+                    .children(self.render_field_error(PickerField::Github, "picker-gh-error", cx))
                     .child(
                         h_flex()
                             .justify_between()
@@ -886,7 +996,7 @@ impl Render for NewTerminalPicker {
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
                                     .truncate()
-                                    .child(format!("Into: {}", self.parent_dir)),
+                                    .child(format!("Into: {}", readable_path(&self.parent_dir))),
                             )
                             .child(
                                 Button::new("picker-gh-parent")
@@ -897,14 +1007,16 @@ impl Render for NewTerminalPicker {
                                             "Choose parent folder",
                                             window,
                                             cx,
-                                            |this, path, _, cx| {
-                                                this.parent_dir = path;
-                                                cx.notify();
-                                            },
+                                            |this, path, _, cx| this.set_parent_dir(path, cx),
                                         );
                                     })),
                             ),
                     )
+                    .children(self.render_field_error(
+                        PickerField::Parent,
+                        "picker-gh-parent-error",
+                        cx,
+                    ))
                     .child(
                         v_flex()
                             .max_h(px(220.))

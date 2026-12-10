@@ -10191,3 +10191,73 @@ fn new_terminal_picker_preselects_the_current_project_in_its_own_section(cx: &mu
         assert_eq!(tab.project_id, Some(beta), "in the current Project");
     });
 }
+
+/// #790: a New Terminal picker form shows its error under the field it concerns, saying what to
+/// do, and the error goes once the user fixes the field.
+#[gpui_kit::test]
+fn new_terminal_picker_form_errors_sit_under_their_field_and_go_when_fixed(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, _shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+    cx.run_until_parked();
+    let new_terminal_keys = if cfg!(target_os = "macos") {
+        "cmd-n"
+    } else {
+        "ctrl-shift-n"
+    };
+    cx.simulate_keystrokes(handle, new_terminal_keys);
+    draw_frames(cx, handle);
+
+    for (filter, field, error) in [
+        (
+            "new project",
+            "picker-new-project-name",
+            "picker-new-project-name-error",
+        ),
+        ("git url", "picker-clone-url", "picker-clone-url-error"),
+    ] {
+        // Filter down to the action and open its form from the keyboard.
+        cx.simulate_input(handle, filter);
+        cx.simulate_keystrokes(handle, "enter");
+        draw_frames(cx, handle);
+        // Enter with the field empty.
+        cx.simulate_keystrokes(handle, "enter");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let field = window.find(field).bounds();
+            let error = window
+                .try_find(error)
+                .unwrap_or_else(|| panic!("{error} must show"))
+                .bounds();
+            assert!(
+                error.top() >= field.bottom(),
+                "{error:?} sits under the field"
+            );
+        })
+        .expect("update window");
+
+        cx.simulate_input(handle, "x");
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find(error).is_none(),
+                "{error} goes once the field is filled"
+            );
+        })
+        .expect("update window");
+        // Back to the list for the next form, with the filter cleared.
+        cx.simulate_keystrokes(handle, "escape");
+        cx.run_until_parked();
+        for _ in 0..filter.len() {
+            cx.simulate_keystrokes(handle, "backspace");
+        }
+        cx.run_until_parked();
+    }
+}
