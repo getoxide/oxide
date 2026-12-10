@@ -86,7 +86,7 @@ use super::workspace_edit;
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core, run_core_in};
 use crate::shared::loading::ButtonLoadingExt as _;
-use crate::shared::menu::context_menu_item;
+use crate::shared::menu::{context_menu_item, reveal_label};
 use crate::shortcuts::{
     CODE_CONTEXT, CloseTab, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine, DuplicateLineDown,
     DuplicateLineUp, FindAndReplace, FindInFile, Fold, FoldAll, FormatDocument, GoToDefinition,
@@ -2906,6 +2906,26 @@ impl CodeWorkbenchView {
         false
     }
 
+    /// Shows one file of the workspace, selected, in the OS file manager.
+    fn reveal_file(&mut self, path: String, cx: &mut Context<Self>) {
+        let project_id = self.project_id;
+        let root_path = self.root_path.clone();
+        run_core(
+            cx,
+            move |core| match project_id {
+                Some(pid) => core.reveal_project_file(pid, &path),
+                None => core.reveal_folder_file(&root_path, &path),
+            },
+            |this, result, cx| {
+                if let Err(err) = result {
+                    this.save_error = Some(err.to_string());
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+    }
+
     pub fn toggle_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.take_or_toggle_modal(EditorModalKind::QuickOpen, window, cx) {
             return;
@@ -4562,6 +4582,29 @@ impl Drop for CodeWorkbenchView {
     }
 }
 
+/// A file size in bytes, KB or MB (1024-based), as people read it: `1.5 KB`, `150 KB`.
+fn readable_size(bytes: u64) -> String {
+    const UNITS: [&str; 3] = ["KB", "MB", "GB"];
+    if bytes == 1 {
+        return "1 byte".to_string();
+    }
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    let rounded = (value * 10.0).round() / 10.0;
+    if rounded >= 10.0 || rounded.fract() == 0.0 {
+        format!("{} {}", rounded.round() as u64, UNITS[unit])
+    } else {
+        format!("{rounded:.1} {}", UNITS[unit])
+    }
+}
+
 /// A one-line banner above the editor: its message, the action right after it and, at the far
 /// edge, the button that dismisses it. `danger` paints it as an error.
 #[allow(clippy::too_many_arguments)]
@@ -5138,16 +5181,50 @@ impl Render for CodeWorkbenchView {
                     })
                     .child(if let Some(tab) = self.active_tab() {
                         if tab.binary {
+                            let copy_path = tab.path.clone();
+                            let reveal_path = tab.path.clone();
                             v_flex()
+                                .id("code-binary-file")
+                                .test_support()
                                 .size_full()
                                 .items_center()
                                 .justify_center()
-                                .gap_1p5()
+                                .gap(space::MD)
                                 .child(
                                     div()
                                         .text_sm()
                                         .text_color(theme.muted_foreground)
-                                        .child(format!("Binary file ({} bytes)", tab.size)),
+                                        .child(format!(
+                                            "Binary file · {}",
+                                            readable_size(tab.size as u64)
+                                        )),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap(space::SM)
+                                        .child(
+                                            Button::new("code-binary-reveal")
+                                                .outline()
+                                                .with_size(ButtonRole::Toolbar.size())
+                                                .label(reveal_label())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.reveal_file(reveal_path.clone(), cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("code-binary-copy-path")
+                                                .outline()
+                                                .with_size(ButtonRole::Toolbar.size())
+                                                .icon(IconName::Copy)
+                                                .label("Copy path")
+                                                .on_click(move |_, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            copy_path.clone(),
+                                                        ),
+                                                    );
+                                                }),
+                                        ),
                                 )
                                 .into_any_element()
                         } else if tab.loading {
@@ -6632,6 +6709,73 @@ mod tests {
             );
         })
         .expect("update window");
+    }
+
+    #[test]
+    fn a_binary_file_size_reads_in_units() {
+        assert_eq!(readable_size(1), "1 byte");
+        assert_eq!(readable_size(512), "512 bytes");
+        assert_eq!(readable_size(1536), "1.5 KB");
+        assert_eq!(readable_size(2048), "2 KB");
+        assert_eq!(readable_size(150 * 1024), "150 KB");
+        assert_eq!(readable_size(3_355_443), "3.2 MB");
+    }
+
+    #[derive(Default)]
+    struct RecordingSystem {
+        revealed: std::sync::Mutex<Vec<std::path::PathBuf>>,
+    }
+
+    impl oxide_core::System for RecordingSystem {
+        fn reveal_in_finder(&self, path: &std::path::Path) {
+            use oxide_core::LockExt as _;
+            self.revealed.lock_recover().push(path.into());
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn a_binary_file_offers_reveal_and_copy_path(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        use oxide_core::LockExt as _;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join("assets")).expect("mkdir");
+        std::fs::write(repo.join("assets/logo.png"), vec![0_u8; 1536]).expect("write logo");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let system = Arc::new(RecordingSystem::default());
+        core.set_system(system.clone());
+        let project = core
+            .add_project(repo.to_str().unwrap())
+            .expect("add project");
+        cx.update(|cx| crate::init_app(&core, crate::storage::UiStorage::in_memory(), cx));
+        let (handle, view) = open_workbench_window(cx, project, 1000.);
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_file("assets/logo.png".to_string(), true, window, cx)
+            });
+        })
+        .expect("update window");
+        cx.run_until_parked();
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("code-binary-file").is_some());
+            window.click("code-binary-copy-path", cx);
+            window.click("code-binary-reveal", cx);
+        })
+        .expect("update window");
+        cx.run_until_parked();
+
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .expect("a path on the clipboard");
+        assert_eq!(copied, "assets/logo.png", "the same path a tab copies");
+        let file = repo
+            .canonicalize()
+            .expect("canonical")
+            .join("assets/logo.png");
+        assert_eq!(system.revealed.lock_recover().as_slice(), [file]);
     }
 
     #[gpui_kit::test]
