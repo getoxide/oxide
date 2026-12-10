@@ -1457,9 +1457,7 @@ impl SettingsView {
                 })
                 .when(self.show_all_fonts && self.fonts_error.is_some(), |el| {
                     el.child(note_text(p, self.fonts_error.clone().unwrap_or_default(), 260.0))
-                        .child(button(
-                            p,
-                            "fonts-retry",
+                        .child(button("fonts-retry",
                             "Retry",
                             ButtonKind::Normal,
                             self.system_fonts_loading,
@@ -1535,7 +1533,6 @@ impl SettingsView {
                 el.child(div().flex_1().child(error_text(p, err)))
             })
             .child(button(
-                p,
                 "appearance-restore-defaults-btn",
                 "Restore defaults",
                 ButtonKind::Normal,
@@ -1769,7 +1766,6 @@ impl SettingsView {
                     .when(is_custom, |el| {
                         let id = SharedString::from(format!("settings-lsp-remove-{idx}"));
                         el.child(button(
-                            p,
                             id,
                             "Remove",
                             ButtonKind::Normal,
@@ -1825,9 +1821,7 @@ impl SettingsView {
                                 .min_w_0()
                                 .child(Input::new(&self.custom_lsp_path).small()),
                         )
-                        .child(button(
-                            p,
-                            "settings-lsp-save",
+                        .child(button("settings-lsp-save",
                             "Save",
                             ButtonKind::Primary,
                             false,
@@ -1866,7 +1860,6 @@ impl SettingsView {
                 div()
                     .mt(px(6.0))
                     .child(h_flex().w_full().justify_end().child(button(
-                        p,
                         "code-restore-defaults",
                         "Restore defaults",
                         ButtonKind::Normal,
@@ -1963,7 +1956,6 @@ impl SettingsView {
                 ),
             )
             .child(button(
-                p,
                 "shortcuts-reset-all",
                 "Reset all shortcuts",
                 ButtonKind::Normal,
@@ -2115,7 +2107,6 @@ impl SettingsView {
                                 )
                                 .when(is_custom, |el| {
                                     el.child(button(
-                                        p,
                                         SharedString::from(format!("sc-reset-{cat}-{index}")),
                                         "Reset",
                                         ButtonKind::Normal,
@@ -2252,7 +2243,6 @@ impl SettingsView {
             controls()
                 .when(needs_sign_in, |el| {
                     el.child(button(
-                        p,
                         "github-copy-sign-in",
                         if self.sign_in_copied {
                             "Copied — run in terminal"
@@ -2271,7 +2261,6 @@ impl SettingsView {
                     ))
                 })
                 .child(button(
-                    p,
                     "settings-gh-recheck",
                     if self.github_checking {
                         "Checking…"
@@ -2310,7 +2299,6 @@ impl SettingsView {
                         )
                     } else if tool.can_install {
                         button(
-                            p,
                             SharedString::from(format!("install-tool-{id}")),
                             if self.installing_tool.as_deref() == Some(tool.id.as_str()) {
                                 "Installing…".to_string()
@@ -2323,7 +2311,6 @@ impl SettingsView {
                         )
                     } else {
                         button(
-                            p,
                             SharedString::from(format!("guide-tool-{id}")),
                             "Installation guide ↗",
                             ButtonKind::Normal,
@@ -2452,7 +2439,6 @@ impl SettingsView {
             }),
             controls().when(!development, |el| {
                 el.child(button(
-                    p,
                     "updates-check-now",
                     if state.checking {
                         "Checking…"
@@ -2530,7 +2516,6 @@ impl SettingsView {
                                         .child(cmd),
                                 )
                                 .child(button(
-                                    p,
                                     "updates-copy-cmd",
                                     if self.copied_update_cmd {
                                         "Copied"
@@ -2561,7 +2546,6 @@ impl SettingsView {
                     })
                     .when(can_install, |col| {
                         col.child(h_flex().child(button(
-                            p,
                             "updates-install-now",
                             "Install update",
                             ButtonKind::Primary,
@@ -2571,7 +2555,6 @@ impl SettingsView {
                     })
                     .when(installed, |col| {
                         col.child(h_flex().child(button(
-                            p,
                             "updates-restart-now",
                             "Restart to apply",
                             ButtonKind::Primary,

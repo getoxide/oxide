@@ -1,16 +1,17 @@
 //! Presentational pieces of the Settings page: cards, rows, switches, buttons and status pills.
 
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClickEvent, ElementId, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Window, div, px, relative, rems,
+    ParentElement as _, SharedString, Styled as _, TestSupportExt as _, Window, div, px, relative,
+    rems,
 };
 
-use crate::theme::scale::{radius, space, text};
+use crate::theme::scale::{ButtonRole, radius, space, text};
 use crate::theme::{OxidePalette, with_alpha};
 
 pub type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
@@ -136,67 +137,25 @@ pub enum ButtonKind {
     Primary,
 }
 
-/// The `.btn.sm` button: 24 px tall, 12 px text, 6 px radius.
+/// A standard command button of a Settings row: outlined, or filled for the row's commit.
 pub fn button(
-    p: OxidePalette,
     id: impl Into<ElementId>,
     text: impl Into<SharedString>,
     kind: ButtonKind,
     disabled: bool,
     on_click: ClickHandler,
 ) -> AnyElement {
-    let primary = kind == ButtonKind::Primary;
-    let (bg, hover, pressed, border, fg) = if primary {
-        (
-            p.accent,
-            p.accent_hover,
-            p.accent_pressed,
-            p.accent,
-            p.accent_foreground,
-        )
-    } else {
-        (
-            p.elevated,
-            p.element_hover,
-            p.element_active,
-            p.element_border,
-            p.text,
-        )
-    };
-    let mut el = h_flex()
-        .id(id)
-        .test_support()
-        .flex_none()
-        .h(px(24.0))
-        .px(space::SM)
-        .gap(space::XS)
-        .items_center()
-        .justify_center()
-        .rounded(radius::MD)
-        .border_1()
-        .border_color(border)
-        .bg(bg)
-        .text_size(text::XS)
-        .text_color(fg)
-        .font_weight(if primary {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::NORMAL
+    Button::new(id)
+        .map(|button| match kind {
+            ButtonKind::Primary => button.primary(),
+            ButtonKind::Normal => button.outline(),
         })
-        .child(text.into());
-    if disabled {
-        el = el.opacity(0.5);
-    } else {
-        el = el
-            .cursor_pointer()
-            .hover(move |s| {
-                s.bg(hover)
-                    .border_color(if primary { hover } else { border })
-            })
-            .active(move |s| s.bg(pressed));
-        el = el.on_click(move |ev, window, cx| on_click(ev, window, cx));
-    }
-    el.into_any_element()
+        .with_size(ButtonRole::Command.size())
+        .flex_none()
+        .label(text)
+        .disabled(disabled)
+        .on_click(move |ev, window, cx| on_click(ev, window, cx))
+        .into_any_element()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

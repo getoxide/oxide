@@ -7405,6 +7405,17 @@ fn settings_work_from_the_keyboard_and_esc_returns_to_the_terminal(cx: &mut Test
             THEME_OXIDE_LIGHT
         );
 
+        // Buttons are standard ones: a Tab stop that Space presses.
+        tab_to(
+            window,
+            cx,
+            "appearance-restore-defaults-btn",
+            &[],
+            &mut Vec::new(),
+        );
+        window.press("space", cx);
+        assert_eq!(OxideTheme::read(cx).appearance.theme_name, THEME_SYSTEM);
+
         // Space on a focused section opens it; its switches are Tab stops too.
         tab_to(window, cx, "settings-tab-terminal", &[], &mut Vec::new());
         window.press("space", cx);
