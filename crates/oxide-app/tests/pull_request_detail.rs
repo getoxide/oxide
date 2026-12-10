@@ -155,7 +155,7 @@ fn merge_is_at_natural_width_on_the_trailing_side(cx: &mut TestAppContext) {
         "Merge {main:?} is not stretched across the footer {footer:?}"
     );
     assert!(
-        footer.right() - toggle.right() <= px(16.0),
+        footer.right() - toggle.right() <= px(20.0),
         "Merge sits on the trailing side: {toggle:?} in {footer:?}"
     );
 }

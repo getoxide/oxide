@@ -3342,6 +3342,7 @@ impl IssuesSurface {
 
                 v_flex()
                     .w_full()
+                    .items_end()
                     .px_3()
                     .py_2p5()
                     .bg(palette.surface)
