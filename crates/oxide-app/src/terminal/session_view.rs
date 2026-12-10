@@ -4304,6 +4304,23 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn a_multi_line_command_has_its_prompt_on_the_first_line(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+        let (view, window, _) = view_reporting_running(cx);
+        start_and_wait(&view, window, "echo one \\\n  two");
+        end_block(&view, window, "echo one \\\n  two", 0);
+        window.update(|window, cx| {
+            window.render_frame(cx);
+            let prompt = window.find("terminal-block-prompt").bounds();
+            let command = window.find("terminal-block-command").bounds();
+            assert!(command.size.height > prompt.size.height, "{command:?}");
+            assert_eq!(prompt.top(), command.top());
+        });
+    }
+
+    #[gpui_kit::test]
     async fn a_plain_command_works_then_ends_done_or_failed(cx: &mut gpui_kit::TestAppContext) {
         let (view, window, _) = view_reporting_running(cx);
         let seen = recorded_statuses(&view, window);
