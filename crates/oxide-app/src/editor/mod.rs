@@ -3,6 +3,7 @@
 pub mod completions;
 pub mod diagnostics;
 pub mod editing;
+pub mod entry_name;
 pub mod file_icons;
 pub mod files_view;
 pub mod indentation;
