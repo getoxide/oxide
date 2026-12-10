@@ -42,7 +42,9 @@ use crate::shortcuts::{
     TerminalZoomOut, TerminalZoomReset, ToggleMaximizeHalf, ToggleSidebar, ToggleTools,
     WORKSPACE_CONTEXT,
 };
-use crate::terminal::session_view::{TerminalSessionView, TerminalStatusChanged};
+use crate::terminal::session_view::{
+    TerminalBranchChanged, TerminalSessionView, TerminalStatusChanged,
+};
 use crate::terminal::sidebar_entries::{
     SidebarEntry, readable_path, sidebar_entries, sidebar_order, terminal_display_title,
 };
@@ -505,6 +507,15 @@ impl WorkspaceShell {
                 cx,
             )
         });
+        cx.subscribe_in(
+            &entity,
+            window,
+            |this, _, _: &TerminalBranchChanged, window, cx| {
+                this.sync_window_title(window, cx);
+                cx.notify();
+            },
+        )
+        .detach();
         cx.subscribe(
             &entity,
             move |this, _, event: &TerminalStatusChanged, cx| {
@@ -550,7 +561,10 @@ impl WorkspaceShell {
         Some(TitlebarLocation {
             terminal: terminal_display_title(tab).into(),
             project,
-            branch: None,
+            branch: self
+                .terminal_views
+                .get(&tab.id)
+                .and_then(|view| view.read(cx).branch_label()),
         })
     }
 
@@ -2194,4 +2208,66 @@ fn render_narrow_half_tab(
         .on_click(move |_, _, cx| on_select(cx))
         .child(Icon::new(icon).size(px(16.0)))
         .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::UiStorage;
+    use gpui_kit::test::TestWindowExt as _;
+
+    fn branch(name: &str) -> oxide_core::TerminalBranch {
+        oxide_core::TerminalBranch {
+            name: Some(name.to_string()),
+            commit: Some("1a2b3c4".to_string()),
+            default_branch: Some("main".to_string()),
+            upstream: None,
+            upstream_gone: false,
+            ahead: 0,
+            behind: 0,
+            behind_default: 0,
+            dirty: false,
+            added: 0,
+            removed: 0,
+            operation: None,
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn the_titlebar_and_the_window_title_follow_the_terminals_branch(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        cx.update(|cx| crate::init_app(&core, UiStorage::in_memory(), cx));
+        let (shell, window) = cx.add_window_view(WorkspaceShell::new_without_pty);
+        let tab_id = shell.update(window, |s, cx| {
+            s.model.update(cx, |m, cx| {
+                m.open_terminal(None, cx);
+                let tab_id = m.selected_tab_id.expect("active terminal tab");
+                m.rename_terminal(tab_id, "Deploy", cx);
+                tab_id
+            })
+        });
+        window.run_until_parked();
+
+        shell.update(window, |s, cx| {
+            let view = s
+                .terminal_views
+                .get(&tab_id)
+                .expect("terminal view")
+                .clone();
+            view.update(cx, |v, cx| v.set_branch(Some(branch("feat/login")), cx));
+        });
+        window.run_until_parked();
+
+        window.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("titlebar-branch").label(), Some("feat/login"));
+        });
+        assert_eq!(
+            window.window_title().as_deref(),
+            Some("Deploy — feat/login")
+        );
+    }
 }

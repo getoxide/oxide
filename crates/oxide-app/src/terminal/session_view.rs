@@ -449,6 +449,11 @@ impl vt100::Callbacks for TerminalQueryHandler {
     }
 }
 
+/// The branch the Terminal's folder is on changed (see [`TerminalSessionView::branch_label`]).
+pub struct TerminalBranchChanged;
+
+impl EventEmitter<TerminalBranchChanged> for TerminalSessionView {}
+
 /// The view's [`TerminalStatus`] changed.
 pub struct TerminalStatusChanged(pub Option<TerminalStatus>);
 
@@ -869,6 +874,20 @@ impl TerminalSessionView {
             || self.composer.read(cx).focus_handle(cx).is_focused(window)
     }
 
+    /// The branch the Terminal's folder is on, as its chip names it: the branch, else the
+    /// commit HEAD is detached at.
+    pub fn branch_label(&self) -> Option<SharedString> {
+        branch_chip_view(self.branch.as_ref()).map(|chip| chip.label.into())
+    }
+
+    pub(crate) fn set_branch(&mut self, branch: Option<TerminalBranch>, cx: &mut Context<Self>) {
+        if branch != self.branch {
+            self.branch = branch;
+            cx.emit(TerminalBranchChanged);
+        }
+        cx.notify();
+    }
+
     /// Names the Terminal in the header, as the sidebar names it.
     pub fn set_title(&mut self, title: impl Into<SharedString>, cx: &mut Context<Self>) {
         let title = title.into();
@@ -930,8 +949,7 @@ impl TerminalSessionView {
                     });
                     let branch_task = bridge_channel(branch_rx, cx, |this, branches, cx| {
                         if let Some(branch) = branches.into_iter().last() {
-                            this.branch = branch;
-                            cx.notify();
+                            this.set_branch(branch, cx);
                         }
                     });
                     this._bridge_tasks = vec![out_task, place_task, branch_task];
