@@ -9,7 +9,7 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::{
     Action, App, Global, KeyBinding, KeyBindingContextPredicate, Keystroke, Menu, MenuItem,
-    OsAction, actions,
+    OsAction, SystemMenuType, actions,
 };
 use serde::{Deserialize, Serialize};
 
@@ -73,8 +73,19 @@ actions!(
         TerminalZoomIn,
         TerminalZoomOut,
         TerminalZoomReset,
+        AboutOxide,
+        HideOxide,
+        HideOtherApps,
+        ShowAllApps,
+        MinimizeWindow,
+        ZoomWindow,
+        ShowShortcuts,
+        ReportIssue,
     ]
 );
+
+/// Where Help › Report an Issue leads.
+pub const REPORT_ISSUE_URL: &str = "https://github.com/getoxide/oxide/issues";
 
 pub const WORKSPACE_CONTEXT: &str = "OxideWorkspace";
 pub const TERMINAL_CONTEXT: &str = "OxideTerminal";
@@ -1080,25 +1091,65 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         bindings.push(binding);
     }
 
+    // The standard macOS app and window keys, shown next to their menu items.
+    if cfg!(target_os = "macos") {
+        for (keystroke, action) in [
+            ("cmd-h", Box::new(HideOxide) as Box<dyn Action>),
+            ("alt-cmd-h", Box::new(HideOtherApps)),
+            ("cmd-m", Box::new(MinimizeWindow)),
+        ] {
+            if let Ok(binding) = KeyBinding::load(keystroke, action, None, false, None, cx) {
+                bindings.push(binding);
+            }
+        }
+    }
+
     cx.clear_key_bindings();
     cx.bind_keys(preserved);
     cx.bind_keys(bindings);
-    cx.set_menus(build_menus());
+    cx.set_menus(build_menus(cfg!(target_os = "macos")));
     if let Some(menus) = cx.get_menus() {
         gpui_kit::base::GlobalState::global_mut(cx).set_app_menus(menus);
     }
 }
 
-fn build_menus() -> Vec<Menu> {
-    vec![
+/// Handles the app-level menu actions that need no window: hiding apps and opening links.
+pub fn install_app_menu_actions(cx: &mut App) {
+    cx.on_action(|_: &HideOxide, cx| cx.hide());
+    cx.on_action(|_: &HideOtherApps, cx| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
+}
+
+/// The menu bar: the native one on macOS (with About, Hide, Window and Help), the in-window one
+/// elsewhere.
+fn build_menus(is_mac: bool) -> Vec<Menu> {
+    let app_items = if is_mac {
+        vec![
+            MenuItem::action("About Oxide", AboutOxide),
+            MenuItem::separator(),
+            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::action("Check for Updates…", CheckForUpdates),
+            MenuItem::separator(),
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Hide Oxide", HideOxide),
+            MenuItem::action("Hide Others", HideOtherApps),
+            MenuItem::action("Show All", ShowAllApps),
+            MenuItem::separator(),
+            MenuItem::action("Quit Oxide", Quit),
+        ]
+    } else {
+        vec![
+            MenuItem::action("Settings…", OpenSettings),
+            MenuItem::action("Check for Updates…", CheckForUpdates),
+            MenuItem::separator(),
+            MenuItem::action("Quit Oxide", Quit),
+        ]
+    };
+    let mut menus = vec![
         Menu {
             name: "Oxide".into(),
-            items: vec![
-                MenuItem::action("Settings…", OpenSettings),
-                MenuItem::action("Check for Updates…", CheckForUpdates),
-                MenuItem::separator(),
-                MenuItem::action("Quit Oxide", Quit),
-            ],
+            items: app_items,
             disabled: false,
         },
         Menu {
@@ -1213,7 +1264,27 @@ fn build_menus() -> Vec<Menu> {
             ],
             disabled: false,
         },
-    ]
+    ];
+    if is_mac {
+        // A menu named "Window" becomes the macOS Windows menu, which lists the open windows.
+        menus.push(Menu {
+            name: "Window".into(),
+            items: vec![
+                MenuItem::action("Minimize", MinimizeWindow),
+                MenuItem::action("Zoom", ZoomWindow),
+            ],
+            disabled: false,
+        });
+        menus.push(Menu {
+            name: "Help".into(),
+            items: vec![
+                MenuItem::action("Keyboard Shortcuts", ShowShortcuts),
+                MenuItem::action("Report an Issue", ReportIssue),
+            ],
+            disabled: false,
+        });
+    }
+    menus
 }
 
 fn menu_contains_action(items: &[MenuItem], action_name: &str) -> bool {
@@ -1242,8 +1313,10 @@ pub fn menu_title_for_keystroke(
     }
 
     if let Some(name) = action_name {
-        const TOP_MENUS: [&str; 6] = ["Oxide", "File", "Edit", "Code", "Terminal", "View"];
-        for menu in build_menus() {
+        const TOP_MENUS: [&str; 8] = [
+            "Oxide", "File", "Edit", "Code", "Terminal", "View", "Window", "Help",
+        ];
+        for menu in build_menus(cfg!(target_os = "macos")) {
             if menu_contains_action(&menu.items, name) {
                 return TOP_MENUS
                     .into_iter()
@@ -1346,6 +1419,40 @@ mod tests {
     }
 
     #[test]
+    fn macos_menu_bar_has_about_hide_window_and_help() {
+        fn top_level(menus: &[Menu]) -> Vec<String> {
+            menus.iter().map(|menu| menu.name.to_string()).collect()
+        }
+        fn item_names(menu: &Menu) -> Vec<String> {
+            menu.items
+                .iter()
+                .filter_map(|item| match item {
+                    MenuItem::Action { name, .. } => Some(name.to_string()),
+                    MenuItem::Submenu(sub) => Some(sub.name.to_string()),
+                    MenuItem::SystemMenu(os_menu) => Some(os_menu.name.to_string()),
+                    MenuItem::Separator => None,
+                })
+                .collect()
+        }
+
+        let mac = build_menus(true);
+        let app_menu = item_names(&mac[0]);
+        assert!(
+            app_menu.contains(&"About Oxide".to_string()),
+            "{app_menu:?}"
+        );
+        assert!(app_menu.contains(&"Hide Oxide".to_string()), "{app_menu:?}");
+        let names = top_level(&mac);
+        assert!(names.contains(&"Window".to_string()), "{names:?}");
+        assert_eq!(names.last().map(String::as_str), Some("Help"));
+
+        // The in-window menu bar on Linux and Windows keeps only what those systems use.
+        let other = build_menus(false);
+        assert!(!item_names(&other[0]).contains(&"Hide Oxide".to_string()));
+        assert!(!top_level(&other).contains(&"Window".to_string()));
+    }
+
+    #[test]
     fn menus_do_not_duplicate_actions() {
         fn collect(items: &[MenuItem], seen: &mut std::collections::HashSet<String>) {
             for item in items {
@@ -1360,7 +1467,7 @@ mod tests {
             }
         }
         let mut seen = std::collections::HashSet::new();
-        for menu in build_menus() {
+        for menu in build_menus(true) {
             collect(&menu.items, &mut seen);
         }
     }

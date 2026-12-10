@@ -36,11 +36,12 @@ use crate::pull_requests::surface::PullRequestsSurface;
 use crate::settings::view::{SettingsSectionId, SettingsView};
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
-    CheckForUpdates, CloseTerminal, NewTerminal, NewTerminalPicker as NewTerminalPickerAction,
-    NextTerminal, OpenFiles, OpenIssues, OpenPullRequests, OpenSettings, PreviousTerminal,
-    QuickOpen, Quit, SaveAllFiles, SaveFile, ShortcutActionId, ShortcutsGlobal, TerminalZoomIn,
-    TerminalZoomOut, TerminalZoomReset, ToggleMaximizeHalf, ToggleSidebar, ToggleTools,
-    WORKSPACE_CONTEXT,
+    AboutOxide, CheckForUpdates, CloseTerminal, MinimizeWindow, NewTerminal,
+    NewTerminalPicker as NewTerminalPickerAction, NextTerminal, OpenFiles, OpenIssues,
+    OpenPullRequests, OpenSettings, PreviousTerminal, QuickOpen, Quit, REPORT_ISSUE_URL,
+    ReportIssue, SaveAllFiles, SaveFile, ShortcutActionId, ShortcutsGlobal, ShowShortcuts,
+    TerminalZoomIn, TerminalZoomOut, TerminalZoomReset, ToggleMaximizeHalf, ToggleSidebar,
+    ToggleTools, WORKSPACE_CONTEXT, ZoomWindow,
 };
 use crate::terminal::session_view::{
     TerminalBranchChanged, TerminalSessionView, TerminalStatusChanged,
@@ -829,15 +830,62 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_settings_section(SettingsSectionId::Updates, window, cx);
+        updates::check_now(cx);
+    }
+
+    fn open_settings_section(
+        &mut self,
+        section: SettingsSectionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.settings_view.update(cx, |settings, cx| {
-            settings.select_section(SettingsSectionId::Updates, window, cx);
+            settings.select_section(section, window, cx);
         });
         self.model.update(cx, |model, cx| {
             if !model.show_settings {
                 model.toggle_settings(cx);
             }
         });
-        updates::check_now(cx);
+    }
+
+    fn on_show_shortcuts(
+        &mut self,
+        _: &ShowShortcuts,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_settings_section(SettingsSectionId::Shortcuts, window, cx);
+    }
+
+    fn on_about(&mut self, _: &AboutOxide, window: &mut Window, cx: &mut Context<Self>) {
+        window.open_alert_dialog(cx, |alert, _, _| {
+            alert
+                .title("Oxide")
+                .description(format!("Version {}", env!("CARGO_PKG_VERSION")))
+        });
+    }
+
+    fn on_minimize_window(
+        &mut self,
+        _: &MinimizeWindow,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        window.minimize_window();
+    }
+
+    fn on_zoom_window(&mut self, _: &ZoomWindow, window: &mut Window, _: &mut Context<Self>) {
+        window.zoom_window();
+    }
+
+    fn on_report_issue(&mut self, _: &ReportIssue, _: &mut Window, cx: &mut Context<Self>) {
+        let core = Arc::clone(&crate::bridge::CoreGlobal::read(cx).core);
+        oxide_core::diag::best_effort(
+            "open the issue tracker",
+            core.open_confirmed_link(REPORT_ISSUE_URL),
+        );
     }
 
     fn on_quick_open(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
@@ -2162,6 +2210,11 @@ impl Render for WorkspaceShell {
             .on_action(cx.listener(Self::on_toggle_tools))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_check_for_updates))
+            .on_action(cx.listener(Self::on_show_shortcuts))
+            .on_action(cx.listener(Self::on_about))
+            .on_action(cx.listener(Self::on_minimize_window))
+            .on_action(cx.listener(Self::on_zoom_window))
+            .on_action(cx.listener(Self::on_report_issue))
             .on_action(cx.listener(Self::on_quick_open))
             .on_action(cx.listener(Self::on_new_terminal))
             .on_action(cx.listener(Self::on_new_terminal_picker))
