@@ -180,6 +180,13 @@ impl EditorTab {
 
 type QuickOpenPickCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 type GoToLineCallback = Rc<dyn Fn(u32, Option<u32>, &mut Window, &mut App)>;
+type DismissCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Quick Open while it shows over the Code half, and the place to give the keyboard back to.
+struct QuickOpenOverlay {
+    modal: Entity<QuickOpenModal>,
+    return_focus: Option<FocusHandle>,
+}
 type GoToSymbolPickCallback = Rc<dyn Fn(DocumentSymbolItem, &mut Window, &mut App)>;
 
 const QUICK_OPEN_INDEX_LIMIT: usize = 50_000;
@@ -214,7 +221,6 @@ fn close_dialog_slot(slot: &Cell<Option<DialogId>>, window: &mut Window, cx: &mu
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EditorModalKind {
-    QuickOpen,
     GoToLine,
     GoToSymbol,
 }
@@ -232,7 +238,8 @@ struct QuickOpenModal {
     cached_files: Option<Vec<(String, String)>>,
     on_pick: QuickOpenPickCallback,
     on_goto_line: Option<GoToLineCallback>,
-    dialog_id: Rc<Cell<Option<DialogId>>>,
+    /// Closes Quick Open, giving the keyboard back to where it was.
+    on_dismiss: DismissCallback,
     _index_task: Option<Task<()>>,
     _search_task: Option<Task<()>>,
     _sub: Subscription,
@@ -245,6 +252,7 @@ impl QuickOpenModal {
         active_path: Option<String>,
         on_pick: QuickOpenPickCallback,
         on_goto_line: Option<GoToLineCallback>,
+        on_dismiss: DismissCallback,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -267,12 +275,12 @@ impl QuickOpenModal {
                             && let Some(cb) = &this.on_goto_line
                         {
                             let cb = Rc::clone(cb);
-                            close_dialog_slot(&this.dialog_id, window, cx);
+                            (this.on_dismiss)(window, cx);
                             cb(line, col, window, cx);
                         }
                     } else if let Some(path) = this.results.get(this.selected).cloned() {
                         let on_pick = Rc::clone(&this.on_pick);
-                        close_dialog_slot(&this.dialog_id, window, cx);
+                        (this.on_dismiss)(window, cx);
                         on_pick(path, window, cx);
                     }
                 }
@@ -291,7 +299,7 @@ impl QuickOpenModal {
             cached_files: None,
             on_pick,
             on_goto_line,
-            dialog_id: Rc::new(Cell::new(None)),
+            on_dismiss,
             _index_task: None,
             _search_task: None,
             _sub: sub,
@@ -425,7 +433,7 @@ impl Render for QuickOpenModal {
         let results = self.results.clone();
         let found_nothing = self.found_nothing();
         let selected = self.selected;
-        let dialog_id = Rc::clone(&self.dialog_id);
+        let on_dismiss = Rc::clone(&self.on_dismiss);
         v_flex()
             .w_full()
             .gap_2()
@@ -452,7 +460,7 @@ impl Render for QuickOpenModal {
                                 && let Some(cb) = &this.on_goto_line
                             {
                                 let cb = Rc::clone(cb);
-                                close_dialog_slot(&this.dialog_id, window, cx);
+                                (this.on_dismiss)(window, cx);
                                 cb(line, col, window, cx);
                             }
                             cx.stop_propagation();
@@ -460,7 +468,7 @@ impl Render for QuickOpenModal {
                         }
                         if let Some(path) = this.results.get(this.selected).cloned() {
                             let on_pick = Rc::clone(&this.on_pick);
-                            close_dialog_slot(&this.dialog_id, window, cx);
+                            (this.on_dismiss)(window, cx);
                             on_pick(path, window, cx);
                         }
                         cx.stop_propagation();
@@ -483,7 +491,7 @@ impl Render for QuickOpenModal {
                     ),
                 };
                 let on_goto_line = self.on_goto_line_cb();
-                let dialog_id_row = Rc::clone(&dialog_id);
+                let dismiss_row = Rc::clone(&on_dismiss);
                 v_flex()
                     .child(
                         h_flex()
@@ -500,7 +508,7 @@ impl Render for QuickOpenModal {
                                         if let (Some((line, col)), Some(cb)) =
                                             (parsed_line_col, on_goto_line.as_ref())
                                         {
-                                            close_dialog_slot(&dialog_id_row, window, cx);
+                                            dismiss_row(window, cx);
                                             cb(line, col, window, cx);
                                         }
                                     })
@@ -539,7 +547,7 @@ impl Render for QuickOpenModal {
                         let p_click = path.clone();
                         let on_pick = Rc::clone(&self.on_pick);
                         let palette = OxideTheme::read(cx).palette;
-                        let dialog_id_row = Rc::clone(&dialog_id);
+                        let dismiss_row = Rc::clone(&on_dismiss);
                         h_flex()
                             .id(("qo-row", idx))
                             .px_2p5()
@@ -550,7 +558,7 @@ impl Render for QuickOpenModal {
                             .hover(|el| el.bg(theme.list_hover))
                             .active(|el| el.bg(palette.element_active))
                             .on_click(move |_, window, cx| {
-                                close_dialog_slot(&dialog_id_row, window, cx);
+                                dismiss_row(window, cx);
                                 on_pick(p_click.clone(), window, cx);
                             })
                             .child(
@@ -914,6 +922,8 @@ pub struct CodeWorkbenchView {
     problems_severity_filter: ProblemsSeverityFilter,
     problems_scope_filter: ProblemsScopeFilter,
     language_popover_open: bool,
+    /// Quick Open, shown over the Code half while open.
+    quick_open: Option<QuickOpenOverlay>,
     /// The language list of the popover: a tab stop that takes the keyboard when it opens.
     language_list_focus: FocusHandle,
     language_list_scroll: ScrollHandle,
@@ -1022,6 +1032,7 @@ impl CodeWorkbenchView {
             problems_severity_filter: ProblemsSeverityFilter::default(),
             problems_scope_filter: ProblemsScopeFilter::default(),
             language_popover_open: false,
+            quick_open: None,
             language_list_focus: cx.focus_handle().tab_stop(true),
             language_list_scroll: ScrollHandle::new(),
             language_highlight: 0,
@@ -2928,6 +2939,8 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        // A dialog opens from the editor, not from Quick Open's field.
+        self.dismiss_quick_open(true, window, cx);
         if let Some((open_kind, id)) = self.active_modal_dialog.take() {
             window.close_dialog_by_id(id, cx);
             if open_kind == kind {
@@ -3034,13 +3047,18 @@ impl CodeWorkbenchView {
         .detach();
     }
 
+    /// Opens Quick Open over the Code half, or closes it when it is open.
     pub fn toggle_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.take_or_toggle_modal(EditorModalKind::QuickOpen, window, cx) {
+        if self.quick_open.is_some() {
+            self.dismiss_quick_open(true, window, cx);
             return;
+        }
+        if let Some((_, id)) = self.active_modal_dialog.take() {
+            window.close_dialog_by_id(id, cx);
         }
         let weak_pick = cx.entity().downgrade();
         let weak_goto = cx.entity().downgrade();
-        let weak_close = cx.entity().downgrade();
+        let weak_dismiss = cx.entity().downgrade();
         let active_path = self.active_path.clone();
         let modal = cx.new(|cx| {
             QuickOpenModal::new(
@@ -3050,6 +3068,7 @@ impl CodeWorkbenchView {
                 Rc::new(move |path, window, cx| {
                     let _updated = weak_pick.update(cx, |this, cx| {
                         this.open_file(path, true, window, cx);
+                        this.focus_active_editor(window, cx);
                     });
                 }),
                 Some(Rc::new(move |line, col, window, cx| {
@@ -3057,33 +3076,42 @@ impl CodeWorkbenchView {
                         this.go_to_line_1based(line, col, window, cx);
                     });
                 })),
+                Rc::new(move |window, cx| {
+                    let _updated = weak_dismiss.update(cx, |this, cx| {
+                        this.dismiss_quick_open(true, window, cx);
+                    });
+                }),
                 window,
                 cx,
             )
         });
-        let modal_for_dialog = modal.clone();
-        let dialog_id = window.open_dialog(cx, move |dialog, _, _| {
-            let weak_close = weak_close.clone();
-            dialog
-                .title("Quick Open")
-                .w(px(560.))
-                .on_close(move |_, _, cx| {
-                    let _updated = weak_close.update(cx, |this, _| {
-                        if this
-                            .active_modal_dialog
-                            .is_some_and(|(k, _)| k == EditorModalKind::QuickOpen)
-                        {
-                            this.active_modal_dialog = None;
-                        }
-                    });
-                })
-                .child(modal_for_dialog.clone())
-        });
-        modal.read(cx).dialog_id.set(Some(dialog_id));
-        // Focused once the dialog is open, so the dialog records the editor as the place to
-        // give the keyboard back to, not its own field.
+        // Recorded before the field takes the keyboard, so closing gives it back to the editor.
+        let return_focus = window.focused(cx);
         modal.update(cx, |m, cx| m.input.update(cx, |s, cx| s.focus(window, cx)));
-        self.active_modal_dialog = Some((EditorModalKind::QuickOpen, dialog_id));
+        self.quick_open = Some(QuickOpenOverlay {
+            modal,
+            return_focus,
+        });
+        cx.notify();
+    }
+
+    /// Closes Quick Open; `restore_focus` gives the keyboard back to where it was when it opened.
+    fn dismiss_quick_open(
+        &mut self,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(overlay) = self.quick_open.take() else {
+            return;
+        };
+        if restore_focus {
+            match overlay.return_focus {
+                Some(handle) => handle.focus(window, cx),
+                None => self.focus_active_editor(window, cx),
+            }
+        }
+        cx.notify();
     }
 
     pub fn go_to_line_1based(
@@ -4813,10 +4841,14 @@ impl Render for CodeWorkbenchView {
         let entity = cx.entity();
         self.reveal_active_tab();
         let hidden_tabs = self.hidden_tab_count.get();
+        let quick_open_modal = self.quick_open.as_ref().map(|o| o.modal.clone());
+        let quick_open_bg = cx.theme().popover;
+        let quick_open_border = cx.theme().border;
 
         v_flex()
             .id(("code-workbench", self.project_id.unwrap_or(0)))
             .test_support()
+            .relative()
             .key_context(CODE_CONTEXT)
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::on_editor_capture_key_down))
@@ -6492,6 +6524,40 @@ impl Render for CodeWorkbenchView {
                     )
                 },
             )
+            .when_some(quick_open_modal, |this, modal| {
+                this.child(
+                    h_flex()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .pt(space::XL)
+                        .px(space::MD)
+                        .justify_center()
+                        .child(
+                            v_flex()
+                                .id("code-quick-open")
+                                .test_support()
+                                .occlude()
+                                .w(px(560.))
+                                .max_w_full()
+                                .p(space::MD)
+                                .gap(space::SM)
+                                .bg(quick_open_bg)
+                                .border_1()
+                                .border_color(quick_open_border)
+                                .rounded(radius::LG)
+                                .shadow_lg()
+                                .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                                    this.dismiss_quick_open(false, window, cx);
+                                }))
+                                .on_action(cx.listener(|this, _: &InputEscape, window, cx| {
+                                    this.dismiss_quick_open(true, window, cx);
+                                }))
+                                .child(modal),
+                        ),
+                )
+            })
     }
 }
 
@@ -6608,6 +6674,7 @@ mod tests {
                 None,
                 Rc::new(|_, _, _| {}),
                 None,
+                Rc::new(|_, _| {}),
                 window,
                 cx,
             )
@@ -6901,6 +6968,7 @@ mod tests {
                 None,
                 Rc::new(|_, _, _| {}),
                 None,
+                Rc::new(|_, _| {}),
                 window,
                 cx,
             )

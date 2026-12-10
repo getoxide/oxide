@@ -7921,11 +7921,21 @@ fn quick_open_escape_returns_focus_to_the_editor(cx: &mut TestAppContext) {
     })
     .expect("update window");
     draw_frames(cx, handle);
-    cx.update_window(handle, |_, win, cx| {
-        use gpui_kit::component::WindowExt as _;
-        assert!(win.has_active_dialog(cx), "Quick Open must open");
-    })
-    .expect("update window");
+    let inside_code_half = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(handle, |_, win, _| {
+            let code_half = win.find(("code-workbench", project.id as usize)).bounds();
+            let surface = win.find(id).bounds();
+            surface.left() >= code_half.left()
+                && surface.right() <= code_half.right()
+                && surface.top() >= code_half.top()
+                && surface.bottom() <= code_half.bottom()
+        })
+        .expect("update window")
+    };
+    assert!(
+        inside_code_half(cx, "code-quick-open"),
+        "Quick Open opens over the Code half"
+    );
     assert!(
         !editor_focused(cx),
         "Quick Open takes the keyboard while open"
@@ -7933,15 +7943,38 @@ fn quick_open_escape_returns_focus_to_the_editor(cx: &mut TestAppContext) {
 
     cx.simulate_keystrokes(handle, "escape");
     draw_frames(cx, handle);
-    cx.update_window(handle, |_, win, cx| {
-        use gpui_kit::component::WindowExt as _;
-        assert!(!win.has_active_dialog(cx), "Esc must close Quick Open");
+    cx.update_window(handle, |_, win, _| {
+        assert!(
+            win.try_find("code-quick-open").is_none(),
+            "Esc must close Quick Open"
+        );
     })
     .expect("update window");
     assert!(
         editor_focused(cx),
         "Esc on Quick Open must give the keyboard back to the editor"
     );
+
+    // Find opens over the Code half too.
+    cx.update_window(handle, |_, win, cx| {
+        win.dispatch_action(Box::new(oxide_app_lib::shortcuts::FindInFile), cx);
+    })
+    .expect("update window");
+    draw_frames(cx, handle);
+    // The find bar (gpui-kit's search panel) is known by its Next match button.
+    cx.update_window(handle, |_, win, _| {
+        let code_half = win.find(("code-workbench", project.id as usize)).bounds();
+        let next = win.find_all("next");
+        assert!(!next.is_empty(), "Find must open");
+        for button in next {
+            let b = button.bounds();
+            assert!(
+                b.left() >= code_half.left() && b.right() <= code_half.right(),
+                "Find opens over the Code half: {b:?} in {code_half:?}"
+            );
+        }
+    })
+    .expect("update window");
 }
 
 /// Esc on the New Terminal picker, after it has finished opening, gives the keyboard back to the
