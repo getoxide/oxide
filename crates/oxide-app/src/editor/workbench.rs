@@ -277,7 +277,6 @@ impl QuickOpenModal {
                 _ => {}
             },
         );
-        input.update(cx, |s, cx| s.focus(window, cx));
         let mut modal = Self {
             project_id,
             root_path,
@@ -586,7 +585,6 @@ impl GoToLineModal {
                 _ => {}
             },
         );
-        input.update(cx, |s, cx| s.focus(window, cx));
         Self {
             input,
             current_line,
@@ -679,7 +677,6 @@ impl GoToSymbolModal {
                 _ => {}
             },
         );
-        input.update(cx, |s, cx| s.focus(window, cx));
         let fetch_task = cx.spawn(async move |this, cx| {
             let result = fetch.await;
             let _updated = this.update(cx, |this, cx| {
@@ -2955,6 +2952,9 @@ impl CodeWorkbenchView {
                 .child(modal_for_dialog.clone())
         });
         modal.read(cx).dialog_id.set(Some(dialog_id));
+        // Focused once the dialog is open, so the dialog records the editor as the place to
+        // give the keyboard back to, not its own field.
+        modal.update(cx, |m, cx| m.input.update(cx, |s, cx| s.focus(window, cx)));
         self.active_modal_dialog = Some((EditorModalKind::QuickOpen, dialog_id));
     }
 
@@ -3028,6 +3028,9 @@ impl CodeWorkbenchView {
                 .child(modal_for_dialog.clone())
         });
         modal.read(cx).dialog_id.set(Some(dialog_id));
+        // Focused once the dialog is open, so the dialog records the editor as the place to
+        // give the keyboard back to, not its own field.
+        modal.update(cx, |m, cx| m.input.update(cx, |s, cx| s.focus(window, cx)));
         self.active_modal_dialog = Some((EditorModalKind::GoToLine, dialog_id));
     }
 
@@ -3087,6 +3090,9 @@ impl CodeWorkbenchView {
                 .child(modal_for_dialog.clone())
         });
         modal.read(cx).dialog_id.set(Some(dialog_id));
+        // Focused once the dialog is open, so the dialog records the editor as the place to
+        // give the keyboard back to, not its own field.
+        modal.update(cx, |m, cx| m.input.update(cx, |s, cx| s.focus(window, cx)));
         self.active_modal_dialog = Some((EditorModalKind::GoToSymbol, dialog_id));
     }
 
