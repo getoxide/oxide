@@ -573,7 +573,6 @@ impl NewTerminalPicker {
                 .py_1()
                 .rounded(cx.theme().radius)
                 .justify_between()
-                .cursor_pointer()
                 .when(selected, |el| el.bg(cx.theme().list_active))
                 .when(!selected, |el| el.hover(|s| s.bg(cx.theme().list_hover)))
                 .active(|s| s.bg(cx.theme().list_active))
@@ -610,7 +609,6 @@ impl NewTerminalPicker {
                     .rounded(cx.theme().radius)
                     .justify_between()
                     .gap_2()
-                    .cursor_pointer()
                     .when(selected, |el| el.bg(cx.theme().list_active))
                     .when(!selected, |el| el.hover(|s| s.bg(cx.theme().list_hover)))
                     .active(|s| s.bg(cx.theme().list_active))
@@ -780,8 +778,7 @@ impl Render for NewTerminalPicker {
                                     .gap_2()
                                     .when(self.busy, |el| el.opacity(0.55))
                                     .when(!self.busy, |el| {
-                                        el.cursor_pointer()
-                                            .when(selected, |el| el.bg(cx.theme().list_active))
+                                        el.when(selected, |el| el.bg(cx.theme().list_active))
                                             .when(!selected, |el| {
                                                 el.hover(|s| s.bg(cx.theme().list_hover))
                                             })
@@ -1049,8 +1046,7 @@ impl Render for NewTerminalPicker {
                                     .justify_between()
                                     .when(self.busy, |el| el.opacity(0.55))
                                     .when(!self.busy, |el| {
-                                        el.cursor_pointer()
-                                            .hover(|s| s.bg(cx.theme().list_hover))
+                                        el.hover(|s| s.bg(cx.theme().list_hover))
                                             .active(|s| s.bg(cx.theme().list_active))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.clone_github_repo(

@@ -1084,7 +1084,6 @@ fn render_markdown_image(
                 .border_color(palette.border)
                 .bg(palette.background)
                 .overflow_hidden()
-                .cursor_pointer()
                 .hover(|s| s.border_color(palette.border_focused))
                 .active(|s| s.opacity(0.88).border_color(palette.accent))
                 .tooltip(|window, cx| Tooltip::new("View full size").build(window, cx))

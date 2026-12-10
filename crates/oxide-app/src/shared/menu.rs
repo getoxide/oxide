@@ -44,7 +44,6 @@ fn build_context_menu_item(
             .gap_x_1()
             .items_center()
             .rounded(radius)
-            .cursor_pointer()
             .hover(move |s| s.bg(palette.element_hover).text_color(palette.text_bright))
             .active(move |s| s.bg(palette.element_active).text_color(palette.text_bright))
             .when_some(icon_opt, |row, menu_icon| match menu_icon {

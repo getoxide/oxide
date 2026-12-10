@@ -369,8 +369,7 @@ fn render_user_picker_popover(
                                 .items_center()
                                 .rounded(px(5.0))
                                 .when(!busy, |el| {
-                                    el.cursor_pointer()
-                                        .hover(|s| s.bg(palette.element_hover))
+                                    el.hover(|s| s.bg(palette.element_hover))
                                         .active(|s| s.bg(palette.element_active))
                                         .on_click(move |_, _, cx| cb(uname.clone(), !is_on, cx))
                                 })
@@ -469,8 +468,7 @@ fn render_label_picker_popover(
                                 .items_center()
                                 .rounded(px(5.0))
                                 .when(!busy, |el| {
-                                    el.cursor_pointer()
-                                        .hover(|s| s.bg(palette.element_hover))
+                                    el.hover(|s| s.bg(palette.element_hover))
                                         .active(|s| s.bg(palette.element_active))
                                         .on_click(move |_, _, cx| cb(lname.clone(), !is_on, cx))
                                 })

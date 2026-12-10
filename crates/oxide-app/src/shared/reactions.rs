@@ -132,7 +132,6 @@ pub fn render_reaction_bar(
                     palette.element_hover
                 };
                 pill = pill
-                    .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
                     .active(|s| s.bg(palette.element_active))
                     .on_click(move |_, _, cx| {

@@ -504,8 +504,7 @@ impl Render for QuickOpenModal {
                             .py_1p5()
                             .rounded(theme.radius)
                             .when(clickable, |el| {
-                                el.cursor_pointer()
-                                    .bg(theme.list_active)
+                                el.bg(theme.list_active)
                                     .hover(|h| h.bg(theme.list_hover))
                                     .active(|h| h.bg(palette.element_active))
                                     .on_click(move |_, window, cx| {
@@ -557,7 +556,6 @@ impl Render for QuickOpenModal {
                             .px_2p5()
                             .py_1p5()
                             .rounded(theme.radius)
-                            .cursor_pointer()
                             .when(idx == selected, |el| el.bg(theme.list_active))
                             .hover(|el| el.bg(theme.list_hover))
                             .active(|el| el.bg(palette.element_active))
@@ -837,7 +835,6 @@ impl Render for GoToSymbolModal {
                             .px_2p5()
                             .py_1p5()
                             .rounded(theme.radius)
-                            .cursor_pointer()
                             .justify_between()
                             .gap_2()
                             .when(idx == selected, |el| el.bg(theme.list_active))
@@ -4961,7 +4958,6 @@ impl Render for CodeWorkbenchView {
                                     .items_center()
                                     .border_r_1()
                                     .border_color(theme.border)
-                                    .cursor_pointer()
                                     .tooltip(move |window, cx| {
                                         Tooltip::new(tab_tooltip.clone()).build(window, cx)
                                     })
@@ -5708,7 +5704,6 @@ impl Render for CodeWorkbenchView {
                                         .gap_2()
                                         .items_center()
                                         .rounded(theme.radius)
-                                        .cursor_pointer()
                                         .hover(|el| el.bg(theme.list_hover))
                                         .active(|el| el.bg(palette.element_active))
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -6085,7 +6080,6 @@ impl Render for CodeWorkbenchView {
                                                                         .rounded(radius::MD)
                                                                         .justify_between()
                                                                         .items_center()
-                                                                        .cursor_pointer()
                                                                         .text_xs()
                                                                         .when(is_highlighted, |el| {
                                                                             el.bg(palette.element_hover)
@@ -6456,7 +6450,6 @@ impl Render for CodeWorkbenchView {
                                                     .child(
                                                         div()
                                                             .id("signature-help-prev")
-                                                            .cursor_pointer()
                                                             .px_1()
                                                             .on_click(cx.listener(|this, _, _, cx| {
                                                                 this.cycle_signature_overload(-1, cx);
@@ -6467,7 +6460,6 @@ impl Render for CodeWorkbenchView {
                                                     .child(
                                                         div()
                                                             .id("signature-help-next")
-                                                            .cursor_pointer()
                                                             .px_1()
                                                             .on_click(cx.listener(|this, _, _, cx| {
                                                                 this.cycle_signature_overload(1, cx);

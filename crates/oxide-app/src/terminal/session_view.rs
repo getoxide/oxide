@@ -2538,8 +2538,7 @@ impl TerminalSessionView {
                                     .rounded(px(6.))
                                     .when(selected, |el| el.bg(palette.element))
                                     .when(!blocked, |el| {
-                                        el.cursor_pointer()
-                                            .hover(|s| s.bg(palette.element_hover))
+                                        el.hover(|s| s.bg(palette.element_hover))
                                             .active(|s| s.bg(palette.element_active))
                                             .on_click(move |_, _, cx| {
                                                 view_sw.update(cx, |this, cx| {
@@ -2679,7 +2678,6 @@ fn menu_option(id: (&'static str, usize), selected: bool, palette: &OxidePalette
         .gap(px(12.))
         .items_center()
         .rounded(px(3.))
-        .cursor_pointer()
         .text_color(if selected {
             palette.text_bright
         } else {
@@ -3141,7 +3139,6 @@ impl Render for TerminalSessionView {
                             .border_b_1()
                             .border_color(palette.border)
                             .occlude()
-                            .cursor_pointer()
                             // Back to where the block starts.
                             .on_click(move |_, window, _| {
                                 scroll.scroll_to_top_of_item(ix + 1);

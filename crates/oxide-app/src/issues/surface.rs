@@ -1705,8 +1705,7 @@ impl IssuesSurface {
                     .when(!open || items.is_empty(), |el| el.rounded_b(radius_lg))
                     .items_center()
                     .when(!items.is_empty(), |el| {
-                        el.cursor_pointer()
-                            .hover(|s| s.bg(palette.elevated))
+                        el.hover(|s| s.bg(palette.elevated))
                             .active(|s| s.bg(palette.element_active))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 on_toggle_open(this, cx);
@@ -1787,7 +1786,6 @@ impl IssuesSurface {
                             .py_1p5()
                             .gap_2()
                             .items_center()
-                            .cursor_pointer()
                             .when(idx > 0, |r| r.border_t_1().border_color(palette.border))
                             .hover(|s| s.bg(palette.elevated))
                             .active(|s| s.bg(palette.element_active))
@@ -2397,7 +2395,6 @@ impl IssuesSurface {
                                 .rounded(theme.radius)
                                 .border_b_1()
                                 .border_color(palette.border)
-                                .cursor_pointer()
                                 .hover(|s| s.bg(palette.elevated))
                                 .active(|s| s.bg(palette.element_active))
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -2442,7 +2439,6 @@ impl IssuesSurface {
                                 .rounded(theme.radius)
                                 .border_b_1()
                                 .border_color(palette.border)
-                                .cursor_pointer()
                                 .hover(|s| s.bg(palette.elevated))
                                 .active(|s| s.bg(palette.element_active))
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -3233,7 +3229,6 @@ impl IssuesSurface {
                         .border_1()
                         .border_color(palette.border)
                         .bg(palette.surface)
-                        .cursor_pointer()
                         .hover(|s| s.bg(palette.elevated))
                         .active(|s| s.bg(palette.element_active))
                         .on_click(cx.listener(move |this, _, window, cx| {

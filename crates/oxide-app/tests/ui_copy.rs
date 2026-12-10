@@ -29,13 +29,28 @@ impl Literal {
 
     /// Text a person reads: words with a space between them, or a capitalised word.
     fn is_user_text(&self) -> bool {
-        let reads_as_words = self.text.contains(' ')
-            || self.text.chars().next().is_some_and(char::is_uppercase);
+        let reads_as_words =
+            self.text.contains(' ') || self.text.chars().next().is_some_and(char::is_uppercase);
         let internal = [
-            "log::", "tracing::", "debug!", "info!", "warn!", "error!", "trace!", "panic!",
-            "unreachable!", "assert", ".expect(", "#[", "///", "//!",
+            "log::",
+            "tracing::",
+            "debug!",
+            "info!",
+            "warn!",
+            "error!",
+            "trace!",
+            "panic!",
+            "unreachable!",
+            "assert",
+            ".expect(",
+            "#[",
+            "///",
+            "//!",
         ];
-        reads_as_words && !internal.iter().any(|marker| self.source_line.contains(marker))
+        reads_as_words
+            && !internal
+                .iter()
+                .any(|marker| self.source_line.contains(marker))
     }
 }
 
@@ -116,7 +131,9 @@ fn literals_of(file: &str, source: &str) -> Vec<Literal> {
                 }
                 let close = format!("\"{}", "#".repeat(hashes));
                 let start = j + 1;
-                let end = source[start..].find(&close).map_or(bytes.len(), |e| start + e);
+                let end = source[start..]
+                    .find(&close)
+                    .map_or(bytes.len(), |e| start + e);
                 line += source[i..end].matches('\n').count();
                 i = end + close.len();
             }
@@ -245,19 +262,65 @@ fn pull_requests_and_the_right_panel_have_one_name_each() {
 /// Words that keep their capital inside a sentence: product and platform names, Oxide's domain
 /// objects and views (GLOSSARY.md), and key names.
 const PROPER_NOUNS: &[&str] = &[
-    "Oxide", "GitHub", "Git", "CLI", "Project", "Terminal", "Home", "Code", "Files", "Issues",
-    "Settings", "Quick", "Open", "Trash", "Finder", "Explorer", "Recycle", "Bin", "macOS", "Linux",
-    "Windows", "PowerShell", "Markdown", "Enter", "Esc", "Shift", "Ctrl", "Cmd", "Alt",
-    "Option", "Ln", "Col", "MiB", "Pull", "Applications", "Recheck", "Light", "Dark", "System",
+    "Oxide",
+    "GitHub",
+    "Git",
+    "CLI",
+    "Project",
+    "Terminal",
+    "Home",
+    "Code",
+    "Files",
+    "Issues",
+    "Settings",
+    "Quick",
+    "Open",
+    "Trash",
+    "Finder",
+    "Explorer",
+    "Recycle",
+    "Bin",
+    "macOS",
+    "Linux",
+    "Windows",
+    "PowerShell",
+    "Markdown",
+    "Enter",
+    "Esc",
+    "Shift",
+    "Ctrl",
+    "Cmd",
+    "Alt",
+    "Option",
+    "Ln",
+    "Col",
+    "MiB",
+    "Pull",
+    "Applications",
+    "Recheck",
+    "Light",
+    "Dark",
+    "System",
 ];
 
 /// Whether `line` puts a literal where a label, menu item, button, title, tooltip or placeholder
 /// takes its text.
 fn is_label_position(line: &str) -> bool {
     [
-        ".label(", "label: ", "label(p,", ".tooltip(", "Tooltip::new(", ".title(", "_text(",
-        ".placeholder(", "group_title(", "MenuItem::", "menu_item", "PopupMenuItem::new(",
-        "title_with_shortcut(", ".child(\"",
+        ".label(",
+        "label: ",
+        "label(p,",
+        ".tooltip(",
+        "Tooltip::new(",
+        ".title(",
+        "_text(",
+        ".placeholder(",
+        "group_title(",
+        "MenuItem::",
+        "menu_item",
+        "PopupMenuItem::new(",
+        "title_with_shortcut(",
+        ".child(\"",
     ]
     .iter()
     .any(|marker| line.contains(marker))
@@ -309,5 +372,38 @@ fn routine_messages_end_without_an_exclamation_mark_and_use_one_ellipsis_charact
         })
         .map(Literal::at)
         .collect();
-    assert_none("no \"!\" in routine feedback, and \"…\" instead of three periods", offenders);
+    assert_none(
+        "no \"!\" in routine feedback, and \"…\" instead of three periods",
+        offenders,
+    );
+}
+
+/// The calls that open a page in the browser.
+const BROWSER_LINK_CALLS: &[&str] = &[
+    "open_external_link(",
+    "open_link(",
+    "open_confirmed_link(",
+    "open_terminal_link(",
+];
+
+#[test]
+fn the_pointing_hand_only_appears_over_links_that_open_a_browser() {
+    let mut offenders = Vec::new();
+    for (name, source) in app_sources() {
+        let lines: Vec<&str> = source.lines().collect();
+        for (index, line) in lines.iter().enumerate() {
+            if !line.contains("cursor_pointer()") || line.trim_start().starts_with("//") {
+                continue;
+            }
+            // The element's click handler follows in the same builder chain.
+            let chain = lines[index..(index + 20).min(lines.len())].join("\n");
+            if !BROWSER_LINK_CALLS.iter().any(|call| chain.contains(call)) {
+                offenders.push(format!("{name}:{}", index + 1));
+            }
+        }
+    }
+    assert_none(
+        "in-app commands are buttons: the pointing hand is only for browser links",
+        offenders,
+    );
 }

@@ -1350,7 +1350,6 @@ impl SettingsView {
             .when(!selected, |el| {
                 el.border_1()
                     .border_color(p.border)
-                    .cursor_pointer()
                     .hover(move |s| s.bg(p.elevated).border_color(p.element_border))
                     .active(move |s| s.bg(p.element_active).border_color(p.element_border))
             })
@@ -1912,7 +1911,9 @@ impl SettingsView {
         match core.remove_language_server(language) {
             Ok(()) => {
                 self.lsp_error = None;
-                self.lsp_status = Some(format!("Removed the custom language server for {language}."));
+                self.lsp_status = Some(format!(
+                    "Removed the custom language server for {language}."
+                ));
                 self.language_tools = core.language_tools();
                 (self.on_code_settings_changed)(window, cx);
             }
@@ -2073,7 +2074,6 @@ impl SettingsView {
                                             p.border
                                         })
                                         .bg(p.background)
-                                        .cursor_pointer()
                                         .hover(move |s| {
                                             s.bg(p.elevated).border_color(p.element_border)
                                         })

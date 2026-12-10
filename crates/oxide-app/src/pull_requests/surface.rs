@@ -3580,7 +3580,6 @@ impl PullRequestsSurface {
             .px(space::MD)
             .gap(space::SM)
             .items_center()
-            .cursor_pointer()
             .hover(|s| s.bg(palette.element_hover))
             .active(|s| s.bg(palette.element_active))
             .on_click(cx.listener(|this, _, _, cx| {
@@ -3657,8 +3656,7 @@ impl PullRequestsSurface {
                     .border_color(palette.border)
                     .when(open, |r| r.bg(palette.tint(color, 0.06)))
                     .when(expandable, |r| {
-                        r.cursor_pointer()
-                            .hover(|s| s.bg(palette.tint(color, 0.12)))
+                        r.hover(|s| s.bg(palette.tint(color, 0.12)))
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_checks(cx)))
                     })
                     .child(render_row_glyph(row.kind, row.state, color))

@@ -1298,7 +1298,6 @@ impl WorkspaceShell {
             .focus_visible(move |s| s.border_color(focus_ring))
             .justify_between()
             .items_center()
-            .cursor_pointer()
             // The selection is the row's own fill, and the only fill a row gets: a status mark
             // never tints it, so the selected row stays the most prominent (ADR-0032).
             .when(is_selected, |row| {
@@ -1462,7 +1461,6 @@ impl WorkspaceShell {
             .border_1()
             .border_color(transparent_black())
             .focus_visible(move |s| s.border_color(focus_ring))
-            .cursor_pointer()
             .hover(|s| s.bg(palette.elevated))
             .active(|s| s.bg(palette.element_active))
             .on_click(
@@ -2099,7 +2097,6 @@ impl WorkspaceShell {
                             .px_3()
                             .gap_1p5()
                             .items_center()
-                            .cursor_pointer()
                             .border_b_2()
                             .border_color(if active_tool == RightTool::Issues {
                                 palette.text_accent
@@ -2139,7 +2136,6 @@ impl WorkspaceShell {
                             .px_3()
                             .gap_1p5()
                             .items_center()
-                            .cursor_pointer()
                             .border_b_2()
                             .border_color(if active_tool == RightTool::PullRequests {
                                 palette.text_accent
@@ -2451,7 +2447,6 @@ fn render_narrow_half_tab(
         .px_3()
         .gap_1p5()
         .items_center()
-        .cursor_pointer()
         .border_b_2()
         .border_color(if active {
             palette.text_accent

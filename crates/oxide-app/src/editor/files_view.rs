@@ -1151,7 +1151,6 @@ impl Render for FilesView {
                                             .items_center()
                                             .justify_between()
                                             .rounded(theme.radius)
-                                            .cursor_pointer()
                                             .when(is_selected, |el| el.bg(theme.list_active))
                                             .when(!is_selected, |el| {
                                                 el.hover(|el| el.bg(theme.list_hover))
