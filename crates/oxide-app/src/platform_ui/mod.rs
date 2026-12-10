@@ -6,12 +6,12 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, Size,
-    TitleBar, h_flex,
+    StyledExt as _, TitleBar, h_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    Entity, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, div, px,
 };
 
 use crate::assets::LucideIcon;
@@ -24,8 +24,29 @@ const ERROR_MAX_WIDTH: f32 = 320.0;
 
 pub type TitlebarAction = Box<dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App) + 'static>;
 
+/// Where the window is: the selected Terminal, its Project and its branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TitlebarLocation {
+    pub terminal: SharedString,
+    pub project: Option<SharedString>,
+    pub branch: Option<SharedString>,
+}
+
+/// The OS window title (Mission Control, the Window menu, the taskbar): what the titlebar shows,
+/// or the app's name when no Terminal is open.
+pub fn window_title(location: Option<&TitlebarLocation>) -> String {
+    let Some(location) = location else {
+        return "Oxide".to_string();
+    };
+    let mut parts = vec![location.terminal.as_ref()];
+    parts.extend(location.project.as_deref());
+    parts.extend(location.branch.as_deref());
+    parts.join(" — ")
+}
+
 pub struct TitlebarProps<'a> {
     pub sidebar_visible: bool,
+    pub location: Option<TitlebarLocation>,
     pub settings_open: bool,
     pub dock_visible: bool,
     pub error_text: Option<&'a str>,
@@ -115,6 +136,9 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                             .on_click(move |_, window, cx| {
                                 on_toggle(window, cx);
                             })
+                    })
+                    .when_some(props.location, |row, location| {
+                        row.child(render_location(location, cx))
                     })
                     .when(!cfg!(target_os = "macos"), |row| {
                         row.when_some(props.menu_bar.clone(), |r, menu| {
@@ -233,4 +257,80 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                     }),
             ),
     )
+}
+
+/// The selected Terminal's name, then its Project and branch, quieter. Plain text: dragging
+/// over it still moves the window.
+fn render_location(location: TitlebarLocation, cx: &gpui_kit::App) -> impl IntoElement {
+    let muted = cx.theme().muted_foreground;
+    h_flex()
+        .min_w_0()
+        .items_center()
+        .gap(space::SM)
+        .text_size(text::SM)
+        .child(
+            div()
+                .id("titlebar-terminal")
+                .test_support()
+                .aria_label(location.terminal.clone())
+                .min_w_0()
+                .truncate()
+                .font_semibold()
+                .text_color(cx.theme().foreground)
+                .child(location.terminal),
+        )
+        .when_some(location.project, |row, project| {
+            row.child(
+                div()
+                    .id("titlebar-project")
+                    .test_support()
+                    .aria_label(project.clone())
+                    .min_w_0()
+                    .truncate()
+                    .text_color(muted)
+                    .child(project),
+            )
+        })
+        .when_some(location.branch, |row, branch| {
+            row.child(
+                h_flex()
+                    .id("titlebar-branch")
+                    .test_support()
+                    .aria_label(branch.clone())
+                    .min_w_0()
+                    .items_center()
+                    .gap(space::XS)
+                    .text_size(text::XS)
+                    .text_color(muted)
+                    .child(Icon::new(LucideIcon::GitBranch).size(icon::SM))
+                    .child(div().min_w_0().truncate().child(branch)),
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn location(project: Option<&str>, branch: Option<&str>) -> TitlebarLocation {
+        TitlebarLocation {
+            terminal: "Deploy".into(),
+            project: project.map(|p| p.to_string().into()),
+            branch: branch.map(|b| b.to_string().into()),
+        }
+    }
+
+    #[test]
+    fn the_window_title_reads_terminal_project_and_branch() {
+        assert_eq!(
+            window_title(Some(&location(Some("acme-web"), Some("main")))),
+            "Deploy — acme-web — main"
+        );
+        assert_eq!(
+            window_title(Some(&location(None, Some("main")))),
+            "Deploy — main"
+        );
+        assert_eq!(window_title(Some(&location(None, None))), "Deploy");
+        assert_eq!(window_title(None), "Oxide");
+    }
 }

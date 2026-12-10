@@ -16,7 +16,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Axis, ClipboardItem, Context, Empty, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
     TestSupportExt as _, Window, div, img, px, relative,
 };
@@ -30,7 +30,7 @@ use crate::assets::LucideIcon;
 use crate::editor::files_view::FilesView;
 use crate::editor::workbench::CodeWorkbenchView;
 use crate::issues::surface::IssuesSurface;
-use crate::platform_ui::{TitlebarProps, render_titlebar};
+use crate::platform_ui::{TitlebarLocation, TitlebarProps, render_titlebar, window_title};
 use crate::projects::picker_dialog::{NewTerminalPicker, PickerCallbacks};
 use crate::pull_requests::surface::PullRequestsSurface;
 use crate::settings::view::{SettingsSectionId, SettingsView};
@@ -122,6 +122,8 @@ pub struct WorkspaceShell {
     /// The Terminal whose sidebar row is under the pointer.
     hovered_terminal: Option<u32>,
     last_synced: Option<LastSyncedChildren>,
+    /// What the OS window title was last set to.
+    window_title: String,
     auto_start_terminals: bool,
     focus_handle: FocusHandle,
     _drop_task: Option<gpui_kit::Task<()>>,
@@ -288,6 +290,7 @@ impl WorkspaceShell {
             renaming_tab: None,
             hovered_terminal: None,
             last_synced: None,
+            window_title: String::new(),
             auto_start_terminals,
             focus_handle,
             _drop_task: drop_task,
@@ -534,8 +537,33 @@ impl WorkspaceShell {
         });
     }
 
+    /// Where the window is: the selected Terminal, its Project and its branch.
+    fn titlebar_location(&self, cx: &App) -> Option<TitlebarLocation> {
+        let m = self.model.read(cx);
+        let tab = m.selected_tab()?;
+        let project = tab
+            .project_id
+            .and_then(|pid| m.projects.iter().find(|p| p.id == pid))
+            .map(|p| SharedString::from(p.name.clone()));
+        Some(TitlebarLocation {
+            terminal: terminal_display_title(tab).into(),
+            project,
+            branch: None,
+        })
+    }
+
+    /// Keeps the OS window title (Mission Control, the Window menu) on what the titlebar shows.
+    fn sync_window_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = window_title(self.titlebar_location(cx).as_ref());
+        if title != self.window_title {
+            window.set_window_title(&title);
+            self.window_title = title;
+        }
+    }
+
     fn sync_children(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_files_view(cx);
+        self.sync_window_title(window, cx);
         let (
             tab_ids,
             selected_tab,
@@ -1253,8 +1281,7 @@ impl WorkspaceShell {
                                 TerminalStatus::most_urgent(tabs.iter().filter_map(|t| t.status))
                             })
                             .flatten();
-                        let group_name: gpui_kit::SharedString =
-                            format!("sidebar-group-{pid}").into();
+                        let group_name: SharedString = format!("sidebar-group-{pid}").into();
                         let model_fold = self.model.clone();
                         let model_new = self.model.clone();
                         let model_ctx_new = self.model.clone();
@@ -2028,6 +2055,7 @@ impl Render for WorkspaceShell {
             .child(render_titlebar(
                 TitlebarProps {
                     sidebar_visible,
+                    location: self.titlebar_location(cx),
                     settings_open,
                     dock_visible,
                     error_text: error_text.as_deref(),

@@ -7273,6 +7273,7 @@ fn titlebar_update_button_starts_install_on_first_click(cx: &mut TestAppContext)
             div().size_full().child(render_titlebar(
                 TitlebarProps {
                     sidebar_visible: true,
+                    location: None,
                     settings_open: false,
                     dock_visible: true,
                     error_text: None,
@@ -8198,6 +8199,7 @@ fn titlebar_toolbar_buttons_are_24_px(cx: &mut TestAppContext) {
             div().w_full().child(render_titlebar(
                 TitlebarProps {
                     sidebar_visible: false,
+                    location: None,
                     settings_open: false,
                     dock_visible: false,
                     error_text: None,
@@ -8515,4 +8517,63 @@ fn one_titlebar_control_hides_and_shows_the_sidebar(cx: &mut TestAppContext) {
         );
     })
     .expect("update window");
+}
+
+#[gpui_kit::test]
+fn the_titlebar_and_the_window_title_name_the_selected_terminal_and_its_project(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("acme-web");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (shell, window) = cx.add_window_view(WorkspaceShell::new_without_pty);
+    let tab_id = shell.update(window, |s, cx| {
+        s.model().update(cx, |m, cx| {
+            m.open_terminal(Some(project.id), cx);
+            let tab_id = m.selected_tab_id.expect("active terminal tab");
+            m.rename_terminal(tab_id, "Deploy", cx);
+            tab_id
+        })
+    });
+    window.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("titlebar-terminal").label(), Some("Deploy"));
+        assert_eq!(window.find("titlebar-project").label(), Some("acme-web"));
+    });
+    assert_eq!(window.window_title().as_deref(), Some("Deploy — acme-web"));
+
+    // Renaming the Terminal renames the window at once.
+    shell.update(window, |s, cx| {
+        s.model()
+            .update(cx, |m, cx| m.rename_terminal(tab_id, "Release", cx));
+    });
+    window.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("titlebar-terminal").label(), Some("Release"));
+    });
+    assert_eq!(window.window_title().as_deref(), Some("Release — acme-web"));
+
+    // With no Terminal open, the window is just Oxide.
+    shell.update(window, |s, cx| {
+        s.model().update(cx, |m, cx| {
+            let ids: Vec<u32> = m.tabs.iter().map(|t| t.id).collect();
+            for id in ids {
+                m.close_terminal(id, cx);
+            }
+        });
+    });
+    window.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("titlebar-terminal").is_none());
+    });
+    assert_eq!(window.window_title().as_deref(), Some("Oxide"));
 }
