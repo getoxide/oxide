@@ -71,6 +71,9 @@ pub mod chrome {
 
     /// Height of the macOS titlebar, which leaves room for the traffic lights.
     pub const MAC_TITLEBAR_HEIGHT: Pixels = px(40.0);
+    /// Height of the line both centre halves start with: the Terminal header and the Code tab
+    /// row (ADR-0030, rule 7).
+    pub const PANE_HEADER_HEIGHT: Pixels = px(36.0);
 }
 
 /// What a button is for, which decides its height.

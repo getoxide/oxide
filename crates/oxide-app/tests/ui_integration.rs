@@ -103,12 +103,10 @@ fn workspace_shell_vertical_slice_flows(cx: &mut TestAppContext) {
         );
 
         // Collapse and restore sidebar.
-        // The titlebar has no hide button any more (only the shortcut hides the sidebar), so toggle the model.
-        let toggle_model = shell.read(cx).model().clone();
-        toggle_model.update(cx, |m, cx| m.toggle_sidebar(cx));
+        window.click("titlebar-toggle-sidebar", cx);
         window.render_frame(cx);
         assert!(window.try_find("workspace-sidebar").is_none());
-        window.click("titlebar-show-sidebar", cx);
+        window.click("titlebar-toggle-sidebar", cx);
         assert!(window.try_find("workspace-sidebar").is_some());
 
         // The sidebar shows the Terminals and the Files view together, split by a divider whose
@@ -7275,6 +7273,7 @@ fn titlebar_update_button_starts_install_on_first_click(cx: &mut TestAppContext)
             div().size_full().child(render_titlebar(
                 TitlebarProps {
                     sidebar_visible: true,
+                    location: None,
                     settings_open: false,
                     dock_visible: true,
                     error_text: None,
@@ -8200,6 +8199,7 @@ fn titlebar_toolbar_buttons_are_24_px(cx: &mut TestAppContext) {
             div().w_full().child(render_titlebar(
                 TitlebarProps {
                     sidebar_visible: false,
+                    location: None,
                     settings_open: false,
                     dock_visible: false,
                     error_text: None,
@@ -8228,7 +8228,7 @@ fn titlebar_toolbar_buttons_are_24_px(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         for id in [
-            "titlebar-show-sidebar",
+            "titlebar-toggle-sidebar",
             "titlebar-update",
             "titlebar-open-settings",
             "titlebar-toggle-dock",
@@ -8241,7 +8241,7 @@ fn titlebar_toolbar_buttons_are_24_px(cx: &mut TestAppContext) {
             );
         }
         for id in [
-            "titlebar-show-sidebar",
+            "titlebar-toggle-sidebar",
             "titlebar-open-settings",
             "titlebar-toggle-dock",
         ] {
@@ -8488,5 +8488,151 @@ fn a_failed_github_action_says_so_next_to_it_and_goes_once_it_works(cx: &mut Tes
     click_close(cx);
     wait_until(cx, "the error goes once closing works", |cx| {
         !shows(cx, handle, "issues-error")
+    });
+}
+
+#[gpui_kit::test]
+fn one_titlebar_control_hides_and_shows_the_sidebar(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, _shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-sidebar").is_some());
+        window.click("titlebar-toggle-sidebar", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("workspace-sidebar").is_none(),
+            "the titlebar control hides the sidebar"
+        );
+        window.click("titlebar-toggle-sidebar", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("workspace-sidebar").is_some(),
+            "the same control shows it again"
+        );
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn the_titlebar_and_the_window_title_name_the_selected_terminal_and_its_project(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("acme-web");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (shell, window) = cx.add_window_view(WorkspaceShell::new_without_pty);
+    let tab_id = shell.update(window, |s, cx| {
+        s.model().update(cx, |m, cx| {
+            m.open_terminal(Some(project.id), cx);
+            let tab_id = m.selected_tab_id.expect("active terminal tab");
+            m.rename_terminal(tab_id, "Deploy", cx);
+            tab_id
+        })
+    });
+    window.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("titlebar-terminal").label(), Some("Deploy"));
+        assert_eq!(window.find("titlebar-project").label(), Some("acme-web"));
+    });
+    assert_eq!(window.window_title().as_deref(), Some("Deploy — acme-web"));
+
+    // Renaming the Terminal renames the window at once.
+    shell.update(window, |s, cx| {
+        s.model()
+            .update(cx, |m, cx| m.rename_terminal(tab_id, "Release", cx));
+    });
+    window.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("titlebar-terminal").label(), Some("Release"));
+    });
+    assert_eq!(window.window_title().as_deref(), Some("Release — acme-web"));
+
+    // With no Terminal open, the window is just Oxide.
+    shell.update(window, |s, cx| {
+        s.model().update(cx, |m, cx| {
+            let ids: Vec<u32> = m.tabs.iter().map(|t| t.id).collect();
+            for id in ids {
+                m.close_terminal(id, cx);
+            }
+        });
+    });
+    window.run_until_parked();
+    window.update(|window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("titlebar-terminal").is_none());
+    });
+    assert_eq!(window.window_title().as_deref(), Some("Oxide"));
+}
+
+#[gpui_kit::test]
+fn the_terminal_half_header_names_the_terminal_and_its_folder_on_the_code_tab_row_line(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("acme-web");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write file");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |win, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(win, cx))
+    });
+    let mut window = gpui_kit::VisualTestContext::from_window(handle, cx);
+    let window = &mut window;
+
+    shell.update(window, |s, cx| {
+        s.model().update(cx, |m, cx| {
+            m.open_terminal(Some(project.id), cx);
+            let tab_id = m.selected_tab_id.expect("active terminal tab");
+            m.rename_terminal(tab_id, "Deploy", cx);
+        })
+    });
+    window.run_until_parked();
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert_eq!(win.find("terminal-header-name").label(), Some("Deploy"));
+        assert_eq!(
+            win.find("terminal-header-folder").label(),
+            Some(project.path.as_str())
+        );
+    });
+
+    window.update(|win, cx| {
+        shell.update(cx, |s, cx| {
+            s.open_file_in_project(project.id, "main.rs".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let header = win.find("terminal-header").bounds();
+        let tabs = win.find("code-tab-row").bounds();
+        assert_eq!(header.top(), tabs.top(), "both halves start on one line");
+        assert_eq!(
+            header.size.height, tabs.size.height,
+            "the Terminal header is as tall as the Code tab row"
+        );
+        assert!(
+            header.right() <= tabs.left(),
+            "the header sits in the Terminal half"
+        );
     });
 }

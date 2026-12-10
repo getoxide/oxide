@@ -17,7 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Axis, ClipboardItem, Context, Empty, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
-    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
+    SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
     TestSupportExt as _, Window, div, img, px, relative,
 };
 
@@ -30,7 +30,7 @@ use crate::assets::LucideIcon;
 use crate::editor::files_view::FilesView;
 use crate::editor::workbench::CodeWorkbenchView;
 use crate::issues::surface::IssuesSurface;
-use crate::platform_ui::{TitlebarProps, render_titlebar};
+use crate::platform_ui::{TitlebarLocation, TitlebarProps, render_titlebar, window_title};
 use crate::projects::picker_dialog::{NewTerminalPicker, PickerCallbacks};
 use crate::pull_requests::surface::PullRequestsSurface;
 use crate::settings::view::{SettingsSectionId, SettingsView};
@@ -42,7 +42,9 @@ use crate::shortcuts::{
     TerminalZoomOut, TerminalZoomReset, ToggleMaximizeHalf, ToggleSidebar, ToggleTools,
     WORKSPACE_CONTEXT,
 };
-use crate::terminal::session_view::{TerminalSessionView, TerminalStatusChanged};
+use crate::terminal::session_view::{
+    TerminalBranchChanged, TerminalSessionView, TerminalStatusChanged,
+};
 use crate::terminal::sidebar_entries::{
     SidebarEntry, readable_path, sidebar_entries, sidebar_order, terminal_display_title,
 };
@@ -122,6 +124,8 @@ pub struct WorkspaceShell {
     /// The Terminal whose sidebar row is under the pointer.
     hovered_terminal: Option<u32>,
     last_synced: Option<LastSyncedChildren>,
+    /// What the OS window title was last set to.
+    window_title: String,
     auto_start_terminals: bool,
     focus_handle: FocusHandle,
     _drop_task: Option<gpui_kit::Task<()>>,
@@ -288,6 +292,7 @@ impl WorkspaceShell {
             renaming_tab: None,
             hovered_terminal: None,
             last_synced: None,
+            window_title: String::new(),
             auto_start_terminals,
             focus_handle,
             _drop_task: drop_task,
@@ -502,6 +507,15 @@ impl WorkspaceShell {
                 cx,
             )
         });
+        cx.subscribe_in(
+            &entity,
+            window,
+            |this, _, _: &TerminalBranchChanged, window, cx| {
+                this.sync_window_title(window, cx);
+                cx.notify();
+            },
+        )
+        .detach();
         cx.subscribe(
             &entity,
             move |this, _, event: &TerminalStatusChanged, cx| {
@@ -514,6 +528,8 @@ impl WorkspaceShell {
         if let Some(command) = typed {
             entity.update(cx, |view, cx| view.type_command(&command, window, cx));
         }
+        let title = terminal_display_title(tab);
+        entity.update(cx, |view, cx| view.set_title(title, cx));
         self.terminal_views.insert(tab_id, entity.clone());
         entity
     }
@@ -534,8 +550,53 @@ impl WorkspaceShell {
         });
     }
 
+    /// Where the window is: the selected Terminal, its Project and its branch.
+    fn titlebar_location(&self, cx: &App) -> Option<TitlebarLocation> {
+        let m = self.model.read(cx);
+        let tab = m.selected_tab()?;
+        let project = tab
+            .project_id
+            .and_then(|pid| m.projects.iter().find(|p| p.id == pid))
+            .map(|p| SharedString::from(p.name.clone()));
+        Some(TitlebarLocation {
+            terminal: terminal_display_title(tab).into(),
+            project,
+            branch: self
+                .terminal_views
+                .get(&tab.id)
+                .and_then(|view| view.read(cx).branch_label()),
+        })
+    }
+
+    /// Keeps the OS window title (Mission Control, the Window menu) on what the titlebar shows.
+    fn sync_window_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = window_title(self.titlebar_location(cx).as_ref());
+        if title != self.window_title {
+            window.set_window_title(&title);
+            self.window_title = title;
+        }
+    }
+
+    /// Names each Terminal view's header as its sidebar row is named.
+    fn sync_terminal_titles(&mut self, cx: &mut Context<Self>) {
+        let titles: Vec<(u32, String)> = self
+            .model
+            .read(cx)
+            .tabs
+            .iter()
+            .map(|tab| (tab.id, terminal_display_title(tab)))
+            .collect();
+        for (tab_id, title) in titles {
+            if let Some(view) = self.terminal_views.get(&tab_id) {
+                view.update(cx, |view, cx| view.set_title(title, cx));
+            }
+        }
+    }
+
     fn sync_children(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_files_view(cx);
+        self.sync_window_title(window, cx);
+        self.sync_terminal_titles(cx);
         let (
             tab_ids,
             selected_tab,
@@ -1253,8 +1314,7 @@ impl WorkspaceShell {
                                 TerminalStatus::most_urgent(tabs.iter().filter_map(|t| t.status))
                             })
                             .flatten();
-                        let group_name: gpui_kit::SharedString =
-                            format!("sidebar-group-{pid}").into();
+                        let group_name: SharedString = format!("sidebar-group-{pid}").into();
                         let model_fold = self.model.clone();
                         let model_new = self.model.clone();
                         let model_ctx_new = self.model.clone();
@@ -2036,6 +2096,7 @@ impl Render for WorkspaceShell {
             .child(render_titlebar(
                 TitlebarProps {
                     sidebar_visible,
+                    location: self.titlebar_location(cx),
                     settings_open,
                     dock_visible,
                     error_text: error_text.as_deref(),
@@ -2155,4 +2216,66 @@ fn render_narrow_half_tab(
         .on_click(move |_, _, cx| on_select(cx))
         .child(Icon::new(icon).size(px(16.0)))
         .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::UiStorage;
+    use gpui_kit::test::TestWindowExt as _;
+
+    fn branch(name: &str) -> oxide_core::TerminalBranch {
+        oxide_core::TerminalBranch {
+            name: Some(name.to_string()),
+            commit: Some("1a2b3c4".to_string()),
+            default_branch: Some("main".to_string()),
+            upstream: None,
+            upstream_gone: false,
+            ahead: 0,
+            behind: 0,
+            behind_default: 0,
+            dirty: false,
+            added: 0,
+            removed: 0,
+            operation: None,
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn the_titlebar_and_the_window_title_follow_the_terminals_branch(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        cx.update(|cx| crate::init_app(&core, UiStorage::in_memory(), cx));
+        let (shell, window) = cx.add_window_view(WorkspaceShell::new_without_pty);
+        let tab_id = shell.update(window, |s, cx| {
+            s.model.update(cx, |m, cx| {
+                m.open_terminal(None, cx);
+                let tab_id = m.selected_tab_id.expect("active terminal tab");
+                m.rename_terminal(tab_id, "Deploy", cx);
+                tab_id
+            })
+        });
+        window.run_until_parked();
+
+        shell.update(window, |s, cx| {
+            let view = s
+                .terminal_views
+                .get(&tab_id)
+                .expect("terminal view")
+                .clone();
+            view.update(cx, |v, cx| v.set_branch(Some(branch("feat/login")), cx));
+        });
+        window.run_until_parked();
+
+        window.update(|window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("titlebar-branch").label(), Some("feat/login"));
+        });
+        assert_eq!(
+            window.window_title().as_deref(),
+            Some("Deploy — feat/login")
+        );
+    }
 }
