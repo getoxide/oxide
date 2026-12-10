@@ -17,7 +17,7 @@ A shell session in a folder, shown in the centre of the window and listed in the
 _Avoid_: Thread, session, console, tab, Agent terminal
 
 **Terminal status**:
-The mark on a Terminal's sidebar row: working (a turning arc), needs input, done or failed (each its own glyph, with the row tinted); no mark when there is nothing to tell. An agent CLI says it through OSC 7501 (an idle one has no mark); any other command is working while it runs and ends done or failed by its exit status. Done, failed and needs input go once the user looks at the Terminal. A folded group shows its most urgent one. See ADR-0029.
+The mark on a Terminal's sidebar row: working (a turning arc), needs input, done or failed (each its own glyph); no mark when there is nothing to tell. The mark never outweighs the selection: it does not tint the row. An agent CLI says it through OSC 7501 (an idle one has no mark); any other command is working while it runs and ends done or failed by its exit status. Done, failed and needs input go once the user looks at the Terminal. A folded group shows its most urgent one. See ADR-0029 and ADR-0032.
 _Avoid_: Thread status, running dot, badge
 
 **New Terminal picker**:
@@ -35,7 +35,7 @@ One of the two tools, Issues and Pull requests, in the right panel named "Issues
 _Avoid_: Tab, pane, widget
 
 **Terminals view**:
-The top of the sidebar, above the **Files view**: the Terminals, in the order they were created. A Project shows up only through its Terminals: with one, as the first line of that Terminal's two-line row; with two or more, as a foldable group headed by its name, placed where its oldest Terminal is. A folded group shows its Terminal count and unfolds when one of its Terminals is selected. The selected Terminal's Project is marked with the accent. A group header offers New terminal here, Reveal, Copy path and Close all terminals.
+The top of the sidebar, above the **Files view**: the Terminals, in the order they were created. A Project shows up only through its Terminals, as a foldable group headed by its name, with a disclosure chevron, even with one Terminal, placed where its oldest Terminal is; projectless Terminals sit under their own heading. A folded group shows its Terminal count and unfolds when one of its Terminals is selected. The selected Terminal is marked by its row's fill and its Project by the accent on its icon. A group header offers New terminal here, Reveal, Copy path and Close all terminals, named and ordered as on a Terminal row's menu. See ADR-0032.
 _Avoid_: Terminals tab, Projects view
 
 **Files view**:

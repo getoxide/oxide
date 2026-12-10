@@ -9041,3 +9041,109 @@ fn with_no_terminal_the_centre_offers_home_and_the_projects(cx: &mut TestAppCont
     })
     .expect("update window");
 }
+
+/// ADR-0032: every Project is a group with a disclosure chevron, even with one Terminal, and the
+/// projectless Terminals sit under a heading of their own.
+#[gpui_kit::test]
+fn a_project_with_one_terminal_is_a_foldable_group_and_projectless_terminals_have_a_heading(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let pid = project.id;
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+    cx.run_until_parked();
+
+    let model = cx.update(|cx| shell.read(cx).model().clone());
+    let home_tab = cx.update(|cx| model.read(cx).tabs[0].id);
+    model.update(cx, |m, cx| m.open_terminal_for_project(pid, cx));
+    cx.run_until_parked();
+    let project_tab = cx.update(|cx| model.read(cx).selected_tab_id.expect("selected"));
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("sidebar-projectless-heading").is_some());
+        assert!(window.try_find(("sidebar-terminal", home_tab)).is_some());
+
+        let header = window
+            .try_find(("sidebar-group", pid))
+            .expect("a Project with one Terminal has a group header");
+        assert_eq!(header.expanded(), Some(true));
+        assert!(window.try_find(("sidebar-group-chevron", pid)).is_some());
+        assert!(window.try_find(("sidebar-terminal", project_tab)).is_some());
+
+        window.click(("sidebar-group", pid), cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(("sidebar-group", pid)).expanded(),
+            Some(false),
+            "a folded group says so"
+        );
+        assert!(window.try_find(("sidebar-group-chevron", pid)).is_some());
+        assert!(window.try_find(("sidebar-terminal", project_tab)).is_none());
+    })
+    .unwrap();
+}
+
+/// A Terminal created with New terminal, or selected, is scrolled fully into the Terminals view.
+#[gpui_kit::test]
+fn a_new_or_selected_terminal_is_scrolled_into_the_sidebar(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, shell) = open_test_window(cx, 1280., 560., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+    cx.run_until_parked();
+    let model = cx.update(|cx| shell.read(cx).model().clone());
+
+    fn fully_visible(window: &mut Window, tab_id: u32) -> bool {
+        let list = window.find("sidebar-terminals-list").bounds();
+        let row = window.find(("sidebar-terminal", tab_id)).bounds();
+        row.top() >= list.top() && row.bottom() <= list.bottom()
+    }
+
+    let first_tab = cx.update(|cx| model.read(cx).tabs[0].id);
+    for _ in 0..14 {
+        model.update(cx, |m, cx| m.open_terminal(None, cx));
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-new-terminal-btn", cx);
+        window.click("picker-row-home", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let newest = cx.update(|cx| model.read(cx).selected_tab_id.expect("selected"));
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(
+            !fully_visible(window, first_tab),
+            "the list must overflow for this test to mean anything"
+        );
+        assert!(fully_visible(window, newest), "the new Terminal is in view");
+    })
+    .unwrap();
+
+    model.update(cx, |m, cx| m.select_terminal(first_tab, cx));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(
+            fully_visible(window, first_tab),
+            "the selected Terminal is in view"
+        );
+    })
+    .unwrap();
+}

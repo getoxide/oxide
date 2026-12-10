@@ -1,5 +1,6 @@
 //! Top-level [`WorkspaceShell`] view mounted inside `gpui_kit::open_window`.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -17,9 +18,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Axis, ClipboardItem, Context, Empty, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
-    SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
-    TestSupportExt as _, Window, div, img, px, relative,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _,
+    Subscription, TestSupportExt as _, Window, div, img, px, relative,
 };
+use oxide_core::ProjectSummary;
 
 use super::model::{RightTool, TerminalTab, WorkspaceModel};
 use super::panel_layout::{WorkspaceLayout, workspace_layout};
@@ -47,11 +49,13 @@ use crate::terminal::session_view::{
     TerminalBranchChanged, TerminalSessionView, TerminalStatusChanged,
 };
 use crate::terminal::sidebar_entries::{
-    SidebarEntry, readable_path, sidebar_entries, sidebar_order, terminal_display_title,
+    SidebarEntry, offers_add_as_project, readable_path, sidebar_entries, sidebar_order,
+    terminal_display_title,
 };
+use crate::terminal::sidebar_menu::{SidebarMenuItem, project_group_menu, terminal_row_menu};
 use crate::terminal::status::TerminalStatus;
-use crate::terminal::status_mark::{status_color, status_mark};
-use crate::theme::scale::{ButtonRole, space, text};
+use crate::terminal::status_mark::status_mark;
+use crate::theme::scale::{ButtonRole, icon, radius, space, text};
 use crate::theme::{OxidePalette, OxideTheme};
 use crate::updates::{self, UpdatesGlobal};
 
@@ -128,6 +132,10 @@ pub struct WorkspaceShell {
     renaming_tab: Option<(u32, Entity<InputState>, Subscription)>,
     /// The Terminal whose sidebar row is under the pointer.
     hovered_terminal: Option<u32>,
+    /// Scrolls the Terminals view; brings a new or newly selected Terminal into view.
+    sidebar_scroll: ScrollHandle,
+    /// The Terminal the Terminals view last scrolled to.
+    sidebar_scrolled_to: Cell<Option<u32>>,
     last_synced: Option<LastSyncedChildren>,
     /// What the OS window title was last set to.
     window_title: String,
@@ -296,6 +304,8 @@ impl WorkspaceShell {
             menu_bar,
             renaming_tab: None,
             hovered_terminal: None,
+            sidebar_scroll: ScrollHandle::new(),
+            sidebar_scrolled_to: Cell::new(None),
             last_synced: None,
             window_title: String::new(),
             auto_start_terminals,
@@ -1066,11 +1076,12 @@ impl WorkspaceShell {
         cx.notify();
     }
 
+    /// One Terminal row under its group header. `subtitle`: the folder of a projectless Terminal,
+    /// shown above its name.
     fn render_terminal_row(
         &self,
         tab: &TerminalTab,
         subtitle: Option<String>,
-        indented: bool,
         project_id: Option<u32>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1083,20 +1094,18 @@ impl WorkspaceShell {
             .as_ref()
             .is_some_and(|(id, _, _)| *id == tab_id);
         let title = terminal_display_title(tab);
-        let can_add_project = project_id.is_none() && tab.shell_id.is_some();
+        let menu_items = terminal_row_menu(
+            project_id.is_some(),
+            tab.folder.is_some(),
+            offers_add_as_project(tab),
+        );
         let agent = tab.running.as_ref().and_then(|running| running.agent);
         let status = tab.status;
-        // An alert tints the whole row; the selected row keeps the selection colour.
-        let tint = status
-            .filter(|s| s.is_alert())
-            .map(|s| status_color(s, &palette));
         let is_hovered = self.hovered_terminal == Some(tab_id);
 
         let model_select = self.model.clone();
         let model_close = self.model.clone();
-        let model_ctx_new = self.model.clone();
-        let model_ctx_add = self.model.clone();
-        let model_ctx_close = self.model.clone();
+        let model_menu = self.model.clone();
         let folder_ctx = tab.folder.clone();
         let shell_weak = cx.entity().downgrade();
 
@@ -1133,6 +1142,24 @@ impl WorkspaceShell {
                     .into_any_element()
             });
 
+        let title_color = if is_selected {
+            palette.text_bright
+        } else {
+            palette.text_muted
+        };
+        let title_el = rename_input_el.unwrap_or_else(|| {
+            div()
+                .id(("sidebar-terminal-title", tab_id))
+                .test_support()
+                .text_size(text::SM)
+                .line_height(px(20.0))
+                .font_medium()
+                .truncate()
+                .text_color(title_color)
+                .child(title)
+                .into_any_element()
+        });
+
         h_flex()
             .id(("sidebar-terminal", tab_id))
             .test_support()
@@ -1150,22 +1177,19 @@ impl WorkspaceShell {
             .relative()
             .w_full()
             .min_h(px(30.0))
-            .px(px(8.0))
+            .px(space::SM)
             .py(px(5.0))
-            .gap(px(8.0))
-            .rounded(px(6.0))
+            .gap(space::SM)
+            .rounded(radius::MD)
             .justify_between()
             .items_center()
             .cursor_pointer()
+            // The selection is the row's own fill, and the only fill a row gets: a status mark
+            // never tints it, so the selected row stays the most prominent (ADR-0032).
             .when(is_selected, |row| {
                 row.bg(palette.element).text_color(palette.text_bright)
             })
-            .when(!is_selected, |row| match tint {
-                Some(color) => row
-                    .bg(color.opacity(0.10))
-                    .hover(move |s| s.bg(color.opacity(0.16))),
-                None => row.hover(|s| s.bg(palette.elevated)),
-            })
+            .when(!is_selected, |row| row.hover(|s| s.bg(palette.elevated)))
             .active(|s| s.bg(palette.element_active))
             .on_click(
                 cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {
@@ -1177,179 +1201,81 @@ impl WorkspaceShell {
                 }),
             )
             .context_menu(move |menu, _, _| {
-                let weak_rename = shell_weak.clone();
-                let m_new = model_ctx_new.clone();
-                let m_add = model_ctx_add.clone();
-                let m_close = model_ctx_close.clone();
-                let f_copy = folder_ctx.clone();
-                menu.item(context_menu_item(
-                    ("ctx-term-rename", tab_id),
-                    "Rename",
-                    None,
-                    true,
-                    move |_, window, cx| {
-                        let _updated = weak_rename.update(cx, |shell, cx| {
-                            shell.start_rename_tab(tab_id, window, cx);
-                        });
-                    },
-                ))
-                .when(!indented, |m| {
-                    m.item(context_menu_item(
-                        ("ctx-term-new", tab_id),
-                        "New terminal here",
-                        Some(IconName::Plus),
+                menu_items.iter().fold(menu, |menu, item| {
+                    if *item == SidebarMenuItem::Separator {
+                        return menu.separator();
+                    }
+                    let item = *item;
+                    let shell = shell_weak.clone();
+                    let model = model_menu.clone();
+                    let folder = folder_ctx.clone();
+                    menu.item(context_menu_item(
+                        format!("ctx-term-{}-{tab_id}", item.key()),
+                        item.label(),
+                        item.icon(),
                         true,
-                        move |_, _, cx| {
-                            m_new.update(cx, |model, cx| {
-                                model.open_terminal(project_id, cx);
-                            });
-                        },
-                    ))
-                    .when(can_add_project, |m2| {
-                        let m_add = m_add.clone();
-                        m2.item(context_menu_item(
-                            ("ctx-term-add-proj", tab_id),
-                            "Add as Project",
-                            Some(IconName::Folder),
-                            true,
-                            move |_, _, cx| {
-                                m_add.update(cx, |model, cx| {
-                                    model.add_terminal_as_project(tab_id, cx);
+                        move |_, window, cx| match item {
+                            SidebarMenuItem::Rename => {
+                                let _updated = shell.update(cx, |shell, cx| {
+                                    shell.start_rename_tab(tab_id, window, cx);
                                 });
-                            },
-                        ))
-                    })
-                })
-                .when_some(f_copy, |m, folder| {
-                    m.separator().item(context_menu_item(
-                        ("ctx-term-copy-folder", tab_id),
-                        "Copy folder path",
-                        Some(IconName::Copy),
-                        true,
-                        move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(folder.clone()));
+                            }
+                            SidebarMenuItem::NewTerminalHere => model.update(cx, |model, cx| {
+                                model.open_terminal(project_id, cx);
+                            }),
+                            SidebarMenuItem::AddAsProject => model.update(cx, |model, cx| {
+                                model.add_terminal_as_project(tab_id, cx);
+                            }),
+                            SidebarMenuItem::Reveal => {
+                                if let Some(pid) = project_id {
+                                    reveal_project(pid, cx);
+                                }
+                            }
+                            SidebarMenuItem::CopyPath => {
+                                if let Some(folder) = &folder {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        folder.clone(),
+                                    ));
+                                }
+                            }
+                            SidebarMenuItem::CloseTerminal => model.update(cx, |model, cx| {
+                                model.request_close_terminal(tab_id, window, cx)
+                            }),
+                            SidebarMenuItem::CloseAllTerminals | SidebarMenuItem::Separator => {}
                         },
                     ))
                 })
-                .when_some(project_id, |m, pid| {
-                    m.item(context_menu_item(
-                        ("ctx-term-reveal", tab_id),
-                        crate::shared::menu::reveal_label(),
-                        Some(IconName::ExternalLink),
-                        true,
-                        move |_, _, cx| {
-                            let core = Arc::clone(&crate::bridge::CoreGlobal::read(cx).core);
-                            cx.background_executor()
-                                .spawn(async move {
-                                    oxide_core::diag::best_effort(
-                                        "reveal folder",
-                                        core.reveal_in_finder(pid),
-                                    );
-                                })
-                                .detach();
-                        },
-                    ))
-                })
-                .separator()
-                .item(context_menu_item(
-                    ("ctx-term-close", tab_id),
-                    "Close terminal",
-                    Some(IconName::Close),
-                    true,
-                    move |_, window, cx| {
-                        m_close.update(cx, |model, cx| {
-                            model.request_close_terminal(tab_id, window, cx)
-                        });
-                    },
-                ))
             })
             .occlude(true)
-            .when(is_selected && !indented && project_id.is_some(), |row| {
-                row.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top(px(6.0))
-                        .bottom(px(6.0))
-                        .w(px(3.0))
-                        .rounded_r(px(2.0))
-                        .bg(palette.accent),
-                )
-            })
             .child(if let Some(agent) = agent {
                 img(agent.asset_path)
-                    .size(px(16.0))
+                    .size(icon::MD)
                     .flex_shrink_0()
                     .into_any_element()
             } else {
                 Icon::new(IconName::SquareTerminal)
-                    .size(px(16.0))
+                    .size(icon::MD)
                     .flex_shrink_0()
-                    .text_color(if is_selected {
-                        palette.text_bright
-                    } else {
-                        palette.text_muted
-                    })
+                    .text_color(title_color)
                     .into_any_element()
             })
-            .child(if !indented {
+            .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
                     .when_some(subtitle, |col, sub| {
-                        let sub_color = if is_selected && project_id.is_some() {
-                            palette.text_accent
-                        } else if project_id.is_some() {
-                            palette.text_muted
-                        } else {
-                            palette.text_disabled
-                        };
                         col.child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(text::XS)
                                 .line_height(px(16.0))
-                                .when(project_id.is_some(), |d| d.font_semibold())
-                                .when(project_id.is_none(), |d| d.font_medium())
+                                .font_medium()
                                 .truncate()
-                                .text_color(sub_color)
+                                .text_color(palette.text_disabled)
                                 .child(sub),
                         )
                     })
-                    .child(rename_input_el.unwrap_or_else(|| {
-                        div()
-                            .id(("sidebar-terminal-title", tab_id))
-                            .test_support()
-                            .text_size(px(14.0))
-                            .line_height(px(20.0))
-                            .font_medium()
-                            .truncate()
-                            .text_color(if is_selected {
-                                palette.text_bright
-                            } else {
-                                palette.text_muted
-                            })
-                            .child(title)
-                            .into_any_element()
-                    }))
-                    .into_any_element()
-            } else if let Some(input_el) = rename_input_el {
-                div().flex_1().min_w_0().child(input_el).into_any_element()
-            } else {
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(14.0))
-                    .line_height(px(20.0))
-                    .font_medium()
-                    .truncate()
-                    .text_color(if is_selected {
-                        palette.text_bright
-                    } else {
-                        palette.text_muted
-                    })
-                    .child(title)
-                    .into_any_element()
-            })
+                    .child(title_el),
+            )
             .child(
                 // The close button takes room only under the pointer, so the status mark sits at
                 // the row's edge. A hover style can't do this: it repaints but doesn't lay out.
@@ -1377,6 +1303,172 @@ impl WorkspaceShell {
             )
     }
 
+    fn render_group_header(
+        &self,
+        project: &ProjectSummary,
+        tabs: &[TerminalTab],
+        folded: bool,
+        is_active_project: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
+        let palette = OxideTheme::read(cx).palette;
+        let pid = project.id;
+        let count = tabs.len();
+        // Folded, the group speaks for the rows it hides.
+        let group_status = folded
+            .then(|| TerminalStatus::most_urgent(tabs.iter().filter_map(|t| t.status)))
+            .flatten();
+        let group_name: SharedString = format!("sidebar-group-{pid}").into();
+        let model_fold = self.model.clone();
+        let model_new = self.model.clone();
+        let model_menu = self.model.clone();
+        let proj_path = project.path.clone();
+        let proj_missing = project.missing;
+        let menu_items = project_group_menu();
+
+        h_flex()
+            .id(("sidebar-group", pid))
+            .test_support()
+            .role(Role::Button)
+            .aria_label(SharedString::from(project.name.clone()))
+            .aria_expanded(!folded)
+            .group(group_name.clone())
+            .relative()
+            .w_full()
+            .mt(space::XS)
+            .px(space::SM)
+            .py(px(6.0))
+            .gap(space::SM)
+            .items_center()
+            .justify_between()
+            .rounded(radius::MD)
+            .cursor_pointer()
+            .hover(|s| s.bg(palette.elevated))
+            .active(|s| s.bg(palette.element_active))
+            .on_click(move |_, _, cx| {
+                model_fold.update(cx, |m, cx| m.toggle_project_fold(pid, cx));
+            })
+            .context_menu(move |menu, _, _| {
+                menu_items.iter().fold(menu, |menu, item| {
+                    if *item == SidebarMenuItem::Separator {
+                        return menu.separator();
+                    }
+                    let item = *item;
+                    let model = model_menu.clone();
+                    let path = proj_path.clone();
+                    menu.item(context_menu_item(
+                        format!("ctx-proj-{}-{pid}", item.key()),
+                        item.label(),
+                        item.icon(),
+                        true,
+                        move |_, window, cx| match item {
+                            SidebarMenuItem::NewTerminalHere => model.update(cx, |m, cx| {
+                                m.open_terminal_for_project(pid, cx);
+                            }),
+                            SidebarMenuItem::Reveal => reveal_project(pid, cx),
+                            SidebarMenuItem::CopyPath => {
+                                cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+                            }
+                            SidebarMenuItem::CloseAllTerminals => model.update(cx, |m, cx| {
+                                m.request_close_project_terminals(pid, window, cx);
+                            }),
+                            _ => {}
+                        },
+                    ))
+                })
+            })
+            .occlude(true)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(space::XS)
+                    .items_center()
+                    .child(
+                        div()
+                            .id(("sidebar-group-chevron", pid))
+                            .test_support()
+                            .flex_shrink_0()
+                            .child(
+                                Icon::new(if folded {
+                                    IconName::ChevronRight
+                                } else {
+                                    IconName::ChevronDown
+                                })
+                                .size(icon::SM)
+                                .text_color(palette.text_disabled),
+                            ),
+                    )
+                    .child(
+                        Icon::new(LucideIcon::FolderGit2)
+                            .size(icon::MD)
+                            .flex_shrink_0()
+                            .text_color(if is_active_project {
+                                palette.text_accent
+                            } else {
+                                palette.text_muted
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .ml(space::XS)
+                            .truncate()
+                            .text_size(text::SM)
+                            .line_height(px(20.0))
+                            .font_semibold()
+                            .text_color(palette.text_muted)
+                            .when(proj_missing, |d| {
+                                d.line_through().text_color(palette.text_disabled)
+                            })
+                            .when(!proj_missing && is_active_project, |d| {
+                                d.text_color(palette.text_bright)
+                            })
+                            .child(project.name.clone()),
+                    )
+                    .when(proj_missing, |row| {
+                        row.child(Tag::secondary().xsmall().child("MISSING"))
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .when_some(group_status, |row, status| {
+                        row.child(status_mark(status, pid, &palette))
+                    })
+                    .when(folded, |row| {
+                        row.child(
+                            div()
+                                .text_size(text::XS)
+                                .text_color(palette.text_disabled)
+                                .group_hover(group_name.clone(), |s| s.opacity(0.0))
+                                .child(format!("{count}")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .opacity(0.0)
+                            .group_hover(group_name, |s| s.opacity(1.0))
+                            .child(
+                                Button::new(("group-new", pid))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .tooltip(SidebarMenuItem::NewTerminalHere.label())
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        model_new.update(cx, |m, cx| {
+                                            m.open_terminal_for_project(pid, cx);
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let (files_fraction, folded_projects, entries, active_project_id) = {
             let m = self.model.read(cx);
@@ -1395,253 +1487,59 @@ impl WorkspaceShell {
         let model_for_files_reset = self.model.clone();
         let model_for_files_drag = self.model.clone();
 
-        let sidebar_items: Vec<gpui_kit::AnyElement> = {
-            entries
-                .into_iter()
-                .map(|entry| match entry {
-                    SidebarEntry::Terminal { tab, project } => {
-                        let subtitle = project
-                            .as_ref()
-                            .map(|p| p.name.clone())
-                            .or_else(|| tab.folder.as_deref().map(readable_path))
-                            // A Terminal outside any Project starts in the home folder.
-                            .or_else(|| Some("~".to_string()));
-                        self.render_terminal_row(&tab, subtitle, false, project.map(|p| p.id), cx)
-                            .into_any_element()
+        let selected_tab_id = self.model.read(cx).selected_tab_id;
+        let mut selected_index = None;
+        let mut sidebar_items: Vec<gpui_kit::AnyElement> = Vec::new();
+        for entry in entries {
+            match entry {
+                SidebarEntry::Project { project, tabs } => {
+                    let pid = project.id;
+                    let folded = folded_projects.contains(&pid);
+                    let is_active_project = active_project_id == Some(pid);
+                    sidebar_items.push(self.render_group_header(
+                        &project,
+                        &tabs,
+                        folded,
+                        is_active_project,
+                        cx,
+                    ));
+                    if folded {
+                        continue;
                     }
-                    SidebarEntry::Group { project, tabs } => {
-                        let pid = project.id;
-                        let folded = folded_projects.contains(&pid);
-                        let is_active_project = active_project_id == Some(pid);
-                        let count = tabs.len();
-                        // Folded, the group speaks for the rows it hides.
-                        let group_status = folded
-                            .then(|| {
-                                TerminalStatus::most_urgent(tabs.iter().filter_map(|t| t.status))
-                            })
-                            .flatten();
-                        let group_name: SharedString = format!("sidebar-group-{pid}").into();
-                        let model_fold = self.model.clone();
-                        let model_new = self.model.clone();
-                        let model_ctx_new = self.model.clone();
-                        let model_ctx_close_all = self.model.clone();
-                        let proj_path = project.path.clone();
-                        let proj_missing = project.missing;
-                        let child_rows: Vec<gpui_kit::AnyElement> = if folded {
-                            Vec::new()
-                        } else {
-                            tabs.iter()
-                                .map(|tab| {
-                                    self.render_terminal_row(tab, None, true, Some(pid), cx)
-                                        .into_any_element()
-                                })
-                                .collect()
-                        };
-
-                        v_flex()
-                            .w_full()
-                            .gap_0p5()
-                            .child(
-                                h_flex()
-                                    .id(("sidebar-group", pid))
-                                    .group(group_name.clone())
-                                    .relative()
-                                    .w_full()
-                                    .px(px(8.0))
-                                    .py(px(6.0))
-                                    .gap(px(8.0))
-                                    .items_center()
-                                    .justify_between()
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .when(is_active_project, |el| {
-                                        el.bg(palette.tint(palette.accent, 0.14))
-                                            .hover(|s| s.bg(palette.tint(palette.accent, 0.20)))
-                                    })
-                                    .when(!is_active_project, |el| {
-                                        el.hover(|s| s.bg(palette.elevated))
-                                    })
-                                    .active(|s| s.bg(palette.element_active))
-                                    .on_click(move |_, _, cx| {
-                                        model_fold.update(cx, |m, cx| {
-                                            m.toggle_project_fold(pid, cx);
-                                        });
-                                    })
-                                    .context_menu(move |menu, _, _| {
-                                        let m_new = model_ctx_new.clone();
-                                        let m_close = model_ctx_close_all.clone();
-                                        let p_copy = proj_path.clone();
-                                        menu.item(context_menu_item(
-                                            ("ctx-proj-new", pid),
-                                            "New terminal here",
-                                            Some(IconName::Plus),
-                                            true,
-                                            move |_, _, cx| {
-                                                m_new.update(cx, |m, cx| {
-                                                    m.open_terminal_for_project(pid, cx);
-                                                });
-                                            },
-                                        ))
-                                        .separator()
-                                        .item(context_menu_item(
-                                            ("ctx-proj-reveal", pid),
-                                            crate::shared::menu::reveal_label(),
-                                            Some(IconName::ExternalLink),
-                                            true,
-                                            move |_, _, cx| {
-                                                let core = Arc::clone(
-                                                    &crate::bridge::CoreGlobal::read(cx).core,
-                                                );
-                                                cx.background_executor()
-                                                    .spawn(async move {
-                                                        oxide_core::diag::best_effort(
-                                                            "reveal folder",
-                                                            core.reveal_in_finder(pid),
-                                                        );
-                                                    })
-                                                    .detach();
-                                            },
-                                        ))
-                                        .item(context_menu_item(
-                                            ("ctx-proj-copy", pid),
-                                            "Copy path",
-                                            Some(IconName::Copy),
-                                            true,
-                                            move |_, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    p_copy.clone(),
-                                                ));
-                                            },
-                                        ))
-                                        .separator()
-                                        .item(
-                                            context_menu_item(
-                                                ("ctx-proj-close-all", pid),
-                                                "Close all terminals",
-                                                Some(IconName::Close),
-                                                true,
-                                                move |_, window, cx| {
-                                                    m_close.update(cx, |m, cx| {
-                                                        m.request_close_project_terminals(
-                                                            pid, window, cx,
-                                                        );
-                                                    });
-                                                },
-                                            ),
-                                        )
-                                    })
-                                    .occlude(true)
-                                    .when(is_active_project, |el| {
-                                        el.child(
-                                            div()
-                                                .absolute()
-                                                .left_0()
-                                                .top(px(6.0))
-                                                .bottom(px(6.0))
-                                                .w(px(3.0))
-                                                .rounded_r(px(2.0))
-                                                .bg(palette.accent),
-                                        )
-                                    })
-                                    .child(
-                                        h_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap(px(8.0))
-                                            .items_center()
-                                            .child(
-                                                Icon::new(LucideIcon::FolderGit2)
-                                                    .size(px(16.0))
-                                                    .flex_shrink_0()
-                                                    .text_color(if is_active_project {
-                                                        palette.text_accent
-                                                    } else if folded {
-                                                        palette.text_disabled
-                                                    } else {
-                                                        palette.text_bright
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(px(14.0))
-                                                    .line_height(px(20.0))
-                                                    .font_semibold()
-                                                    .text_color(palette.text_muted)
-                                                    .when(proj_missing, |d| {
-                                                        d.line_through()
-                                                            .text_color(palette.text_disabled)
-                                                    })
-                                                    .when(!proj_missing && is_active_project, |d| {
-                                                        d.text_color(palette.text_bright)
-                                                    })
-                                                    .child(project.name),
-                                            )
-                                            .when(proj_missing, |row| {
-                                                row.child(
-                                                    Tag::secondary().xsmall().child("MISSING"),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .items_center()
-                                            .when_some(group_status, |row, status| {
-                                                row.child(status_mark(status, pid, &palette))
-                                            })
-                                            .when(folded, |row| {
-                                                row.child(
-                                                    div()
-                                                        .text_size(px(11.0))
-                                                        .text_color(palette.text_disabled)
-                                                        .group_hover(group_name.clone(), |s| {
-                                                            s.opacity(0.0)
-                                                        })
-                                                        .child(format!("{count}")),
-                                                )
-                                            })
-                                            .child(
-                                                div()
-                                                    .opacity(0.0)
-                                                    .group_hover(group_name, |s| s.opacity(1.0))
-                                                    .child(
-                                                        Button::new(("group-new", pid))
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .icon(IconName::Plus)
-                                                            .tooltip("New terminal")
-                                                            .on_click(move |_, _, cx| {
-                                                                cx.stop_propagation();
-                                                                model_new.update(cx, |m, cx| {
-                                                                    m.open_terminal_for_project(
-                                                                        pid, cx,
-                                                                    );
-                                                                });
-                                                            }),
-                                                    ),
-                                            ),
-                                    ),
-                            )
-                            .when(!child_rows.is_empty(), |col| {
-                                col.child(
-                                    v_flex()
-                                        .ml(px(14.0))
-                                        .my(px(2.0))
-                                        .pl(px(8.0))
-                                        .gap_0p5()
-                                        .border_l_1()
-                                        .border_color(palette.element_border)
-                                        .children(child_rows),
-                                )
-                            })
-                            .into_any_element()
+                    for tab in &tabs {
+                        if selected_tab_id == Some(tab.id) {
+                            selected_index = Some(sidebar_items.len());
+                        }
+                        let row = self.render_terminal_row(tab, None, Some(pid), cx);
+                        sidebar_items.push(group_member(row, &palette));
                     }
-                })
-                .collect()
-        };
+                }
+                SidebarEntry::Projectless { tabs } => {
+                    sidebar_items.push(render_projectless_heading(&palette));
+                    for tab in &tabs {
+                        if selected_tab_id == Some(tab.id) {
+                            selected_index = Some(sidebar_items.len());
+                        }
+                        // A Terminal outside any Project starts in the home folder.
+                        let folder = tab
+                            .folder
+                            .as_deref()
+                            .map(readable_path)
+                            .unwrap_or_else(|| "~".to_string());
+                        let row = self.render_terminal_row(tab, Some(folder), None, cx);
+                        sidebar_items.push(group_member(row, &palette));
+                    }
+                }
+            }
+        }
+        // Scroll a new or newly selected Terminal into view once; the user's own scrolling
+        // stays until the selection changes again.
+        if let Some(index) = selected_index
+            && self.sidebar_scrolled_to.get() != selected_tab_id
+        {
+            self.sidebar_scroll.scroll_to_item(index);
+            self.sidebar_scrolled_to.set(selected_tab_id);
+        }
 
         v_flex()
             .id("workspace-sidebar")
@@ -1700,13 +1598,17 @@ impl WorkspaceShell {
                         pane.child(
                             v_flex()
                                 .id("sidebar-terminals-list")
+                                .test_support()
                                 .flex_1()
                                 .min_h_0()
-                                .px_2()
-                                .pb_2()
-                                .gap_0p5()
-                                .overflow_y_scrollbar()
-                                .children(sidebar_items),
+                                .px(space::SM)
+                                .pb(space::SM)
+                                // GPUI's own scrolling, so `sidebar_scroll` can bring a row into
+                                // view; each row and header is a direct child for `scroll_to_item`.
+                                .overflow_y_scroll()
+                                .track_scroll(&self.sidebar_scroll)
+                                .children(sidebar_items)
+                                .vertical_scrollbar(&self.sidebar_scroll),
                         )
                     }),
             )
@@ -2350,6 +2252,60 @@ impl Render for WorkspaceShell {
                     }),
             )
     }
+}
+
+/// A Terminal row in its group: indented under the header, beside a guide line.
+fn group_member(row: impl IntoElement, palette: &OxidePalette) -> gpui_kit::AnyElement {
+    // No `w_full`: with the margin it would overflow the list; the column stretches it.
+    div()
+        .ml(space::MD)
+        .pl(space::SM)
+        .pb(space::XXS)
+        .border_l_1()
+        .border_color(palette.element_border)
+        .child(row)
+        .into_any_element()
+}
+
+/// The heading over the Terminals in no Project, aligned with a Project group header's name.
+fn render_projectless_heading(palette: &OxidePalette) -> gpui_kit::AnyElement {
+    h_flex()
+        .id("sidebar-projectless-heading")
+        .test_support()
+        .w_full()
+        .mt(space::XS)
+        .px(space::SM)
+        .py(px(6.0))
+        .gap(space::XS)
+        .items_center()
+        .child(div().flex_shrink_0().size(icon::SM))
+        .child(
+            Icon::new(IconName::Folder)
+                .size(icon::MD)
+                .flex_shrink_0()
+                .text_color(palette.text_disabled),
+        )
+        .child(
+            div()
+                .ml(space::XS)
+                .truncate()
+                .text_size(text::SM)
+                .line_height(px(20.0))
+                .font_semibold()
+                .text_color(palette.text_disabled)
+                .child("No Project"),
+        )
+        .into_any_element()
+}
+
+/// Shows a Project's folder in the OS file manager.
+fn reveal_project(project_id: u32, cx: &mut App) {
+    let core = Arc::clone(&crate::bridge::CoreGlobal::read(cx).core);
+    cx.background_executor()
+        .spawn(async move {
+            oxide_core::diag::best_effort("reveal folder", core.reveal_in_finder(project_id));
+        })
+        .detach();
 }
 
 fn render_narrow_half_tab(

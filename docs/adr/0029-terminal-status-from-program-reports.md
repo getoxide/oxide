@@ -3,6 +3,7 @@
 Status: Accepted. Date: 2026-12-07.
 
 > Amends [ADR-0018](0018-projects-and-plain-terminals.md) (a Terminal's sidebar row has a status).
+> Superseded in part by [ADR-0032](0032-every-project-is-a-group-selection-outweighs-status.md) (a status mark no longer tints its row).
 
 The sidebar showed one still blue dot for any running command, so an agent CLI waiting for a prompt looked busy and nothing said when work had ended or failed.
 

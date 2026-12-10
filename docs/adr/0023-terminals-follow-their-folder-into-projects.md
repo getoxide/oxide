@@ -4,6 +4,7 @@
 > Amended by [ADR-0024](0024-native-gpui-frontend.md) (the webview is replaced by the native GPUI app).
 > Amended by [ADR-0026](0026-files-follow-the-terminal-in-a-split-sidebar.md) (the Files view follows the selected Terminal's folder, not its Project).
 > Amended by [ADR-0027](0027-adding-a-project-regroups-a-running-terminal.md) (adding a Project regroups a Terminal at once, even while a command runs).
+> Superseded in part by [ADR-0032](0032-every-project-is-a-group-selection-outweighs-status.md) (every Project is a group, even with one Terminal; projectless Terminals sit under their own heading).
 
 The sidebar lists Terminals, not Projects. A Terminal lives in a folder; it belongs to the innermost known Project whose folder contains the folder its shell is in, or to no Project, and that changes as the user moves with `cd`. A Project appears in the sidebar only through its Terminals.
 
