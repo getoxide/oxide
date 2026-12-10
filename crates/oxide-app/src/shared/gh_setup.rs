@@ -133,7 +133,11 @@ mod tests {
     #[test]
     fn a_missing_cli_offers_an_install_step_and_a_ready_one_nothing() {
         let setup = gh_setup(GithubAvailability::Missing).expect("setup");
-        assert!(setup.command.contains("gh") || setup.command.contains("GitHub.cli"));
+        let command = setup.command.to_lowercase();
+        assert!(
+            command.contains("gh") || command.contains("github"),
+            "names the GitHub CLI on every OS: {command}"
+        );
         assert_eq!(gh_setup(GithubAvailability::Ready), None);
     }
 }
