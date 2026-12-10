@@ -1,6 +1,6 @@
 //! Sidebar Terminals view grouping by Project in creation order (ADR-0023, ADR-0032).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use oxide_core::ProjectSummary;
 
@@ -57,6 +57,31 @@ pub fn sidebar_entries(tabs: &[TerminalTab], projects: &[ProjectSummary]) -> Vec
         }
     }
     entries
+}
+
+/// One place in the Terminals view the keyboard can reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SidebarItem {
+    /// A Project group header, by Project id.
+    Group(u32),
+    /// A Terminal row, by Terminal id.
+    Terminal(u32),
+}
+
+/// The group headers and Terminal rows in the order they are shown, skipping the rows of a
+/// folded group. The projectless heading is a label, not a stop.
+pub fn keyboard_order(entries: &[SidebarEntry], folded: &BTreeSet<u32>) -> Vec<SidebarItem> {
+    let mut items = Vec::new();
+    for entry in entries {
+        if let SidebarEntry::Project { project, .. } = entry {
+            items.push(SidebarItem::Group(project.id));
+            if folded.contains(&project.id) {
+                continue;
+            }
+        }
+        items.extend(entry.tabs().iter().map(|tab| SidebarItem::Terminal(tab.id)));
+    }
+    items
 }
 
 /// Returns all Terminals in sidebar display order (`Mod+PageUp` / `Mod+PageDown`).

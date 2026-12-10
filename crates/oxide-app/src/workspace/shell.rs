@@ -19,7 +19,7 @@ use gpui_kit::{
     App, AppContext as _, Axis, ClipboardItem, Context, Empty, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
     ScrollHandle, SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _,
-    Subscription, TestSupportExt as _, Window, div, img, px, relative,
+    Subscription, TestSupportExt as _, Window, div, img, px, relative, transparent_black,
 };
 use oxide_core::ProjectSummary;
 
@@ -38,7 +38,7 @@ use crate::pull_requests::surface::PullRequestsSurface;
 use crate::settings::view::{SettingsSectionId, SettingsView};
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
-    AboutOxide, CheckForUpdates, CloseTerminal, MinimizeWindow, NewTerminal,
+    AboutOxide, CheckForUpdates, CloseTerminal, FocusTerminals, MinimizeWindow, NewTerminal,
     NewTerminalPicker as NewTerminalPickerAction, NextTerminal, OpenFiles, OpenIssues,
     OpenPullRequests, OpenSettings, PreviousTerminal, QuickOpen, Quit, REPORT_ISSUE_URL,
     ReportIssue, SaveAllFiles, SaveFile, ShortcutActionId, ShortcutsGlobal, ShowShortcuts,
@@ -49,8 +49,8 @@ use crate::terminal::session_view::{
     TerminalBranchChanged, TerminalSessionView, TerminalStatusChanged,
 };
 use crate::terminal::sidebar_entries::{
-    SidebarEntry, offers_add_as_project, readable_path, sidebar_entries, sidebar_order,
-    terminal_display_title,
+    SidebarEntry, SidebarItem, keyboard_order, offers_add_as_project, readable_path,
+    sidebar_entries, sidebar_order, terminal_display_title,
 };
 use crate::terminal::sidebar_menu::{SidebarMenuItem, project_group_menu, terminal_row_menu};
 use crate::terminal::status::TerminalStatus;
@@ -129,9 +129,9 @@ pub struct WorkspaceShell {
     prs_view: Entity<PullRequestsSurface>,
     settings_view: Entity<SettingsView>,
     menu_bar: Entity<AppMenuBar>,
-    renaming_tab: Option<(u32, Entity<InputState>, Subscription)>,
-    /// The Terminal whose sidebar row is under the pointer.
-    hovered_terminal: Option<u32>,
+    renaming_tab: Option<RenamingTab>,
+    /// One Tab stop per group header and Terminal row the keyboard can reach.
+    sidebar_focus: HashMap<SidebarItem, FocusHandle>,
     /// Scrolls the Terminals view; brings a new or newly selected Terminal into view.
     sidebar_scroll: ScrollHandle,
     /// The Terminal the Terminals view last scrolled to.
@@ -148,6 +148,13 @@ pub struct WorkspaceShell {
 }
 
 type FocusCallback = Arc<dyn Fn(&mut Window, &mut App)>;
+
+/// A Terminal row being renamed in place.
+struct RenamingTab {
+    tab_id: u32,
+    input: Entity<InputState>,
+    _subscriptions: [Subscription; 2],
+}
 
 impl WorkspaceShell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -303,7 +310,7 @@ impl WorkspaceShell {
             settings_view,
             menu_bar,
             renaming_tab: None,
-            hovered_terminal: None,
+            sidebar_focus: HashMap::new(),
             sidebar_scroll: ScrollHandle::new(),
             sidebar_scrolled_to: Cell::new(None),
             last_synced: None,
@@ -781,23 +788,37 @@ impl WorkspaceShell {
         let sub = cx.subscribe_in(
             &input,
             window,
-            move |this, state, ev: &InputEvent, window, cx| match ev {
-                InputEvent::PressEnter { .. } => {
-                    let next = state.read(cx).value().to_string();
-                    this.model
-                        .update(cx, |m, cx| m.rename_terminal(tab_id, &next, cx));
-                    this.renaming_tab = None;
+            move |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    this.finish_rename(true, window, cx);
                     this.focus_active_terminal(window, cx);
-                    cx.notify();
                 }
-                InputEvent::Blur => {
-                    this.renaming_tab = None;
-                    cx.notify();
-                }
-                _ => {}
             },
         );
-        self.renaming_tab = Some((tab_id, input, sub));
+        // Clicking elsewhere keeps the typed name, as Finder does.
+        let input_focus = gpui_kit::Focusable::focus_handle(input.read(cx), cx);
+        let blur = cx.on_focus_out(&input_focus, window, |this, _, window, cx| {
+            this.finish_rename(true, window, cx);
+        });
+        self.renaming_tab = Some(RenamingTab {
+            tab_id,
+            input,
+            _subscriptions: [sub, blur],
+        });
+        cx.notify();
+    }
+
+    /// Ends an inline rename, keeping the typed name when `commit` is set. An empty name keeps
+    /// the old one.
+    fn finish_rename(&mut self, commit: bool, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(renaming) = self.renaming_tab.take() else {
+            return;
+        };
+        if commit {
+            let next = renaming.input.read(cx).value().to_string();
+            self.model
+                .update(cx, |m, cx| m.rename_terminal(renaming.tab_id, &next, cx));
+        }
         cx.notify();
     }
 
@@ -961,6 +982,84 @@ impl WorkspaceShell {
             .update(cx, |m, cx| m.step_terminal_in_order(&order, 1, cx));
     }
 
+    /// Moves the keyboard to the Terminals view: the selected Terminal's row, else the first stop.
+    fn on_focus_terminals(
+        &mut self,
+        _: &FocusTerminals,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.update(cx, |m, cx| m.show_sidebar(cx));
+        let order = self.sync_sidebar_focus(cx);
+        let selected = self
+            .model
+            .read(cx)
+            .selected_tab_id
+            .map(SidebarItem::Terminal)
+            .filter(|item| order.contains(item));
+        if let Some(handle) = selected
+            .or_else(|| order.first().copied())
+            .and_then(|item| self.sidebar_focus.get(&item))
+        {
+            handle.focus(window, cx);
+        }
+    }
+
+    /// The headers and rows the keyboard can reach, in the order they are shown.
+    fn sidebar_keyboard_order(&self, cx: &App) -> Vec<SidebarItem> {
+        let m = self.model.read(cx);
+        keyboard_order(&sidebar_entries(&m.tabs, &m.projects), &m.folded_projects)
+    }
+
+    /// Keeps a focus handle for each reachable header and row, dropping the ones gone, and
+    /// returns their order.
+    fn sync_sidebar_focus(&mut self, cx: &mut Context<Self>) -> Vec<SidebarItem> {
+        let order = self.sidebar_keyboard_order(cx);
+        self.sidebar_focus.retain(|item, _| order.contains(item));
+        for item in &order {
+            self.sidebar_focus
+                .entry(*item)
+                .or_insert_with(|| cx.focus_handle().tab_stop(true));
+        }
+        order
+    }
+
+    /// ↑/↓ move between headers and rows and Esc goes back to the Terminal. Enter and Space
+    /// click the focused one, as GPUI does for any focused clickable element.
+    fn on_sidebar_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.renaming_tab.is_some() || ev.keystroke.modifiers.modified() {
+            return;
+        }
+        let order = self.sidebar_keyboard_order(cx);
+        let Some(pos) = order.iter().position(|item| {
+            self.sidebar_focus
+                .get(item)
+                .is_some_and(|handle| handle.contains_focused(window, cx))
+        }) else {
+            return;
+        };
+        match ev.keystroke.key.as_str() {
+            "up" | "down" => {
+                let next = if ev.keystroke.key == "up" {
+                    pos.checked_sub(1)
+                } else {
+                    Some(pos + 1).filter(|next| *next < order.len())
+                };
+                if let Some(handle) = next.and_then(|next| self.sidebar_focus.get(&order[next])) {
+                    handle.focus(window, cx);
+                }
+                cx.stop_propagation();
+            }
+            "escape" if self.focus_active_terminal(window, cx) => cx.stop_propagation(),
+            _ => {}
+        }
+    }
+
     fn on_open_files(&mut self, _: &OpenFiles, window: &mut Window, cx: &mut Context<Self>) {
         self.model.update(cx, |m, cx| m.show_sidebar(cx));
         let files_view = self.files_view.clone();
@@ -1092,8 +1191,9 @@ impl WorkspaceShell {
         let is_renaming = self
             .renaming_tab
             .as_ref()
-            .is_some_and(|(id, _, _)| *id == tab_id);
+            .is_some_and(|renaming| renaming.tab_id == tab_id);
         let title = terminal_display_title(tab);
+        let title_text = title.clone();
         let menu_items = terminal_row_menu(
             project_id.is_some(),
             tab.folder.is_some(),
@@ -1101,7 +1201,6 @@ impl WorkspaceShell {
         );
         let agent = tab.running.as_ref().and_then(|running| running.agent);
         let status = tab.status;
-        let is_hovered = self.hovered_terminal == Some(tab_id);
 
         let model_select = self.model.clone();
         let model_close = self.model.clone();
@@ -1110,7 +1209,7 @@ impl WorkspaceShell {
         let shell_weak = cx.entity().downgrade();
 
         let rename_input_el = is_renaming
-            .then(|| self.renaming_tab.as_ref().map(|(_, input, _)| input))
+            .then(|| self.renaming_tab.as_ref().map(|renaming| &renaming.input))
             .flatten()
             .map(|input| {
                 div()
@@ -1121,20 +1220,18 @@ impl WorkspaceShell {
                     .h(px(20.0))
                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                         if ev.keystroke.key == "escape" {
-                            this.renaming_tab = None;
+                            this.finish_rename(false, window, cx);
                             this.focus_active_terminal(window, cx);
-                            cx.notify();
                             cx.stop_propagation();
                         }
                     }))
                     .child(
+                        // A real field: its own fill and border, so the row reads as being edited.
                         Input::new(input)
                             .xsmall()
-                            .appearance(false)
-                            .bordered(false)
-                            .p_0()
+                            .px(space::XS)
                             .h(px(20.0))
-                            .text_size(px(14.0))
+                            .text_size(text::SM)
                             .line_height(px(20.0))
                             .font_medium()
                             .text_color(palette.text_bright),
@@ -1160,27 +1257,30 @@ impl WorkspaceShell {
                 .into_any_element()
         });
 
+        let focus = self
+            .sidebar_focus
+            .get(&SidebarItem::Terminal(tab_id))
+            .cloned();
+        let focus_ring = palette.border_focused;
+
         h_flex()
             .id(("sidebar-terminal", tab_id))
             .test_support()
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                let next = if *hovered {
-                    Some(tab_id)
-                } else {
-                    this.hovered_terminal.filter(|id| *id != tab_id)
-                };
-                if this.hovered_terminal != next {
-                    this.hovered_terminal = next;
-                    cx.notify();
-                }
-            }))
+            .when_some(focus, |row, focus| row.track_focus(&focus))
+            .role(Role::Button)
+            .aria_label(SharedString::from(title_text.clone()))
+            .aria_selected(is_selected)
             .relative()
             .w_full()
             .min_h(px(30.0))
             .px(space::SM)
-            .py(px(5.0))
+            .py(space::XS)
             .gap(space::SM)
             .rounded(radius::MD)
+            // Room for the focus ring, so reaching a row from the keyboard doesn't move it.
+            .border_1()
+            .border_color(transparent_black())
+            .focus_visible(move |s| s.border_color(focus_ring))
             .justify_between()
             .items_center()
             .cursor_pointer()
@@ -1197,6 +1297,8 @@ impl WorkspaceShell {
                         this.start_rename_tab(tab_id, window, cx);
                     } else {
                         model_select.update(cx, |m, cx| m.select_terminal(tab_id, cx));
+                        // A click on a row is for the Terminal, not for the row.
+                        this.focus_active_terminal(window, cx);
                     }
                 }),
             )
@@ -1277,29 +1379,28 @@ impl WorkspaceShell {
                     .child(title_el),
             )
             .child(
-                // The close button takes room only under the pointer, so the status mark sits at
-                // the row's edge. A hover style can't do this: it repaints but doesn't lay out.
                 h_flex()
                     .gap_1()
                     .items_center()
                     .when_some(status, |el, status| {
                         el.child(status_mark(status, tab_id, &palette))
                     })
-                    .when(is_hovered, |el| {
-                        el.child(
-                            Button::new(("sidebar-close-terminal", tab_id))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Close)
-                                .tooltip("Close terminal")
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    model_close.update(cx, |m, cx| {
-                                        m.request_close_terminal(tab_id, window, cx)
-                                    });
-                                }),
-                        )
-                    }),
+                    // Always there, so it can be found and hit without hovering first; quiet
+                    // until the pointer reaches it.
+                    .child(
+                        Button::new(("sidebar-close-terminal", tab_id))
+                            .ghost()
+                            .with_size(ButtonRole::Toolbar.size())
+                            .icon(Icon::new(IconName::Close).text_color(palette.text_disabled))
+                            .accessibility_label(format!("Close terminal \"{title_text}\""))
+                            .tooltip("Close terminal")
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                model_close.update(cx, |m, cx| {
+                                    m.request_close_terminal(tab_id, window, cx)
+                                });
+                            }),
+                    ),
             )
     }
 
@@ -1318,13 +1419,14 @@ impl WorkspaceShell {
         let group_status = folded
             .then(|| TerminalStatus::most_urgent(tabs.iter().filter_map(|t| t.status)))
             .flatten();
-        let group_name: SharedString = format!("sidebar-group-{pid}").into();
         let model_fold = self.model.clone();
         let model_new = self.model.clone();
         let model_menu = self.model.clone();
         let proj_path = project.path.clone();
         let proj_missing = project.missing;
         let menu_items = project_group_menu();
+        let focus = self.sidebar_focus.get(&SidebarItem::Group(pid)).cloned();
+        let focus_ring = palette.border_focused;
 
         h_flex()
             .id(("sidebar-group", pid))
@@ -1332,22 +1434,31 @@ impl WorkspaceShell {
             .role(Role::Button)
             .aria_label(SharedString::from(project.name.clone()))
             .aria_expanded(!folded)
-            .group(group_name.clone())
+            .when_some(focus, |header, focus| header.track_focus(&focus))
             .relative()
             .w_full()
             .mt(space::XS)
             .px(space::SM)
-            .py(px(6.0))
+            .py(space::XXS)
             .gap(space::SM)
             .items_center()
             .justify_between()
             .rounded(radius::MD)
+            .border_1()
+            .border_color(transparent_black())
+            .focus_visible(move |s| s.border_color(focus_ring))
             .cursor_pointer()
             .hover(|s| s.bg(palette.elevated))
             .active(|s| s.bg(palette.element_active))
-            .on_click(move |_, _, cx| {
-                model_fold.update(cx, |m, cx| m.toggle_project_fold(pid, cx));
-            })
+            .on_click(
+                cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {
+                    model_fold.update(cx, |m, cx| m.toggle_project_fold(pid, cx));
+                    // Clicked with the pointer, the keyboard stays with the Terminal.
+                    if !ev.is_keyboard() {
+                        this.focus_active_terminal(window, cx);
+                    }
+                }),
+            )
             .context_menu(move |menu, _, _| {
                 menu_items.iter().fold(menu, |menu, item| {
                     if *item == SidebarMenuItem::Separator {
@@ -1443,27 +1554,23 @@ impl WorkspaceShell {
                             div()
                                 .text_size(text::XS)
                                 .text_color(palette.text_disabled)
-                                .group_hover(group_name.clone(), |s| s.opacity(0.0))
                                 .child(format!("{count}")),
                         )
                     })
+                    // Always there, so it can be found and hit without hovering first.
                     .child(
-                        div()
-                            .opacity(0.0)
-                            .group_hover(group_name, |s| s.opacity(1.0))
-                            .child(
-                                Button::new(("group-new", pid))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::Plus)
-                                    .tooltip(SidebarMenuItem::NewTerminalHere.label())
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        model_new.update(cx, |m, cx| {
-                                            m.open_terminal_for_project(pid, cx);
-                                        });
-                                    }),
-                            ),
+                        Button::new(("group-new", pid))
+                            .ghost()
+                            .with_size(ButtonRole::Toolbar.size())
+                            .icon(Icon::new(IconName::Plus).text_color(palette.text_disabled))
+                            .accessibility_label(format!("New terminal in {}", project.name))
+                            .tooltip(SidebarMenuItem::NewTerminalHere.label())
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                model_new.update(cx, |m, cx| {
+                                    m.open_terminal_for_project(pid, cx);
+                                });
+                            }),
                     ),
             )
             .into_any_element()
@@ -1599,6 +1706,7 @@ impl WorkspaceShell {
                             v_flex()
                                 .id("sidebar-terminals-list")
                                 .test_support()
+                                .on_key_down(cx.listener(Self::on_sidebar_key_down))
                                 .flex_1()
                                 .min_h_0()
                                 .px(space::SM)
@@ -2075,6 +2183,7 @@ impl WorkspaceShell {
 
 impl Render for WorkspaceShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_sidebar_focus(cx);
         let viewport_width: f32 = window.viewport_size().width.into();
         let layout = self.current_layout(window, cx);
         let m = self.model.read(cx);
@@ -2157,6 +2266,7 @@ impl Render for WorkspaceShell {
             .on_action(cx.listener(Self::on_previous_terminal))
             .on_action(cx.listener(Self::on_next_terminal))
             .on_action(cx.listener(Self::on_open_files))
+            .on_action(cx.listener(Self::on_focus_terminals))
             .on_action(cx.listener(Self::on_open_issues))
             .on_action(cx.listener(Self::on_open_pull_requests))
             .on_action(cx.listener(Self::on_save_file))

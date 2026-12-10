@@ -13,5 +13,5 @@
   "crates/oxide-app/src/shared/timeline.rs": 29,
   "crates/oxide-app/src/terminal/history_modal.rs": 4,
   "crates/oxide-app/src/terminal/session_view.rs": 31,
-  "crates/oxide-app/src/workspace/shell.rs": 6
+  "crates/oxide-app/src/workspace/shell.rs": 4
 }

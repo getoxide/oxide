@@ -504,20 +504,18 @@ impl WorkspaceModel {
         let count = tab_ids.len();
         self.closing_tabs.extend(tab_ids.iter().copied());
         cx.spawn_in(window, async move |this, cx: &mut AsyncWindowContext| {
-            let programs = cx
+            // Per shell, so the question can say how many Terminals run a command.
+            let busy: Vec<Vec<String>> = cx
                 .background_executor()
-                .spawn(async move { core.terminal_running_programs(&shells) })
+                .spawn(async move {
+                    shells
+                        .iter()
+                        .map(|shell| core.terminal_running_programs(&[*shell]))
+                        .filter(|programs| !programs.is_empty())
+                        .collect()
+                })
                 .await;
-            if !programs.is_empty() {
-                let message = if count == 1 {
-                    "Close this terminal?".to_string()
-                } else {
-                    format!("Close {count} terminals?")
-                };
-                let detail = format!(
-                    "Still running: {}.\nClosing stops these processes.",
-                    program_list(&programs)
-                );
+            if let Some((message, detail)) = close_question(count, &busy) {
                 let answer = cx.prompt(
                     PromptLevel::Warning,
                     &message,
@@ -1018,6 +1016,36 @@ fn program_list(programs: &[String]) -> String {
     list
 }
 
+/// What closing `total` Terminals asks, as a message and its detail, when some of them run a
+/// command (`busy` holds the programs of each such Terminal); `None` closes them at once.
+fn close_question(total: usize, busy: &[Vec<String>]) -> Option<(String, String)> {
+    if busy.is_empty() {
+        return None;
+    }
+    let mut programs: Vec<String> = busy.iter().flatten().cloned().collect();
+    programs.sort_unstable();
+    programs.dedup();
+    let programs = program_list(&programs);
+    if total == 1 {
+        return Some((
+            "Close this terminal?".to_string(),
+            format!("It is running a command: {programs}.\nClosing stops it."),
+        ));
+    }
+    let running = busy.len();
+    let (verb, them) = if running == 1 {
+        ("is", "it")
+    } else {
+        ("are", "them")
+    };
+    Some((
+        format!("Close {total} terminals?"),
+        format!(
+            "{running} of {total} terminals {verb} running a command: {programs}.\nClosing stops {them}."
+        ),
+    ))
+}
+
 /// What the "Quit Oxide?" dialog says, or `None` when there is nothing to lose by quitting.
 fn quit_detail(dirty_count: u32, programs: &[String]) -> Option<String> {
     let mut lines = Vec::new();
@@ -1041,6 +1069,23 @@ mod tests {
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn closing_terminals_counts_the_ones_running_a_command() {
+        assert_eq!(close_question(3, &[]), None);
+        assert_eq!(
+            close_question(3, &[names(&["sleep"]), names(&["cargo", "sleep"])]),
+            Some((
+                "Close 3 terminals?".to_string(),
+                "2 of 3 terminals are running a command: cargo, sleep.\nClosing stops them."
+                    .to_string()
+            ))
+        );
+        assert_eq!(
+            close_question(1, &[names(&["vim"])]).map(|(message, _)| message),
+            Some("Close this terminal?".to_string())
+        );
     }
 
     #[test]
