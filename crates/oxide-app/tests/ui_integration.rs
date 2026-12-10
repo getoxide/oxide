@@ -9266,3 +9266,25 @@ fn a_few_open_files_show_no_overflow_button(cx: &mut TestAppContext) {
     settle_frames(&mut window);
     window.update(|win, _| assert!(win.try_find("code-tab-overflow").is_none()));
 }
+
+#[gpui_kit::test]
+fn every_tab_has_a_named_close_button_of_at_least_24_px(cx: &mut TestAppContext) {
+    let (_temp, _wb, mut window) = open_twelve_tabs(cx);
+    window.update(|win, _| {
+        // An inactive tab, in view: its close button is there without hovering.
+        let close = win.find_by_label("Close tab \"lima_module.rs\"");
+        assert!(
+            close.visible(),
+            "the close button of the active tab is shown"
+        );
+        let inactive = win.find_by_label("Close tab \"kilo_module.rs\"");
+        assert!(inactive.visible(), "an inactive tab shows its close button");
+        for button in [close, inactive] {
+            let size = button.bounds().size;
+            assert!(
+                size.width >= px(24.) && size.height >= px(24.),
+                "the close button is at least 24x24, got {size:?}"
+            );
+        }
+    });
+}

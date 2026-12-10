@@ -21,6 +21,7 @@ use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::scroll::ScrollableMask;
 use gpui_kit::component::status_bar::StatusBar;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, InteractiveElementExt as _,
     Selectable as _, Sizable as _, Size, StyledExt as _, WindowExt as _, h_flex,
@@ -96,7 +97,7 @@ use crate::shortcuts::{
 };
 use crate::storage::keys;
 use crate::theme::OxideTheme;
-use crate::theme::scale::{ButtonRole, chrome};
+use crate::theme::scale::{ButtonRole, chrome, icon, space};
 
 struct EditorTab {
     path: String,
@@ -4696,19 +4697,23 @@ impl Render for CodeWorkbenchView {
                                 let p_select = path.clone();
                                 let p_close = path.clone();
                                 let p_ctx = path;
-                                let tab_group: SharedString = format!("code-tab-grp-{idx}").into();
+                                let close_label = format!("Close tab \"{name}\"");
+                                let tab_tooltip: SharedString = tab.path.clone().into();
                                 let ent_ctx = entity.clone();
 
                                 h_flex()
                                     .id(("code-tab", idx))
-                                    .group(tab_group.clone())
                                     .relative()
-                                    .px_3()
-                                    .gap_2()
+                                    .pl(space::MD)
+                                    .pr(space::XS)
+                                    .gap(space::XS)
                                     .items_center()
                                     .border_r_1()
                                     .border_color(theme.border)
                                     .cursor_pointer()
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(tab_tooltip.clone()).build(window, cx)
+                                    })
                                     .when(is_active, |el| el.bg(theme.tab_active))
                                     .when(!is_active, |el| el.hover(|h| h.bg(theme.list_hover)))
                                     .active(|h| h.bg(palette.element_active))
@@ -4800,25 +4805,15 @@ impl Render for CodeWorkbenchView {
                                             .child(name),
                                     )
                                     .child(
-                                        div()
-                                            .when(!is_active, |d| {
-                                                d.opacity(0.0)
-                                                    .group_hover(tab_group, |s| s.opacity(1.0))
-                                            })
-                                            .child(
-                                                Button::new(("code-tab-close", idx))
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .icon(IconName::Close)
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            cx.stop_propagation();
-                                                            this.request_close_tab(
-                                                                &p_close, window, cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            ),
+                                        Button::new(("code-tab-close", idx))
+                                            .ghost()
+                                            .with_size(ButtonRole::Toolbar.size())
+                                            .icon(Icon::new(IconName::Close).size(icon::SM))
+                                            .accessibility_label(close_label)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.request_close_tab(&p_close, window, cx);
+                                            })),
                                     )
                             })),
                             )
