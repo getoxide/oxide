@@ -9,7 +9,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogId;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, Size, StyledExt as _, WindowExt as _, h_flex,
+    ActiveTheme as _, Icon, Sizable as _, Size, StyledExt as _, WindowExt as _, h_flex,
     scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::{
@@ -70,6 +70,15 @@ pub struct NewTerminalPicker {
     focus_handle: FocusHandle,
     dialog_id: Rc<Cell<Option<DialogId>>>,
     _subscriptions: Vec<Subscription>,
+}
+
+fn action_element_id(id: PaletteActionId) -> &'static str {
+    match id {
+        PaletteActionId::AddFolder => "picker-action-add-folder",
+        PaletteActionId::NewProject => "picker-action-new-project",
+        PaletteActionId::CloneUrl => "picker-action-clone-url",
+        PaletteActionId::CloneGithub => "picker-action-clone-github",
+    }
 }
 
 fn close_dialog_slot(slot: &Cell<Option<DialogId>>, window: &mut Window, cx: &mut App) {
@@ -672,7 +681,8 @@ impl Render for NewTerminalPicker {
                                 let selected = rows_len + ix == highlight;
                                 let action_id = action.id;
                                 h_flex()
-                                    .id(("picker-action", ix))
+                                    .id(action_element_id(action_id))
+                                    .test_support()
                                     .w_full()
                                     .px_2()
                                     .py_1()
@@ -690,7 +700,11 @@ impl Render for NewTerminalPicker {
                                                 this.trigger_action(action_id, window, cx);
                                             }))
                                     })
-                                    .child(Icon::new(IconName::Plus).small())
+                                    .child(
+                                        Icon::new(action.icon)
+                                            .small()
+                                            .text_color(cx.theme().muted_foreground),
+                                    )
                                     .child(div().text_sm().child(action.label))
                             })),
                     )

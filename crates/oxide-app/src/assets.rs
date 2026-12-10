@@ -54,6 +54,7 @@ icon_assets!(
         Users,
         Code,
         FolderGit2,
+        FolderPlus,
         BookMarked,
         Palette,
         SquareTerminal,

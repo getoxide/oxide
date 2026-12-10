@@ -4,6 +4,8 @@ use std::cmp::Ordering;
 
 use oxide_core::ProjectSummary;
 
+use crate::assets::LucideIcon;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteActionId {
     AddFolder,
@@ -15,25 +17,31 @@ pub enum PaletteActionId {
 #[derive(Debug, Clone, Copy)]
 pub struct PaletteAction {
     pub id: PaletteActionId,
+    /// Ends with "…": every action asks for more input (a folder, a form) before it runs.
     pub label: &'static str,
+    pub icon: LucideIcon,
 }
 
 pub const PALETTE_ACTIONS: &[PaletteAction] = &[
     PaletteAction {
         id: PaletteActionId::AddFolder,
-        label: "Add a local folder as a Project",
+        label: "Add local folder as Project…",
+        icon: LucideIcon::FolderOpen,
     },
     PaletteAction {
         id: PaletteActionId::NewProject,
-        label: "Create a new Project (git init)",
+        label: "New Project…",
+        icon: LucideIcon::FolderPlus,
     },
     PaletteAction {
         id: PaletteActionId::CloneUrl,
-        label: "Clone a repository from a Git URL",
+        label: "Clone from Git URL…",
+        icon: LucideIcon::Link,
     },
     PaletteAction {
         id: PaletteActionId::CloneGithub,
-        label: "Clone one of your GitHub repositories",
+        label: "Clone from GitHub…",
+        icon: LucideIcon::Github,
     },
 ];
 
@@ -260,6 +268,23 @@ mod tests {
             assert_eq!(sections.len(), 1, "{query:?} {current:?}");
             assert_eq!(sections[0].id, PickerSectionId::All);
         }
+    }
+
+    #[test]
+    fn each_action_has_its_own_icon_and_an_ellipsis_for_the_input_it_asks_for() {
+        let labels: Vec<&str> = PALETTE_ACTIONS.iter().map(|action| action.label).collect();
+        assert_eq!(
+            labels,
+            [
+                "Add local folder as Project…",
+                "New Project…",
+                "Clone from Git URL…",
+                "Clone from GitHub…",
+            ]
+        );
+        let icons: std::collections::HashSet<LucideIcon> =
+            PALETTE_ACTIONS.iter().map(|action| action.icon).collect();
+        assert_eq!(icons.len(), PALETTE_ACTIONS.len(), "one icon per action");
     }
 
     #[test]
