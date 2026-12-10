@@ -66,6 +66,7 @@ use crate::shared::split_button::{
 use crate::shared::timeline::{
     TimelineCallbacks, TimelineItemProps, render_timeline_item, render_timeline_truncated_row,
 };
+use crate::theme::scale::{ButtonRole, space};
 use crate::theme::{FontRole, OxideTheme};
 use crate::workspace::model::WorkspaceModel;
 
@@ -3674,6 +3675,20 @@ impl PullRequestsSurface {
                                         .children(segs.into_iter().map(|(n, seg_color)| {
                                             div().h_full().flex_grow(n as f32).bg(seg_color)
                                         })),
+                                )
+                            })
+                            .when(row.reload, |c| {
+                                c.child(
+                                    div().pt(space::XS).child(
+                                        Button::new("pr-merge-reload")
+                                            .outline()
+                                            .with_size(ButtonRole::DenseToolbar.size())
+                                            .disabled(self.detail_loading)
+                                            .label("Reload")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.fetch_detail(number, cx);
+                                            })),
+                                    ),
                                 )
                             })
                             .when(row.behind, |c| {
