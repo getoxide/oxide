@@ -152,9 +152,16 @@ fn workspace_shell_vertical_slice_flows(cx: &mut TestAppContext) {
         );
 
         window.click("settings-tab-code", cx);
-        window.click("settings-tab-session", cx);
-        window.click("settings-restore-session", cx);
-        window.click("settings-restore-session", cx);
+        // Session restore lives in the Terminal section.
+        window.click("settings-tab-terminal", cx);
+        let restore_before = window.find("settings-restore-session-switch").checked();
+        window.click("settings-restore-session-switch", cx);
+        window.render_frame(cx);
+        assert_ne!(
+            window.find("settings-restore-session-switch").checked(),
+            restore_before
+        );
+        window.click("settings-restore-session-switch", cx);
         window.click("settings-tab-shortcuts", cx);
         window.click("settings-tab-updates", cx);
 

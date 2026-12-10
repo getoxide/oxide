@@ -151,21 +151,19 @@ pub enum SettingsSectionId {
     Appearance,
     Terminal,
     Code,
-    Session,
+    Updates,
     Shortcuts,
     Github,
-    Updates,
 }
 
 impl SettingsSectionId {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 6] = [
         Self::Appearance,
         Self::Terminal,
         Self::Code,
-        Self::Session,
+        Self::Updates,
         Self::Shortcuts,
         Self::Github,
-        Self::Updates,
     ];
 
     pub fn label(self) -> &'static str {
@@ -173,7 +171,6 @@ impl SettingsSectionId {
             Self::Appearance => "Appearance",
             Self::Terminal => "Terminal",
             Self::Code => "Code",
-            Self::Session => "Session",
             Self::Shortcuts => "Shortcuts",
             Self::Github => "GitHub",
             Self::Updates => "Updates",
@@ -187,7 +184,6 @@ impl SettingsSectionId {
                 Some("Applies to newly opened Terminals; running Terminals stay unaffected.")
             }
             Self::Code => Some("Editor options apply immediately to every open Code workspace."),
-            Self::Session => None,
             Self::Shortcuts => Some(
                 "Click a shortcut and press a new key combination. Bare Ctrl+letter keys stay reserved for the Terminal unless explicitly bound here.",
             ),
@@ -203,7 +199,6 @@ impl SettingsSectionId {
             Self::Appearance => LucideIcon::Palette,
             Self::Terminal => LucideIcon::SquareTerminal,
             Self::Code => LucideIcon::Code,
-            Self::Session => LucideIcon::RotateCcw,
             Self::Shortcuts => LucideIcon::Keyboard,
             Self::Github => LucideIcon::Github,
             Self::Updates => LucideIcon::Download,
@@ -215,7 +210,6 @@ impl SettingsSectionId {
             Self::Appearance => "settings-tab-appearance",
             Self::Terminal => "settings-tab-terminal",
             Self::Code => "settings-tab-code",
-            Self::Session => "settings-tab-session",
             Self::Shortcuts => "settings-tab-shortcuts",
             Self::Github => "settings-tab-github",
             Self::Updates => "settings-tab-updates",
@@ -1546,7 +1540,34 @@ impl SettingsView {
         if let Some(err) = self.terminal_error.clone() {
             rows.push(block(error_text(p, err)));
         }
+        rows.push(self.render_session_restore(p, cx));
         card(p, rows)
+    }
+
+    /// The **Session restore** row of the Terminal section.
+    fn render_session_restore(&mut self, p: OxidePalette, cx: &mut Context<Self>) -> AnyElement {
+        let toggle = Self::toggle(cx, |this, value, _, cx| {
+            let storage = CoreGlobal::read(cx).storage.clone();
+            set_restore_session(&storage, value);
+            this.restore_session = value;
+            cx.notify();
+        });
+        row(
+            label(
+                p,
+                "Restore Terminals and files at launch",
+                Some(
+                    "Reopens each Project’s Terminals with their folder and recent output, and the files open in Code. Programs that were running start again from a fresh shell. Turning this off forgets the saved session."
+                        .into(),
+                ),
+                TOGGLE_NOTE_WIDTH,
+            ),
+            div()
+                .id("settings-restore-session")
+                .test_support()
+                .flex_none()
+                .child(switch(p, "settings-restore-session-switch", self.restore_session, toggle)),
+        )
     }
 
     fn render_code(&mut self, p: OxidePalette, cx: &mut Context<Self>) -> AnyElement {
@@ -1860,34 +1881,6 @@ impl SettingsView {
             }
         }
         cx.notify();
-    }
-
-    fn render_session(&mut self, p: OxidePalette, cx: &mut Context<Self>) -> AnyElement {
-        let toggle = Self::toggle(cx, |this, value, _, cx| {
-            let storage = CoreGlobal::read(cx).storage.clone();
-            set_restore_session(&storage, value);
-            this.restore_session = value;
-            cx.notify();
-        });
-        card(
-            p,
-            vec![row(
-                label(
-                    p,
-                    "Restore Terminals and files at launch",
-                    Some(
-                        "Reopens each Project’s Terminals with their folder and recent output, and the files open in Code. Programs that were running start again from a fresh shell. Turning this off forgets the saved session."
-                            .into(),
-                    ),
-                    TOGGLE_NOTE_WIDTH,
-                ),
-                div()
-                    .id("settings-restore-session")
-                    .test_support()
-                    .flex_none()
-                    .child(switch(p, "settings-restore-session-switch", self.restore_session, toggle)),
-            )],
-        )
     }
 
     fn render_shortcuts(&mut self, p: OxidePalette, cx: &mut Context<Self>) -> AnyElement {
@@ -2577,7 +2570,6 @@ impl Render for SettingsView {
             SettingsSectionId::Appearance => self.render_appearance(p, cx),
             SettingsSectionId::Terminal => self.render_terminal(p, cx),
             SettingsSectionId::Code => self.render_code(p, cx),
-            SettingsSectionId::Session => self.render_session(p, cx),
             SettingsSectionId::Shortcuts => self.render_shortcuts(p, cx),
             SettingsSectionId::Github => self.render_github(p, cx),
             SettingsSectionId::Updates => self.render_updates(p, cx),
@@ -2691,6 +2683,22 @@ impl Render for SettingsView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sections_are_listed_in_one_column_with_session_restore_inside_terminal() {
+        let labels: Vec<&str> = SettingsSectionId::ALL.iter().map(|s| s.label()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Appearance",
+                "Terminal",
+                "Code",
+                "Updates",
+                "Shortcuts",
+                "GitHub"
+            ]
+        );
+    }
 
     #[test]
     fn maps_package_manager_commands_by_channel() {

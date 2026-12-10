@@ -1,5 +1,6 @@
 //! Presentational pieces of the Settings page: cards, rows, switches, buttons and status pills.
 
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -10,11 +11,6 @@ use gpui_kit::{
 };
 
 use crate::theme::{OxidePalette, with_alpha};
-
-/// Switch pill dimensions: 32 x 18 px with a 14 px knob.
-const SWITCH_W: f32 = 32.0;
-const SWITCH_H: f32 = 18.0;
-const KNOB: f32 = 14.0;
 
 pub type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
@@ -117,41 +113,17 @@ pub fn group_title(p: OxidePalette, text: impl Into<SharedString>) -> AnyElement
         .into_any_element()
 }
 
-/// The pill switch: dark track with a white knob, accent track when on.
+/// The standard switch: reachable with Tab, toggled with Space or Enter.
 pub fn switch(
-    p: OxidePalette,
+    _p: OxidePalette,
     id: impl Into<ElementId>,
     on: bool,
     on_toggle: impl Fn(bool, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    div()
-        .id(id)
-        .relative()
+    Switch::new(id)
+        .checked(on)
+        .on_change(move |value, window, cx| on_toggle(*value, window, cx))
         .flex_none()
-        .w(px(SWITCH_W))
-        .h(px(SWITCH_H))
-        .rounded_full()
-        .cursor_pointer()
-        .bg(if on { p.accent } else { p.element })
-        .hover(move |s| s.bg(if on { p.accent_hover } else { p.element_hover }))
-        .active(move |s| {
-            s.bg(if on {
-                p.accent_pressed
-            } else {
-                p.element_active
-            })
-        })
-        .child(
-            div()
-                .absolute()
-                .top(px((SWITCH_H - KNOB) / 2.0))
-                .left(px(if on { SWITCH_W - KNOB - 2.0 } else { 2.0 }))
-                .size(px(KNOB))
-                .rounded_full()
-                .bg(p.text_bright)
-                .shadow_sm(),
-        )
-        .on_click(move |_, window, cx| on_toggle(!on, window, cx))
         .into_any_element()
 }
 
