@@ -87,6 +87,8 @@ const WINDOW_SAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(
 
 /// Neither sidebar pane shrinks below this, however small the window gets.
 const SIDEBAR_PANE_MIN_HEIGHT: f32 = 96.0;
+/// The most of the sidebar's height the Terminals view takes for its rows before it scrolls.
+const MAX_TERMINALS_SHARE: f32 = 0.6;
 
 #[derive(Clone)]
 struct DragCentreSplit;
@@ -1296,7 +1298,7 @@ impl WorkspaceShell {
         let (files_fraction, folded_projects, entries, active_project_id) = {
             let m = self.model.read(cx);
             (
-                m.files_fraction(),
+                m.files_fraction,
                 m.folded_projects.clone(),
                 sidebar_entries(&m.tabs, &m.projects),
                 m.selected_project().map(|p| p.id),
@@ -1582,8 +1584,13 @@ impl WorkspaceShell {
                     .id("sidebar-terminals")
                     .test_support()
                     .w_full()
-                    .flex_1()
                     .min_h(px(SIDEBAR_PANE_MIN_HEIGHT))
+                    .map(|pane| match files_fraction {
+                        Some(_) => pane.flex_1(),
+                        // Until the divider is dragged, the Terminals take the height their rows
+                        // need, up to a share of the sidebar, and the Files view the rest.
+                        None => pane.flex_shrink_1().max_h(relative(MAX_TERMINALS_SHARE)),
+                    })
                     .child(
                         div()
                             .id("sidebar-new-terminal")
@@ -1651,8 +1658,10 @@ impl WorkspaceShell {
                     .test_support()
                     .relative()
                     .w_full()
-                    .flex_shrink_0()
-                    .h(relative(files_fraction))
+                    .map(|pane| match files_fraction {
+                        Some(fraction) => pane.flex_shrink_0().h(relative(fraction)),
+                        None => pane.flex_1(),
+                    })
                     .min_h(px(SIDEBAR_PANE_MIN_HEIGHT))
                     .border_t_1()
                     .border_color(palette.border)

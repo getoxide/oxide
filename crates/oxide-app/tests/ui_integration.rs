@@ -8686,3 +8686,76 @@ fn small_window_shows_the_sidebar_or_the_right_panel_whichever_opened_last(
     })
     .expect("update window");
 }
+
+#[gpui_kit::test]
+fn the_terminals_view_takes_the_height_its_rows_need(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let core = Arc::new(Core::open(temp.path().join("core").as_path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.load_projects(cx);
+            let existing: Vec<u32> = m.tabs.iter().map(|t| t.id).collect();
+            // Projectless Terminals: the tallest rows, each with its folder under its name.
+            for _ in 0..8 {
+                m.open_terminal(None, cx);
+            }
+            m.tabs.retain(|t| !existing.contains(&t.id));
+        });
+        window.render_frame(cx);
+    })
+    .expect("update window");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let model = shell.read(cx).model().clone();
+        let ids: Vec<u32> = model.read(cx).tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids.len(), 8);
+        let list = window.find("sidebar-terminals").bounds();
+        for id in ids {
+            let row = window.find(("sidebar-terminal", id)).bounds();
+            assert!(
+                row.bottom() <= list.bottom(),
+                "Terminal row {id} ends at {:?}, below the list's visible bottom {:?}",
+                row.bottom(),
+                list.bottom()
+            );
+        }
+        // The Files view lists entries only for a running shell, which this test has not: the
+        // room it keeps is what 6 entries need under its folder header.
+        let files = window.find("sidebar-files").bounds();
+        assert!(
+            files.size.height >= px(40. + 6. * 26.),
+            "the Files view keeps room for 6 entries, got {:?}",
+            files.size.height
+        );
+
+        // Many more Terminals stop at 60% of the sidebar and scroll there.
+        model.update(cx, |m, cx| {
+            for _ in 0..12 {
+                m.open_terminal(None, cx);
+            }
+        });
+        window.render_frame(cx);
+        let sidebar = window.find("workspace-sidebar").bounds();
+        let list = window.find("sidebar-terminals").bounds();
+        assert!(
+            list.size.height <= sidebar.size.height * 0.6 + px(1.),
+            "the Terminals view stops at 60% of the sidebar, got {:?} of {:?}",
+            list.size.height,
+            sidebar.size.height
+        );
+    })
+    .expect("update window");
+}

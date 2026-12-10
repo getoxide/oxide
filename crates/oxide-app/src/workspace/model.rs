@@ -83,7 +83,8 @@ pub struct WorkspaceModel {
     /// it is the one shown.
     pub layout_priority: LayoutPriority,
     pub sidebar_width: Option<f32>,
-    /// The Files view's share of the sidebar's height; `None` is [`DEFAULT_FILES_FRACTION`].
+    /// The Files view's share of the sidebar's height once the divider is dragged; `None` lets the
+    /// Terminals take the height their rows need (up to 60%) and the Files view the rest.
     pub files_fraction: Option<f32>,
     pub tools_width: Option<f32>,
     pub layouts: ProjectLayouts,
