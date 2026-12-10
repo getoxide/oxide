@@ -770,6 +770,8 @@ impl FilesView {
             (current_idx + delta as usize).min(rows.len() - 1)
         };
         self.selected_path = Some(rows[next_idx].entry.path.clone());
+        self.scroll_handle
+            .scroll_to_item(next_idx, ScrollStrategy::Nearest);
         cx.notify();
     }
 
@@ -980,6 +982,8 @@ impl Render for FilesView {
             } else {
                 let entity = cx.entity();
                 div()
+                    .id("files-tree")
+                    .test_support()
                     .relative()
                     .flex_1()
                     .min_h_0()
@@ -1065,6 +1069,7 @@ impl Render for FilesView {
 
                                         h_flex()
                                             .id(row_id)
+                                            .test_support()
                                             .w_full()
                                             .h_8()
                                             .pl(indent)
@@ -1564,6 +1569,52 @@ mod tests {
             .unwrap()
             .as_nanos();
         format!("oxide-files-test-{}-{nanos}-{name}", std::process::id())
+    }
+
+    #[gpui_kit::test]
+    fn moving_down_past_the_last_visible_row_keeps_the_selection_in_view(
+        cx: &mut TestAppContext,
+    ) {
+        if cfg!(windows) {
+            return;
+        }
+        let names: Vec<String> = (0..40).map(|i| format!("item-{i:02}.txt")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let s = setup(cx, &refs);
+        let last = names.last().unwrap().clone();
+
+        cx.update_window(s.handle, |_, window, cx| {
+            s.view.update(cx, |v, cx| v.focus(window, cx));
+            window.render_frame(cx);
+            assert!(
+                window.try_find(format!("file-row-{last}")).is_none(),
+                "the last row starts out of view"
+            );
+            for _ in 0..names.len() {
+                window.press("down", cx);
+            }
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(s.handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                s.view.read(cx).selected_path.as_deref(),
+                Some(last.as_str())
+            );
+            let tree = window.find("files-tree").bounds();
+            let row = window
+                .try_find(format!("file-row-{last}"))
+                .expect("the selected row is rendered")
+                .bounds();
+            assert!(
+                row.top() >= tree.top() && row.bottom() <= tree.bottom(),
+                "the selected row {row:?} is fully inside the tree {tree:?}"
+            );
+        })
+        .unwrap();
+        s.core.close_terminal(s.terminal).unwrap();
     }
 
     #[gpui_kit::test]
