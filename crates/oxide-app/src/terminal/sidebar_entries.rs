@@ -1,6 +1,6 @@
-//! Sidebar Terminals view grouping by Project in creation order (ADR-0023).
+//! Sidebar Terminals view grouping by Project in creation order (ADR-0023, ADR-0032).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use oxide_core::ProjectSummary;
 
@@ -8,56 +8,52 @@ use crate::workspace::model::TerminalTab;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarEntry {
-    Terminal {
-        tab: TerminalTab,
-        project: Option<ProjectSummary>,
-    },
-    Group {
+    /// A known, non-hidden Project and its Terminals, even when it has only one (ADR-0032).
+    Project {
         project: ProjectSummary,
         tabs: Vec<TerminalTab>,
     },
+    /// The Terminals in no Project, under a heading of their own.
+    Projectless { tabs: Vec<TerminalTab> },
 }
 
-/// Groups Terminals by their known, non-hidden Project in creation order.
+impl SidebarEntry {
+    pub fn tabs(&self) -> &[TerminalTab] {
+        match self {
+            Self::Project { tabs, .. } | Self::Projectless { tabs } => tabs,
+        }
+    }
+}
+
+/// Groups Terminals by their known, non-hidden Project, and the rest under one projectless
+/// heading. Rows keep creation order; a group sits where its oldest Terminal is (ADR-0032).
 pub fn sidebar_entries(tabs: &[TerminalTab], projects: &[ProjectSummary]) -> Vec<SidebarEntry> {
     let project_of = |tab: &TerminalTab| -> Option<&ProjectSummary> {
         let pid = tab.project_id?;
         projects.iter().find(|p| p.id == pid && !p.hidden)
     };
 
-    let mut members: BTreeMap<u32, Vec<TerminalTab>> = BTreeMap::new();
+    let mut entries: Vec<SidebarEntry> = Vec::new();
+    let mut slot_of_project: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut projectless_slot: Option<usize> = None;
     for tab in tabs {
-        if let Some(project) = project_of(tab) {
-            members.entry(project.id).or_default().push(tab.clone());
-        }
-    }
-
-    let mut entries = Vec::new();
-    let mut placed = BTreeSet::new();
-    for tab in tabs {
-        let Some(project) = project_of(tab) else {
-            entries.push(SidebarEntry::Terminal {
-                tab: tab.clone(),
-                project: None,
-            });
-            continue;
+        let slot = match project_of(tab) {
+            Some(project) => *slot_of_project.entry(project.id).or_insert_with(|| {
+                entries.push(SidebarEntry::Project {
+                    project: project.clone(),
+                    tabs: Vec::new(),
+                });
+                entries.len() - 1
+            }),
+            None => *projectless_slot.get_or_insert_with(|| {
+                entries.push(SidebarEntry::Projectless { tabs: Vec::new() });
+                entries.len() - 1
+            }),
         };
-        if !placed.insert(project.id) {
-            continue;
-        }
-        let group = members
-            .remove(&project.id)
-            .unwrap_or_else(|| vec![tab.clone()]);
-        if group.len() > 1 {
-            entries.push(SidebarEntry::Group {
-                project: project.clone(),
-                tabs: group,
-            });
-        } else {
-            entries.push(SidebarEntry::Terminal {
-                tab: group.into_iter().next().unwrap_or_else(|| tab.clone()),
-                project: Some(project.clone()),
-            });
+        match &mut entries[slot] {
+            SidebarEntry::Project { tabs, .. } | SidebarEntry::Projectless { tabs } => {
+                tabs.push(tab.clone())
+            }
         }
     }
     entries
@@ -65,14 +61,27 @@ pub fn sidebar_entries(tabs: &[TerminalTab], projects: &[ProjectSummary]) -> Vec
 
 /// Returns all Terminals in sidebar display order (`Mod+PageUp` / `Mod+PageDown`).
 pub fn sidebar_order(entries: &[SidebarEntry]) -> Vec<TerminalTab> {
-    let mut out = Vec::new();
-    for entry in entries {
-        match entry {
-            SidebarEntry::Terminal { tab, .. } => out.push(tab.clone()),
-            SidebarEntry::Group { tabs, .. } => out.extend(tabs.iter().cloned()),
-        }
+    entries
+        .iter()
+        .flat_map(|entry| entry.tabs().iter().cloned())
+        .collect()
+}
+
+/// Whether a Terminal's row offers Add as Project: it has a shell, is in no Project, and is not
+/// in the home folder, which is never a Project.
+pub fn offers_add_as_project(tab: &TerminalTab) -> bool {
+    offers_add_as_project_with_home(tab, home_dir())
+}
+
+fn offers_add_as_project_with_home(tab: &TerminalTab, home: Option<&str>) -> bool {
+    if tab.project_id.is_some() || tab.shell_id.is_none() {
+        return false;
     }
-    out
+    // A Terminal whose folder is not known yet starts in the home folder.
+    tab.folder.as_deref().is_some_and(|folder| {
+        let folder = folder.trim_end_matches(['/', '\\']);
+        readable_path_with_home(folder, home) != "~"
+    })
 }
 
 /// Readable display title for a Terminal row: until custom-renamed, a running agent CLI's session
@@ -96,6 +105,10 @@ pub fn terminal_display_title(tab: &TerminalTab) -> String {
 
 /// Shortens the user's home directory prefix (e.g. `/home/<user>/...` or `C:\Users\<user>\...`) to `~`.
 pub fn readable_path(path: &str) -> String {
+    readable_path_with_home(path, home_dir())
+}
+
+fn home_dir() -> Option<&'static str> {
     static HOME_DIR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let home = HOME_DIR.get_or_init(|| {
         if cfg!(windows) {
@@ -110,7 +123,7 @@ pub fn readable_path(path: &str) -> String {
                 .or_else(|| std::env::var("USERPROFILE").ok().filter(|h| !h.is_empty()))
         }
     });
-    readable_path_with_home(path, home.as_deref())
+    home.as_deref()
 }
 
 fn readable_path_with_home(path: &str, home: Option<&str>) -> String {
@@ -184,17 +197,89 @@ mod tests {
         assert_eq!(terminal_display_title(&row), "Terminal 1");
     }
 
+    fn ids(tabs: &[TerminalTab]) -> Vec<u32> {
+        tabs.iter().map(|t| t.id).collect()
+    }
+
     #[test]
-    fn groups_two_or_more_terminals_at_oldest_position() {
+    fn a_project_with_one_terminal_is_a_group_of_one() {
         let projects = vec![project(10, "oxide")];
-        let tabs = vec![tab(1, Some(10)), tab(2, None), tab(3, Some(10))];
+        let entries = sidebar_entries(&[tab(1, Some(10))], &projects);
+        assert_eq!(entries.len(), 1);
+        match &entries[0] {
+            SidebarEntry::Project { project, tabs } => {
+                assert_eq!(project.id, 10);
+                assert_eq!(ids(tabs), [1]);
+            }
+            other => panic!("expected a Project group, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn groups_sit_where_their_oldest_terminal_is_and_rows_keep_creation_order() {
+        let projects = vec![project(10, "oxide"), project(20, "site")];
+        let tabs = vec![
+            tab(1, None),
+            tab(2, Some(20)),
+            tab(3, Some(10)),
+            tab(4, None),
+            tab(5, Some(20)),
+        ];
         let entries = sidebar_entries(&tabs, &projects);
-        assert_eq!(entries.len(), 2);
-        assert!(matches!(&entries[0], SidebarEntry::Group { tabs, .. } if tabs.len() == 2));
+        let shape: Vec<(Option<u32>, Vec<u32>)> = entries
+            .iter()
+            .map(|entry| match entry {
+                SidebarEntry::Project { project, tabs } => (Some(project.id), ids(tabs)),
+                SidebarEntry::Projectless { tabs } => (None, ids(tabs)),
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (None, vec![1, 4]),
+                (Some(20), vec![2, 5]),
+                (Some(10), vec![3]),
+            ]
+        );
+        assert_eq!(ids(&sidebar_order(&entries)), [1, 4, 2, 5, 3]);
+    }
+
+    #[test]
+    fn a_hidden_or_unknown_project_leaves_its_terminal_projectless() {
+        let mut hidden = project(10, "oxide");
+        hidden.hidden = true;
+        let entries = sidebar_entries(&[tab(1, Some(10)), tab(2, Some(99))], &[hidden]);
         assert!(matches!(
-            &entries[1],
-            SidebarEntry::Terminal { project: None, .. }
+            entries.as_slice(),
+            [SidebarEntry::Projectless { tabs }] if ids(tabs) == [1, 2]
         ));
+    }
+
+    #[test]
+    fn add_as_project_is_not_offered_for_the_home_folder() {
+        let home = Some("/home/alice");
+        let mut row = tab(1, None);
+        row.shell_id = Some(7);
+
+        row.folder = Some("/home/alice/dev/app".into());
+        assert!(offers_add_as_project_with_home(&row, home));
+        row.folder = Some("/home/alice".into());
+        assert!(!offers_add_as_project_with_home(&row, home));
+        row.folder = Some("/home/alice/".into());
+        assert!(!offers_add_as_project_with_home(&row, home));
+        // A Terminal with no folder yet starts in the home folder.
+        row.folder = None;
+        assert!(!offers_add_as_project_with_home(&row, home));
+
+        row.folder = Some("/home/alice/dev/app".into());
+        row.project_id = Some(10);
+        assert!(
+            !offers_add_as_project_with_home(&row, home),
+            "already in a Project"
+        );
+        row.project_id = None;
+        row.shell_id = None;
+        assert!(!offers_add_as_project_with_home(&row, home), "no shell yet");
     }
 
     #[test]
