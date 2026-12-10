@@ -2668,7 +2668,12 @@ fn translate_pty_key(event: &KeyDownEvent, app_cursor: bool, capslock: bool) -> 
                     && !kc.as_bytes()[0].is_ascii_control()
                     && !kc.eq_ignore_ascii_case(key)
                 {
-                    return Some(kc.as_bytes().to_vec());
+                    if cfg!(target_os = "macos") {
+                        return Some(kc.as_bytes().to_vec());
+                    }
+                    let mut out = vec![0x1b];
+                    out.extend_from_slice(kc.as_bytes());
+                    return Some(out);
                 }
                 let mut out = vec![0x1b];
                 out.extend_from_slice(key.as_bytes());
@@ -4232,14 +4237,25 @@ mod tests {
             translate_pty_key(&make_event("enter", false, false, true), false, false),
             Some(b"\x1b\r".to_vec())
         );
-        // Italian macOS Option++ produces ']', Option+Shift++ produces '}'.
+        // Italian macOS Option++ produces ']', Option+Shift++ produces '}';
+        // on Windows/Linux Alt+Shift+key keeps the ESC prefix (Meta+shifted char).
+        let expected_alt_plus = if cfg!(target_os = "macos") {
+            b"]".to_vec()
+        } else {
+            b"\x1b]".to_vec()
+        };
+        let expected_alt_shift_plus = if cfg!(target_os = "macos") {
+            b"}".to_vec()
+        } else {
+            b"\x1b}".to_vec()
+        };
         assert_eq!(
             translate_pty_key(
                 &make_event_with_char("+", Some("]"), false, true, false),
                 false,
                 false
             ),
-            Some(b"]".to_vec())
+            Some(expected_alt_plus)
         );
         assert_eq!(
             translate_pty_key(
@@ -4247,7 +4263,7 @@ mod tests {
                 false,
                 false
             ),
-            Some(b"}".to_vec())
+            Some(expected_alt_shift_plus)
         );
         // US macOS Option+b produces non-ASCII '∫' in key_char; keep sending Meta+b (ESC b).
         assert_eq!(
