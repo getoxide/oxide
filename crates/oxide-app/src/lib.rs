@@ -14,6 +14,7 @@ pub mod storage;
 mod system;
 pub mod terminal;
 pub mod theme;
+pub mod update_status;
 pub mod updates;
 pub mod workspace;
 

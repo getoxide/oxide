@@ -24,7 +24,7 @@ use oxide_app_lib::theme::{OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT, THEM
 use oxide_app_lib::workspace::model::RightTool;
 use oxide_app_lib::workspace::shell::WorkspaceShell;
 use oxide_app_lib::{init_app, schedule_startup_check};
-use oxide_core::Core;
+use oxide_core::{Core, LockExt as _};
 
 fn open_test_window<V: Render + 'static>(
     cx: &mut TestAppContext,
@@ -7278,8 +7278,9 @@ fn titlebar_update_button_starts_install_on_first_click(cx: &mut TestAppContext)
                     dock_visible: true,
                     error_text: None,
                     update_available_version: Some("9.9.9"),
-                    update_installing: false,
+                    update_progress: None,
                     update_restart_ready: false,
+                    update_failed: false,
                     update_tooltip: None,
                     menu_bar: None,
                     on_toggle_sidebar: Box::new(|_, _| {}),
@@ -8405,8 +8406,9 @@ fn titlebar_toolbar_buttons_are_24_px(cx: &mut TestAppContext) {
                     dock_visible: false,
                     error_text: None,
                     update_available_version: Some("9.9.9"),
-                    update_installing: false,
+                    update_progress: None,
                     update_restart_ready: false,
+                    update_failed: false,
                     update_tooltip: None,
                     menu_bar: None,
                     on_toggle_sidebar: Box::new(|_, _| {}),
@@ -9144,6 +9146,297 @@ fn a_new_or_selected_terminal_is_scrolled_into_the_sidebar(cx: &mut TestAppConte
             fully_visible(window, first_tab),
             "the selected Terminal is in view"
         );
+    })
+    .unwrap();
+}
+
+// ---- Updates (#789): a quiet titlebar button, one vocabulary, failures with Retry ----
+
+/// A synthetic update feed on localhost: the manifest offers 999.0.0 and its package always fails
+/// to download, or (with `feed_ok` false) the manifest itself answers 503.
+fn synthetic_update_feed(feed_ok: bool) -> String {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind feed");
+    let base = format!("http://{}", listener.local_addr().expect("feed address"));
+    let package = format!("{base}/package");
+    let platforms: serde_json::Map<String, serde_json::Value> = [
+        "darwin-aarch64",
+        "darwin-x86_64",
+        "windows-aarch64",
+        "windows-x86_64",
+        "linux-aarch64",
+        "linux-x86_64",
+    ]
+    .into_iter()
+    .map(|key| {
+        (
+            key.to_string(),
+            serde_json::json!({"url": package, "signature": "unused"}),
+        )
+    })
+    .collect();
+    let manifest = serde_json::json!({"version": "999.0.0", "platforms": platforms}).to_string();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let read = stream.read(&mut buf).unwrap_or(0);
+            let request = String::from_utf8_lossy(&buf[..read]);
+            let response = if feed_ok && request.starts_with("GET /latest.json") {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{manifest}",
+                    manifest.len()
+                )
+            } else if request.starts_with("GET /latest.json") {
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            } else {
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+            };
+            let _written = stream.write_all(response.as_bytes());
+        }
+    });
+    format!("{base}/latest.json")
+}
+
+#[derive(Default)]
+struct RecordedLinks(std::sync::Mutex<Vec<String>>);
+
+impl oxide_core::System for RecordedLinks {
+    fn open_url(&self, url: &str) {
+        self.0.lock_recover().push(url.to_string());
+    }
+}
+
+struct UpdateFixture {
+    _temp: tempfile::TempDir,
+    handle: gpui_kit::AnyWindowHandle,
+    shell: Entity<WorkspaceShell>,
+    links: Arc<RecordedLinks>,
+}
+
+/// A window whose updates come from the synthetic feed on `channel`, after one check.
+fn update_fixture(
+    cx: &mut TestAppContext,
+    channel: oxide_core::InstallChannel,
+    feed_ok: bool,
+) -> UpdateFixture {
+    use oxide_app_lib::updates;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let links = Arc::new(RecordedLinks::default());
+    core.set_system(links.clone());
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    core.configure_updates(channel, "0.0.1");
+    let feed = synthetic_update_feed(feed_ok);
+    cx.update(|cx| {
+        updates::use_feed(feed, cx);
+        updates::check_now(cx);
+    });
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+    wait_until(cx, "the check finishes", |cx| {
+        cx.update(|cx| {
+            let state = updates::UpdatesGlobal::read(cx)
+                .model
+                .read(cx)
+                .state()
+                .clone();
+            !state.checking && state.last_check.is_some()
+        })
+    });
+    UpdateFixture {
+        _temp: temp,
+        handle,
+        shell,
+        links,
+    }
+}
+
+fn label_of(
+    cx: &mut TestAppContext,
+    handle: gpui_kit::AnyWindowHandle,
+    id: &'static str,
+) -> Option<String> {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window
+            .try_find(id)
+            .and_then(|element| element.label().map(str::to_string))
+    })
+    .unwrap()
+}
+
+fn update_error(cx: &mut TestAppContext) -> Option<String> {
+    cx.update(|cx| {
+        oxide_app_lib::updates::UpdatesGlobal::read(cx)
+            .model
+            .read(cx)
+            .state()
+            .error
+            .clone()
+    })
+}
+
+#[gpui_kit::test]
+fn a_failed_update_says_why_offers_retry_and_retry_shows_progress(cx: &mut TestAppContext) {
+    let f = update_fixture(cx, oxide_core::InstallChannel::InApp, true);
+    let handle = f.handle;
+    assert_eq!(
+        label_of(cx, handle, "titlebar-update").as_deref(),
+        Some("Update 999.0.0")
+    );
+
+    cx.update_window(handle, |_, window, cx| window.click("titlebar-update", cx))
+        .unwrap();
+    // Downloading: the titlebar reads the word the Updates section uses.
+    assert_eq!(
+        label_of(cx, handle, "titlebar-update").as_deref(),
+        Some("Downloading…")
+    );
+    wait_until(cx, "the install fails", |cx| update_error(cx).is_some());
+
+    assert_eq!(
+        label_of(cx, handle, "titlebar-update").as_deref(),
+        Some("Update failed"),
+        "after a failure the titlebar says so"
+    );
+    // The failed button leads to the reason and Retry.
+    cx.update_window(handle, |_, window, cx| window.click("titlebar-update", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let reason = label_of(cx, handle, "updates-install-error").expect("the failure is shown");
+    assert!(reason.contains("HTTP 500"), "names the reason: {reason}");
+    assert_eq!(
+        label_of(cx, handle, "updates-install-now").as_deref(),
+        Some("Retry")
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.click("updates-install-now", cx)
+    })
+    .unwrap();
+    // Retry shows progress at once, in both places, with the same word.
+    assert_eq!(
+        label_of(cx, handle, "updates-install-now").as_deref(),
+        Some("Downloading…")
+    );
+    assert_eq!(
+        label_of(cx, handle, "titlebar-update").as_deref(),
+        Some("Downloading…")
+    );
+    wait_until(cx, "the retry fails too", |cx| update_error(cx).is_some());
+    assert_eq!(
+        label_of(cx, handle, "updates-install-now").as_deref(),
+        Some("Retry")
+    );
+    drop(f);
+}
+
+#[gpui_kit::test]
+fn the_updates_section_links_to_the_release_notes(cx: &mut TestAppContext) {
+    use oxide_app_lib::shortcuts::CheckForUpdates;
+
+    let f = update_fixture(cx, oxide_core::InstallChannel::InApp, true);
+    let handle = f.handle;
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(Box::new(CheckForUpdates), cx);
+    })
+    .unwrap();
+    wait_until(cx, "the release notes link shows", |cx| {
+        shows(cx, handle, "updates-release-notes")
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.click("updates-release-notes", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        f.links.0.lock_recover().as_slice(),
+        ["https://github.com/getoxide/oxide/releases/tag/v999.0.0"]
+    );
+}
+
+#[gpui_kit::test]
+fn a_failed_check_says_why_and_retry_shows_progress(cx: &mut TestAppContext) {
+    let f = update_fixture(cx, oxide_core::InstallChannel::InApp, false);
+    let handle = f.handle;
+    // The check failed in the fixture; opening the Updates section must not check again.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("titlebar-open-settings", cx);
+        window.render_frame(cx);
+        window.click("settings-tab-updates", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let status = label_of(cx, handle, "updates-status").expect("the status line");
+    assert!(
+        status.contains("could not reach the update server"),
+        "names the reason: {status}"
+    );
+    assert_eq!(
+        label_of(cx, handle, "updates-check-now").as_deref(),
+        Some("Retry")
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.click("updates-check-now", cx)
+    })
+    .unwrap();
+    assert_eq!(
+        label_of(cx, handle, "updates-check-now").as_deref(),
+        Some("Checking…"),
+        "Retry shows progress"
+    );
+    wait_until(cx, "the retried check finishes", |cx| {
+        label_of(cx, handle, "updates-check-now").as_deref() == Some("Retry")
+    });
+    drop(f);
+}
+
+#[gpui_kit::test]
+fn a_package_install_explains_the_command_and_types_it_in_a_terminal(cx: &mut TestAppContext) {
+    let f = update_fixture(cx, oxide_core::InstallChannel::Apt, true);
+    let handle = f.handle;
+    let shell = f.shell;
+    assert_eq!(
+        label_of(cx, handle, "titlebar-update").as_deref(),
+        Some("Update 999.0.0")
+    );
+    cx.update_window(handle, |_, window, cx| window.click("titlebar-update", cx))
+        .unwrap();
+    cx.run_until_parked();
+    let sentence = label_of(cx, handle, "updates-package-note").expect("the command is explained");
+    assert!(sentence.contains("APT"), "{sentence}");
+    assert_eq!(
+        sentence.matches(". ").count(),
+        0,
+        "one sentence: {sentence}"
+    );
+
+    let tabs_before = cx.update(|cx| shell.read(cx).model().read(cx).tabs.len());
+    cx.update_window(handle, |_, window, cx| {
+        window.click("updates-type-command", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let model = shell.read(cx).model().read(cx);
+        assert_eq!(model.tabs.len(), tabs_before + 1, "a new Terminal opens");
+        assert!(!model.show_settings, "Settings close so the Terminal shows");
+        let terminal = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        // Typed, not run.
+        assert_eq!(
+            terminal.read(cx).command_line(cx),
+            "sudo apt update && sudo apt upgrade"
+        );
+        assert!(terminal.read(cx).has_input_focus(window, cx));
     })
     .unwrap();
 }

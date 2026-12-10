@@ -51,8 +51,11 @@ pub struct TitlebarProps<'a> {
     pub dock_visible: bool,
     pub error_text: Option<&'a str>,
     pub update_available_version: Option<&'a str>,
-    pub update_installing: bool,
+    /// What the install is doing, in the Updates section's words; `Some` while it downloads or installs.
+    pub update_progress: Option<&'a str>,
     pub update_restart_ready: bool,
+    /// The last install failed: the button says so and leads to the reason and Retry.
+    pub update_failed: bool,
     pub update_tooltip: Option<&'a str>,
     pub menu_bar: Option<Entity<AppMenuBar>>,
     pub on_toggle_sidebar: TitlebarAction,
@@ -192,13 +195,18 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                     })
                     .when_some(props.update_available_version, |row, version| {
                         let on_update = on_click_update.clone();
-                        let label = if props.update_installing {
-                            "Installing…".to_string()
+                        let busy = props.update_progress.is_some();
+                        let label = if let Some(progress) = props.update_progress {
+                            progress.to_string()
                         } else if props.update_restart_ready {
                             "Restart to update".to_string()
+                        } else if props.update_failed {
+                            "Update failed".to_string()
                         } else {
                             format!("Update {version}")
                         };
+                        let failed = props.update_failed && !busy;
+                        let danger = cx.theme().danger;
                         let tooltip = props
                             .update_tooltip
                             .unwrap_or("Download, verify, and install this update");
@@ -208,14 +216,21 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                                 .outline()
                                 .with_size(ButtonRole::Toolbar.size())
                                 .occlude()
-                                .disabled(props.update_installing)
+                                .disabled(busy)
                                 .material_loading(
                                     "titlebar-update-spinner",
-                                    props.update_installing,
+                                    busy,
                                     None,
                                     label,
                                     Size::XSmall,
                                 )
+                                .when(failed, |button| {
+                                    button.icon(
+                                        Icon::new(LucideIcon::TriangleAlert)
+                                            .size(icon::SM)
+                                            .text_color(danger),
+                                    )
+                                })
                                 .tooltip(tooltip)
                                 .on_click(move |_, window, cx| {
                                     on_update(window, cx);

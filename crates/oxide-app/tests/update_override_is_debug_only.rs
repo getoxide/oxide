@@ -94,3 +94,24 @@ fn the_resolver_is_told_a_build_is_debug_only_by_cfg() {
         "one call site"
     );
 }
+
+#[test]
+fn the_in_process_feed_override_is_compiled_out_of_release_builds() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let updates = read_source(&root.join("src/updates.rs"));
+    let at = updates
+        .find("pub fn use_feed(")
+        .expect("the in-process feed override");
+    let attributes: Vec<&str> = updates[..at]
+        .lines()
+        .rev()
+        .map(str::trim)
+        .take_while(|line| line.starts_with("#[") || line.starts_with("///"))
+        .filter(|line| line.starts_with("#["))
+        .collect();
+    assert_eq!(
+        attributes,
+        ["#[cfg(debug_assertions)]"],
+        "use_feed must be gated by #[cfg(debug_assertions)] alone"
+    );
+}
