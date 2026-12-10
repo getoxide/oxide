@@ -18,7 +18,9 @@ use gpui_kit::{
 };
 
 use super::block_parser::{CommandHistory, history_matches};
+use super::command_outcome::CommandOutcome;
 use crate::theme::OxideTheme;
+use gpui_kit::TestSupportExt as _;
 
 const ROW_HEIGHT: f32 = 32.0;
 const MAX_LIST_HEIGHT: f32 = 260.0;
@@ -352,10 +354,13 @@ impl Render for TerminalHistoryModal {
                                     .map(|(row_ix, entry)| {
                                         let is_selected = row_ix == this.selected;
                                         let display_cmd = entry.command.replace('\n', " ↵ ");
-                                        let exit_note = entry
-                                            .exit_code
-                                            .filter(|c| *c != 0)
-                                            .map(|c| format!("exit {c}"));
+                                        let outcome = CommandOutcome::of_history(
+                                            &entry.command,
+                                            entry.exit_code,
+                                        );
+                                        let outcome_note = outcome.and_then(|o| {
+                                            o.label().map(|label| (label, o.is_failure()))
+                                        });
                                         let rel_time = format_relative_time(entry.at, now);
                                         let cmd_for_click = entry.command.clone();
                                         let on_pick = Rc::clone(&this.on_pick);
@@ -401,12 +406,23 @@ impl Render for TerminalHistoryModal {
                                                     .text_xs()
                                                     .child(display_cmd),
                                             )
-                                            .when_some(exit_note, |el, note| {
+                                            .when_some(outcome_note, |el, (note, failed)| {
                                                 el.child(
                                                     div()
+                                                        .id(if failed {
+                                                            "history-row-failed"
+                                                        } else {
+                                                            "history-row-ended"
+                                                        })
+                                                        .test_support()
+                                                        .aria_label(note.clone())
                                                         .flex_none()
                                                         .text_xs()
-                                                        .text_color(palette.error)
+                                                        .text_color(if failed {
+                                                            palette.error
+                                                        } else {
+                                                            theme.muted_foreground
+                                                        })
                                                         .child(note),
                                                 )
                                             })
@@ -520,6 +536,44 @@ mod tests {
         assert_eq!(format_relative_time(now - 180_000, now), "3m");
         assert_eq!(format_relative_time(now - 7_200_000, now), "2h");
         assert_eq!(format_relative_time(now - 172_800_000, now), "2d");
+    }
+
+    #[gpui_kit::test]
+    async fn exit_and_ctrl_c_are_not_shown_as_failures(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::apply_theme(crate::theme::Appearance::default(), cx);
+        });
+        let history = vec![
+            cmd("false", 100, Some(1)),
+            cmd("sleep 30", 200, Some(130)),
+            cmd("exit", 300, None),
+        ];
+        let (_, window) = cx.add_window_view(|window, cx| {
+            TerminalHistoryModal::new(
+                1,
+                &history,
+                Rc::new(|_, _, _, _| {}),
+                Rc::new(|_, _| {}),
+                window,
+                cx,
+            )
+        });
+        window.run_until_parked();
+        window.update(|window, cx| {
+            window.render_frame(cx);
+            // Newest first: exit (0), sleep 30 (1), false (2).
+            let failed = window.find_all("history-row-failed");
+            assert_eq!(failed.len(), 1);
+            assert_eq!(failed[0].label(), Some("exit 1"));
+            let ended: Vec<_> = window
+                .find_all("history-row-ended")
+                .iter()
+                .filter_map(|e| e.label().map(str::to_string))
+                .collect();
+            assert_eq!(ended, ["shell exited", "interrupted"]);
+        });
     }
 
     #[gpui_kit::test]

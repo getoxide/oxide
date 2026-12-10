@@ -18,7 +18,6 @@ pub const THEME_OXIDE_LIGHT: &str = "Oxide Light";
 /// Follows the operating system: Oxide Dark or Oxide Light, whichever the system is using.
 pub const THEME_SYSTEM: &str = "System";
 
-const FAILED_TINT: f32 = 0.10;
 const OUTPUT_SOFTEN: f32 = 0.18;
 const SELECTION_OPACITY: f32 = 0.60;
 const INACTIVE_SELECTION_OPACITY: f32 = 0.35;
@@ -230,7 +229,6 @@ pub struct OxidePalette {
     pub terminal_bg: Hsla,
     pub terminal_fg: Hsla,
     pub terminal_soft_fg: Hsla,
-    pub terminal_failed_bg: Hsla,
     pub terminal_cursor: Hsla,
     pub terminal_selection_bg: Hsla,
     pub terminal_selection_inactive_bg: Hsla,
@@ -292,7 +290,6 @@ impl OxidePalette {
             terminal_bg,
             terminal_fg,
             terminal_soft_fg: mix_hsla(terminal_fg, terminal_bg, OUTPUT_SOFTEN),
-            terminal_failed_bg: mix_hsla(terminal_bg, error, FAILED_TINT),
             terminal_cursor: hex(0x58A6FF),
             terminal_selection_bg: with_alpha(selection_base, SELECTION_OPACITY),
             terminal_selection_inactive_bg: with_alpha(selection_base, INACTIVE_SELECTION_OPACITY),
@@ -371,7 +368,6 @@ impl OxidePalette {
             terminal_bg,
             terminal_fg,
             terminal_soft_fg: mix_hsla(terminal_fg, terminal_bg, OUTPUT_SOFTEN),
-            terminal_failed_bg: mix_hsla(terminal_bg, error, FAILED_TINT),
             terminal_cursor: hex(0x0969DA),
             terminal_selection_bg: with_alpha(selection_base, SELECTION_OPACITY),
             terminal_selection_inactive_bg: with_alpha(selection_base, INACTIVE_SELECTION_OPACITY),
@@ -706,7 +702,6 @@ mod tests {
         assert!(dark.is_dark);
         assert!(!light.is_dark);
         assert_ne!(dark.background, light.background);
-        assert_ne!(dark.terminal_failed_bg, dark.terminal_bg);
     }
 
     #[test]

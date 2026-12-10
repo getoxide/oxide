@@ -4,6 +4,7 @@ pub mod agent_icons;
 pub mod block_parser;
 pub mod box_drawing;
 pub mod branch_chip;
+pub mod command_outcome;
 pub mod completion_menu;
 pub mod grid_element;
 pub mod history_modal;
