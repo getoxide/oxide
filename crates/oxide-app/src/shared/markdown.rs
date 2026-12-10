@@ -16,7 +16,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ElementId, Entity, Hsla, ImageSource,
-    InteractiveElement as _, IntoElement as _, ObjectFit, ParentElement as _, SharedString,
+    InteractiveElement as _, IntoElement as _, ObjectFit, ParentElement as _, Rgba, SharedString,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, div, img, px, rems, rgb,
 };
 use oxide_core::{LockExt as _, PullRequestLabel, SignedImage};
@@ -27,7 +27,7 @@ use super::images::{
 };
 use super::loading::render_image_loading_placeholder;
 use crate::assets::LucideIcon;
-use crate::theme::{OxideTheme, mix_hsla};
+use crate::theme::{OxidePalette, OxideTheme, mix_hsla};
 use crate::workspace::model::WorkspaceModel;
 
 /// Context needed to render GitHub Markdown with authenticated private images and external links.
@@ -1267,30 +1267,93 @@ pub fn parse_hex_label_color(hex: &str) -> Option<Hsla> {
 /// background and border, and readable foreground).
 pub fn render_label_badge(label: &PullRequestLabel, cx: &App) -> AnyElement {
     let palette = OxideTheme::read(cx).palette;
-    let tint = parse_hex_label_color(&label.color).unwrap_or(palette.text_disabled);
-    let bg = palette.tint(tint, 0.20);
-    let border = palette.tint(tint, 0.50);
-    let text_color = if palette.is_dark {
-        mix_hsla(tint, palette.text_bright, 0.55)
-    } else {
-        mix_hsla(tint, palette.text_bright, 0.35)
-    };
+    let colors = label_badge_colors(&label.color, &palette);
 
     div()
         .h(px(20.0))
         .px(px(7.0))
         .rounded_full()
         .border_1()
-        .border_color(border)
-        .bg(bg)
+        .border_color(colors.border)
+        .bg(colors.background)
         .flex()
         .items_center()
         .text_size(px(11.5))
         .font_medium()
         .line_height(px(12.0))
-        .text_color(text_color)
+        .text_color(colors.text)
         .child(label.name.clone())
         .into_any_element()
+}
+
+/// The colours of a label badge, from the label's GitHub hex colour.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LabelBadgeColors {
+    pub background: Hsla,
+    pub border: Hsla,
+    pub text: Hsla,
+}
+
+/// The colours of a label badge for `hex` (GitHub's label colour, such as `d73a4a`): a light
+/// tint of the colour behind text in a darker (light theme) or lighter (dark theme) shade of it.
+pub fn label_badge_colors(hex: &str, palette: &OxidePalette) -> LabelBadgeColors {
+    let tint = parse_hex_label_color(hex).unwrap_or(palette.text_disabled);
+    let background = palette.tint(tint, 0.20);
+    // The badge sits on any of these; its text has to read on each.
+    let behind = [palette.background, palette.surface, palette.elevated]
+        .map(|surface| over(background, surface));
+    let readable = |text: Hsla| {
+        behind
+            .iter()
+            .all(|&b| contrast_ratio(text, b) >= MIN_TEXT_CONTRAST)
+    };
+    let start = if palette.is_dark { 0.55 } else { 0.35 };
+    // Move the label's colour towards the theme's text colour until it reads (WCAG AA).
+    let text = (0..=20)
+        .map(|step| mix_hsla(tint, palette.text_bright, start + step as f32 * 0.05))
+        .find(|&text| readable(text))
+        .unwrap_or(palette.text_bright);
+    LabelBadgeColors {
+        background,
+        border: palette.tint(tint, 0.50),
+        text,
+    }
+}
+
+/// WCAG AA contrast for body text.
+const MIN_TEXT_CONTRAST: f32 = 4.5;
+
+/// `top` painted over the opaque `bottom`.
+fn over(top: Hsla, bottom: Hsla) -> Hsla {
+    let (t, b) = (top.to_rgb(), bottom.to_rgb());
+    Rgba {
+        r: t.r * t.a + b.r * (1.0 - t.a),
+        g: t.g * t.a + b.g * (1.0 - t.a),
+        b: t.b * t.a + b.b * (1.0 - t.a),
+        a: 1.0,
+    }
+    .into()
+}
+
+fn relative_luminance(color: Hsla) -> f32 {
+    let c = color.to_rgb();
+    let linear = |v: f32| {
+        if v <= 0.039_28 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+}
+
+/// The WCAG contrast ratio of an opaque `text` over `background`, from 1 to 21.
+fn contrast_ratio(text: Hsla, background: Hsla) -> f32 {
+    let (a, b) = (
+        relative_luminance(over(text, background)),
+        relative_luminance(background),
+    );
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
@@ -1382,6 +1445,29 @@ pub fn format_opened_ago(iso: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GitHub's default label colours and a few pale and saturated ones people pick.
+    const LABEL_COLORS: &[&str] = &[
+        "d73a4a", "0075ca", "cfd3d7", "a2eeef", "7057ff", "008672", "e4e669", "d876e3", "ffffff",
+        "000000", "fbca04", "0e8a16", "1d76db", "5319e7", "b60205", "d93f0b", "c5def5", "bfdadc",
+        "fef2c0", "bfd4f2", "f9d0c4", "c2e0c6", "ededed", "0052cc",
+    ];
+
+    #[test]
+    fn label_badges_are_readable_in_both_themes() {
+        for (theme, palette) in [
+            ("light", OxidePalette::light()),
+            ("dark", OxidePalette::dark()),
+        ] {
+            for surface in [palette.background, palette.surface, palette.elevated] {
+                for hex in LABEL_COLORS {
+                    let colors = label_badge_colors(hex, &palette);
+                    let ratio = contrast_ratio(colors.text, over(colors.background, surface));
+                    assert!(ratio >= 4.5, "{theme}: label {hex} reads at {ratio:.2}:1");
+                }
+            }
+        }
+    }
 
     #[test]
     fn parses_valid_and_invalid_label_hex_colors() {
