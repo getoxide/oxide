@@ -9147,3 +9147,122 @@ fn a_new_or_selected_terminal_is_scrolled_into_the_sidebar(cx: &mut TestAppConte
     })
     .unwrap();
 }
+
+const TWELVE_TABS: [&str; 12] = [
+    "alpha_module.rs",
+    "bravo_module.rs",
+    "charlie_module.rs",
+    "delta_module.rs",
+    "echo_module.rs",
+    "foxtrot_module.rs",
+    "golf_module.rs",
+    "hotel_module.rs",
+    "india_module.rs",
+    "juliet_module.rs",
+    "kilo_module.rs",
+    "lima_module.rs",
+];
+
+/// Opens a Code workbench on a synthetic Project with the twelve files of `TWELVE_TABS` open.
+fn open_twelve_tabs(
+    cx: &mut TestAppContext,
+) -> (
+    tempfile::TempDir,
+    Entity<CodeWorkbenchView>,
+    gpui_kit::VisualTestContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("tab-overflow");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    for name in TWELVE_TABS {
+        std::fs::write(repo_dir.join(name), "fn main() {}\n").expect("write file");
+    }
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            for name in TWELVE_TABS {
+                view.open_file(name.to_string(), true, win, cx);
+            }
+        });
+    });
+    settle_frames(&mut window);
+    (temp, wb, window)
+}
+
+/// The tab strip measures itself after layout and re-renders when it changed, which takes a
+/// few frames to settle.
+fn settle_frames(window: &mut gpui_kit::VisualTestContext) {
+    for _ in 0..4 {
+        window.run_until_parked();
+        window.update(|win, cx| win.render_frame(cx));
+    }
+}
+
+fn assert_tab_fully_visible(window: &mut gpui_kit::VisualTestContext, idx: usize) {
+    window.update(|win, _| {
+        let strip = win.find("code-tab-strip").bounds();
+        let tab = win.find(("code-tab", idx)).bounds();
+        assert!(
+            tab.left() >= strip.left() && tab.right() <= strip.right(),
+            "tab {idx} at {:?}..{:?} is inside the strip {:?}..{:?}",
+            tab.left(),
+            tab.right(),
+            strip.left(),
+            strip.right()
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn with_twelve_open_files_the_active_tab_stays_visible_and_the_row_shows_more_tabs(
+    cx: &mut TestAppContext,
+) {
+    let (_temp, wb, mut window) = open_twelve_tabs(cx);
+    let window = &mut window;
+
+    // The last opened file is active: the strip has scrolled to it.
+    assert_tab_fully_visible(window, 11);
+    window.update(|win, _| {
+        let more = win.find("code-tab-overflow");
+        let label = more.label().expect("the overflow button is named");
+        assert!(
+            label.ends_with("more tabs"),
+            "the overflow button says how many tabs are out of view, got {label:?}"
+        );
+    });
+
+    // Activating the first file brings it back into view.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file(TWELVE_TABS[0].to_string(), true, win, cx);
+        });
+    });
+    settle_frames(window);
+    assert_tab_fully_visible(window, 0);
+}
+
+#[gpui_kit::test]
+fn a_few_open_files_show_no_overflow_button(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("few-tabs");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write file");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, win, cx)
+        });
+    });
+    settle_frames(&mut window);
+    window.update(|win, _| assert!(win.try_find("code-tab-overflow").is_none()));
+}
