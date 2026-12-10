@@ -24,7 +24,7 @@ use gpui_kit::{
 use oxide_core::ProjectSummary;
 
 use super::model::{RightTool, TerminalTab, WorkspaceModel};
-use super::panel_layout::{LayoutPriority, workspace_layout};
+use super::panel_layout::{WorkspaceLayout, workspace_layout};
 use super::split_layout::{
     CodeTarget, Half, SplitMode, centre_split, shown_half, split_mode, visible_mode,
 };
@@ -91,6 +91,10 @@ const WINDOW_SAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(
 
 /// Neither sidebar pane shrinks below this, however small the window gets.
 const SIDEBAR_PANE_MIN_HEIGHT: f32 = 96.0;
+/// The most of the sidebar's height the Terminals view takes for its rows before it scrolls.
+const MAX_TERMINALS_SHARE: f32 = 0.6;
+/// Width of the list of places offered in the centre when no Terminal is open.
+const CENTRE_EMPTY_WIDTH: f32 = 400.0;
 
 #[derive(Clone)]
 struct DragCentreSplit;
@@ -796,12 +800,33 @@ impl WorkspaceShell {
         cx.notify();
     }
 
-    fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
-        self.model.update(cx, |m, cx| m.toggle_sidebar(cx));
+    /// Where the sidebar and the right panel are on screen for this window's width.
+    fn current_layout(&self, window: &Window, cx: &App) -> WorkspaceLayout {
+        let m = self.model.read(cx);
+        workspace_layout(
+            window.viewport_size().width.into(),
+            m.sidebar_width,
+            m.tools_width,
+            m.show_tools && !m.show_settings,
+            m.show_sidebar,
+            m.layout_priority,
+            false,
+        )
     }
 
-    fn on_toggle_tools(&mut self, _: &ToggleTools, _: &mut Window, cx: &mut Context<Self>) {
-        self.model.update(cx, |m, cx| m.toggle_tools(cx));
+    fn on_toggle_sidebar(
+        &mut self,
+        _: &ToggleSidebar,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let visible = self.current_layout(window, cx).sidebar_visible;
+        self.model.update(cx, |m, cx| m.toggle_sidebar(visible, cx));
+    }
+
+    fn on_toggle_tools(&mut self, _: &ToggleTools, window: &mut Window, cx: &mut Context<Self>) {
+        let visible = self.current_layout(window, cx).tools_visible;
+        self.model.update(cx, |m, cx| m.toggle_tools(visible, cx));
     }
 
     fn on_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
@@ -1367,7 +1392,7 @@ impl WorkspaceShell {
         let (files_fraction, folded_projects, entries, active_project_id) = {
             let m = self.model.read(cx);
             (
-                m.files_fraction(),
+                m.files_fraction,
                 m.folded_projects.clone(),
                 sidebar_entries(&m.tabs, &m.projects),
                 m.selected_project().map(|p| p.id),
@@ -1459,8 +1484,13 @@ impl WorkspaceShell {
                     .id("sidebar-terminals")
                     .test_support()
                     .w_full()
-                    .flex_1()
                     .min_h(px(SIDEBAR_PANE_MIN_HEIGHT))
+                    .map(|pane| match files_fraction {
+                        Some(_) => pane.flex_1(),
+                        // Until the divider is dragged, the Terminals take the height their rows
+                        // need, up to a share of the sidebar, and the Files view the rest.
+                        None => pane.flex_shrink_1().max_h(relative(MAX_TERMINALS_SHARE)),
+                    })
                     .child(
                         div()
                             .id("sidebar-new-terminal")
@@ -1482,48 +1512,23 @@ impl WorkspaceShell {
                                     })),
                             ),
                     )
-                    .child(if sidebar_items.is_empty() {
-                        v_flex()
-                            .flex_1()
-                            .min_h_0()
-                            .px_5()
-                            .py_6()
-                            .gap_2()
-                            .items_start()
-                            .child(
-                                Icon::new(IconName::SquareTerminal)
-                                    .size_5()
-                                    .text_color(palette.text_disabled),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(cx.theme().foreground)
-                                    .child("No terminals"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Open one with New terminal."),
-                            )
-                            .into_any_element()
-                    } else {
-                        v_flex()
-                            .id("sidebar-terminals-list")
-                            .test_support()
-                            .flex_1()
-                            .min_h_0()
-                            .px(space::SM)
-                            .pb(space::SM)
-                            // GPUI's own scrolling, so `sidebar_scroll` can bring a row into view;
-                            // each row and header is a direct child for `scroll_to_item`.
-                            .overflow_y_scroll()
-                            .track_scroll(&self.sidebar_scroll)
-                            .children(sidebar_items)
-                            .vertical_scrollbar(&self.sidebar_scroll)
-                            .into_any_element()
+                    // With no Terminal the centre offers where to open one: the list stays empty.
+                    .when(!sidebar_items.is_empty(), |pane| {
+                        pane.child(
+                            v_flex()
+                                .id("sidebar-terminals-list")
+                                .test_support()
+                                .flex_1()
+                                .min_h_0()
+                                .px(space::SM)
+                                .pb(space::SM)
+                                // GPUI's own scrolling, so `sidebar_scroll` can bring a row into
+                                // view; each row and header is a direct child for `scroll_to_item`.
+                                .overflow_y_scroll()
+                                .track_scroll(&self.sidebar_scroll)
+                                .children(sidebar_items)
+                                .vertical_scrollbar(&self.sidebar_scroll),
+                        )
                     }),
             )
             .child(
@@ -1532,8 +1537,10 @@ impl WorkspaceShell {
                     .test_support()
                     .relative()
                     .w_full()
-                    .flex_shrink_0()
-                    .h(relative(files_fraction))
+                    .map(|pane| match files_fraction {
+                        Some(fraction) => pane.flex_shrink_0().h(relative(fraction)),
+                        None => pane.flex_1(),
+                    })
                     .min_h(px(SIDEBAR_PANE_MIN_HEIGHT))
                     .border_t_1()
                     .border_color(palette.border)
@@ -1695,17 +1702,7 @@ impl WorkspaceShell {
                             tv.cached(StyleRefinement::default().size_full())
                                 .into_any_element()
                         } else {
-                            v_flex()
-                                .size_full()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("No Terminal selected"),
-                                )
-                                .into_any_element()
+                            self.render_centre_empty(cx).into_any_element()
                         };
                         if show_code {
                             row.child(
@@ -1759,6 +1756,102 @@ impl WorkspaceShell {
                             row
                         }
                     }),
+            )
+    }
+
+    /// The centre with no Terminal open: the places to open one, Home and the known Projects.
+    /// It is the window's only empty message.
+    fn render_centre_empty(&self, cx: &App) -> impl IntoElement {
+        let projects = self.model.read(cx).projects.clone();
+        let muted = cx.theme().muted_foreground;
+        let model_home = self.model.clone();
+
+        let place =
+            |id: gpui_kit::ElementId, icon: LucideIcon, name: SharedString, path: SharedString| {
+                Button::new(id)
+                    .ghost()
+                    .w_full()
+                    .with_size(ButtonRole::Command.size())
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap(space::SM)
+                            .child(Icon::new(icon).small().text_color(muted))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(text::SM)
+                                    .font_medium()
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_right()
+                                    .text_size(text::XS)
+                                    .text_color(muted)
+                                    .truncate()
+                                    .child(path),
+                            ),
+                    )
+            };
+
+        v_flex()
+            .id("centre-empty")
+            .test_support()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .p(space::XL)
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(CENTRE_EMPTY_WIDTH))
+                    .max_h_full()
+                    .gap(space::MD)
+                    .child(
+                        div()
+                            .text_size(text::MD)
+                            .font_semibold()
+                            .text_color(cx.theme().foreground)
+                            .child("Open a terminal"),
+                    )
+                    .child(
+                        v_flex()
+                            .id("centre-empty-places")
+                            .test_support()
+                            .min_h_0()
+                            .gap(space::XXS)
+                            .overflow_y_scroll()
+                            .child(
+                                place(
+                                    "centre-open-home".into(),
+                                    LucideIcon::House,
+                                    "Home".into(),
+                                    "~".into(),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    model_home.update(cx, |m, cx| m.open_terminal(None, cx));
+                                }),
+                            )
+                            .children(projects.into_iter().map(|project| {
+                                let model = self.model.clone();
+                                let project_id = project.id;
+                                place(
+                                    ("centre-open-project", project_id).into(),
+                                    LucideIcon::FolderGit2,
+                                    project.name.clone().into(),
+                                    readable_path(&project.path).into(),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    model.update(cx, |m, cx| {
+                                        m.open_terminal_for_project(project_id, cx)
+                                    });
+                                })
+                            })),
+                    ),
             )
     }
 
@@ -1902,16 +1995,8 @@ impl WorkspaceShell {
 impl Render for WorkspaceShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport_width: f32 = window.viewport_size().width.into();
+        let layout = self.current_layout(window, cx);
         let m = self.model.read(cx);
-        let layout = workspace_layout(
-            viewport_width,
-            m.sidebar_width,
-            m.tools_width,
-            m.show_tools && !m.show_settings,
-            m.show_sidebar,
-            LayoutPriority::Tools,
-            false,
-        );
         let sidebar_visible = layout.sidebar_visible;
         let settings_open = m.show_settings;
         let dock_visible = layout.tools_visible;
@@ -2012,13 +2097,13 @@ impl Render for WorkspaceShell {
                         Some(self.menu_bar.clone())
                     },
                     on_toggle_sidebar: Box::new(move |_, cx| {
-                        model_sidebar.update(cx, |m, cx| m.toggle_sidebar(cx));
+                        model_sidebar.update(cx, |m, cx| m.toggle_sidebar(sidebar_visible, cx));
                     }),
                     on_toggle_settings: Box::new(move |_, cx| {
                         model_settings.update(cx, |m, cx| m.toggle_settings(cx));
                     }),
                     on_toggle_dock: Box::new(move |_, cx| {
-                        model_dock.update(cx, |m, cx| m.toggle_tools(cx));
+                        model_dock.update(cx, |m, cx| m.toggle_tools(dock_visible, cx));
                     }),
                     on_click_update: Box::new(move |window, cx| {
                         if update_restart_ready {

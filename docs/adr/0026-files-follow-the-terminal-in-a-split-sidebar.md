@@ -1,5 +1,7 @@
 # Files follow the Terminal's folder in a split sidebar
 
+> Amended by [ADR-0030](0030-object-first-hierarchy-and-status-by-urgency.md) (until the divider is dragged, the Terminals view takes the height its rows need, up to 60%).
+
 The sidebar no longer switches between a Terminals view and a Files view: it shows both at once, the **Terminals view** above and the **Files view** below, split by a divider the user drags up and down. The Files view shows the folder the selected Terminal's shell is in, not its Project's root, and follows it as the shell moves. This supersedes the "two states" part of [ADR-0020](0020-files-in-the-sidebar-and-a-split-centre.md) and the "Files follows the selected Terminal's Project" part of [ADR-0023](0023-terminals-follow-their-folder-into-projects.md).
 
 ## Background

@@ -265,7 +265,7 @@ impl IssuesSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search issues…"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let edit_title_input = cx.new(|cx| InputState::new(window, cx).placeholder("Issue title"));
         let edit_body_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -2049,11 +2049,14 @@ impl Render for IssuesSurface {
                             )
                             .child(
                                 div().id("issues-new-btn").test_support().child(
+                                    // Icon-only and not primary, so the search keeps its room
+                                    // at the panel's minimum width.
                                     Button::new("issues-new-btn-inner")
                                         .outline()
                                         .small()
                                         .icon(IconName::Plus)
-                                        .label("New issue")
+                                        .accessibility_label("New issue")
+                                        .tooltip("New issue")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.open_create(window, cx);
                                         })),

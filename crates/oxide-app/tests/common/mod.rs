@@ -25,6 +25,7 @@ pub struct Fixture {
     _temp: tempfile::TempDir,
     pub bin: PathBuf,
     pub handle: AnyWindowHandle,
+    pub shell: gpui_kit::Entity<WorkspaceShell>,
 }
 
 impl Fixture {
@@ -166,6 +167,7 @@ pub fn open_panel_sized(
         _temp: temp,
         bin,
         handle,
+        shell,
     }
 }
 

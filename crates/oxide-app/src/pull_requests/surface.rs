@@ -393,8 +393,7 @@ impl PullRequestsSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search pull requests…"));
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let comment_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(3, 10)
@@ -2147,11 +2146,14 @@ impl Render for PullRequestsSurface {
                             )
                             .child(
                                 div().id("prs-new-btn").test_support().child(
+                                    // Icon-only and not primary, so the search keeps its room
+                                    // at the panel's minimum width.
                                     Button::new("prs-new-btn-inner")
                                         .outline()
                                         .small()
-                                        .icon(LucideIcon::GitPullRequest)
-                                        .label("New pull request")
+                                        .icon(IconName::Plus)
+                                        .accessibility_label("New pull request")
+                                        .tooltip("New pull request")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.open_create(window, cx);
                                         })),
