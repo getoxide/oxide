@@ -267,13 +267,21 @@ mod tests {
     fn mermaid_fences(document: &str) -> Vec<&str> {
         let mut diagrams = Vec::new();
         let mut remainder = document;
-        while let Some(start) = remainder.find("```mermaid\n") {
-            remainder = &remainder[start + "```mermaid\n".len()..];
-            let Some(end) = remainder.find("\n```") else {
+        while let Some(start) = remainder.find("```mermaid") {
+            let after_tag = &remainder[start + "```mermaid".len()..];
+            let Some(after_newline) = after_tag
+                .strip_prefix("\r\n")
+                .or_else(|| after_tag.strip_prefix('\n'))
+            else {
+                remainder = after_tag;
+                continue;
+            };
+            let Some(end) = after_newline.find("\n```") else {
                 break;
             };
-            diagrams.push(&remainder[..end]);
-            remainder = &remainder[end + 4..];
+            let block = &after_newline[..end];
+            diagrams.push(block.strip_suffix('\r').unwrap_or(block));
+            remainder = &after_newline[end + 4..];
         }
         diagrams
     }
@@ -363,5 +371,15 @@ mod tests {
                 assert!(rendered.natural_size.is_some(), "{source}");
             }
         }
+    }
+
+    #[test]
+    fn mermaid_fences_handles_crlf_line_endings() {
+        let document = "# Title\r\n\r\n```mermaid\r\nflowchart LR\r\n  A --> B\r\n```\r\n";
+        let diagrams = mermaid_fences(document);
+        assert_eq!(diagrams, vec!["flowchart LR\r\n  A --> B"]);
+        let rendered = render_cached(diagrams[0], OxidePalette::dark())
+            .unwrap_or_else(|error| panic!("could not render CRLF diagram: {error}"));
+        assert!(rendered.svg.contains("<svg"));
     }
 }
