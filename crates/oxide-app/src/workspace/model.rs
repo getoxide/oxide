@@ -7,6 +7,7 @@ use std::time::Duration;
 use gpui_kit::{App, AsyncWindowContext, Context, PromptLevel, Task, Window};
 use oxide_core::{ProjectSummary, TerminalPlace};
 
+use super::panel_layout::LayoutPriority;
 use super::session::{
     PersistedTerminalTab, PersistedTerminals, SessionSnapshot, read_session, read_terminal_cwd,
     write_session,
@@ -78,6 +79,9 @@ pub struct WorkspaceModel {
     pub show_tools: bool,
     pub active_tool: RightTool,
     pub show_settings: bool,
+    /// Which of the sidebar and the right panel opened last: in a window too small for both,
+    /// it is the one shown.
+    pub layout_priority: LayoutPriority,
     pub sidebar_width: Option<f32>,
     /// The Files view's share of the sidebar's height; `None` is [`DEFAULT_FILES_FRACTION`].
     pub files_fraction: Option<f32>,
@@ -171,6 +175,7 @@ impl WorkspaceModel {
             show_tools: false,
             active_tool: RightTool::Issues,
             show_settings: false,
+            layout_priority: LayoutPriority::Tools,
             sidebar_width,
             files_fraction,
             tools_width,
@@ -251,15 +256,23 @@ impl WorkspaceModel {
         .detach();
     }
 
-    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.show_sidebar = !self.show_sidebar;
+    /// Hides the sidebar when it is `visible` on screen, otherwise shows it, even when a small
+    /// window had given its place to the right panel.
+    pub fn toggle_sidebar(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.show_sidebar = !visible;
+        if self.show_sidebar {
+            self.layout_priority = LayoutPriority::Sidebar;
+        }
         cx.notify();
     }
 
-    pub fn toggle_tools(&mut self, cx: &mut Context<Self>) {
-        self.show_tools = !self.show_tools;
+    /// Hides the right panel when it is `visible` on screen, otherwise shows it, even when a
+    /// small window had given its place to the sidebar.
+    pub fn toggle_tools(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.show_tools = !visible;
         if self.show_tools {
             self.show_settings = false;
+            self.layout_priority = LayoutPriority::Tools;
         }
         cx.notify();
     }
@@ -267,6 +280,7 @@ impl WorkspaceModel {
     pub fn select_tool(&mut self, tool: RightTool, cx: &mut Context<Self>) {
         self.active_tool = tool;
         self.show_tools = true;
+        self.layout_priority = LayoutPriority::Tools;
         self.show_settings = false;
         cx.notify();
     }

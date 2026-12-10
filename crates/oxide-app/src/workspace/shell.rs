@@ -22,7 +22,7 @@ use gpui_kit::{
 };
 
 use super::model::{RightTool, TerminalTab, WorkspaceModel};
-use super::panel_layout::{LayoutPriority, workspace_layout};
+use super::panel_layout::{WorkspaceLayout, workspace_layout};
 use super::split_layout::{
     CodeTarget, Half, SplitMode, centre_split, shown_half, split_mode, visible_mode,
 };
@@ -786,12 +786,33 @@ impl WorkspaceShell {
         cx.notify();
     }
 
-    fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
-        self.model.update(cx, |m, cx| m.toggle_sidebar(cx));
+    /// Where the sidebar and the right panel are on screen for this window's width.
+    fn current_layout(&self, window: &Window, cx: &App) -> WorkspaceLayout {
+        let m = self.model.read(cx);
+        workspace_layout(
+            window.viewport_size().width.into(),
+            m.sidebar_width,
+            m.tools_width,
+            m.show_tools && !m.show_settings,
+            m.show_sidebar,
+            m.layout_priority,
+            false,
+        )
     }
 
-    fn on_toggle_tools(&mut self, _: &ToggleTools, _: &mut Window, cx: &mut Context<Self>) {
-        self.model.update(cx, |m, cx| m.toggle_tools(cx));
+    fn on_toggle_sidebar(
+        &mut self,
+        _: &ToggleSidebar,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let visible = self.current_layout(window, cx).sidebar_visible;
+        self.model.update(cx, |m, cx| m.toggle_sidebar(visible, cx));
+    }
+
+    fn on_toggle_tools(&mut self, _: &ToggleTools, window: &mut Window, cx: &mut Context<Self>) {
+        let visible = self.current_layout(window, cx).tools_visible;
+        self.model.update(cx, |m, cx| m.toggle_tools(visible, cx));
     }
 
     fn on_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
@@ -1992,16 +2013,8 @@ impl WorkspaceShell {
 impl Render for WorkspaceShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport_width: f32 = window.viewport_size().width.into();
+        let layout = self.current_layout(window, cx);
         let m = self.model.read(cx);
-        let layout = workspace_layout(
-            viewport_width,
-            m.sidebar_width,
-            m.tools_width,
-            m.show_tools && !m.show_settings,
-            m.show_sidebar,
-            LayoutPriority::Tools,
-            false,
-        );
         let sidebar_visible = layout.sidebar_visible;
         let settings_open = m.show_settings;
         let dock_visible = layout.tools_visible;
@@ -2102,13 +2115,13 @@ impl Render for WorkspaceShell {
                         Some(self.menu_bar.clone())
                     },
                     on_toggle_sidebar: Box::new(move |_, cx| {
-                        model_sidebar.update(cx, |m, cx| m.toggle_sidebar(cx));
+                        model_sidebar.update(cx, |m, cx| m.toggle_sidebar(sidebar_visible, cx));
                     }),
                     on_toggle_settings: Box::new(move |_, cx| {
                         model_settings.update(cx, |m, cx| m.toggle_settings(cx));
                     }),
                     on_toggle_dock: Box::new(move |_, cx| {
-                        model_dock.update(cx, |m, cx| m.toggle_tools(cx));
+                        model_dock.update(cx, |m, cx| m.toggle_tools(dock_visible, cx));
                     }),
                     on_click_update: Box::new(move |window, cx| {
                         if update_restart_ready {

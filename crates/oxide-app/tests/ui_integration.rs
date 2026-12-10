@@ -7889,7 +7889,7 @@ fn narrow_centre_switcher_renders_oxide_tabs_and_switches_half(cx: &mut TestAppC
         let model = shell.read(cx).model().clone();
         model.update(cx, |m, cx| {
             if m.show_sidebar {
-                m.toggle_sidebar(cx);
+                m.toggle_sidebar(true, cx);
             }
             m.open_terminal(Some(project.id), cx);
         });
@@ -8635,4 +8635,54 @@ fn the_terminal_half_header_names_the_terminal_and_its_folder_on_the_code_tab_ro
             "the header sits in the Terminal half"
         );
     });
+}
+
+#[gpui_kit::test]
+fn small_window_shows_the_sidebar_or_the_right_panel_whichever_opened_last(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, _shell) = open_test_window(cx, 1064., 560., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-sidebar").is_some());
+
+        window.click("titlebar-toggle-dock", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-tools-dock").is_some());
+        assert!(
+            window.try_find("workspace-sidebar").is_none(),
+            "opening the right panel below 1200 px hides the sidebar"
+        );
+        let centre = window.find("workspace-centre").bounds();
+        assert!(
+            centre.size.width > px(480.),
+            "the Terminal half keeps more than 480 px, got {:?}",
+            centre.size.width
+        );
+
+        window.click("titlebar-toggle-sidebar", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("workspace-sidebar").is_some(),
+            "the sidebar toggle shows the sidebar it hid"
+        );
+        assert!(window.try_find("workspace-tools-dock").is_none());
+
+        window.click("titlebar-toggle-dock", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-tools-dock").is_some());
+        assert!(window.try_find("workspace-sidebar").is_none());
+
+        window.click("titlebar-toggle-dock", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-tools-dock").is_none());
+        assert!(window.try_find("workspace-sidebar").is_some());
+    })
+    .expect("update window");
 }
