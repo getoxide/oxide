@@ -35,7 +35,7 @@ use gpui_kit::{
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _,
     Pixels, Point, Render, RenderImage, SharedString, StatefulInteractiveElement as _, Styled as _,
     StyledImage as _, Subscription, SvgRenderer, Task, TestSupportExt as _, WeakEntity, Window,
-    canvas, deferred, div, img, px, relative, rems,
+    canvas, deferred, div, img, point, px, relative, rems,
 };
 use lsp_types::{
     DiagnosticSeverity as LspSeverity, Documentation, SignatureHelp, SignatureHelpTriggerKind,
@@ -83,8 +83,9 @@ use super::preview::{
 use super::preview_render::human_readable_size;
 use super::preview_state::{
     LocalMarkdownImage, LocalMermaidDiagram, MiddleScrollState, PreviewState, RasterLoad,
-    RasterPreviewError, cancel_smooth_scroll, render_middle_scroll_indicator,
-    smooth_scroll_anchor_y, start_smooth_scroll, step_middle_scroll,
+    RasterPreviewError, cancel_smooth_scroll, middle_scroll_velocity,
+    render_middle_scroll_indicator, smooth_scroll_anchor_y, start_smooth_scroll,
+    step_middle_scroll,
 };
 use super::scroll_filter::{CodeScrollFilterElement, CodeScrollFilterState};
 use super::settings::{
@@ -151,6 +152,8 @@ struct EditorTab {
     view_mode: FileViewMode,
     split_requested: bool,
     preview_state: PreviewState,
+    code_middle_scroll: Option<MiddleScrollState>,
+    code_middle_scroll_tick: bool,
     editor_state: Entity<EditorState>,
     gutter_decorations: GutterDecorationCollection,
     overview_decorations: OverviewRulerDecorationCollection,
@@ -1011,6 +1014,7 @@ pub struct CodeWorkbenchView {
     trackpad_scroll_filter: Rc<RefCell<CodeScrollFilterState>>,
     preview_split_ratio: Option<f32>,
     preview_split_bounds: Rc<Cell<Bounds<Pixels>>>,
+    code_editor_bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
 impl CodeWorkbenchView {
@@ -1132,6 +1136,7 @@ impl CodeWorkbenchView {
             trackpad_scroll_filter: Rc::new(RefCell::new(CodeScrollFilterState::default())),
             preview_split_ratio: None,
             preview_split_bounds: Rc::new(Cell::new(Bounds::default())),
+            code_editor_bounds: Rc::new(Cell::new(Bounds::default())),
         }
     }
 
@@ -1816,6 +1821,8 @@ impl CodeWorkbenchView {
             view_mode,
             split_requested: false,
             preview_state: PreviewState::default(),
+            code_middle_scroll: None,
+            code_middle_scroll_tick: false,
             editor_state,
             gutter_decorations,
             overview_decorations,
@@ -3585,24 +3592,89 @@ impl CodeWorkbenchView {
         Some((segments, symbol_chain))
     }
 
-    fn render_editor(
-        tab: &EditorTab,
-        settings: &CodeEditorSettings,
-        trackpad_scroll_filter: &Rc<RefCell<CodeScrollFilterState>>,
-        cx: &App,
-    ) -> AnyElement {
+    fn render_editor(&self, tab: &EditorTab, view: &WeakEntity<Self>, cx: &App) -> AnyElement {
+        let settings = &self.settings;
+        let trackpad_scroll_filter = &self.trackpad_scroll_filter;
         let palette = OxideTheme::read(cx).palette;
         let paste_state = tab.editor_state.clone();
         let format_on_paste = settings.format_on_paste;
         let tab_truncated = tab.truncated;
         let line_height = settings.line_height;
+        let bounds_cell = Rc::clone(&self.code_editor_bounds);
+        let viewport_bounds = bounds_cell.get();
+        let middle_scroll = tab.code_middle_scroll;
+        let view_down = view.clone();
+        let view_move = view.clone();
+        let view_up = view.clone();
+
         div()
             .id("code-editor-view")
             .test_support()
+            .relative()
             .flex_1()
             .h_full()
             .min_h_0()
             .w_full()
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        bounds_cell.set(bounds);
+                        bounds
+                    },
+                    move |bounds, _, window, _cx| {
+                        let view_down = view_down.clone();
+                        window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                            if phase != gpui_kit::DispatchPhase::Capture {
+                                return;
+                            }
+                            match ev.button {
+                                MouseButton::Middle if bounds.contains(&ev.position) => {
+                                    let _res = view_down.update(cx, |this, cx| {
+                                        this.toggle_code_middle_scroll(ev.position, window, cx);
+                                    });
+                                    cx.stop_propagation();
+                                }
+                                MouseButton::Left | MouseButton::Right => {
+                                    let _res = view_down.update(cx, |this, cx| {
+                                        this.clear_code_middle_scroll(cx);
+                                    });
+                                }
+                                _ => {}
+                            }
+                        });
+
+                        let view_move = view_move.clone();
+                        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                            if phase != gpui_kit::DispatchPhase::Capture {
+                                return;
+                            }
+                            let _res = view_move.update(cx, |this, cx| {
+                                this.update_code_middle_scroll(
+                                    ev.position,
+                                    ev.pressed_button == Some(MouseButton::Middle),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+
+                        window.on_mouse_event(
+                            move |ev: &gpui_kit::MouseUpEvent, phase, _window, cx| {
+                                if phase != gpui_kit::DispatchPhase::Capture
+                                    || ev.button != MouseButton::Middle
+                                {
+                                    return;
+                                }
+                                let _res = view_up.update(cx, |this, cx| {
+                                    this.finish_code_middle_scroll(cx);
+                                });
+                            },
+                        );
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
             .child(CodeScrollFilterElement::new(
                 trackpad_scroll_filter,
                 Editor::new(&tab.editor_state)
@@ -3644,7 +3716,98 @@ impl CodeWorkbenchView {
                     .h_full()
                     .w_full(),
             ))
+            .when_some(
+                middle_scroll.filter(|_| f32::from(viewport_bounds.size.width) > 1.0),
+                |el, ms| {
+                    el.child(render_middle_scroll_indicator(
+                        ms,
+                        viewport_bounds,
+                        true,
+                        true,
+                        cx,
+                    ))
+                },
+            )
             .into_any_element()
+    }
+
+    fn schedule_code_middle_scroll_tick(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        if tab.code_middle_scroll.is_none() || tab.code_middle_scroll_tick {
+            return;
+        }
+        tab.code_middle_scroll_tick = true;
+        let view = cx.entity().downgrade();
+        let path = tab.path.clone();
+        window.on_next_frame(move |window, cx| {
+            let _updated = view.update(cx, |this, cx| {
+                let Some(tab) = this.tabs.iter_mut().find(|t| t.path == path) else {
+                    return;
+                };
+                tab.code_middle_scroll_tick = false;
+                let Some(ms) = tab.code_middle_scroll else {
+                    return;
+                };
+                let (vx, vy) = middle_scroll_velocity(ms, true, true);
+                if vx != 0.0 || vy != 0.0 {
+                    let offset = tab.editor_state.read(cx).scroll_offset();
+                    tab.editor_state.update(cx, |state, cx| {
+                        state.set_scroll_offset(point(offset.x - px(vx), offset.y - px(vy)), cx);
+                    });
+                }
+                if tab.code_middle_scroll.is_some() {
+                    this.schedule_code_middle_scroll_tick(window, cx);
+                }
+            });
+        });
+    }
+
+    fn toggle_code_middle_scroll(
+        &mut self,
+        position: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.active_tab_mut() {
+            Self::toggle_middle_scroll_slot(&mut tab.code_middle_scroll, position);
+            if tab.code_middle_scroll.is_some() {
+                self.schedule_code_middle_scroll_tick(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn clear_code_middle_scroll(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab_mut()
+            && tab.code_middle_scroll.take().is_some()
+        {
+            cx.notify();
+        }
+    }
+
+    fn update_code_middle_scroll(
+        &mut self,
+        position: Point<Pixels>,
+        middle_held: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.active_tab_mut()
+            && Self::update_middle_scroll_slot(&mut tab.code_middle_scroll, position, middle_held)
+        {
+            self.schedule_code_middle_scroll_tick(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn finish_code_middle_scroll(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab_mut()
+            && Self::finish_middle_scroll_slot(&mut tab.code_middle_scroll)
+        {
+            cx.notify();
+        }
     }
 
     fn toggle_middle_scroll_slot(slot: &mut Option<MiddleScrollState>, position: Point<Pixels>) {
@@ -3751,7 +3914,7 @@ impl CodeWorkbenchView {
             return None;
         };
         let preview = self.render_active_dual_mode_preview(view, window, cx)?;
-        let editor = Self::render_editor(tab, &self.settings, &self.trackpad_scroll_filter, cx);
+        let editor = self.render_editor(tab, view, cx);
         let palette = OxideTheme::read(cx).palette;
         let prefix = kind.element_prefix();
         let split_id = format!("{prefix}-split");
@@ -6556,6 +6719,10 @@ impl Render for CodeWorkbenchView {
                             handled = true;
                             cx.stop_propagation();
                         }
+                        if tab.code_middle_scroll.take().is_some() {
+                            handled = true;
+                            cx.stop_propagation();
+                        }
                     }
                     if handled {
                         cx.notify();
@@ -7179,12 +7346,7 @@ impl Render for CodeWorkbenchView {
                                             .child("File truncated at 1 MiB (read-only)."),
                                     )
                                 })
-                                .child(Self::render_editor(
-                                    tab,
-                                    &self.settings,
-                                    &self.trackpad_scroll_filter,
-                                    cx,
-                                ))
+                                .child(self.render_editor(tab, &view, cx))
                                 .into_any_element()
                         }
                     } else {

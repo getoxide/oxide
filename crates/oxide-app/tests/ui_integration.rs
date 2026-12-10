@@ -2750,6 +2750,72 @@ fn code_workbench_markdown_centered_links_anchors_and_shields_badges(cx: &mut Te
 }
 
 #[gpui_kit::test]
+fn code_workbench_editor_middle_click_autoscroll_vertical_and_horizontal(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("editor-middle-scroll");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let long_segment = "long_identifier_".repeat(20);
+    let mut body = format!("let first = \"{long_segment}\";\n");
+    for i in 0..90 {
+        body.push_str(&format!("let line_{i} = \"{long_segment}\";\n"));
+    }
+    std::fs::write(repo_dir.join("main.rs"), body).expect("write main.rs");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, wb) = open_test_window(cx, 700., 450., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let editor_bounds = window.find("code-editor-view").bounds();
+        let origin = editor_bounds.center();
+        window.pointer_down(origin, MouseButton::Middle, cx);
+        window.pointer_move(
+            point(origin.x + px(90.), origin.y + px(90.)),
+            Some(MouseButton::Middle),
+            cx,
+        );
+        for frame in 0..6 {
+            let ran = window.simulate_next_frame(cx);
+            assert!(
+                ran > 0,
+                "expected code middle-scroll frame {frame} to be scheduled"
+            );
+            window.render_frame(cx);
+        }
+        window.pointer_up(
+            point(origin.x + px(90.), origin.y + px(90.)),
+            MouseButton::Middle,
+            cx,
+        );
+        let offset = wb
+            .read(cx)
+            .active_editor_state()
+            .expect("editor state")
+            .read(cx)
+            .scroll_offset();
+        assert!(
+            offset.y < px(-10.) && offset.x < px(-10.),
+            "expected editor middle-click autoscroll in both axes: {offset:?}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn code_workbench_markdown_middle_click_autoscroll(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().expect("tempdir");
     let core = Arc::new(Core::open(temp.path()).expect("open core"));

@@ -33,13 +33,12 @@ const MIDDLE_SCROLL_DEADZONE: f32 = 10.0;
 const MIDDLE_SCROLL_GAIN: f32 = 0.24;
 const MIDDLE_SCROLL_MAX_STEP: f32 = 48.0;
 
-/// Steps a middle-click autoscroll handle; returns `true` when actively scrolling outside deadzone.
-pub(crate) fn step_middle_scroll(
+/// Computes per-frame `(vx, vy)` scroll deltas for a middle-click autoscroll state.
+pub(crate) fn middle_scroll_velocity(
     state: MiddleScrollState,
-    handle: &ScrollHandle,
     allow_x: bool,
     allow_y: bool,
-) -> bool {
+) -> (f32, f32) {
     let dx = f32::from(state.cursor.x - state.origin.x);
     let dy = f32::from(state.cursor.y - state.origin.y);
     let step = |delta: f32| -> f32 {
@@ -52,8 +51,20 @@ pub(crate) fn step_middle_scroll(
                     .clamp(0.0, MIDDLE_SCROLL_MAX_STEP)
         }
     };
-    let vx = if allow_x { step(dx) } else { 0.0 };
-    let vy = if allow_y { step(dy) } else { 0.0 };
+    (
+        if allow_x { step(dx) } else { 0.0 },
+        if allow_y { step(dy) } else { 0.0 },
+    )
+}
+
+/// Steps a middle-click autoscroll handle; returns `true` when actively scrolling outside deadzone.
+pub(crate) fn step_middle_scroll(
+    state: MiddleScrollState,
+    handle: &ScrollHandle,
+    allow_x: bool,
+    allow_y: bool,
+) -> bool {
+    let (vx, vy) = middle_scroll_velocity(state, allow_x, allow_y);
     if vx == 0.0 && vy == 0.0 {
         return false;
     }
