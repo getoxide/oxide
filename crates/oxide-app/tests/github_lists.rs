@@ -343,3 +343,53 @@ fn the_issue_filter_is_a_state_choice_and_an_assigned_to_me_toggle(cx: &mut Test
         );
     });
 }
+
+/// Every row shown in `list_id` ends before the scrollbar gutter begins.
+fn assert_scrollbar_clear_of_rows(
+    f: &Fixture,
+    cx: &mut TestAppContext,
+    list_id: &str,
+    prefix: &str,
+    count: u32,
+) {
+    f.update(cx, |window, _| {
+        let gutter = window.find(format!("{list_id}-scrollbar")).bounds();
+        let list = window.find(list_id.to_string()).bounds();
+        assert!(
+            gutter.size.width > gpui_kit::px(0.0),
+            "the list has a scrollbar gutter"
+        );
+        assert!(
+            gutter.right() <= list.right(),
+            "the gutter sits inside the list"
+        );
+        let mut seen = 0;
+        for n in 1..=count {
+            if let Some(row) = window.try_find(format!("{prefix}{n}")) {
+                seen += 1;
+                assert!(
+                    row.bounds().right() <= gutter.left(),
+                    "{prefix}{n} {:?} runs under the scrollbar {gutter:?}",
+                    row.bounds()
+                );
+            }
+        }
+        assert!(seen > 0, "rows are shown");
+    });
+}
+
+#[gpui_kit::test]
+fn no_scrollbar_covers_a_row(cx: &mut TestAppContext) {
+    let mut issues = many_issues(30);
+    issues[0]["labels"] = serde_json::json!([
+        {"name": "a very long label name that runs to the edge", "color": "cfd3d7"},
+        {"name": "another long label", "color": "0075ca"},
+    ]);
+    let f = open_panel(cx, &issues_state(&issues));
+    assert_scrollbar_clear_of_rows(&f, cx, "issues-list-scroll", "issue-row-", 30);
+
+    let f = open_panel(cx, &prs_state(&many_prs(30)));
+    f.update(cx, |window, cx| window.click("dock-tab-prs", cx));
+    cx.run_until_parked();
+    assert_scrollbar_clear_of_rows(&f, cx, "prs-list-scroll", "pr-row-", 30);
+}
