@@ -90,6 +90,8 @@ pub const REPORT_ISSUE_URL: &str = "https://github.com/getoxide/oxide/issues";
 pub const WORKSPACE_CONTEXT: &str = "OxideWorkspace";
 pub const TERMINAL_CONTEXT: &str = "OxideTerminal";
 pub const CODE_CONTEXT: &str = "OxideCode";
+/// Set on Settings › Shortcuts while it records, so pressed keys are recorded, not run.
+pub const SHORTCUT_RECORDER_CONTEXT: &str = "OxideShortcutRecorder";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -894,6 +896,47 @@ impl ShortcutsGlobal {
     }
 }
 
+/// Keys no shortcut can take: the Terminal's interrupt, and Oxide's fixed app keys.
+fn reserved_reason(candidate: &ParsedShortcut, is_mac: bool) -> Option<&'static str> {
+    let mut reserved = vec![
+        (
+            "Ctrl+C",
+            "is reserved: it interrupts the program running in a Terminal.",
+        ),
+        ("Mod+Q", "is reserved for Quit Oxide."),
+    ];
+    if is_mac {
+        reserved.push(("Mod+H", "is reserved for Hide Oxide."));
+        reserved.push(("Mod+M", "is reserved for Minimize."));
+    }
+    reserved.into_iter().find_map(|(binding, reason)| {
+        ParsedShortcut::parse(binding)
+            .is_some_and(|key| key.same_on_os(candidate, is_mac))
+            .then_some(reason)
+    })
+}
+
+/// Why `candidate` cannot become the shortcut of `target`, as one sentence for the row being
+/// edited: the key is reserved, or another action already uses it. `None` when it is free.
+pub fn shortcut_refusal(
+    shortcuts: &ShortcutsGlobal,
+    target: ShortcutActionId,
+    candidate: &str,
+    is_mac: bool,
+) -> Option<String> {
+    let parsed = ParsedShortcut::parse(candidate)?;
+    let formatted = format_shortcut(candidate, is_mac);
+    if let Some(reason) = reserved_reason(&parsed, is_mac) {
+        return Some(format!("{formatted} {reason}"));
+    }
+    let other = SHORTCUT_SPECS.iter().find(|spec| {
+        spec.id != target
+            && ParsedShortcut::parse(shortcuts.binding(spec.id))
+                .is_some_and(|bound| bound.same_on_os(&parsed, is_mac))
+    })?;
+    Some(format!("{formatted} is already bound to {}.", other.label))
+}
+
 fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
     match id {
         ShortcutActionId::OpenSettings => Box::new(OpenSettings),
@@ -987,7 +1030,7 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
                 if parsed.is_terminal_conflict(is_mac) && !shortcuts.is_explicit_override(spec.id) {
                     format!("{WORKSPACE_CONTEXT} && !{TERMINAL_CONTEXT}")
                 } else {
-                    WORKSPACE_CONTEXT.to_string()
+                    format!("{WORKSPACE_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}")
                 }
             }
             ShortcutScope::Code => CODE_CONTEXT.to_string(),
@@ -1073,12 +1116,17 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         }
     }
 
+    let not_recording = KeyBindingContextPredicate::parse(&format!("!{SHORTCUT_RECORDER_CONTEXT}"))
+        .ok()
+        .map(Rc::new);
     let quit_predicate = if cfg!(target_os = "macos") {
-        None
+        not_recording.clone()
     } else {
-        KeyBindingContextPredicate::parse(&format!("!{TERMINAL_CONTEXT}"))
-            .ok()
-            .map(Rc::new)
+        KeyBindingContextPredicate::parse(&format!(
+            "!{TERMINAL_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}"
+        ))
+        .ok()
+        .map(Rc::new)
     };
     if let Ok(binding) = KeyBinding::load(
         "secondary-q",
@@ -1098,7 +1146,9 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
             ("alt-cmd-h", Box::new(HideOtherApps)),
             ("cmd-m", Box::new(MinimizeWindow)),
         ] {
-            if let Ok(binding) = KeyBinding::load(keystroke, action, None, false, None, cx) {
+            if let Ok(binding) =
+                KeyBinding::load(keystroke, action, not_recording.clone(), false, None, cx)
+            {
                 bindings.push(binding);
             }
         }
@@ -1709,6 +1759,41 @@ mod tests {
                 assert_eq!(actions_for("ctrl-shift-n"), vec![NewTerminalPicker.name()]);
             }
         });
+    }
+
+    #[test]
+    fn recording_refuses_ctrl_c_and_duplicates_with_one_sentence() {
+        let shortcuts = ShortcutsGlobal::from_overrides(BTreeMap::new());
+        let refuse = |candidate: &str, is_mac: bool| {
+            shortcut_refusal(&shortcuts, ShortcutActionId::NewTerminal, candidate, is_mac)
+        };
+
+        // Ctrl+C interrupts the Terminal's program on every OS (Linux records it as Mod+C).
+        assert_eq!(
+            refuse("Ctrl+C", true).as_deref(),
+            Some("⌃C is reserved: it interrupts the program running in a Terminal.")
+        );
+        assert_eq!(
+            refuse("Mod+C", false).as_deref(),
+            Some("Ctrl+C is reserved: it interrupts the program running in a Terminal.")
+        );
+        assert_eq!(
+            refuse("Mod+Q", true).as_deref(),
+            Some("⌘Q is reserved for Quit Oxide.")
+        );
+
+        assert_eq!(
+            refuse("Mod+,", true).as_deref(),
+            Some("⌘, is already bound to Open Settings.")
+        );
+        assert_eq!(
+            refuse("Mod+,", false).as_deref(),
+            Some("Ctrl+, is already bound to Open Settings.")
+        );
+
+        // A free key, or the row's own key, is accepted.
+        assert_eq!(refuse("Mod+Shift+Y", true), None);
+        assert_eq!(refuse("Mod+Shift+T", true), None);
     }
 
     #[test]

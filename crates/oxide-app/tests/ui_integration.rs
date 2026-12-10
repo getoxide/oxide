@@ -7757,6 +7757,92 @@ fn new_terminal_picker_escape_restores_terminal_focus(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn shortcut_recording_records_keys_and_refuses_taken_ones_on_the_row(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let user_home = temp.path().join("user-home");
+    std::fs::create_dir_all(&user_home).expect("user home");
+    let core = Arc::new(
+        Core::open_with_user_home(temp.path().join("oxide"), user_home).expect("open core"),
+    );
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, _shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+    let (mod_key, new_terminal_keys) = if cfg!(target_os = "macos") {
+        ("cmd", "cmd-n")
+    } else {
+        ("ctrl", "ctrl-shift-n")
+    };
+    let binding = |cx: &mut TestAppContext, id: ShortcutActionId| {
+        cx.update(|cx| cx.global::<ShortcutsGlobal>().binding(id).to_string())
+    };
+    let new_terminal_default = binding(cx, ShortcutActionId::NewTerminalPicker);
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("titlebar-open-settings", cx);
+    })
+    .expect("update window");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-tab-shortcuts", cx);
+        window.render_frame(cx);
+        window.click("sc-bind-NewTerminalPicker", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("sc-recording").is_some(),
+            "recording starts"
+        );
+    })
+    .expect("update window");
+
+    // While recording, the New terminal keys are recorded and do not open the picker.
+    cx.simulate_keystrokes(handle, new_terminal_keys);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("new-terminal-picker").is_none());
+        assert!(window.try_find("sc-recording").is_none(), "recording ends");
+    })
+    .expect("update window");
+    assert_eq!(
+        binding(cx, ShortcutActionId::NewTerminalPicker),
+        new_terminal_default
+    );
+
+    // A free combination is recorded on the row being edited.
+    cx.update_window(handle, |_, window, cx| {
+        window.click("sc-bind-NewTerminal", cx);
+    })
+    .expect("update window");
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-y"));
+    assert_eq!(binding(cx, ShortcutActionId::NewTerminal), "Mod+Shift+Y");
+
+    // A key another action uses is refused next to the edited row and changes nothing.
+    cx.update_window(handle, |_, window, cx| {
+        window.click("sc-bind-NewTerminal", cx);
+    })
+    .expect("update window");
+    cx.simulate_keystrokes(handle, new_terminal_keys);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("new-terminal-picker").is_none());
+        assert!(window.try_find("sc-error-NewTerminal").is_some());
+        assert!(window.try_find("sc-error-NewTerminalPicker").is_none());
+    })
+    .expect("update window");
+    assert_eq!(binding(cx, ShortcutActionId::NewTerminal), "Mod+Shift+Y");
+
+    // Ctrl+C stays with the Terminal.
+    cx.simulate_keystrokes(handle, "ctrl-c");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("sc-error-NewTerminal").is_some());
+    })
+    .expect("update window");
+    assert_eq!(binding(cx, ShortcutActionId::NewTerminal), "Mod+Shift+Y");
+}
+
+#[gpui_kit::test]
 fn smooth_wheel_scrolling_animates_across_frames_and_settles(cx: &mut TestAppContext) {
     use gpui_kit::{
         InteractiveElement as _, PlatformInput, ScrollDelta, ScrollEvent, ScrollHandle,
