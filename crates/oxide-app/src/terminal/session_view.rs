@@ -3281,6 +3281,7 @@ impl Render for TerminalSessionView {
                                     .child(
                                         v_flex()
                                             .id(("terminal-block", ix))
+                                            .test_support()
                                             .group("terminal-block")
                                             .relative()
                                             .w_full()
@@ -3338,13 +3339,14 @@ impl Render for TerminalSessionView {
                                                     ("ctx-blk-copy-output", ix),
                                                     "Copy output",
                                                     None,
-                                                    !has_output,
+                                                    false,
                                                     move |_, _, cx| {
                                                         v_copy_out.update(cx, |this, cx| {
                                                             this.copy_block_output(&token_out, cx);
                                                         });
                                                     },
-                                                ))
+                                                )
+                                                .disabled(!has_output))
                                                 .separator()
                                                 .item(context_menu_item(
                                                     ("ctx-blk-clear", ix),
@@ -4273,6 +4275,32 @@ mod tests {
             window.render_frame(cx);
             assert!(window.try_find("terminal-sticky-command").is_none());
         });
+    }
+
+    /// Whether the block menu's "Copy output" is disabled, for the block at `ix`.
+    fn copy_output_disabled(window: &mut gpui_kit::VisualTestContext, ix: usize) -> bool {
+        use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+        window.update(|window, cx| window.right_click(("terminal-block", ix), cx));
+        window.run_until_parked();
+        window.update(|window, cx| {
+            window.render_frame(cx);
+            let item = window.find_by_label("Copy output");
+            window.press("escape", cx);
+            item.disabled() == Some(true)
+        })
+    }
+
+    #[gpui_kit::test]
+    async fn copy_output_is_disabled_on_a_block_with_no_output(cx: &mut gpui_kit::TestAppContext) {
+        let (view, window, _) = view_reporting_running(cx);
+        start_and_wait(&view, window, "true");
+        end_block(&view, window, "true", 0);
+        start_and_wait(&view, window, "echo");
+        print_lines(&view, window, 1);
+        end_block(&view, window, "echo", 0);
+
+        assert!(copy_output_disabled(window, 0));
+        assert!(!copy_output_disabled(window, 1));
     }
 
     #[gpui_kit::test]
