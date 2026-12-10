@@ -8370,3 +8370,123 @@ fn missing_gh_says_so_and_offers_the_install_step(cx: &mut TestAppContext) {
     });
     assert!(shows(cx, handle, "issues-gh-recheck"));
 }
+
+fn one_issue_state() -> serde_json::Value {
+    serde_json::json!({
+        "auth": "ok",
+        "viewer": "me",
+        "issues": [{
+            "number": 1,
+            "title": "Synthetic issue",
+            "body": "Synthetic body",
+            "state": "OPEN",
+            "stateReason": "",
+            "author": {"login": "me"},
+            "url": "https://github.com/fake/repo/issues/1",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "comments": [],
+            "assignees": [],
+            "labels": []
+        }]
+    })
+}
+
+fn write_gh_state(temp: &tempfile::TempDir, state: &serde_json::Value) {
+    std::fs::write(temp.path().join("bin/state.json"), state.to_string()).expect("write gh state");
+}
+
+#[gpui_kit::test]
+fn a_transient_github_error_offers_reload_and_goes_once_github_answers(cx: &mut TestAppContext) {
+    let mut state = one_issue_state();
+    state["fail"] = serde_json::json!({
+        "issue list": "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com"
+    });
+    let (temp, handle, _shell, _project_id) = github_surface_fixture(cx, Some(state));
+    cx.update_window(handle, |_, window, cx| {
+        window.click("titlebar-toggle-dock", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    wait_until(cx, "the list error offers Reload", |cx| {
+        shows(cx, handle, "issues-error-reload")
+    });
+    assert!(!shows(cx, handle, "issue-row-1"));
+
+    write_gh_state(&temp, &one_issue_state());
+    cx.update_window(handle, |_, window, cx| {
+        window.click("issues-error-reload", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    wait_until(cx, "the list loads after Reload", |cx| {
+        shows(cx, handle, "issue-row-1")
+    });
+    assert!(!shows(cx, handle, "issues-error"));
+}
+
+#[gpui_kit::test]
+fn a_failed_github_action_says_so_next_to_it_and_goes_once_it_works(cx: &mut TestAppContext) {
+    let mut state = one_issue_state();
+    state["fail"] = serde_json::json!({
+        "issue close": "GraphQL: Resource not accessible by integration (closeIssue)"
+    });
+    let (temp, handle, _shell, _project_id) = github_surface_fixture(cx, Some(state));
+    cx.update_window(handle, |_, window, cx| {
+        window.click("titlebar-toggle-dock", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    wait_until(cx, "the issue is listed", |cx| {
+        shows(cx, handle, "issue-row-1")
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.click("issue-row-1", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    wait_until(cx, "the close action shows", |cx| {
+        shows(cx, handle, "issue-close-split-main")
+    });
+
+    let click_close = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.click("issue-close-split-main", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    };
+    click_close(cx);
+    wait_until(cx, "the close error shows", |cx| {
+        shows(cx, handle, "issues-error")
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let error = window.find("issues-error").bounds();
+        let action = window.find("issue-close-split-main").bounds();
+        let gap = if error.bottom() <= action.top() {
+            action.top() - error.bottom()
+        } else {
+            error.top() - action.bottom()
+        };
+        assert!(
+            gap >= px(0.0) && gap <= px(16.0),
+            "the error sits next to the action: {error:?} vs {action:?}"
+        );
+        // A non-transient failure has nothing to reload.
+        assert!(window.try_find("issues-error-reload").is_none());
+        window.click("issues-error-dismiss", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("issues-error").is_none(), "dismissed");
+    })
+    .unwrap();
+
+    click_close(cx);
+    wait_until(cx, "the close error shows again", |cx| {
+        shows(cx, handle, "issues-error")
+    });
+    write_gh_state(&temp, &one_issue_state());
+    click_close(cx);
+    wait_until(cx, "the error goes once closing works", |cx| {
+        !shows(cx, handle, "issues-error")
+    });
+}

@@ -44,6 +44,7 @@ use super::logic::{
 use super::merged_pr_linger_duration;
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core};
+use crate::shared::action_error::{ActionError, ErrorPlace, render_action_error};
 use crate::shared::avatar::render_avatar;
 use crate::shared::gh_setup::{gh_setup, render_gh_setup};
 use crate::shared::github_cache::GithubProjectCache;
@@ -308,7 +309,7 @@ pub struct PullRequestsSurface {
     awaiting_prefetch: bool,
     list_request_id: u64,
     _list_fetch_task: Option<Task<()>>,
-    error: Option<String>,
+    error: Option<ActionError>,
     recently_merged: Vec<RecentlyMergedPr>,
 
     detail: Option<Arc<PullRequestDetail>>,
@@ -464,7 +465,12 @@ impl PullRequestsSurface {
                     return;
                 };
                 if cache.read(cx).last_updated_project() == Some(pid) {
-                    this.hydrate_from_cache(pid, cx);
+                    let was_waiting = this.awaiting_prefetch;
+                    let (has_data, _, prefetching) = this.hydrate_from_cache(pid, cx);
+                    // The prefetch drops its errors: fetch again here, so a failure is shown.
+                    if was_waiting && !has_data && !prefetching {
+                        this.refresh(cx);
+                    }
                     cx.notify();
                 }
             }));
@@ -882,6 +888,37 @@ impl PullRequestsSurface {
         }
     }
 
+    /// The error shown at `place`, if the last failure happened there.
+    fn render_error(&self, place: ErrorPlace, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let error = self.error.as_ref().filter(|e| e.place() == place)?;
+        let dismiss = cx.entity().downgrade();
+        let reload = cx.entity().downgrade();
+        Some(render_action_error(
+            "prs",
+            error,
+            Box::new(move |_, _, cx| {
+                let _ = dismiss.update(cx, |this, cx| {
+                    this.error = None;
+                    cx.notify();
+                });
+            }),
+            Box::new(move |_, _, cx| {
+                let _ = reload.update(cx, |this, cx| this.reload(cx));
+            }),
+            cx,
+        ))
+    }
+
+    /// Fetches what the Surface shows again, after a failure that may have passed.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        self.error = None;
+        match self.mode {
+            PrMode::Detail(number) => self.fetch_detail(number, cx),
+            _ => self.refresh(cx),
+        }
+        cx.notify();
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let Some(pid) = self.project_id else {
             return;
@@ -915,7 +952,7 @@ impl PullRequestsSurface {
                     }
                     Err(err) => {
                         this.loading = false;
-                        this.error = Some(err.to_string());
+                        this.error = Some(ActionError::from_core(ErrorPlace::Page, &err));
                     }
                 }
                 cx.notify();
@@ -976,7 +1013,7 @@ impl PullRequestsSurface {
                     Ok(list) => {
                         this.replace_list(list, list_key, cx);
                     }
-                    Err(err) => this.error = Some(err.to_string()),
+                    Err(err) => this.error = Some(ActionError::from_core(ErrorPlace::Page, &err)),
                 }
                 cx.notify();
             },
@@ -1101,7 +1138,7 @@ impl PullRequestsSurface {
                     .as_ref()
                     .is_none_or(|d| d.pull_request.number != number)
                 {
-                    self.error = Some(err.to_string());
+                    self.error = Some(ActionError::from_core(ErrorPlace::Page, &err));
                 }
             }
         }
@@ -1276,7 +1313,7 @@ impl PullRequestsSurface {
                             });
                         });
                     }
-                    Err(err) => this.error = Some(err.to_string()),
+                    Err(err) => this.error = Some(ActionError::from_core(ErrorPlace::Create, &err)),
                 }
                 cx.notify();
             },
@@ -1337,7 +1374,10 @@ impl PullRequestsSurface {
         };
         let title = self.create_title_input.read(cx).value().trim().to_string();
         if title.is_empty() {
-            self.error = Some("Enter a pull request title.".to_string());
+            self.error = Some(ActionError::said(
+                ErrorPlace::Create,
+                "Enter a pull request title.",
+            ));
             cx.notify();
             return;
         }
@@ -1366,7 +1406,10 @@ impl PullRequestsSurface {
                         this.load_list(cx);
                     }
                     Err(err) => {
-                        this.error = Some(format_create_pr_error(&err.to_string()));
+                        this.error = Some(ActionError::said(
+                            ErrorPlace::Create,
+                            format_create_pr_error(&err.to_string()),
+                        ));
                         cx.notify();
                     }
                 }
@@ -1395,7 +1438,7 @@ impl PullRequestsSurface {
             move |this, result, cx| {
                 this.submitting = false;
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.error = Some(ActionError::from_core(ErrorPlace::Comment, &err));
                     cx.notify();
                 } else {
                     this.fetch_detail(number, cx);
@@ -1427,7 +1470,7 @@ impl PullRequestsSurface {
                 this.submitting = false;
                 this.merge_in_flight = None;
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.error = Some(ActionError::from_core(ErrorPlace::Footer, &err));
                     cx.notify();
                 } else if auto {
                     this.auto_merge = true;
@@ -1492,7 +1535,7 @@ impl PullRequestsSurface {
                 this.submitting = false;
                 this.merge_in_flight = None;
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.error = Some(ActionError::from_core(ErrorPlace::Footer, &err));
                     cx.notify();
                 } else {
                     this.auto_merge = false;
@@ -1518,7 +1561,7 @@ impl PullRequestsSurface {
             move |this, result, cx| {
                 this.submitting = false;
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.error = Some(ActionError::from_core(ErrorPlace::Page, &err));
                     cx.notify();
                 } else {
                     if let Some(cache) = GithubProjectCache::try_entity(cx) {
@@ -1550,7 +1593,7 @@ impl PullRequestsSurface {
             move |this, result, cx| {
                 this.submitting = false;
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.error = Some(ActionError::from_core(ErrorPlace::Footer, &err));
                     cx.notify();
                 } else {
                     if let Some(cache) = GithubProjectCache::try_entity(cx) {
@@ -1578,7 +1621,7 @@ impl PullRequestsSurface {
             move |this, result, cx| {
                 this.submitting = false;
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.error = Some(ActionError::from_core(ErrorPlace::Footer, &err));
                     cx.notify();
                 } else {
                     if let Some(cache) = GithubProjectCache::try_entity(cx) {
@@ -1605,7 +1648,7 @@ impl PullRequestsSurface {
             move |this, result, cx| {
                 this.submitting = false;
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.error = Some(ActionError::from_core(ErrorPlace::Footer, &err));
                     cx.notify();
                 } else {
                     this.fetch_detail(number, cx);
@@ -1624,7 +1667,7 @@ impl PullRequestsSurface {
             move |core| core.edit_pull_request(pid, number, &edit),
             move |this, result, cx| {
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.error = Some(ActionError::from_core(ErrorPlace::Page, &err));
                     cx.notify();
                 } else {
                     this.fetch_detail(number, cx);
@@ -1676,7 +1719,7 @@ impl PullRequestsSurface {
             move |core| core.toggle_reaction(pid, &subject_id, content, add),
             move |this, result, cx| {
                 if let Err(err) = result {
-                    this.error = Some(err.to_string());
+                    this.error = Some(ActionError::from_core(ErrorPlace::Page, &err));
                     this.fetch_detail(number, cx);
                 }
             },
@@ -1875,7 +1918,7 @@ impl PullRequestsSurface {
                         move |core| core.edit_comment(pid, &id, &body),
                         move |this, res, cx| {
                             if let Err(e) = res {
-                                this.error = Some(e.to_string());
+                                this.error = Some(ActionError::from_core(ErrorPlace::Page, &e));
                                 cx.notify();
                             } else {
                                 this.fetch_detail(number, cx);
@@ -1915,7 +1958,7 @@ impl PullRequestsSurface {
                         move |core| core.delete_comment(pid, &id),
                         move |this, res, cx| {
                             if let Err(e) = res {
-                                this.error = Some(e.to_string());
+                                this.error = Some(ActionError::from_core(ErrorPlace::Page, &e));
                                 cx.notify();
                             } else {
                                 this.fetch_detail(number, cx);
@@ -2096,16 +2139,7 @@ impl Render for PullRequestsSurface {
                                 ),
                             ),
                     )
-                    .when_some(self.error.clone(), |col, err| {
-                        col.child(
-                            div()
-                                .px_3()
-                                .py_1p5()
-                                .text_xs()
-                                .text_color(palette.error)
-                                .child(err),
-                        )
-                    })
+                    .children(self.render_error(ErrorPlace::Page, cx))
                     .child({
                         let visible_count = self.visible_pr_count();
                         let has_visible_prs = visible_count > 0;
@@ -2544,9 +2578,7 @@ impl PullRequestsSurface {
                                 )
                             }),
                     )
-                    .when_some(self.error.clone(), |col, err| {
-                        col.child(div().text_xs().text_color(palette.error).child(err))
-                    })
+                    .children(self.render_error(ErrorPlace::Create, cx))
                     .child(
                         Button::new("pr-create-submit")
                             .primary()
@@ -2918,6 +2950,7 @@ impl PullRequestsSurface {
                 .min_h_0()
                 .w_full()
                 .child(scroll_area)
+                .children(self.render_error(ErrorPlace::Footer, cx))
                 .child(footer)
                 .into_any_element()
         } else if self.detail_loading {
@@ -2961,16 +2994,7 @@ impl PullRequestsSurface {
             .size_full()
             .bg(palette.background)
             .child(nav)
-            .when_some(self.error.clone(), |col, err| {
-                col.child(
-                    div()
-                        .px_3()
-                        .py_1p5()
-                        .text_xs()
-                        .text_color(palette.error)
-                        .child(err),
-                )
-            })
+            .children(self.render_error(ErrorPlace::Page, cx))
             .child(body_and_footer)
             .into_any_element()
     }
@@ -3372,6 +3396,7 @@ impl PullRequestsSurface {
         let entity_comment_preview = cx.entity();
         let entity_comment_submit = cx.entity();
 
+        let comment_error = self.render_error(ErrorPlace::Comment, cx);
         h_flex()
             .id(("pr-slot-composer", number as usize))
             .w_full()
@@ -3424,7 +3449,8 @@ impl PullRequestsSurface {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.submit_comment(number, window, cx);
                             })),
-                    ),
+                    )
+                    .children(comment_error),
             )
             .into_any_element()
     }
