@@ -1169,9 +1169,9 @@ fn kbd(p: OxidePalette, text: impl Into<SharedString>) -> AnyElement {
         .justify_center()
         .min_w(rems(1.375))
         .h(rems(1.375))
-        .px(px(6.0))
+        .px_2()
         .py_0()
-        .rounded(px(5.0))
+        .rounded_md()
         .border_1()
         .border_color(p.element_border)
         .bg(p.elevated)
@@ -1290,7 +1290,7 @@ impl SettingsView {
                             .h_full()
                             .p(space::SM)
                             .items_end()
-                            .rounded_l(px(5.0))
+                            .rounded_l_md()
                             .bg(dark.editor_bg)
                             .child(aa(dark.editor_fg)),
                     )
@@ -1301,7 +1301,7 @@ impl SettingsView {
                             .p(space::SM)
                             .items_end()
                             .justify_end()
-                            .rounded_r(px(5.0))
+                            .rounded_r_md()
                             .bg(light.editor_bg)
                             .child(dots(&light)),
                     )
@@ -1341,7 +1341,7 @@ impl SettingsView {
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap_2()
             .px(px(if selected { 5.0 } else { 6.0 }))
             .pt(px(if selected { 5.0 } else { 6.0 }))
             .pb(px(if selected { 7.0 } else { 8.0 }))
@@ -1747,7 +1747,7 @@ impl SettingsView {
                 let lang_remove = tool.language.clone();
                 let is_custom = tool.custom;
                 let right = h_flex()
-                    .gap(px(6.0))
+                    .gap_2()
                     .items_center()
                     .flex_none()
                     .child(pill(p, pill_kind, pill_label, None))
@@ -1835,7 +1835,7 @@ impl SettingsView {
 
         v_flex()
             .w_full()
-            .gap(px(6.0))
+            .gap_2()
             .child(group_title(p, "Indentation"))
             .child(indentation)
             .child(group_title(p, "Display"))
@@ -1846,7 +1846,7 @@ impl SettingsView {
             .child(language_servers)
             .child(
                 div()
-                    .mt(px(6.0))
+                    .mt_1()
                     .child(h_flex().w_full().justify_end().child(button(
                         "code-restore-defaults",
                         "Restore defaults",
@@ -1935,7 +1935,7 @@ impl SettingsView {
         let toolbar = h_flex()
             .w_full()
             .items_center()
-            .gap(px(10.0))
+            .gap_2()
             .child(
                 div().flex_1().min_w_0().child(
                     Input::new(&self.shortcut_search).cleanable(true).prefix(
@@ -2021,8 +2021,8 @@ impl SettingsView {
                         .items_center()
                         .justify_between()
                         .gap(space::LG)
-                        .px(px(14.0))
-                        .py(px(10.0))
+                        .px_4()
+                        .py_2()
                         .child(
                             v_flex()
                                 .flex_1()
@@ -2062,7 +2062,7 @@ impl SettingsView {
                                         .min_w(rems(7.0))
                                         .min_h(rems(1.875))
                                         .px(space::SM)
-                                        .py(px(3.0))
+                                        .py_1()
                                         .gap(space::XS)
                                         .items_center()
                                         .justify_center()
@@ -2139,7 +2139,7 @@ impl SettingsView {
             groups.push(
                 v_flex()
                     .w_full()
-                    .gap(px(6.0))
+                    .gap_2()
                     .child(
                         div()
                             .text_size(text::XS)
@@ -2361,7 +2361,7 @@ impl SettingsView {
             .is_some_and(|t| t.iter().any(|tool| !tool.installed && !tool.can_install));
         v_flex()
             .w_full()
-            .gap(px(10.0))
+            .gap_2()
             .child(card(p, vec![account_row]))
             .child(group_title(p, "Pull requests"))
             .child(card(

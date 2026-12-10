@@ -42,7 +42,7 @@ pub fn row(label: impl IntoElement, controls: impl IntoElement) -> AnyElement {
         .justify_between()
         .gap_x(space::LG)
         .px(space::LG)
-        .py(px(14.0))
+        .py_3()
         .child(label)
         .child(controls)
         .into_any_element()
@@ -54,7 +54,7 @@ pub fn block(content: impl IntoElement) -> AnyElement {
         .w_full()
         .gap(space::MD)
         .px(space::LG)
-        .py(px(14.0))
+        .py_3()
         .child(content)
         .into_any_element()
 }
@@ -191,7 +191,7 @@ pub fn pill(
         .h(rems(1.375))
         .px(space::SM)
         .py_0()
-        .gap(px(5.0))
+        .gap_1()
         .text_size(text::XS)
         .font_weight(FontWeight::MEDIUM)
         .when_some(icon, |el, icon| {

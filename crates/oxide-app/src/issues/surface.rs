@@ -69,6 +69,11 @@ use crate::workspace::model::WorkspaceModel;
 
 const SEARCH_DELAY_MS: u64 = 350;
 const AUTO_REFRESH_SECS: u64 = 60;
+/// Avatar size beside the description and the comments.
+const AUTHOR_AVATAR_PX: f32 = 24.0;
+/// Left inset that lines a body up with the text beside the author's avatar: the row inset
+/// (12 px), the avatar and the gap after it (8 px). An alignment, not a spacing step.
+const AVATAR_TEXT_INSET: gpui_kit::Pixels = px(12.0 + AUTHOR_AVATAR_PX + 8.0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IssuesMode {
@@ -1725,12 +1730,12 @@ impl IssuesSurface {
                     .child(
                         div()
                             .h(px(18.0))
-                            .px(px(6.0))
+                            .px_2()
                             .rounded_full()
                             .bg(palette.element)
                             .flex()
                             .items_center()
-                            .text_size(px(11.0))
+                            .text_xs()
                             .font_medium()
                             .text_color(palette.text_muted)
                             .child(count_label),
@@ -1783,7 +1788,7 @@ impl IssuesSurface {
                             .w_full()
                             .min_h(px(34.0))
                             .px_3()
-                            .py_1p5()
+                            .py_1()
                             .gap_2()
                             .items_center()
                             .when(idx > 0, |r| r.border_t_1().border_color(palette.border))
@@ -1810,12 +1815,12 @@ impl IssuesSurface {
                                 row.child(
                                     h_flex()
                                         .h(px(18.0))
-                                        .px(px(6.0))
-                                        .gap(px(3.0))
+                                        .px_2()
+                                        .gap_1()
                                         .items_center()
                                         .rounded_full()
                                         .bg(palette.tint(palette.error, 0.14))
-                                        .text_size(px(11.0))
+                                        .text_xs()
                                         .font_semibold()
                                         .text_color(palette.red_on_tint())
                                         .child(Icon::new(LucideIcon::Ban).size(px(10.0)))
@@ -1835,7 +1840,7 @@ impl IssuesSurface {
                             .child(
                                 div()
                                     .font_family(mono_font.clone())
-                                    .text_size(px(11.5))
+                                    .text_xs()
                                     .text_color(palette.text_disabled)
                                     .child(format!("#{}", item.number)),
                             )
@@ -1940,7 +1945,7 @@ impl Render for IssuesSurface {
                             .w_full()
                             .min_h(px(42.0))
                             .px_3()
-                            .py_1p5()
+                            .py_1()
                             .gap_2()
                             .items_center()
                             .bg(palette.surface)
@@ -2070,7 +2075,7 @@ impl Render for IssuesSurface {
                                 .id("issues-list-scroll")
                                 .flex_1()
                                 .min_h_0()
-                                .p_2p5()
+                                .p_2()
                                 .gap_2()
                                 .overflow_y_scrollbar()
                                 .when(show_skeleton, |col| {
@@ -2086,7 +2091,7 @@ impl Render for IssuesSurface {
                                             .w_full()
                                             .py_8()
                                             .px_4()
-                                            .gap_2p5()
+                                            .gap_2()
                                             .items_center()
                                             .justify_center()
                                             .child(
@@ -2387,7 +2392,7 @@ impl IssuesSurface {
                                 .id(SharedString::from(format!("issue-tpl-{idx}")))
                                 .test_support()
                                 .w_full()
-                                .py_2p5()
+                                .py_2()
                                 .px_2()
                                 .gap_3()
                                 .items_center()
@@ -2431,7 +2436,7 @@ impl IssuesSurface {
                             h_flex()
                                 .id("issue-tpl-blank")
                                 .w_full()
-                                .py_2p5()
+                                .py_2()
                                 .px_2()
                                 .gap_3()
                                 .items_center()
@@ -2463,11 +2468,11 @@ impl IssuesSurface {
                                                 .when(!tset.blank_issues_enabled, |row| {
                                                     row.child(
                                                         div()
-                                                            .px_1p5()
+                                                            .px_2()
                                                             .rounded_full()
                                                             .border_1()
                                                             .border_color(palette.element_border)
-                                                            .text_size(px(10.5))
+                                                            .text_xs()
                                                             .text_color(palette.text_muted)
                                                             .child("Maintainers only"),
                                                     )
@@ -2496,7 +2501,7 @@ impl IssuesSurface {
                                     h_flex()
                                         .id(SharedString::from(format!("issue-contact-{idx}")))
                                         .w_full()
-                                        .py_2p5()
+                                        .py_2()
                                         .px_2()
                                         .gap_3()
                                         .items_center()
@@ -2704,7 +2709,7 @@ impl IssuesSurface {
                             self.render_template_form_fields(&elements, &md_ctx, cx)
                         } else {
                             v_flex()
-                                .gap_1p5()
+                                .gap_2()
                                 .child(
                                     div()
                                         .text_xs()
@@ -3648,21 +3653,21 @@ impl IssuesSurface {
                             .id("issue-detail-description")
                             .test_support()
                             .w_full()
-                            .gap_2p5()
+                            .gap_2()
                             .items_start()
-                            .child(
-                                div()
-                                    .mt(px(4.0))
-                                    .flex_shrink_0()
-                                    .child(render_avatar(&d.author, 24.0, pid, cx)),
-                            )
+                            .child(div().mt(px(4.0)).flex_shrink_0().child(render_avatar(
+                                &d.author,
+                                AUTHOR_AVATAR_PX,
+                                pid,
+                                cx,
+                            )))
                             .child(
                                 h_flex()
                                     .flex_1()
                                     .min_w_0()
-                                    .px_2p5()
-                                    .py_1p5()
-                                    .gap_1p5()
+                                    .px_3()
+                                    .py_1()
+                                    .gap_2()
                                     .items_center()
                                     .bg(palette.elevated)
                                     .border_color(palette.border)
@@ -3758,11 +3763,11 @@ impl IssuesSurface {
                     .w_full()
                     .px_3()
                     .pb_3()
-                    .pl(px(46.0))
+                    .pl(AVATAR_TEXT_INSET)
                     .child(
                         v_flex()
                             .w_full()
-                            .p_2p5()
+                            .p_2()
                             .gap_2()
                             .rounded_b(radius_lg)
                             .border_l_1()
@@ -3794,7 +3799,7 @@ impl IssuesSurface {
                             ))
                             .child(
                                 h_flex()
-                                    .gap_1p5()
+                                    .gap_2()
                                     .justify_end()
                                     .child(
                                         Button::new("issue-body-cancel")
@@ -3835,11 +3840,11 @@ impl IssuesSurface {
                 .id(("issue-slot-desc-empty", number as usize))
                 .w_full()
                 .px_3()
-                .pl(px(46.0))
+                .pl(AVATAR_TEXT_INSET)
                 .child(
                     div()
                         .w_full()
-                        .px_2p5()
+                        .px_3()
                         .py_2()
                         .border_l_1()
                         .border_r_1()
@@ -3888,11 +3893,11 @@ impl IssuesSurface {
                     .id(("issue-slot-desc-blk", block_idx))
                     .w_full()
                     .px_3()
-                    .pl(px(46.0))
+                    .pl(AVATAR_TEXT_INSET)
                     .child(
                         div()
                             .w_full()
-                            .px_2p5()
+                            .px_3()
                             .when(block_idx == 0, |el| el.pt_2())
                             .pb(pb)
                             .border_l_1()
@@ -3909,11 +3914,11 @@ impl IssuesSurface {
                 .w_full()
                 .px_3()
                 .pb_3()
-                .pl(px(46.0))
+                .pl(AVATAR_TEXT_INSET)
                 .child(
                     div()
                         .w_full()
-                        .px_2p5()
+                        .px_3()
                         .py_2()
                         .rounded_b(radius_lg)
                         .border_l_1()
@@ -4049,7 +4054,7 @@ impl IssuesSurface {
                     h_flex()
                         .id("issue-detail-conversation")
                         .test_support()
-                        .gap_1p5()
+                        .gap_2()
                         .items_center()
                         .child(
                             Icon::new(LucideIcon::MessageSquare)
@@ -4067,12 +4072,12 @@ impl IssuesSurface {
                             row.child(
                                 div()
                                     .h(px(18.0))
-                                    .px(px(6.0))
+                                    .px_2()
                                     .rounded_full()
                                     .bg(palette.element)
                                     .flex()
                                     .items_center()
-                                    .text_size(px(11.0))
+                                    .text_xs()
                                     .font_medium()
                                     .text_color(palette.text_muted)
                                     .child(cache.conversation_count.to_string()),
@@ -4167,12 +4172,12 @@ impl IssuesSurface {
             .gap_2()
             .items_start()
             .when(!d.viewer.is_empty(), |row| {
-                row.child(
-                    div()
-                        .mt(px(4.0))
-                        .flex_shrink_0()
-                        .child(render_avatar(&d.viewer, 24.0, pid, cx)),
-                )
+                row.child(div().mt(px(4.0)).flex_shrink_0().child(render_avatar(
+                    &d.viewer,
+                    AUTHOR_AVATAR_PX,
+                    pid,
+                    cx,
+                )))
             })
             .child(
                 v_flex()

@@ -1,17 +1,1 @@
-{
-  "crates/oxide-app/src/editor/files_view.rs": 12,
-  "crates/oxide-app/src/editor/workbench.rs": 28,
-  "crates/oxide-app/src/issues/surface.rs": 32,
-  "crates/oxide-app/src/pull_requests/surface.rs": 13,
-  "crates/oxide-app/src/settings/components.rs": 3,
-  "crates/oxide-app/src/settings/view.rs": 14,
-  "crates/oxide-app/src/shared/images.rs": 2,
-  "crates/oxide-app/src/shared/loading.rs": 29,
-  "crates/oxide-app/src/shared/markdown.rs": 4,
-  "crates/oxide-app/src/shared/markdown_editor.rs": 2,
-  "crates/oxide-app/src/shared/people.rs": 4,
-  "crates/oxide-app/src/shared/timeline.rs": 29,
-  "crates/oxide-app/src/terminal/history_modal.rs": 4,
-  "crates/oxide-app/src/terminal/session_view.rs": 31,
-  "crates/oxide-app/src/workspace/shell.rs": 4
-}
+{}

@@ -500,8 +500,8 @@ impl Render for QuickOpenModal {
                     .child(
                         h_flex()
                             .id("qo-goto-line-row")
-                            .px_2p5()
-                            .py_1p5()
+                            .px_3()
+                            .py_1()
                             .rounded(theme.radius)
                             .when(clickable, |el| {
                                 el.bg(theme.list_active)
@@ -553,8 +553,8 @@ impl Render for QuickOpenModal {
                         let dismiss_row = Rc::clone(&on_dismiss);
                         h_flex()
                             .id(("qo-row", idx))
-                            .px_2p5()
-                            .py_1p5()
+                            .px_3()
+                            .py_1()
                             .rounded(theme.radius)
                             .when(idx == selected, |el| el.bg(theme.list_active))
                             .hover(|el| el.bg(theme.list_hover))
@@ -786,7 +786,7 @@ impl Render for GoToSymbolModal {
             .child(if self.loading {
                 div()
                     .id("symbol-loading")
-                    .px_2p5()
+                    .px_3()
                     .py_2()
                     .text_xs()
                     .text_color(theme.muted_foreground)
@@ -796,7 +796,7 @@ impl Render for GoToSymbolModal {
                 div()
                     .id("symbol-unavailable")
                     .test_support()
-                    .px_2p5()
+                    .px_3()
                     .py_2()
                     .text_xs()
                     .text_color(theme.muted_foreground)
@@ -805,7 +805,7 @@ impl Render for GoToSymbolModal {
             } else if filtered.is_empty() {
                 div()
                     .id("symbol-empty")
-                    .px_2p5()
+                    .px_3()
                     .py_2()
                     .text_xs()
                     .text_color(theme.muted_foreground)
@@ -832,8 +832,8 @@ impl Render for GoToSymbolModal {
                         h_flex()
                             .id(("symbol-row", idx))
                             .test_support()
-                            .px_2p5()
-                            .py_1p5()
+                            .px_3()
+                            .py_1()
                             .rounded(theme.radius)
                             .justify_between()
                             .gap_2()
@@ -5069,7 +5069,7 @@ impl Render for CodeWorkbenchView {
                     )
                     .child(
                         h_flex()
-                            .px_1p5()
+                            .px_2()
                             .gap_1()
                             .items_center()
                             .when(hidden_tabs > 0, |el| {
@@ -5294,7 +5294,7 @@ impl Render for CodeWorkbenchView {
                                 .right_4()
                                 .w(px(280.0))
                                 .p_2()
-                                .gap_1p5()
+                                .gap_2()
                                 .bg(theme.popover)
                                 .border_1()
                                 .border_color(theme.border)
@@ -5680,7 +5680,7 @@ impl Render for CodeWorkbenchView {
                                 .flex_1()
                                 .min_h_0()
                                 .overflow_y_scrollbar()
-                                .p_1p5()
+                                .p_2()
                                 .gap_0p5()
                                 .children(filtered_diags.into_iter().enumerate().map(|(idx, item)| {
                                     let (sev_icon, sev_color) = match item.diagnostic.severity {
@@ -5806,7 +5806,7 @@ impl Render for CodeWorkbenchView {
                                         }))
                                         .child(
                                             h_flex()
-                                                .gap_1p5()
+                                                .gap_2()
                                                 .items_center()
                                                 .child(
                                                     Icon::new(IconName::CircleX)
@@ -6020,12 +6020,12 @@ impl Render for CodeWorkbenchView {
                                                 v_flex()
                                                     .w_full()
                                                     .px(px(8.))
-                                                    .py(px(10.))
-                                                    .gap(px(6.))
+                                                    .py_2()
+                                                    .gap_2()
                                                     .child(
                                                         div()
                                                             .px(px(8.))
-                                                            .text_size(px(11.))
+                                                            .text_xs()
                                                             .font_semibold()
                                                             .text_color(palette.text_muted)
                                                             .child("Language mode"),
@@ -6168,10 +6168,10 @@ impl Render for CodeWorkbenchView {
                                                                 )
                                                                 .child(
                                                                     h_flex()
-                                                                        .px(px(7.))
+                                                                        .px_2()
                                                                         .py(px(2.))
                                                                         .rounded_full()
-                                                                        .gap(px(5.))
+                                                                        .gap_1()
                                                                         .items_center()
                                                                         .bg(palette.tint(status_color, 0.14))
                                                                         .child(
@@ -6183,7 +6183,7 @@ impl Render for CodeWorkbenchView {
                                                                         )
                                                                         .child(
                                                                             div()
-                                                                                .text_size(px(11.))
+                                                                                .text_xs()
                                                                                 .font_medium()
                                                                                 .text_color(status_color)
                                                                                 .child(st.status.label()),
@@ -6214,8 +6214,8 @@ impl Render for CodeWorkbenchView {
                                                                     .id("lsp-pop-message")
                                                                     .test_support()
                                                                     .w_full()
-                                                                    .px(px(10.))
-                                                                    .py(px(7.))
+                                                                    .px_3()
+                                                                    .py_2()
                                                                     .rounded(px(6.))
                                                                     .border_1()
                                                                     .border_color(callout_border)
@@ -6235,14 +6235,14 @@ impl Render for CodeWorkbenchView {
                                                                     div()
                                                                         .min_w_0()
                                                                         .truncate()
-                                                                        .text_size(px(11.))
+                                                                        .text_xs()
                                                                         .font_family(mono_font)
                                                                         .text_color(palette.text_muted)
                                                                         .child(server_binary_display_name(&srv)),
                                                                 )
                                                                 .child(
                                                                     h_flex()
-                                                                        .gap_1p5()
+                                                                        .gap_2()
                                                                         .items_center()
                                                                         .flex_none()
                                                                         .when(
@@ -6299,7 +6299,7 @@ impl Render for CodeWorkbenchView {
                                                     .w_full()
                                                     .px(px(16.))
                                                     .py(px(12.))
-                                                    .gap(px(6.))
+                                                    .gap_2()
                                                     .border_t_1()
                                                     .border_color(palette.border)
                                                     .bg(palette.surface)
@@ -6319,13 +6319,13 @@ impl Render for CodeWorkbenchView {
                                                             )
                                                             .child(
                                                                 h_flex()
-                                                                    .px(px(7.))
+                                                                    .px_2()
                                                                     .py(px(2.))
                                                                     .rounded_full()
                                                                     .bg(palette.tint(trust_color, 0.14))
                                                                     .child(
                                                                         div()
-                                                                            .text_size(px(11.))
+                                                                            .text_xs()
                                                                             .font_medium()
                                                                             .text_color(trust_color)
                                                                             .child(if is_trusted {
@@ -6433,8 +6433,8 @@ impl Render for CodeWorkbenchView {
                                 .border_color(theme.border)
                                 .rounded(theme.radius)
                                 .shadow_md()
-                                .px_2p5()
-                                .py_1p5()
+                                .px_3()
+                                .py_1()
                                 .gap_1()
                                 .child(
                                     h_flex()

@@ -174,7 +174,7 @@ pub fn render_markdown_editor(props: MarkdownEditorProps<'_>, cx: &mut App) -> A
             div()
                 .w_full()
                 .min_h(px(72.0))
-                .p_2p5()
+                .p_2()
                 .child(if value.trim().is_empty() {
                     div()
                         .text_xs()
@@ -194,7 +194,7 @@ pub fn render_markdown_editor(props: MarkdownEditorProps<'_>, cx: &mut App) -> A
             div()
                 .w_full()
                 .min_w_0()
-                .p_1p5()
+                .p_2()
                 .when_some(on_submit, |el, submit| {
                     el.on_key_down(move |ev: &KeyDownEvent, window, cx| {
                         let m = &ev.keystroke.modifiers;

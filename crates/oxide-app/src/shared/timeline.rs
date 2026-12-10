@@ -154,9 +154,9 @@ pub fn render_timeline_item(
 
             let header = h_flex()
                     .w_full()
-                    .px_2p5()
-                    .py_1p5()
-                    .gap_1p5()
+                    .px_3()
+                    .py_1()
+                    .gap_2()
                     .flex_wrap()
                     .items_center()
                     .bg(palette.elevated)
@@ -250,7 +250,7 @@ pub fn render_timeline_item(
                 let edit_prefix = format!("{id_prefix}-edit-box-{idx}");
                 v_flex()
                     .w_full()
-                    .p_2p5()
+                    .p_2()
                     .gap_2()
                     .child(render_markdown_editor(
                         MarkdownEditorProps {
@@ -271,7 +271,7 @@ pub fn render_timeline_item(
                     ))
                     .child(
                         h_flex()
-                            .gap_1p5()
+                            .gap_2()
                             .justify_end()
                             .child(
                                 Button::new(SharedString::from(format!(
@@ -313,7 +313,7 @@ pub fn render_timeline_item(
                     .is_some_and(|r| !r.is_empty() || !comment.id.is_empty());
                 v_flex()
                     .w_full()
-                    .when(has_body || has_reactions, |col| col.px_2p5().py_2().gap_2())
+                    .when(has_body || has_reactions, |col| col.px_3().py_2().gap_2())
                     .when(has_body, |col| {
                         col.child(render_markdown(
                             SharedString::from(format!("{id_prefix}-md-{idx}")),
@@ -353,9 +353,9 @@ pub fn render_timeline_item(
             };
             let header = h_flex()
                 .w_full()
-                .px_2p5()
-                .py_1p5()
-                .gap_1p5()
+                .px_3()
+                .py_1()
+                .gap_2()
                 .flex_wrap()
                 .items_center()
                 .bg(palette.elevated)
@@ -400,7 +400,7 @@ pub fn render_timeline_item(
                 .is_some_and(|r| !r.is_empty() || !review.id.is_empty());
             let body_el = v_flex()
                 .w_full()
-                .when(has_body || has_reactions, |col| col.px_2p5().py_2().gap_2())
+                .when(has_body || has_reactions, |col| col.px_3().py_2().gap_2())
                 .when(has_body, |col| {
                     col.child(render_markdown(
                         SharedString::from(format!("{id_prefix}-rev-md-{idx}")),
@@ -444,7 +444,7 @@ pub fn render_timeline_item(
             let sha_el = if url.is_empty() {
                 div()
                     .font_family(cx.theme().mono_font_family.clone())
-                    .text_size(px(11.0))
+                    .text_xs()
                     .text_color(palette.text_disabled)
                     .child(commit.abbreviated_oid.clone())
                     .into_any_element()
@@ -453,7 +453,7 @@ pub fn render_timeline_item(
                     .id(SharedString::from(format!("{id_prefix}-commit-{idx}")))
                     .cursor_pointer()
                     .font_family(cx.theme().mono_font_family.clone())
-                    .text_size(px(11.0))
+                    .text_xs()
                     .text_color(palette.text_accent)
                     .hover(|s| s.underline())
                     .active(|s| s.opacity(0.7))
@@ -469,13 +469,13 @@ pub fn render_timeline_item(
                 ActivityTone::Default,
                 h_flex()
                     .w_full()
-                    .gap_1p5()
+                    .gap_2()
                     .items_center()
                     .child(
                         h_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap_1p5()
+                            .gap_2()
                             .items_center()
                             .when(!commit.author.is_empty(), |row| {
                                 row.child(render_avatar(&commit.author, 16.0, pid, cx))
@@ -493,13 +493,13 @@ pub fn render_timeline_item(
                     .when(commit.verified, |row| {
                         row.child(
                             h_flex()
-                                .px_1p5()
-                                .gap(px(3.0))
+                                .px_2()
+                                .gap_1()
                                 .items_center()
                                 .rounded_full()
                                 .border_1()
                                 .border_color(palette.success)
-                                .text_size(px(10.5))
+                                .text_xs()
                                 .text_color(palette.success)
                                 .child(Icon::new(LucideIcon::BadgeCheck).xsmall())
                                 .child("Verified"),
@@ -807,7 +807,7 @@ pub fn render_timeline_item(
                 ActivityTone::Default,
                 v_flex()
                     .w_full()
-                    .gap_1p5()
+                    .gap_2()
                     .child(
                         h_flex()
                             .flex_wrap()
@@ -874,12 +874,12 @@ pub fn render_timeline_item(
                                 row.child(
                                     div()
                                         .h(px(18.0))
-                                        .px(px(6.0))
+                                        .px_2()
                                         .rounded_full()
                                         .bg(state_bg)
                                         .flex()
                                         .items_center()
-                                        .text_size(px(11.0))
+                                        .text_xs()
                                         .font_semibold()
                                         .text_color(state_fg)
                                         .child(state_label.to_string()),
@@ -970,13 +970,13 @@ pub fn author_pill(cx: &App) -> AnyElement {
     let palette = OxideTheme::read(cx).palette;
     div()
         .h(px(18.0))
-        .px(px(7.0))
+        .px_2()
         .rounded_full()
         .border_1()
         .border_color(palette.element_border)
         .flex()
         .items_center()
-        .text_size(px(11.0))
+        .text_xs()
         .text_color(palette.text_muted)
         .child("Author")
         .into_any_element()
@@ -985,14 +985,14 @@ pub fn author_pill(cx: &App) -> AnyElement {
 fn mono_chip(text: &str, cx: &App) -> AnyElement {
     let palette = OxideTheme::read(cx).palette;
     div()
-        .px(px(5.0))
-        .py(px(1.0))
+        .px_1()
+        .py_0p5()
         .rounded(px(4.0))
         .bg(palette.elevated)
         .border_1()
         .border_color(palette.border)
         .font_family(cx.theme().mono_font_family.clone())
-        .text_size(px(11.0))
+        .text_xs()
         .text_color(palette.text)
         .child(text.to_string())
         .into_any_element()
@@ -1011,7 +1011,7 @@ fn entry_row(
         .relative()
         .w_full()
         .py_2()
-        .gap_2p5()
+        .gap_2()
         .items_start()
         .child(
             div()
@@ -1058,8 +1058,8 @@ fn activity_row(icon: LucideIcon, tone: ActivityTone, content: AnyElement, cx: &
     h_flex()
         .relative()
         .w_full()
-        .py(px(6.0))
-        .gap_2p5()
+        .py_1()
+        .gap_2()
         .items_start()
         .child(
             div()
@@ -1078,7 +1078,7 @@ fn activity_row(icon: LucideIcon, tone: ActivityTone, content: AnyElement, cx: &
             div()
                 .flex_1()
                 .min_w_0()
-                .pt(px(3.0))
+                .pt_1()
                 .text_xs()
                 .text_color(palette.text_muted)
                 .child(content),

@@ -2095,7 +2095,7 @@ impl WorkspaceShell {
                             .aria_label(RightTool::Issues.label())
                             .aria_selected(active_tool == RightTool::Issues)
                             .px_3()
-                            .gap_1p5()
+                            .gap_2()
                             .items_center()
                             .border_b_2()
                             .border_color(if active_tool == RightTool::Issues {
@@ -2134,7 +2134,7 @@ impl WorkspaceShell {
                             .aria_label(RightTool::PullRequests.label())
                             .aria_selected(active_tool == RightTool::PullRequests)
                             .px_3()
-                            .gap_1p5()
+                            .gap_2()
                             .items_center()
                             .border_b_2()
                             .border_color(if active_tool == RightTool::PullRequests {
@@ -2397,7 +2397,7 @@ fn render_projectless_heading(palette: &OxidePalette) -> gpui_kit::AnyElement {
         .w_full()
         .mt(space::XS)
         .px(space::SM)
-        .py(px(6.0))
+        .py_1()
         .gap(space::XS)
         .items_center()
         .child(div().flex_shrink_0().size(icon::SM))
@@ -2445,7 +2445,7 @@ fn render_narrow_half_tab(
         .id(id)
         .test_support()
         .px_3()
-        .gap_1p5()
+        .gap_2()
         .items_center()
         .border_b_2()
         .border_color(if active {

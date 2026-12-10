@@ -359,7 +359,7 @@ pub fn render_templates_skeleton(id_prefix: &str, cx: &App) -> AnyElement {
     let rows = [0.52_f32, 0.44, 0.38].into_iter().map(|title_w| {
         h_flex()
             .w_full()
-            .py_2p5()
+            .py_2()
             .px_2()
             .gap_3()
             .items_center()
@@ -369,7 +369,7 @@ pub fn render_templates_skeleton(id_prefix: &str, cx: &App) -> AnyElement {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap_1p5()
+                    .gap_2()
                     .child(skeleton_block(title_w, 12.0, skel))
                     .child(skeleton_block(0.82, 10.0, subtle)),
             )
@@ -410,7 +410,7 @@ pub fn render_issue_detail_skeleton(
 
     let desc_card = h_flex()
         .w_full()
-        .gap_2p5()
+        .gap_2()
         .items_start()
         .child(div().mt(px(4.0)).flex_shrink_0().child(avatar_el))
         .child(
@@ -425,9 +425,9 @@ pub fn render_issue_detail_skeleton(
                 .child(
                     h_flex()
                         .w_full()
-                        .px_2p5()
-                        .py_1p5()
-                        .gap_1p5()
+                        .px_3()
+                        .py_1()
+                        .gap_2()
                         .items_center()
                         .bg(palette.elevated)
                         .border_b_1()
@@ -456,8 +456,8 @@ pub fn render_issue_detail_skeleton(
                 .child(
                     v_flex()
                         .w_full()
-                        .px_2p5()
-                        .py_2p5()
+                        .px_3()
+                        .py_2()
                         .gap_2()
                         .child(skeleton_block(0.92, 11.0, skel))
                         .child(skeleton_block(1.0, 11.0, skel))
@@ -473,7 +473,7 @@ pub fn render_issue_detail_skeleton(
         .border_color(palette.border)
         .bg(palette.surface)
         .p_3()
-        .gap_2p5()
+        .gap_2()
         .child(
             h_flex()
                 .w_full()
@@ -547,15 +547,15 @@ pub fn render_pr_detail_skeleton(
             h_flex()
                 .w_full()
                 .px_3()
-                .py_2p5()
-                .gap_2p5()
+                .py_2()
+                .gap_2()
                 .items_center()
                 .child(skeleton_circle(15.0, skel))
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .gap_1p5()
+                        .gap_2()
                         .child(skeleton_block(0.58, 11.0, skel))
                         .child(skeleton_block(0.38, 10.0, subtle)),
                 ),
@@ -564,8 +564,8 @@ pub fn render_pr_detail_skeleton(
             h_flex()
                 .w_full()
                 .px_3()
-                .py_2p5()
-                .gap_2p5()
+                .py_2()
+                .gap_2()
                 .items_center()
                 .border_t_1()
                 .border_color(palette.border)
@@ -584,8 +584,8 @@ pub fn render_pr_detail_skeleton(
             h_flex()
                 .w_full()
                 .px_3()
-                .py_2p5()
-                .gap_2p5()
+                .py_2()
+                .gap_2()
                 .items_center()
                 .child(skeleton_px(48.0, 11.0, 4.0, skel))
                 .child(div().flex_1().child(skeleton_block(0.42, 10.0, subtle)))
@@ -595,8 +595,8 @@ pub fn render_pr_detail_skeleton(
             h_flex()
                 .w_full()
                 .px_3()
-                .py_2p5()
-                .gap_2p5()
+                .py_2()
+                .gap_2()
                 .items_center()
                 .border_t_1()
                 .border_color(palette.border)
@@ -610,7 +610,7 @@ pub fn render_pr_detail_skeleton(
         .when(show_hero_skeleton, |col| {
             col.child(
                 v_flex()
-                    .gap_1p5()
+                    .gap_2()
                     .child(
                         h_flex()
                             .flex_wrap()
@@ -622,7 +622,7 @@ pub fn render_pr_detail_skeleton(
                     )
                     .child(
                         h_flex()
-                            .gap_1p5()
+                            .gap_2()
                             .items_center()
                             .child(skeleton_px(88.0, 18.0, 4.0, subtle))
                             .child(skeleton_px(10.0, 8.0, 2.0, subtle))
@@ -654,8 +654,8 @@ fn render_timeline_skeleton(cx: &App) -> AnyElement {
     let activity = h_flex()
         .relative()
         .w_full()
-        .py(px(6.0))
-        .gap_2p5()
+        .py_1()
+        .gap_2()
         .items_center()
         .child(
             div()
@@ -673,7 +673,7 @@ fn render_timeline_skeleton(cx: &App) -> AnyElement {
             .relative()
             .w_full()
             .py_2()
-            .gap_2p5()
+            .gap_2()
             .items_start()
             .child(
                 div()
@@ -697,9 +697,9 @@ fn render_timeline_skeleton(cx: &App) -> AnyElement {
                     .child(
                         h_flex()
                             .w_full()
-                            .px_2p5()
-                            .py_1p5()
-                            .gap_1p5()
+                            .px_3()
+                            .py_1()
+                            .gap_2()
                             .items_center()
                             .bg(palette.elevated)
                             .border_b_1()
@@ -711,9 +711,9 @@ fn render_timeline_skeleton(cx: &App) -> AnyElement {
                     .child(
                         v_flex()
                             .w_full()
-                            .px_2p5()
+                            .px_3()
                             .py_2()
-                            .gap_1p5()
+                            .gap_2()
                             .child(skeleton_block(line_a, 10.0, skel))
                             .child(skeleton_block(line_b, 10.0, subtle)),
                     ),
@@ -725,7 +725,7 @@ fn render_timeline_skeleton(cx: &App) -> AnyElement {
         .gap_2()
         .child(
             h_flex()
-                .gap_1p5()
+                .gap_2()
                 .items_center()
                 .child(
                     Icon::new(LucideIcon::MessageSquare)

@@ -760,7 +760,7 @@ impl Render for ImageLightboxView {
                             .when_some(self.natural_size, |row, (nw, nh)| {
                                 row.child(
                                     div()
-                                        .px_1p5()
+                                        .px_2()
                                         .py_0p5()
                                         .rounded(theme.radius)
                                         .bg(palette.background)
@@ -843,7 +843,7 @@ impl Render for ImageLightboxView {
                     )
                     .child(
                         h_flex()
-                            .gap_1p5()
+                            .gap_2()
                             .items_center()
                             .flex_shrink_0()
                             .child(

@@ -2459,15 +2459,15 @@ impl TerminalSessionView {
                                 .xsmall()
                                 .disabled(trigger_disabled)
                                 .h(px(20.))
-                                .px(px(7.))
+                                .px_2()
                                 .border_color(border)
                                 .tooltip(format!("{}\nSwitch branch", chip.summary))
                                 .child(
                                     h_flex()
                                         .min_w_0()
-                                        .gap(px(5.))
+                                        .gap_1()
                                         .items_center()
-                                        .text_size(px(11.))
+                                        .text_xs()
                                         .text_color(palette.text_muted)
                                         .child(
                                             Icon::new(if chip.detached {
@@ -2532,7 +2532,7 @@ impl TerminalSessionView {
                                     .w_full()
                                     .min_w_0()
                                     .min_h(px(28.))
-                                    .px(px(6.))
+                                    .px_2()
                                     .gap(px(8.))
                                     .items_center()
                                     .rounded(px(6.))
@@ -2570,7 +2570,7 @@ impl TerminalSessionView {
                                         div()
                                             .flex_none()
                                             .pl(px(8.))
-                                            .text_size(px(11.))
+                                            .text_xs()
                                             .text_color(tone.unwrap_or(palette.text_disabled))
                                             .opacity(0.85)
                                             .child(st.text),
@@ -2585,7 +2585,7 @@ impl TerminalSessionView {
                                         h_flex()
                                             .items_start()
                                             .gap(px(8.))
-                                            .px(px(10.))
+                                            .px_3()
                                             .py(px(8.))
                                             .rounded(px(6.))
                                             .border_1()
@@ -2613,7 +2613,7 @@ impl TerminalSessionView {
                                     col.when(branch_error.is_none(), |col| {
                                         col.child(
                                             div()
-                                                .px(px(6.))
+                                                .px_2()
                                                 .py(px(4.))
                                                 .text_size(px(12.))
                                                 .text_color(palette.text_muted)
@@ -2629,7 +2629,7 @@ impl TerminalSessionView {
                                         v_flex()
                                             .max_h(px(260.))
                                             .overflow_y_scrollbar()
-                                            .gap(px(1.))
+                                            .gap_0p5()
                                             .children(rows),
                                     )
                                     .when(
@@ -2637,7 +2637,7 @@ impl TerminalSessionView {
                                         |col| {
                                             col.child(
                                                 div()
-                                                    .px(px(6.))
+                                                    .px_2()
                                                     .py(px(4.))
                                                     .text_size(px(12.))
                                                     .text_color(palette.text_muted)
@@ -2674,10 +2674,10 @@ fn menu_option(id: (&'static str, usize), selected: bool, palette: &OxidePalette
         .flex_none()
         .w_full()
         .h(px(24.))
-        .px(px(6.))
+        .px_2()
         .gap(px(12.))
         .items_center()
-        .rounded(px(3.))
+        .rounded_sm()
         .text_color(if selected {
             palette.text_bright
         } else {
@@ -3370,10 +3370,10 @@ impl Render for TerminalSessionView {
                                             .when_some(ended_agent, |el, agent| {
                                                 el.child(
                                                     h_flex()
-                                                        .ml(px(34.))
-                                                        .mr(px(20.))
+                                                        .ml_8()
+                                                        .mr_6()
                                                         .pb(px(8.))
-                                                        .gap(px(6.))
+                                                        .gap_2()
                                                         .items_center()
                                                         .text_size(px(12.))
                                                         .text_color(palette.text_muted)
@@ -3451,8 +3451,8 @@ impl Render for TerminalSessionView {
                                                     }
                                                     el.child(
                                                         div()
-                                                            .pl(px(34.))
-                                                            .pr(px(20.))
+                                                            .pl_8()
+                                                            .pr_6()
                                                             .pb(px(8.))
                                                             .child(grid),
                                                     )
@@ -3462,11 +3462,11 @@ impl Render for TerminalSessionView {
                                     .when(show_restored_divider, |col| {
                                         col.child(
                                             h_flex()
-                                                .px(px(20.))
-                                                .py(px(10.))
-                                                .gap(px(10.))
+                                                .px_6()
+                                                .py_2()
+                                                .gap_2()
                                                 .items_center()
-                                                .text_size(px(11.))
+                                                .text_xs()
                                                 .text_color(palette.text_disabled)
                                                 .child(div().flex_1().h(px(1.)).bg(palette.border))
                                                 .child("Restored session")
@@ -3486,8 +3486,8 @@ impl Render for TerminalSessionView {
                     h_flex()
                         .flex_none()
                         .min_h(px(crate::workspace::WORKSPACE_FOOTER_HEIGHT))
-                        .px(px(20.))
-                        .py(px(10.))
+                        .px_6()
+                        .py_2()
                         .gap(px(12.))
                         .items_center()
                         .border_t_1()
@@ -3516,7 +3516,7 @@ impl Render for TerminalSessionView {
                         .w_full()
                         .min_h(px(crate::workspace::WORKSPACE_FOOTER_HEIGHT))
                         .flex_none()
-                        .pl(px(14.))
+                        .pl_3()
                         .pr(space::LG)
                         .gap(space::SM)
                         .items_center()
@@ -3577,10 +3577,10 @@ impl Render for TerminalSessionView {
                         .w_full()
                         .min_h(px(crate::workspace::WORKSPACE_FOOTER_HEIGHT))
                         .flex_none()
-                        .pl(px(14.))
-                        .pr(px(20.))
-                        .py(px(6.))
-                        .gap(px(6.))
+                        .pl_3()
+                        .pr_6()
+                        .py_1()
+                        .gap_2()
                         .border_t_1()
                         .border_color(palette.border)
                         .child(
@@ -3659,7 +3659,7 @@ impl Render for TerminalSessionView {
                                     .left(px(24.))
                                     .min_w(px(220.))
                                     .max_w(px(360.))
-                                    .p(px(3.))
+                                    .p_1()
                                     .bg(palette.surface)
                                     .border_1()
                                     .border_color(palette.border)
@@ -3698,7 +3698,7 @@ impl Render for TerminalSessionView {
                                     .test_support()
                                     .absolute()
                                     .bottom_full()
-                                    .mb(px(6.))
+                                    .mb_1()
                                     .left(px(history_left))
                                     .w(px(history_width))
                                     .bg(cx.theme().popover)
@@ -3878,8 +3878,8 @@ fn render_command_line(
         .w_full()
         .items_start()
         .gap(space::SM)
-        .pl(px(14.))
-        .pr(px(20.))
+        .pl_3()
+        .pr_6()
         .py(space::SM)
         .font_family(font.family.clone())
         .text_size(px(font.size))

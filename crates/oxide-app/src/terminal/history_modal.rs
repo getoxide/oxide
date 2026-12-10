@@ -458,14 +458,14 @@ impl Render for TerminalHistoryModal {
                     .text_color(theme.muted_foreground)
                     .child(
                         h_flex()
-                            .gap_1p5()
+                            .gap_2()
                             .items_center()
                             .child(Kbd::label("↑↓"))
                             .child("Navigate"),
                     )
                     .child(
                         h_flex()
-                            .gap_1p5()
+                            .gap_2()
                             .items_center()
                             .child(Kbd::label(if cfg!(target_os = "macos") {
                                 "↵"
@@ -476,7 +476,7 @@ impl Render for TerminalHistoryModal {
                     )
                     .child(
                         h_flex()
-                            .gap_1p5()
+                            .gap_2()
                             .items_center()
                             .child(Kbd::label(if cfg!(target_os = "macos") {
                                 "⇧↵"
@@ -487,7 +487,7 @@ impl Render for TerminalHistoryModal {
                     )
                     .child(
                         h_flex()
-                            .gap_1p5()
+                            .gap_2()
                             .items_center()
                             .child(Kbd::label("Esc"))
                             .child("Close"),

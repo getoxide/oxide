@@ -68,9 +68,9 @@ impl Render for DraggedFileGhost {
         let theme = cx.theme();
         let light = !OxideTheme::read(cx).palette.is_dark;
         h_flex()
-            .px_2p5()
+            .px_3()
             .py_1()
-            .gap_1p5()
+            .gap_2()
             .items_center()
             .rounded(theme.radius)
             .border_1()
@@ -930,7 +930,7 @@ impl Render for FilesView {
                 h_flex()
                     .w_full()
                     .px_2()
-                    .py_1p5()
+                    .py_1()
                     .gap_1()
                     .items_center()
                     .justify_between()
@@ -942,7 +942,7 @@ impl Render for FilesView {
                             .test_support()
                             .flex_1()
                             .min_w_0()
-                            .gap_1p5()
+                            .gap_2()
                             .items_center()
                             .child(
                                 Icon::new(IconName::FolderOpen)
@@ -1004,8 +1004,8 @@ impl Render for FilesView {
             .when_some(self.error.clone(), |this, err| {
                 this.child(
                     div()
-                        .px(px(10.0))
-                        .py(px(6.0))
+                        .px_3()
+                        .py_1()
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(err),
@@ -1146,8 +1146,8 @@ impl Render for FilesView {
                                             .w_full()
                                             .h_8()
                                             .pl(indent)
-                                            .pr_1p5()
-                                            .gap_1p5()
+                                            .pr_2()
+                                            .gap_2()
                                             .items_center()
                                             .justify_between()
                                             .rounded(theme.radius)
@@ -1354,7 +1354,7 @@ impl Render for FilesView {
                                                 h_flex()
                                                     .flex_1()
                                                     .min_w_0()
-                                                    .gap_1p5()
+                                                    .gap_2()
                                                     .items_center()
                                                     .child(if is_dir {
                                                         Icon::new(if is_expanded {
@@ -1419,7 +1419,7 @@ impl Render for FilesView {
                         )
                         .flex_1()
                         .h_full()
-                        .p_1p5()
+                        .p_2()
                         .track_scroll(&self.scroll_handle),
                     )
                     .child(Scrollbar::vertical(&self.scroll_handle))
@@ -1442,8 +1442,8 @@ fn inline_name_row(
         .w_full()
         .h_8()
         .pl(px(8.0 + (depth as f32) * 14.0))
-        .pr_1p5()
-        .gap_1p5()
+        .pr_2()
+        .gap_2()
         .items_center()
         .child(div().w_3())
         .child(img(icon_path).size_4().flex_none())
