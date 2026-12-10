@@ -7635,7 +7635,16 @@ fn titlebar_menu_bar_renders_expanded_menus_on_non_macos(cx: &mut TestAppContext
 
         let menus = cx.get_menus().expect("application menus registered");
         let names: Vec<&str> = menus.iter().map(|m| m.name.as_ref()).collect();
-        assert_eq!(names, ["Oxide", "File", "Edit", "Code", "Terminal", "View"]);
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                names,
+                [
+                    "Oxide", "File", "Edit", "Code", "Terminal", "View", "Window", "Help"
+                ]
+            );
+        } else {
+            assert_eq!(names, ["Oxide", "File", "Edit", "Code", "Terminal", "View"]);
+        }
 
         if cfg!(target_os = "macos") {
             assert!(window.try_find_by_label("Oxide").is_none());

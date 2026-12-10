@@ -1767,7 +1767,10 @@ mod tests {
             let predicate = new_terminal_binding
                 .predicate()
                 .expect("workspace predicate");
-            assert_eq!(predicate.to_string(), WORKSPACE_CONTEXT);
+            assert_eq!(
+                predicate.to_string(),
+                format!("{WORKSPACE_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}")
+            );
         });
     }
 
