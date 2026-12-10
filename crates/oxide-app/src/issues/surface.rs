@@ -1923,9 +1923,13 @@ impl Render for IssuesSurface {
                 let surface_entity = cx.entity();
                 let closed_filter = self.closed_filter;
                 let mine_filter = self.mine_filter;
-                let filtered = !self.search_input.read(cx).value().trim().is_empty()
-                    || closed_filter
-                    || mine_filter;
+                let searching = !self.search_input.read(cx).value().trim().is_empty();
+                let filtered = searching || closed_filter || mine_filter;
+                let clear_label = if searching {
+                    "Clear search"
+                } else {
+                    "Clear filters"
+                };
 
                 v_flex()
                     .id("issues-surface")
@@ -1946,6 +1950,8 @@ impl Render for IssuesSurface {
                             .border_color(palette.border)
                             .child(
                                 div()
+                                    .id("issues-search")
+                                    .test_support()
                                     .flex_1()
                                     .min_w_0()
                                     .on_key_down(cx.listener(
@@ -2050,7 +2056,7 @@ impl Render for IssuesSurface {
                             .child(
                                 div().id("issues-new-btn").test_support().child(
                                     Button::new("issues-new-btn-inner")
-                                        .primary()
+                                        .outline()
                                         .small()
                                         .icon(IconName::Plus)
                                         .label("New issue")
@@ -2114,16 +2120,19 @@ impl Render for IssuesSurface {
                                                         "Issues opened in this Project’s repository appear here."
                                                     }),
                                             )
-                                            .child(
-                                                Button::new("issues-empty-new")
-                                                    .primary()
-                                                    .small()
-                                                    .icon(IconName::Plus)
-                                                    .label("New issue")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.open_create(window, cx);
-                                                    })),
-                                            ),
+                                            .when(filtered, |col| {
+                                                col.child(
+                                                    Button::new("issues-empty-clear")
+                                                        .outline()
+                                                        .small()
+                                                        .label(clear_label)
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.clear_search(window, cx);
+                                                            },
+                                                        )),
+                                                )
+                                            }),
                                     )
                                 })
                                 .into_any_element()
@@ -2293,6 +2302,15 @@ impl IssuesSurface {
         )
         .child(row)
         .into_any_element()
+    }
+
+    /// Empties the search field and resets the filters to open issues, showing them again.
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.closed_filter = false;
+        self.mine_filter = false;
+        self.load_list(cx);
     }
 
     /// Back one issue, or to the list focusing the row the first issue was opened from.

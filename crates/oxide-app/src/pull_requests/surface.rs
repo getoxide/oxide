@@ -2069,8 +2069,13 @@ impl Render for PullRequestsSurface {
 
         match self.mode {
             PrMode::List => {
-                let filtered =
-                    !self.search_input.read(cx).value().trim().is_empty() || self.mine_filter;
+                let searching = !self.search_input.read(cx).value().trim().is_empty();
+                let filtered = searching || self.mine_filter;
+                let clear_label = if searching {
+                    "Clear search"
+                } else {
+                    "Clear filters"
+                };
                 v_flex()
                     .id("prs-surface")
                     .test_support()
@@ -2090,6 +2095,8 @@ impl Render for PullRequestsSurface {
                             .border_color(palette.border)
                             .child(
                                 div()
+                                    .id("prs-search")
+                                    .test_support()
                                     .flex_1()
                                     .min_w_0()
                                     .on_key_down(cx.listener(
@@ -2139,7 +2146,7 @@ impl Render for PullRequestsSurface {
                             .child(
                                 div().id("prs-new-btn").test_support().child(
                                     Button::new("prs-new-btn-inner")
-                                        .primary()
+                                        .outline()
                                         .small()
                                         .icon(LucideIcon::GitPullRequest)
                                         .label("New pull request")
@@ -2205,16 +2212,19 @@ impl Render for PullRequestsSurface {
                                                         "Pull requests opened from this Project’s branches appear here."
                                                     }),
                                             )
-                                            .child(
-                                                Button::new("prs-empty-new")
-                                                    .primary()
-                                                    .small()
-                                                    .icon(LucideIcon::GitPullRequest)
-                                                    .label("New pull request")
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.open_create(window, cx);
-                                                    })),
-                                            ),
+                                            .when(filtered, |col| {
+                                                col.child(
+                                                    Button::new("prs-empty-clear")
+                                                        .outline()
+                                                        .small()
+                                                        .label(clear_label)
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.clear_search(window, cx);
+                                                            },
+                                                        )),
+                                                )
+                                            }),
                                     )
                                 })
                                 .into_any_element()
@@ -2374,6 +2384,14 @@ impl PullRequestsSurface {
             ))
         })
         .into_any_element()
+    }
+
+    /// Empties the search field and turns Mine off, showing every open pull request again.
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.mine_filter = false;
+        self.load_list(cx);
     }
 
     /// Back to the list from a pull request, focusing the row it was opened from.

@@ -7,11 +7,11 @@
     reason = "integration tests: a failed unwrap or panic is a test failure"
 )]
 
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{Bounds, Pixels, TestAppContext};
 
 mod common;
-use common::{Fixture, issue_json, issues_state, open_panel, pr_json, prs_state};
+use common::{Fixture, issue_json, issues_state, open_panel, pr_json, prs_state, settle};
 
 fn many_issues(count: u32) -> Vec<serde_json::Value> {
     (1..=count)
@@ -233,4 +233,67 @@ fn issue_rows_open_and_return_from_the_keyboard(cx: &mut TestAppContext) {
     f.update(cx, |window, cx| window.click("dock-tab-issues", cx));
     cx.run_until_parked();
     open_and_return_from_the_keyboard(&f, cx, "issue-row-", "issue-detail-loaded");
+}
+
+/// Types `query` into the search field `search_id` and lets the search run.
+fn search(f: &Fixture, cx: &mut TestAppContext, search_id: &str, query: &str) {
+    f.update(cx, |window, cx| window.click(search_id.to_string(), cx));
+    f.update(cx, |window, cx| window.input(query, cx));
+    settle(cx);
+}
+
+fn count_labelled(f: &Fixture, cx: &mut TestAppContext, label: &str) -> usize {
+    f.update(cx, |window, _| {
+        window
+            .elements()
+            .iter()
+            .filter(|e| e.label() == Some(label))
+            .count()
+    })
+}
+
+#[gpui_kit::test]
+fn a_pull_request_search_with_no_results_offers_clear_search(cx: &mut TestAppContext) {
+    let f = open_panel(cx, &prs_state(&many_prs(2)));
+    f.update(cx, |window, cx| window.click("dock-tab-prs", cx));
+    cx.run_until_parked();
+    search(&f, cx, "prs-search", "nothing like this");
+    f.update(cx, |window, _| {
+        assert_eq!(window.find("prs-empty-clear").label(), Some("Clear search"));
+        assert!(window.try_find("pr-row-1").is_none());
+    });
+    f.update(cx, |window, cx| window.click("prs-empty-clear", cx));
+    settle(cx);
+    f.update(cx, |window, _| {
+        assert!(window.try_find("pr-row-1").is_some(), "the list comes back");
+    });
+}
+
+#[gpui_kit::test]
+fn an_issue_search_with_no_results_offers_clear_search(cx: &mut TestAppContext) {
+    let f = open_panel(cx, &issues_state(&many_issues(2)));
+    search(&f, cx, "issues-search", "nothing like this");
+    f.update(cx, |window, _| {
+        assert_eq!(
+            window.find("issues-empty-clear").label(),
+            Some("Clear search")
+        );
+    });
+    f.update(cx, |window, cx| window.click("issues-empty-clear", cx));
+    settle(cx);
+    f.update(cx, |window, _| {
+        assert!(
+            window.try_find("issue-row-1").is_some(),
+            "the list comes back"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn an_empty_list_shows_a_single_new_button(cx: &mut TestAppContext) {
+    let f = open_panel(cx, &issues_state(&[]));
+    assert_eq!(count_labelled(&f, cx, "New issue"), 1);
+    f.update(cx, |window, cx| window.click("dock-tab-prs", cx));
+    cx.run_until_parked();
+    assert_eq!(count_labelled(&f, cx, "New pull request"), 1);
 }
