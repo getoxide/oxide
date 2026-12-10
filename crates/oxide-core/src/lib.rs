@@ -1500,6 +1500,11 @@ impl Core {
         github::close_pull_request(&self.gh, &self.main_checkout(project_id)?, number)
     }
 
+    /// Reopens a pull request that was closed without merging.
+    pub fn reopen_pull_request(&self, project_id: u32, number: u32) -> Result<()> {
+        github::reopen_pull_request(&self.gh, &self.main_checkout(project_id)?, number)
+    }
+
     fn main_checkout(&self, project_id: u32) -> Result<PathBuf> {
         Ok(PathBuf::from(self.checkout_path(project_id)?))
     }

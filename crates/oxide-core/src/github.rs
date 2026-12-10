@@ -2039,6 +2039,13 @@ pub fn close_pull_request(gh: &Gh, cwd: &Path, number: u32) -> Result<()> {
     Ok(())
 }
 
+/// Reopens a pull request that was closed without merging.
+pub fn reopen_pull_request(gh: &Gh, cwd: &Path, number: u32) -> Result<()> {
+    gh.require_ready(cwd)?;
+    gh.run(cwd, &["pr", "reopen", &number.to_string()])?;
+    Ok(())
+}
+
 const ISSUE_FIELDS: &str =
     "number,title,state,stateReason,author,url,createdAt,comments,labels,assignees";
 const ISSUE_DETAIL_FIELDS: &str =

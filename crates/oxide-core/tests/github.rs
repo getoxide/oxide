@@ -1747,6 +1747,22 @@ fn closing_a_pull_request_leaves_the_open_list_without_merging() {
 }
 
 #[test]
+fn reopening_a_closed_pull_request_puts_it_back_in_the_open_list() {
+    let f = fixture();
+    install_gh(&f, &state_with_prs(&[detailed_pr()]));
+    f.core.close_pull_request(f.project.id, 5).unwrap();
+    f.core.reopen_pull_request(f.project.id, 5).unwrap();
+    let reopens: Vec<_> = f
+        .gh_calls()
+        .into_iter()
+        .filter(|c| c[..2] == ["pr", "reopen"])
+        .collect();
+    assert_eq!(reopens, [["pr", "reopen", "5"]]);
+    let open = f.core.list_pull_requests(f.project.id, false, "").unwrap();
+    assert_eq!(open.iter().map(|p| p.number).collect::<Vec<_>>(), [5]);
+}
+
+#[test]
 fn detail_reports_who_reviews_who_is_assigned_and_whether_it_can_merge() {
     use oxide_core::{MergeState, ReviewDecision, ReviewState};
     let f = fixture();

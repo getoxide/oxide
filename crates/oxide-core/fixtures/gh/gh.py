@@ -322,6 +322,11 @@ if args[:2] == ["pr", "close"]:
     save()
     sys.exit(0)
 
+if args[:2] == ["pr", "reopen"]:
+    by_number(number_arg())["state"] = "OPEN"
+    save()
+    sys.exit(0)
+
 if args[:2] == ["pr", "checkout"]:
     head = by_number(number_arg())["headRefName"]
     for cmd in (
