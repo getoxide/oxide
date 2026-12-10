@@ -6,14 +6,17 @@ use gpui_kit::component::{h_flex, scroll::Scrollbar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, Div, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, ListState,
-    ParentElement as _, Pixels, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, div, px, transparent_black,
+    ParentElement as _, Pixels, Rems, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, TestSupportExt as _, div, px, rems, transparent_black,
 };
 
 use gpui_kit::base::ObservedElement;
 
 use crate::theme::OxidePalette;
 use crate::theme::scale::{radius, space};
+
+/// Width of a written status column, wide enough for its longest word ("Changes requested").
+pub const STATUS_COLUMN_WIDTH: Rems = rems(7.5);
 
 /// What a row is expected to measure before the list lays it out.
 pub const ROW_HEIGHT_ESTIMATE: Pixels = px(48.0);

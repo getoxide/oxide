@@ -72,3 +72,93 @@ fn at_least_eight_pull_requests_fit_at_1280_by_800(cx: &mut TestAppContext) {
     let shown = rows_in_view(&f, cx, "prs-list-scroll", "pr-row-", 20);
     assert!(shown >= 8, "only {shown} pull requests fit");
 }
+
+fn with(mut pr: serde_json::Value, key: &str, value: serde_json::Value) -> serde_json::Value {
+    pr[key] = value;
+    pr
+}
+
+#[gpui_kit::test]
+fn each_pull_request_writes_its_readiness_in_a_fixed_column(cx: &mut TestAppContext) {
+    let failing = serde_json::json!([{
+        "__typename": "CheckRun",
+        "name": "build",
+        "status": "COMPLETED",
+        "conclusion": "FAILURE",
+    }]);
+    let prs = [
+        pr_json(1, "Ready one", "feat/1", "CLEAN"),
+        with(
+            pr_json(2, "Failing CI", "feat/2", "UNSTABLE"),
+            "statusCheckRollup",
+            failing,
+        ),
+        pr_json(3, "Conflicting", "feat/3", "DIRTY"),
+        with(
+            pr_json(4, "Draft one", "feat/4", "DRAFT"),
+            "isDraft",
+            true.into(),
+        ),
+        with(
+            pr_json(5, "Needs a review", "feat/5", "BLOCKED"),
+            "reviewDecision",
+            "REVIEW_REQUIRED".into(),
+        ),
+    ];
+    let f = open_panel(cx, &prs_state(&prs));
+    f.update(cx, |window, cx| window.click("dock-tab-prs", cx));
+    cx.run_until_parked();
+    let expected = [
+        (1, "Ready"),
+        (2, "CI failed"),
+        (3, "Conflicts"),
+        (4, "Draft"),
+        (5, "Review required"),
+    ];
+    f.update(cx, |window, _| {
+        let cells: Vec<_> = expected
+            .iter()
+            .map(|(n, word)| {
+                let cell = window.find(format!("pr-row-{n}-readiness"));
+                assert_eq!(cell.label(), Some(*word), "pull request #{n}");
+                cell.bounds()
+            })
+            .collect();
+        for cell in &cells[1..] {
+            assert_eq!(cell.left(), cells[0].left(), "the column starts at one x");
+            assert_eq!(
+                cell.size.width, cells[0].size.width,
+                "the column has one width"
+            );
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn the_readiness_column_follows_live_updates(cx: &mut TestAppContext) {
+    let f = open_panel(
+        cx,
+        &prs_state(&[pr_json(1, "Ready one", "feat/1", "CLEAN")]),
+    );
+    f.update(cx, |window, cx| window.click("dock-tab-prs", cx));
+    cx.run_until_parked();
+    let word = |f: &Fixture, cx: &mut TestAppContext| {
+        f.update(cx, |window, _| {
+            window
+                .find("pr-row-1-readiness")
+                .label()
+                .map(str::to_string)
+        })
+    };
+    assert_eq!(word(&f, cx).as_deref(), Some("Ready"));
+
+    std::fs::write(
+        f.bin.join("state.json"),
+        prs_state(&[pr_json(1, "Ready one", "feat/1", "DIRTY")]).to_string(),
+    )
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(61));
+    cx.run_until_parked();
+    assert_eq!(word(&f, cx).as_deref(), Some("Conflicts"));
+}

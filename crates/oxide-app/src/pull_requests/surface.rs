@@ -35,11 +35,11 @@ use oxide_core::{
 };
 
 use super::logic::{
-    MergeBox, MergeRowKind, RowState, Tone, Verdict, any_pull_request_left, conflicts_recomputing,
-    count_deciding_checks, dedupe_checks, default_merge_method, format_create_pr_error,
-    mark_conflicts_recomputing, merge_action_label, merge_box_as, merge_confirmation,
-    merge_disabled_reason, merge_method_help, merge_method_label, readiness_line,
-    restore_conflicts,
+    MergeBox, MergeRowKind, Readiness, RowState, Tone, Verdict, any_pull_request_left,
+    conflicts_recomputing, count_deciding_checks, dedupe_checks, default_merge_method,
+    format_create_pr_error, list_readiness, mark_conflicts_recomputing, merge_action_label,
+    merge_box_as, merge_confirmation, merge_disabled_reason, merge_method_help, merge_method_label,
+    readiness_line, restore_conflicts,
 };
 use super::merged_pr_linger_duration;
 use crate::assets::LucideIcon;
@@ -50,7 +50,8 @@ use crate::shared::gh_setup::{gh_setup, render_gh_setup};
 use crate::shared::github_cache::GithubProjectCache;
 use crate::shared::images::GithubImageCache;
 use crate::shared::list_row::{
-    ROW_HEIGHT_ESTIMATE, list_row, list_with_scrollbar_gutter, opens_row, row_slot,
+    ROW_HEIGHT_ESTIMATE, STATUS_COLUMN_WIDTH, list_row, list_with_scrollbar_gutter, opens_row,
+    row_slot,
 };
 use crate::shared::loading::{
     ButtonLoadingExt as _, GithubListSkeletonKind, MaterialSpinner, render_compact_spinner,
@@ -105,6 +106,36 @@ struct RecentlyMergedPr {
 enum PrListEntry<'a> {
     Open(&'a PullRequest),
     Merged(&'a RecentlyMergedPr),
+}
+
+/// The written readiness of a listed pull request, in a column of fixed width. Only what needs
+/// a person is coloured (ADR-0030, rule 2).
+fn render_readiness_cell(
+    number: u32,
+    readiness: Option<Readiness>,
+    palette: &crate::theme::OxidePalette,
+) -> AnyElement {
+    let word = readiness.map(Readiness::label).unwrap_or_default();
+    let (color, strong) = match readiness {
+        Some(Readiness::CiFailed | Readiness::Conflicts | Readiness::ChangesRequested) => {
+            (palette.red_on_tint(), true)
+        }
+        Some(Readiness::ReviewRequired | Readiness::OutOfDate) => (palette.text_bright, true),
+        Some(Readiness::Merged) => (palette.purple_on_tint(), false),
+        _ => (palette.text_muted, false),
+    };
+    div()
+        .id(SharedString::from(format!("pr-row-{number}-readiness")))
+        .test_support()
+        .aria_label(SharedString::from(word))
+        .w(STATUS_COLUMN_WIDTH)
+        .flex_shrink_0()
+        .truncate()
+        .text_size(text::XS)
+        .text_color(color)
+        .when(strong, |d| d.font_medium())
+        .child(word)
+        .into_any_element()
 }
 
 fn phase_label(phase: PullRequestPhase) -> &'static str {
@@ -2242,6 +2273,11 @@ impl PullRequestsSurface {
         drop(entries);
         let is_merged = merged_info.is_some();
         let number = pr.number;
+        let readiness = if is_merged {
+            Some(Readiness::Merged)
+        } else {
+            list_readiness(&pr)
+        };
         let (pr_icon, pr_color) = if is_merged {
             (LucideIcon::GitMerge, palette.hint)
         } else if pr.draft {
@@ -2268,17 +2304,6 @@ impl PullRequestsSurface {
                     .font_family(mono_font.clone())
                     .child(format!("#{number}")),
             )
-            .when(is_merged, |row| {
-                row.child(div().flex_shrink_0().child("·")).child(
-                    div()
-                        .id(SharedString::from(format!("pr-row-merged-badge-{number}")))
-                        .test_support()
-                        .flex_shrink_0()
-                        .font_semibold()
-                        .text_color(palette.hint)
-                        .child("Merged"),
-                )
-            })
             .child(div().flex_shrink_0().child("·"))
             .child(div().flex_shrink_0().child(pr.author.clone()))
             .when(!pr.created_at.is_empty(), |row| {
@@ -2330,7 +2355,8 @@ impl PullRequestsSurface {
                         .child(pr.title.clone()),
                 )
                 .child(meta),
-        );
+        )
+        .child(render_readiness_cell(number, readiness, &palette));
 
         row_slot(
             div().id(("pr-list-slot", number as usize)),
@@ -4531,7 +4557,13 @@ mod tests {
             assert_eq!(state.mode, PrMode::List);
             assert_eq!(state.visible_pr_count(), 1);
             assert!(window.try_find("pr-row-10").is_some());
-            assert!(window.try_find("pr-row-merged-badge-10").is_some());
+            assert_eq!(
+                window
+                    .try_find("pr-row-10-readiness")
+                    .and_then(|cell| cell.label().map(str::to_string))
+                    .as_deref(),
+                Some("Merged")
+            );
             assert!(window.try_find("pr-row-merged-progress-10").is_some());
 
             // Stale GitHub list responses should not duplicate or resurrect the merged PR.
@@ -4556,7 +4588,7 @@ mod tests {
             let state = surface.read(cx);
             assert_eq!(state.visible_pr_count(), 0);
             assert!(window.try_find("pr-row-10").is_none());
-            assert!(window.try_find("pr-row-merged-badge-10").is_none());
+            assert!(window.try_find("pr-row-10-readiness").is_none());
         })
         .unwrap();
     }
@@ -4608,7 +4640,13 @@ mod tests {
                 s.finish_pr_merge(10, cx);
             });
             window.render_frame(cx);
-            assert!(window.try_find("pr-row-merged-badge-10").is_some());
+            assert_eq!(
+                window
+                    .try_find("pr-row-10-readiness")
+                    .and_then(|cell| cell.label().map(str::to_string))
+                    .as_deref(),
+                Some("Merged")
+            );
         })
         .unwrap();
 
@@ -4617,7 +4655,13 @@ mod tests {
         cx.run_until_parked();
         cx.update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            assert!(window.try_find("pr-row-merged-badge-10").is_some());
+            assert_eq!(
+                window
+                    .try_find("pr-row-10-readiness")
+                    .and_then(|cell| cell.label().map(str::to_string))
+                    .as_deref(),
+                Some("Merged")
+            );
         })
         .unwrap();
 
@@ -4638,7 +4682,7 @@ mod tests {
             });
             window.render_frame(cx);
             assert!(window.try_find("pr-row-11").is_none());
-            assert!(window.try_find("pr-row-merged-badge-11").is_none());
+            assert!(window.try_find("pr-row-11-readiness").is_none());
         })
         .unwrap();
     }
