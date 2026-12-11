@@ -1,6 +1,7 @@
 //! Sidebar Files view: the selected Terminal's folder as a lazy tree that follows the shell, with
 //! inline file creation and reveal/copy actions.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -15,16 +16,17 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollStrategy, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
-    UniformListScrollHandle, Window, div, img, px, uniform_list,
+    AnyWindowHandle, App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollStrategy,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    TestSupportExt as _, UniformListScrollHandle, Window, div, img, px, uniform_list,
 };
 use oxide_core::{FileEntry, FolderWatcher};
 
 use crate::assets::LucideIcon;
 use crate::bridge::run_core;
 use crate::editor::file_icons::{file_icon_path, folder_icon_path};
+use crate::editor::spawn_watch_poll;
 use crate::shared::menu::{context_menu_item, context_menu_item_lucide, reveal_label};
 use crate::terminal::sidebar_entries::readable_path;
 use crate::theme::OxideTheme;
@@ -112,10 +114,12 @@ pub struct FilesView {
     error: Option<String>,
     focus_handle: FocusHandle,
     on_open_file: OpenFileCallback,
+    window_handle: Rc<Cell<Option<AnyWindowHandle>>>,
 }
 
 impl FilesView {
     pub fn new(on_open_file: OpenFileCallback, cx: &mut Context<Self>) -> Self {
+        let window_handle = Rc::new(Cell::new(None));
         Self {
             terminal_id: None,
             folder: None,
@@ -137,28 +141,30 @@ impl FilesView {
             _rename_sub: None,
             watcher: None,
             watch_generation: 0,
-            _watch_poll: cx.spawn(async move |weak, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(100))
-                        .await;
-                    let Ok(()) = weak.update(cx, |this, cx| {
-                        if this
-                            .watcher
-                            .as_ref()
-                            .is_some_and(FolderWatcher::take_changed)
-                        {
-                            this.refresh(cx);
-                        }
-                    }) else {
-                        break;
-                    };
-                }
-            }),
+            _watch_poll: spawn_watch_poll(
+                Duration::from_millis(100),
+                window_handle.clone(),
+                cx,
+                |this, cx| {
+                    if this
+                        .watcher
+                        .as_ref()
+                        .is_some_and(FolderWatcher::take_changed)
+                    {
+                        this.refresh(cx);
+                    }
+                },
+            ),
             error: None,
             focus_handle: cx.focus_handle(),
             on_open_file,
+            window_handle,
         }
+    }
+
+    pub fn with_window_handle(self, handle: AnyWindowHandle) -> Self {
+        self.window_handle.set(Some(handle));
+        self
     }
 
     /// Moves the keyboard focus into the file tree.
@@ -755,7 +761,8 @@ impl FilesView {
 }
 
 impl Render for FilesView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window_handle.set(Some(window.window_handle()));
         let row_count = self.cached_rows.len();
         let theme = cx.theme();
         let has_folder = self.terminal_id.is_some() && self.folder.is_some();

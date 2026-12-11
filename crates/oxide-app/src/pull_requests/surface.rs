@@ -2556,6 +2556,7 @@ impl PullRequestsSurface {
                             .icon(IconName::ArrowLeft)
                             .label("Pull requests")
                             .disabled(self.submitting)
+                            .when(!self.submitting, |b| b.cursor_pointer())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.mode = PrMode::List;
                                 cx.notify();
@@ -2883,6 +2884,7 @@ impl PullRequestsSurface {
                     .small()
                     .icon(IconName::ArrowLeft)
                     .label("Pull requests")
+                    .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.reset_to_list(cx);
                     })),

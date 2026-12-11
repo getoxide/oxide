@@ -2292,6 +2292,7 @@ impl IssuesSurface {
                                 .xsmall()
                                 .icon(IconName::ArrowLeft)
                                 .label("Issues")
+                                .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.mode = IssuesMode::List;
                                     cx.notify();
@@ -2528,6 +2529,7 @@ impl IssuesSurface {
                             .icon(IconName::ArrowLeft)
                             .label(if has_templates { "Templates" } else { "Issues" })
                             .disabled(self.submitting)
+                            .when(!self.submitting, |b| b.cursor_pointer())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if has_templates {
                                     this.chosen_template = None;
@@ -3121,6 +3123,7 @@ impl IssuesSurface {
                     .small()
                     .icon(IconName::ArrowLeft)
                     .label(back_label)
+                    .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.navigate_back_from_detail(cx);
                     })),
