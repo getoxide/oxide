@@ -322,7 +322,7 @@ pub struct PullRequestsSurface {
     checks_open: bool,
     /// Progress of the job list height transition, 0 (closed) to 1 (open).
     checks_anim: f32,
-    _checks_anim_task: Option<Task<()>>,
+    checks_anim_gen: u64,
     title_expanded: bool,
     copied_link: bool,
     _copy_reset_task: Option<Task<()>>,
@@ -545,7 +545,7 @@ impl PullRequestsSurface {
             description_open: false,
             checks_open: false,
             checks_anim: 0.0,
-            _checks_anim_task: None,
+            checks_anim_gen: 0,
             title_expanded: false,
             copied_link: false,
             _copy_reset_task: None,
@@ -989,7 +989,7 @@ impl PullRequestsSurface {
         self.description_open = false;
         self.checks_open = false;
         self.checks_anim = 0.0;
-        self._checks_anim_task = None;
+        self.checks_anim_gen = self.checks_anim_gen.wrapping_add(1);
         self.title_expanded = false;
         self.auto_merge = false;
         self.manual_merge_chosen = false;
@@ -1011,7 +1011,7 @@ impl PullRequestsSurface {
             self.description_open = false;
             self.checks_open = false;
             self.checks_anim = 0.0;
-            self._checks_anim_task = None;
+            self.checks_anim_gen = self.checks_anim_gen.wrapping_add(1);
             self.auto_merge = false;
             self.manual_merge_chosen = false;
             self.merge_menu_open = false;
@@ -1655,36 +1655,60 @@ impl PullRequestsSurface {
         }
     }
 
-    /// Opens or closes the job list with a single eased height transition (about 250 ms).
-    fn toggle_checks(&mut self, cx: &mut Context<Self>) {
+    /// Opens or closes the job list with a smooth, monitor-refresh-rate height transition.
+    fn toggle_checks(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.checks_open = !self.checks_open;
+        self.checks_anim_gen = self.checks_anim_gen.wrapping_add(1);
         let target = if self.checks_open { 1.0_f32 } else { 0.0 };
-        let mut last = std::time::Instant::now();
-        self._checks_anim_task = Some(cx.spawn(async move |weak, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                let done = weak
-                    .update(cx, |this, cx| {
-                        let now = std::time::Instant::now();
-                        let step = now.duration_since(last).as_secs_f32() / 0.25;
-                        last = now;
-                        this.checks_anim = if target > this.checks_anim {
-                            (this.checks_anim + step).min(target)
-                        } else {
-                            (this.checks_anim - step).max(target)
-                        };
-                        this.remeasure_slot(PrDetailSlot::MergeBox);
-                        cx.notify();
-                        this.checks_anim == target
-                    })
-                    .unwrap_or(true);
-                if done {
-                    break;
-                }
+        if cx.reduce_motion() {
+            self.checks_anim = target;
+            self.remeasure_slot(PrDetailSlot::MergeBox);
+            cx.notify();
+            return;
+        }
+        let anim_gen = self.checks_anim_gen;
+        let start = self.checks_anim;
+        let started_at = std::time::Instant::now();
+        Self::schedule_checks_anim_frame(
+            cx.entity().downgrade(),
+            anim_gen,
+            start,
+            target,
+            started_at,
+            window,
+        );
+    }
+
+    fn schedule_checks_anim_frame(
+        weak: gpui_kit::WeakEntity<Self>,
+        anim_gen: u64,
+        start: f32,
+        target: f32,
+        started_at: std::time::Instant,
+        window: &Window,
+    ) {
+        const DURATION_SECS: f32 = 0.22;
+        window.on_next_frame(move |window, cx| {
+            let should_continue = weak
+                .update(cx, |this, cx| {
+                    if this.checks_anim_gen != anim_gen {
+                        return false;
+                    }
+                    let t = (started_at.elapsed().as_secs_f32() / DURATION_SECS).clamp(0.0, 1.0);
+                    this.checks_anim = if t >= 1.0 {
+                        target
+                    } else {
+                        start + (target - start) * t
+                    };
+                    this.remeasure_slot(PrDetailSlot::MergeBox);
+                    cx.notify();
+                    t < 1.0
+                })
+                .unwrap_or(false);
+            if should_continue {
+                Self::schedule_checks_anim_frame(weak, anim_gen, start, target, started_at, window);
             }
-        }));
+        });
     }
 
     fn remeasure_slot(&mut self, slot: PrDetailSlot) {
@@ -3497,24 +3521,28 @@ impl PullRequestsSurface {
         let header = h_flex()
             .w_full()
             .px_3()
-            .py_3()
-            .gap_3()
+            .py_2()
+            .gap_2p5()
             .items_center()
             .bg(palette.tint(verdict_color, 0.08))
             .child(
                 Icon::new(verdict_icon)
-                    .size(px(28.0))
+                    .size(px(18.0))
                     .text_color(verdict_color)
                     .flex_shrink_0(),
             )
             .child(
-                v_flex()
+                h_flex()
                     .flex_1()
                     .min_w_0()
+                    .flex_wrap()
+                    .gap_x_2()
+                    .gap_y_0p5()
+                    .items_baseline()
                     .child(
                         div()
-                            .text_size(px(18.0))
-                            .font_bold()
+                            .text_sm()
+                            .font_semibold()
                             .text_color(if mb.verdict == Verdict::Draft {
                                 palette.text_bright
                             } else {
@@ -3567,7 +3595,9 @@ impl PullRequestsSurface {
                     .when(expandable, |r| {
                         r.cursor_pointer()
                             .hover(|s| s.bg(palette.tint(color, 0.12)))
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_checks(cx)))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_checks(window, cx)),
+                            )
                     })
                     .child(
                         div()

@@ -30,6 +30,15 @@ pub fn render_review_state_icon(
     state: ReviewState,
     cx: &App,
 ) -> AnyElement {
+    render_review_state_icon_sized(id, state, None, cx)
+}
+
+fn render_review_state_icon_sized(
+    id: impl Into<ElementId>,
+    state: ReviewState,
+    size_px: Option<f32>,
+    cx: &App,
+) -> AnyElement {
     let palette = OxideTheme::read(cx).palette;
     let (icon, color, tip) = match state {
         ReviewState::Approved => (LucideIcon::CircleCheck, palette.success, "Approved"),
@@ -46,11 +55,15 @@ pub fn render_review_state_icon(
         ),
         ReviewState::Requested => (LucideIcon::Clock, palette.text_disabled, "Awaiting review"),
     };
+    let icon_el = match size_px {
+        Some(s) => Icon::new(icon).size(px(s)).text_color(color),
+        None => Icon::new(icon).xsmall().text_color(color),
+    };
     div()
         .id(id)
         .flex_shrink_0()
         .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-        .child(Icon::new(icon).xsmall().text_color(color))
+        .child(icon_el)
         .into_any_element()
 }
 
@@ -115,7 +128,12 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
             None
         };
 
-        let mut body = v_flex().gap_1p5();
+        let mut body = h_flex()
+            .w_full()
+            .flex_wrap()
+            .gap_x_2()
+            .gap_y_1()
+            .items_center();
         if reviewers.is_empty() {
             body = body.child(
                 div()
@@ -126,63 +144,56 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
         } else {
             body = body.children(reviewers.iter().enumerate().map(|(idx, r)| {
                 h_flex()
-                    .w_full()
-                    .gap_2()
+                    .h(px(22.0))
+                    .px_1p5()
+                    .gap_1p5()
                     .items_center()
-                    .child(render_avatar(&r.login, 18.0, pid, cx))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.element)
+                    .child(render_avatar(&r.login, 14.0, pid, cx))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
                             .text_xs()
                             .text_color(palette.text)
                             .child(r.login.clone()),
                     )
-                    .child(
-                        div()
-                            .size_5()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .child(render_review_state_icon(
-                                SharedString::from(format!("{id_prefix}-rev-icon-{idx}")),
-                                r.state,
-                                cx,
-                            )),
-                    )
+                    .child(render_review_state_icon_sized(
+                        SharedString::from(format!("{id_prefix}-rev-icon-{idx}")),
+                        r.state,
+                        Some(12.0),
+                        cx,
+                    ))
             }));
         }
         if props.show_convert_to_draft
             && editable
             && let Some(on_draft) = props.on_convert_to_draft
         {
-            body = body.child(
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .text_xs()
-                    .text_color(palette.text_muted)
-                    .child("Still in progress?")
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("{id_prefix}-convert-draft")))
-                            .text_color(palette.text_accent)
-                            .when(busy, |el| el.opacity(0.55))
-                            .when(!busy, |el| {
-                                el.cursor_pointer()
-                                    .hover(|s| s.underline())
-                                    .active(|s| s.opacity(0.7))
-                                    .on_click(move |_, _, cx| on_draft(cx))
-                            })
-                            .child(if busy {
-                                "Converting…"
-                            } else {
-                                "Convert to draft"
-                            }),
-                    ),
-            );
+            body = body
+                .child(div().text_xs().text_color(palette.text_disabled).child("·"))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-convert-draft")))
+                        .text_xs()
+                        .text_color(palette.text_accent)
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Still in progress? Convert to draft").build(window, cx)
+                        })
+                        .when(busy, |el| el.opacity(0.55))
+                        .when(!busy, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.underline())
+                                .active(|s| s.opacity(0.7))
+                                .on_click(move |_, _, cx| on_draft(cx))
+                        })
+                        .child(if busy {
+                            "Converting…"
+                        } else {
+                            "Convert to draft"
+                        }),
+                );
         }
 
         sections.push(render_field_section(
@@ -245,19 +256,19 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
             })
             .into_any_element()
     } else {
-        v_flex()
-            .gap_1p5()
+        h_flex()
+            .w_full()
+            .flex_wrap()
+            .gap_x_2()
+            .gap_y_1()
+            .items_center()
             .children(props.assignees.iter().map(|login| {
                 h_flex()
-                    .w_full()
-                    .gap_2()
+                    .gap_1()
                     .items_center()
-                    .child(render_avatar(login, 18.0, pid, cx))
+                    .child(render_avatar(login, 16.0, pid, cx))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
                             .text_xs()
                             .text_color(palette.text)
                             .child(login.clone()),
@@ -330,30 +341,38 @@ fn render_field_section(
     cx: &App,
 ) -> AnyElement {
     let palette = OxideTheme::read(cx).palette;
-    v_flex()
+    h_flex()
         .w_full()
+        .min_h(px(34.0))
         .px_3()
-        .py_2p5()
-        .gap_1p5()
+        .py_1p5()
+        .gap_2p5()
+        .items_start()
         .when(top_border, |el| {
             el.border_t_1().border_color(palette.border)
         })
         .child(
-            h_flex()
-                .w_full()
-                .min_h(px(22.0))
-                .justify_between()
+            div()
+                .w(px(68.0))
+                .h(px(22.0))
+                .flex()
                 .items_center()
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(palette.text_muted)
-                        .child(title),
-                )
-                .when_some(picker, |row, p| row.child(p)),
+                .flex_shrink_0()
+                .text_xs()
+                .font_semibold()
+                .text_color(palette.text_muted)
+                .child(title),
         )
-        .child(body)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h(px(22.0))
+                .flex()
+                .items_center()
+                .child(body),
+        )
+        .when_some(picker, |row, p| row.child(div().flex_shrink_0().child(p)))
         .into_any_element()
 }
 
