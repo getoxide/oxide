@@ -42,9 +42,10 @@ use super::branch_chip::{
 };
 use super::completion_menu::CompletionMenu;
 use super::grid_element::{
-    LineShapeCache, MouseTrackState, TerminalGridElement, TerminalGridScroll, TerminalLineCache,
-    TerminalMouseKind, TerminalMouseTrack, encode_mouse_event, first_content_row,
-    has_visible_content, selected_text, terminal_cell_line_height, total_content_rows,
+    LineShapeCache, MouseTrackState, Osc8Tracker, TerminalGridElement, TerminalGridScroll,
+    TerminalLineCache, TerminalMouseKind, TerminalMouseTrack, encode_mouse_event,
+    first_content_row, has_visible_content, selected_text, terminal_cell_line_height,
+    total_content_rows,
 };
 use super::history_modal::{TerminalHistoryModal, deduplicate_history};
 use super::sidebar_entries::readable_path;
@@ -378,11 +379,13 @@ fn hsla_to_rgb8(color: Hsla) -> (u8, u8, u8) {
 pub struct TerminalQueryHandler {
     replies: Vec<u8>,
     sync_output: bool,
+    pub(crate) focus_reporting: bool,
     fg_rgb: (u8, u8, u8),
     bg_rgb: (u8, u8, u8),
     window_title: Option<String>,
     /// OSC 7501 reports not yet taken by the view.
     reports: Vec<Report>,
+    osc8: Osc8Tracker,
 }
 
 impl vt100::Callbacks for TerminalQueryHandler {
@@ -430,10 +433,15 @@ impl vt100::Callbacks for TerminalQueryHandler {
                     self.replies.extend_from_slice(b"\x1b[>0;10;1c");
                 }
             }
-            (Some(b'?'), 'h') | (Some(b'?'), 'l')
-                if params.iter().any(|p| p.first().copied() == Some(2026)) =>
-            {
-                self.sync_output = c == 'h';
+            (Some(b'?'), 'h') | (Some(b'?'), 'l') => {
+                let enable = c == 'h';
+                for p in params {
+                    match p.first().copied() {
+                        Some(2026) => self.sync_output = enable,
+                        Some(1004) => self.focus_reporting = enable,
+                        _ => {}
+                    }
+                }
             }
             _ => {}
         }
@@ -471,8 +479,13 @@ impl vt100::Callbacks for TerminalQueryHandler {
             }
             [b"7501", b"?"] => self.replies.extend_from_slice(status::QUERY_REPLY),
             [b"7501", body] => self.reports.extend(Report::parse(body)),
+            [b"8", ..] => self.osc8.handle_osc8(screen, params),
             _ => {}
         }
+    }
+
+    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+        self.osc8.on_scroll(alternate_screen);
     }
 }
 
@@ -744,8 +757,22 @@ impl TerminalSessionView {
         });
         let branch_filter =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter branches…"));
+        let focus_handle = cx.focus_handle();
 
         let _subscriptions = vec![
+            cx.on_focus(&focus_handle, window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.send_focus_report(true, cx);
+                }
+            }),
+            cx.on_blur(&focus_handle, window, |this, _, cx| {
+                this.send_focus_report(false, cx);
+            }),
+            cx.observe_window_activation(window, |this, window, cx| {
+                if this.focus_handle.is_focused(window) {
+                    this.send_focus_report(window.is_window_active(), cx);
+                }
+            }),
             cx.subscribe_in(
                 &composer,
                 window,
@@ -859,7 +886,7 @@ impl TerminalSessionView {
             alt_screen_filter: AltScreenFilter::default(),
             sync_output: false,
             composer,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             on_place_change,
             on_running_change,
             on_shell_start,
@@ -1063,11 +1090,13 @@ impl TerminalSessionView {
             || screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None
             || screen.bracketed_paste()
             || screen.application_cursor()
+            || self.fullscreen_parser.callbacks().focus_reporting
             || self.ssh_session.is_some();
         if needs_reset {
             self.fullscreen_parser.process(
                 b"\x1b[?1049l\x1b[?1047l\x1b[?47l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?1015l\x1b[?2004l\x1b[?1l\x1b[?25h",
             );
+            self.fullscreen_parser.callbacks_mut().focus_reporting = false;
             self.fullscreen_screen = None;
             self.fullscreen_selection = None;
             self.wheel_lines = 0.0;
@@ -1312,6 +1341,28 @@ impl TerminalSessionView {
             .map(|b| &b.parser)
     }
 
+    fn active_focus_reporting(&self) -> bool {
+        let screen = self.fullscreen_parser.screen();
+        if screen.alternate_screen() || self.ssh_session.is_some() {
+            return self.fullscreen_parser.callbacks().focus_reporting;
+        }
+        if self.fullscreen_parser.callbacks().focus_reporting {
+            return true;
+        }
+        self.active_block_parser().is_some_and(|p| {
+            oxide_core::LockExt::lock_recover(&**p)
+                .callbacks()
+                .focus_reporting
+        })
+    }
+
+    fn send_focus_report(&mut self, focused: bool, cx: &mut Context<Self>) {
+        if self.active_focus_reporting() {
+            let seq: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
+            self.write_bytes(seq.to_vec(), cx);
+        }
+    }
+
     fn active_bracketed_paste(&self) -> bool {
         let screen = self.fullscreen_parser.screen();
         if screen.alternate_screen() || self.ssh_session.is_some() {
@@ -1518,6 +1569,7 @@ impl TerminalSessionView {
                 used_alt_screen,
             });
             self.ssh_peek_blocks = false;
+            self.publish_status(cx);
             cx.notify();
         }
         self.report_running_change(before.as_ref(), cx);
@@ -1534,8 +1586,12 @@ impl TerminalSessionView {
             .and_then(|b| b.window_title.as_deref())
             .zip(agent)
             .and_then(|(title, agent)| session_name(agent.id, title));
-        self.running.then(|| RunningProgram {
-            command: self.running_command.clone(),
+        let command = self
+            .ssh_session
+            .as_ref()
+            .map_or_else(|| self.running_command.clone(), |ssh| ssh.target.clone());
+        self.running.then_some(RunningProgram {
+            command,
             agent,
             session,
         })
@@ -1566,12 +1622,8 @@ impl TerminalSessionView {
 
                     if self.ssh_session.is_some() {
                         self.feed_fullscreen_parser(text.as_bytes(), &palette, cx);
-                        let ssh_title = self
-                            .fullscreen_parser
-                            .callbacks_mut()
-                            .window_title
-                            .take()
-                            .and_then(|t| sanitize_ssh_title(&t));
+                        let raw_title = self.fullscreen_parser.callbacks_mut().window_title.take();
+                        let ssh_title = raw_title.as_deref().and_then(sanitize_ssh_title);
                         let used_alt = self.fullscreen_parser.screen().alternate_screen();
                         if let Some(ssh) = &mut self.ssh_session {
                             if let Some(title) = ssh_title {
@@ -1586,8 +1638,14 @@ impl TerminalSessionView {
                             && block.started
                             && !block.ended
                         {
+                            if let Some(title) = raw_title {
+                                block.window_title = Some(title);
+                            }
                             if used_alt {
                                 block.used_alt_screen = true;
+                            }
+                            if block.agent.is_none() {
+                                block.agent = detect_cli_agent_in_output(&text);
                             }
                             if text.len() >= OUTPUT_LIMIT {
                                 let start = text.ceil_char_boundary(text.len() - OUTPUT_LIMIT);
@@ -1846,7 +1904,8 @@ impl TerminalSessionView {
             self.reports.status()
         } else {
             let agent = self.running_program().and_then(|program| program.agent);
-            (self.show_running && agent.is_none()).then_some(TerminalStatus::Working)
+            let quiet_ssh = self.ssh_session.is_some();
+            (self.show_running && agent.is_none() && !quiet_ssh).then_some(TerminalStatus::Working)
         };
         if status != self.status {
             self.status = status;
@@ -3605,7 +3664,15 @@ impl Render for TerminalSessionView {
                 let sel = self.fullscreen_selection;
                 let anchor = self.drag_anchor.clone();
                 let mouse_track = self.mouse_track.clone();
+                let osc8_links = Rc::new(
+                    self.fullscreen_parser
+                        .callbacks()
+                        .osc8
+                        .snapshot(self.fullscreen_parser.screen()),
+                );
                 div()
+                    .id(("terminal-alt-container", self.tab_id))
+                    .test_support()
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -3617,6 +3684,7 @@ impl Render for TerminalSessionView {
                             .selection(sel)
                             .drag_anchor(anchor)
                             .mouse_track(mouse_track)
+                            .osc8_links(osc8_links)
                             .on_resize(move |rows, cols, cx| {
                                 view_resize.update(cx, |this, cx| this.resize_pty(rows, cols, cx));
                             })
@@ -4031,8 +4099,19 @@ impl Render for TerminalSessionView {
                                                         );
                                                     });
                                                     if is_running {
+                                                        let osc8_links = Rc::new({
+                                                            let guard =
+                                                                oxide_core::LockExt::lock_recover(
+                                                                    &*block.parser,
+                                                                );
+                                                            guard
+                                                                .callbacks()
+                                                                .osc8
+                                                                .snapshot(guard.screen())
+                                                        });
                                                         let view_mouse = view_entity.clone();
                                                         grid = grid
+                                                            .osc8_links(osc8_links)
                                                             .mouse_track(self.mouse_track.clone())
                                                             .on_mouse(
                                                                 move |kind, row, col, mods, window, cx| {
@@ -6061,6 +6140,207 @@ mod tests {
             assert!(last.has_visible_output);
             assert!(last.output.contains("Connection refused"));
         });
+    }
+
+    #[test]
+    fn dec_1004_toggles_focus_reporting_in_query_handler() {
+        let mut parser =
+            vt100::Parser::new_with_callbacks(nz(24), nz(80), 0, TerminalQueryHandler::default());
+        assert!(!parser.callbacks().focus_reporting);
+        parser.process(b"\x1b[?1004h");
+        assert!(parser.callbacks().focus_reporting);
+        parser.process(b"\x1b[?1004l");
+        assert!(!parser.callbacks().focus_reporting);
+        parser.process(b"\x1b[?2026;1004h");
+        assert!(parser.callbacks().focus_reporting);
+        assert!(parser.callbacks().sync_output);
+        parser.process(b"\x1b[?1004;2026l");
+        assert!(!parser.callbacks().focus_reporting);
+        assert!(!parser.callbacks().sync_output);
+    }
+
+    #[gpui_kit::test]
+    async fn dec_1004_focus_reporting_writes_focus_events_until_disabled_or_command_ends(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+
+        // Start an interactive SSH command and enable DEC 1004 focus reporting.
+        view.update(window, |v, cx| start_block(v, "ssh prod", cx));
+        feed(&view, window, "\x1b[?1004h");
+        writes.lock_recover().clear();
+
+        // Focusing the terminal writes \x1b[I; blurring to composer writes \x1b[O.
+        view.update_in(window, |v, window, cx| v.focus_handle.focus(window, cx));
+        window.run_until_parked();
+        view.update_in(window, |v, window, cx| v.focus_composer(window, cx));
+        window.run_until_parked();
+        view.update_in(window, |v, window, cx| v.focus_handle.focus(window, cx));
+        window.run_until_parked();
+
+        assert_eq!(
+            *writes.lock_recover(),
+            vec![b"\x1b[I".to_vec(), b"\x1b[O".to_vec(), b"\x1b[I".to_vec()]
+        );
+
+        // Disabling DEC 1004 stops focus reporting.
+        writes.lock_recover().clear();
+        feed(&view, window, "\x1b[?1004l");
+        view.update_in(window, |v, window, cx| v.focus_composer(window, cx));
+        window.run_until_parked();
+        view.update_in(window, |v, window, cx| v.focus_handle.focus(window, cx));
+        window.run_until_parked();
+        assert!(writes.lock_recover().is_empty());
+
+        // Re-enabling DEC 1004 and ending the command resets focus reporting.
+        feed(&view, window, "\x1b[?1004h");
+        end_block(&view, window, "ssh prod", 0);
+        window.run_until_parked();
+        writes.lock_recover().clear();
+
+        view.update_in(window, |v, window, cx| v.focus_handle.focus(window, cx));
+        window.run_until_parked();
+        view.update_in(window, |v, window, cx| v.focus_composer(window, cx));
+        window.run_until_parked();
+        assert!(writes.lock_recover().is_empty());
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_fullscreen_cmd_click_opens_osc8_and_wrapped_http_links_and_rejects_unsafe_schemes(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        struct RecordingSystem(Arc<std::sync::Mutex<Vec<String>>>);
+        impl oxide_core::System for RecordingSystem {
+            fn open_url(&self, url: &str) {
+                self.0.lock_recover().push(url.to_string());
+            }
+        }
+
+        let (view, window, _) = view_reporting_running(cx);
+        let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let system = Arc::new(RecordingSystem(Arc::clone(&opened)));
+        window.update(|_, cx| {
+            CoreGlobal::read(cx).core.set_system(system);
+        });
+
+        view.update(window, |v, cx| start_block(v, "ssh user@prod", cx));
+        window.run_until_parked();
+
+        // Feed an OSC 8 link, several disallowed OSC 8 links, and a soft-wrapped plain HTTPS URL.
+        let cols = view.read_with(window, |v, _| v.fullscreen_parser.screen().size().1.get());
+        let pad = "a".repeat(usize::from(cols).saturating_add(4));
+        let wrapped_url = format!("https://example.com/{pad}");
+        feed(
+            &view,
+            window,
+            &format!(
+                "\x1b]8;;https://oxide.dev/osc8\x07click here\x1b]8;;\x07\r\n\
+                 \x1b]8;;javascript:alert(1)\x07bad js\x1b]8;;\x07 \
+                 \x1b]8;;file:///etc/passwd\x07bad file\x1b]8;;\x07 \
+                 \x1b]8;;ssh://user@host\x07bad ssh\x1b]8;;\x07\r\n\
+                 {wrapped_url}\r\n"
+            ),
+        );
+        window.run_until_parked();
+
+        let origin = window.update(|window, cx| {
+            use gpui_kit::test::TestWindowExt as _;
+            window.render_frame(cx);
+            window
+                .find(("terminal-alt-container", 104u32))
+                .bounds()
+                .origin
+        });
+        let line_h = px(20.0);
+        let cell_w = px(8.0);
+        let mods = crate::terminal::grid_element::link_modifiers();
+
+        let click_cell = |window: &mut gpui_kit::VisualTestContext, row: u32, col: u16| {
+            let pt = point(
+                origin.x + cell_w * f32::from(col) + px(2.0),
+                origin.y + line_h * (row as f32) + px(6.0),
+            );
+            window.simulate_mouse_down(pt, MouseButton::Left, mods);
+            window.simulate_mouse_up(pt, MouseButton::Left, mods);
+            window.run_until_parked();
+        };
+
+        // Row 0, col 2: OSC 8 https:// link.
+        click_cell(&mut *window, 0, 2);
+        // Row 1: disallowed schemes (javascript:, file://, ssh://) are ignored.
+        click_cell(&mut *window, 1, 2);
+        click_cell(&mut *window, 1, 9);
+        click_cell(&mut *window, 1, 18);
+        // Row 3, col 2: continuation row of the soft-wrapped plain https:// URL.
+        click_cell(&mut *window, 3, 2);
+
+        assert_eq!(
+            *opened.lock_recover(),
+            vec!["https://oxide.dev/osc8".to_string(), wrapped_url,]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn idle_ssh_session_shows_sanitized_target_with_no_working_status(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, running_seen) = view_reporting_running(cx);
+        let statuses = recorded_statuses(&view, window);
+
+        start_and_wait(
+            &view,
+            window,
+            "ssh -i ~/.ssh/id_ed25519 -p 2222 user@prod.example",
+        );
+        feed(&view, window, "user@prod:~$ ");
+
+        let running = running_seen
+            .lock_recover()
+            .clone()
+            .expect("running program for SSH");
+        assert_eq!(running.command, "user@prod.example");
+        assert!(running.agent.is_none());
+        assert!(
+            statuses.lock_recover().is_empty(),
+            "idle SSH without OSC 7501 must not show Working"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn remote_agent_inside_ssh_updates_row_name_and_osc_7501_statuses(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, running_seen) = view_reporting_running(cx);
+        let statuses = recorded_statuses(&view, window);
+
+        start_and_wait(&view, window, "ssh user@prod");
+        // Remote Claude Code sets window title and emits OSC 7501 reports.
+        feed(&view, window, "\x1b]0;✳ Fix SSH links\x07");
+
+        let running = running_seen
+            .lock_recover()
+            .clone()
+            .expect("running program");
+        assert_eq!(running.agent.map(|a| a.id), Some("claude"));
+        assert_eq!(running.session.as_deref(), Some("Fix SSH links"));
+
+        feed(&view, window, &report("working"));
+        feed(&view, window, &report("blocked"));
+        feed(&view, window, &report("done"));
+        feed(&view, window, &report("working"));
+        feed(&view, window, &report("error"));
+
+        assert_eq!(
+            *statuses.lock_recover(),
+            [
+                Some(TerminalStatus::Working),
+                Some(TerminalStatus::NeedsInput),
+                Some(TerminalStatus::Done),
+                Some(TerminalStatus::Working),
+                Some(TerminalStatus::Failed),
+            ]
+        );
     }
 
     #[gpui_kit::test]
