@@ -15,10 +15,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Axis, ClipboardItem, Context, Empty, Entity, FocusHandle,
-    HoverListenerMode, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
-    Render, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
-    TestSupportExt as _, Window, div, img, px, relative, transparent_black,
+    AnyWindowHandle, App, AppContext as _, Axis, ClipboardItem, Context, Empty, Entity,
+    FocusHandle, HoverListenerMode, InteractiveElement as _, IntoElement, KeyDownEvent,
+    ParentElement as _, Render, StatefulInteractiveElement as _, StyleRefinement, Styled as _,
+    Subscription, TestSupportExt as _, Window, div, img, px, relative, transparent_black,
 };
 
 use super::model::{RightTool, TerminalTab, WorkspaceModel};
@@ -130,6 +130,7 @@ pub struct WorkspaceShell {
     _drop_task: Option<gpui_kit::Task<()>>,
     /// Saves the window placement once it stops changing (see [`Self::schedule_window_save`]).
     _window_save_task: Option<gpui_kit::Task<()>>,
+    window_handle: AnyWindowHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -150,6 +151,7 @@ impl WorkspaceShell {
         let update_model = UpdatesGlobal::read(cx).model.clone();
 
         let shell_weak = cx.entity().downgrade();
+        let window_handle = window.window_handle();
         let files_view = cx.new(|cx| {
             FilesView::new(
                 Rc::new(move |target, pin, window, cx| {
@@ -164,6 +166,7 @@ impl WorkspaceShell {
                 }),
                 cx,
             )
+            .with_window_handle(window_handle)
         });
 
         let shell_weak_code = cx.entity().downgrade();
@@ -297,6 +300,7 @@ impl WorkspaceShell {
             focus_handle,
             _drop_task: drop_task,
             _window_save_task: None,
+            window_handle,
             _subscriptions,
         };
         shell.sync_children(window, cx);
@@ -430,6 +434,7 @@ impl WorkspaceShell {
         }
         let model = self.model.clone();
         let external_link_model = self.model.clone();
+        let window_handle = self.window_handle;
         let entity = cx.new(|cx| {
             CodeWorkbenchView::new(
                 project_id,
@@ -439,6 +444,7 @@ impl WorkspaceShell {
                 }),
                 cx,
             )
+            .with_window_handle(window_handle)
             .with_external_link_handler(Rc::new(move |url, window, cx| {
                 external_link_model.update(cx, |model, cx| {
                     model.open_external_link(&url, window, cx);
@@ -462,6 +468,7 @@ impl WorkspaceShell {
         }
         let model = self.model.clone();
         let external_link_model = self.model.clone();
+        let window_handle = self.window_handle;
         let entity = cx.new(|cx| {
             CodeWorkbenchView::new_folder(
                 root_path,
@@ -470,6 +477,7 @@ impl WorkspaceShell {
                 }),
                 cx,
             )
+            .with_window_handle(window_handle)
             .with_external_link_handler(Rc::new(move |url, window, cx| {
                 external_link_model.update(cx, |model, cx| {
                     model.open_external_link(&url, window, cx);

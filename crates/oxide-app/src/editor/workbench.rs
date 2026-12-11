@@ -29,13 +29,14 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Axis, Bounds, ClipboardItem, Context, DragMoveEvent,
-    ElementId, Empty, Entity, EntityInputHandler as _, FocusHandle, Focusable as _, FontWeight,
-    HighlightStyle, Hsla, ImageFormat, ImageSource, InteractiveElement as _, IntoElement,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _,
-    Pixels, Point, Render, RenderImage, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Subscription, SvgRenderer, Task, TestSupportExt as _, WeakEntity, Window,
-    canvas, deferred, div, img, point, px, relative, rems,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Axis, Bounds, ClipboardItem, Context,
+    DragMoveEvent, ElementId, Empty, Entity, EntityInputHandler as _, FocusHandle, Focusable as _,
+    FontWeight, HighlightStyle, Hsla, ImageFormat, ImageSource, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
+    ParentElement as _, Pixels, Point, Render, RenderImage, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, SvgRenderer,
+    Task, TestSupportExt as _, WeakEntity, Window, canvas, deferred, div, img, point, px, relative,
+    rems,
 };
 use lsp_types::{
     DiagnosticSeverity as LspSeverity, Documentation, SignatureHelp, SignatureHelpTriggerKind,
@@ -1015,6 +1016,7 @@ pub struct CodeWorkbenchView {
     preview_split_ratio: Option<f32>,
     preview_split_bounds: Rc<Cell<Bounds<Pixels>>>,
     code_editor_bounds: Rc<Cell<Bounds<Pixels>>>,
+    window_handle: Rc<Cell<Option<AnyWindowHandle>>>,
 }
 
 impl CodeWorkbenchView {
@@ -1042,6 +1044,7 @@ impl CodeWorkbenchView {
         cx: &mut Context<Self>,
     ) -> Self {
         let storage = CoreGlobal::read(cx).storage.clone();
+        let window_handle = Rc::new(Cell::new(None));
         let trust_state = match project_id {
             Some(pid) => CoreGlobal::read(cx)
                 .core
@@ -1114,30 +1117,32 @@ impl CodeWorkbenchView {
             active_modal_dialog: None,
             watcher: None,
             watch_generation: 0,
-            _watch_poll: cx.spawn(async move |weak, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(250))
-                        .await;
-                    let Ok(()) = weak.update(cx, |this, cx| {
-                        if this
-                            .watcher
-                            .as_ref()
-                            .is_some_and(FolderWatcher::take_changed)
-                        {
-                            this.check_open_tabs_on_disk(cx);
-                        }
-                    }) else {
-                        break;
-                    };
-                }
-            }),
+            _watch_poll: super::spawn_watch_poll(
+                Duration::from_millis(250),
+                window_handle.clone(),
+                cx,
+                |this, cx| {
+                    if this
+                        .watcher
+                        .as_ref()
+                        .is_some_and(FolderWatcher::take_changed)
+                    {
+                        this.check_open_tabs_on_disk(cx);
+                    }
+                },
+            ),
             disk_check_generation: 0,
             trackpad_scroll_filter: Rc::new(RefCell::new(CodeScrollFilterState::default())),
             preview_split_ratio: None,
             preview_split_bounds: Rc::new(Cell::new(Bounds::default())),
             code_editor_bounds: Rc::new(Cell::new(Bounds::default())),
+            window_handle,
         }
+    }
+
+    pub fn with_window_handle(self, handle: AnyWindowHandle) -> Self {
+        self.window_handle.set(Some(handle));
+        self
     }
 
     pub fn with_external_link_handler(mut self, handler: ExternalLinkCallback) -> Self {
@@ -6578,6 +6583,7 @@ fn image_preview_status(tab: &EditorTab, cx: &App) -> Option<(&'static str, Stri
 
 impl Render for CodeWorkbenchView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window_handle.set(Some(window.window_handle()));
         let view = cx.entity().downgrade();
         let (dual_mode_preview, dual_mode_split) = match self.active_view_mode() {
             Some(FileViewMode::Split) => {
