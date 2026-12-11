@@ -9,5 +9,6 @@ pub mod grid_element;
 pub mod history_modal;
 pub mod session_view;
 pub mod sidebar_entries;
+pub mod ssh;
 pub mod status;
 pub mod status_mark;

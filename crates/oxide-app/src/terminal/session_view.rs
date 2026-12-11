@@ -48,6 +48,10 @@ use super::grid_element::{
 };
 use super::history_modal::{TerminalHistoryModal, deduplicate_history};
 use super::sidebar_entries::readable_path;
+use super::ssh::{
+    SSH_TARGET_LIMIT, SshClassification, classify_ssh_command, is_ssh_process, sanitize_ssh_label,
+    sanitize_ssh_title,
+};
 use super::status::{self, Report, Reports, TerminalStatus};
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, bridge_byte_channel_until_end, bridge_channel, run_core};
@@ -84,6 +88,17 @@ type PlaceChangeCallback = Arc<dyn Fn(TerminalPlace, &mut App)>;
 type RunningChangeCallback = Arc<dyn Fn(Option<RunningProgram>, &mut App)>;
 
 type ShellStartCallback = Arc<dyn Fn(u32, &mut App)>;
+type PtyWriteSink = Arc<dyn Fn(&[u8]) + Send + Sync>;
+type PtyResizeSink = Arc<dyn Fn(u16, u16) + Send + Sync>;
+
+#[derive(Debug, Clone)]
+struct ActiveSshSession {
+    target: String,
+    title: Option<String>,
+    started_at: Instant,
+    user_interacted: bool,
+    used_alt_screen: bool,
+}
 
 #[derive(Clone)]
 pub struct CommandBlock {
@@ -102,6 +117,8 @@ pub struct CommandBlock {
     pub restored: bool,
     pub used_alt_screen: bool,
     pub has_visible_output: bool,
+    /// Set when an interactive SSH session exited normally so local history shows a compact summary.
+    pub ssh_ended_target: Option<String>,
     pub at_ms: i64,
     pub completed_at_ms: i64,
     pub selection: Option<((u32, u16), (u32, u16))>,
@@ -144,6 +161,7 @@ impl CommandBlock {
             restored: false,
             used_alt_screen: false,
             has_visible_output: false,
+            ssh_ended_target: None,
             at_ms: now_ms(),
             completed_at_ms: 0,
             selection: None,
@@ -165,6 +183,14 @@ impl CommandBlock {
             let parser = vt100::Parser::new(nz(rows.max(24)), nz(cols), 0);
             (parser.screen().clone(), false, 0, 1)
         };
+        let ssh_ended_target = if !has_visible_output {
+            match classify_ssh_command(&block.command) {
+                SshClassification::Interactive { target } => Some(target),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let empty_parser =
             vt100::Parser::new_with_callbacks(nz(1), nz(1), 0, TerminalQueryHandler::default());
         Self {
@@ -182,6 +208,7 @@ impl CommandBlock {
             restored: true,
             used_alt_screen: split.used_alt,
             has_visible_output,
+            ssh_ended_target,
             at_ms: block.at,
             completed_at_ms: block.completed_at,
             selection: None,
@@ -459,6 +486,10 @@ pub struct TerminalSessionView {
     project_id: Option<u32>,
     shell_id: Option<u32>,
     pty_write_queue: Option<Arc<PtyWriteQueue>>,
+    pty_write_sink: Option<PtyWriteSink>,
+    pty_resize_sink: Option<PtyResizeSink>,
+    ssh_session: Option<ActiveSshSession>,
+    ssh_peek_blocks: bool,
     cwd: String,
     shell_cwd: Option<String>,
     restore_cwd: Option<String>,
@@ -761,6 +792,10 @@ impl TerminalSessionView {
             project_id,
             shell_id: None,
             pty_write_queue: None,
+            pty_write_sink: None,
+            pty_resize_sink: None,
+            ssh_session: None,
+            ssh_peek_blocks: false,
             cwd: readable_path(initial_cwd),
             shell_cwd: restored_cwd.clone(),
             restore_cwd: restored_cwd,
@@ -839,7 +874,7 @@ impl TerminalSessionView {
     /// Focuses the active input target for this terminal: the PTY view while a command or
     /// alternate screen is active, or the command line when idle.
     pub fn focus_for_input(&self, window: &mut Window, cx: &mut App) {
-        if self.running || self.fullscreen_parser.screen().alternate_screen() {
+        if self.running || self.fullscreen_parser_active() {
             self.focus_handle.focus(window, cx);
         } else {
             self.focus_composer(window, cx);
@@ -955,7 +990,45 @@ impl TerminalSessionView {
             .map(|cwd| change_directory_line(&cwd, cfg!(windows)))
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_pty_write_sink(&mut self, sink: impl Fn(&[u8]) + Send + Sync + 'static) {
+        self.pty_write_sink = Some(Arc::new(sink));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pty_resize_sink(&mut self, sink: impl Fn(u16, u16) + Send + Sync + 'static) {
+        self.pty_resize_sink = Some(Arc::new(sink));
+    }
+
+    fn fullscreen_parser_active(&self) -> bool {
+        self.fullscreen_parser.screen().alternate_screen() || self.ssh_session.is_some()
+    }
+
+    fn is_fullscreen_viewport(&self) -> bool {
+        self.fullscreen_parser.screen().alternate_screen()
+            || (self.ssh_session.is_some() && !self.ssh_peek_blocks)
+    }
+
+    fn toggle_ssh_peek_blocks(&mut self, cx: &mut Context<Self>) {
+        if self.ssh_session.is_some() {
+            self.ssh_peek_blocks = !self.ssh_peek_blocks;
+            cx.notify();
+        }
+    }
+
+    fn mark_ssh_user_interacted(&mut self) {
+        if let Some(ssh) = &mut self.ssh_session {
+            ssh.user_interacted = true;
+        }
+    }
+
     fn write_bytes(&self, bytes: Vec<u8>, cx: &App) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some(sink) = &self.pty_write_sink {
+            sink(&bytes);
+        }
         let Some(queue) = self.pty_write_queue.as_ref().map(Arc::clone) else {
             return;
         };
@@ -972,14 +1045,19 @@ impl TerminalSessionView {
     /// has its own terminal. A program killed before it restored the screen would otherwise keep
     /// the Terminal full-screen with its last frame.
     fn leave_fullscreen(&mut self) {
-        if self.fullscreen_parser.screen().alternate_screen()
-            || self.fullscreen_parser.screen().mouse_protocol_mode()
-                != vt100::MouseProtocolMode::None
-        {
-            self.fullscreen_parser
-                .process(b"\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h");
+        let screen = self.fullscreen_parser.screen();
+        let needs_reset = screen.alternate_screen()
+            || screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None
+            || screen.bracketed_paste()
+            || screen.application_cursor()
+            || self.ssh_session.is_some();
+        if needs_reset {
+            self.fullscreen_parser.process(
+                b"\x1b[?1049l\x1b[?1047l\x1b[?47l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?1015l\x1b[?2004l\x1b[?1l\x1b[?25h",
+            );
             self.fullscreen_screen = None;
             self.fullscreen_selection = None;
+            self.wheel_lines = 0.0;
         }
     }
 
@@ -1053,6 +1131,7 @@ impl TerminalSessionView {
         if let Some(bytes) =
             encode_mouse_event(mouse_mode, mouse_encoding, kind, row, col, modifiers)
         {
+            self.mark_ssh_user_interacted();
             self.write_bytes(bytes, cx);
         }
     }
@@ -1098,7 +1177,7 @@ impl TerminalSessionView {
 
     fn active_bracketed_paste(&self) -> bool {
         let screen = self.fullscreen_parser.screen();
-        if screen.alternate_screen() {
+        if screen.alternate_screen() || self.ssh_session.is_some() {
             return screen.bracketed_paste();
         }
         if screen.bracketed_paste() {
@@ -1113,7 +1192,7 @@ impl TerminalSessionView {
 
     fn active_application_cursor(&self) -> bool {
         let screen = self.fullscreen_parser.screen();
-        if screen.alternate_screen() {
+        if screen.alternate_screen() || self.ssh_session.is_some() {
             return screen.application_cursor();
         }
         if screen.application_cursor() {
@@ -1129,7 +1208,10 @@ impl TerminalSessionView {
     fn active_mouse_protocol(&self) -> (vt100::MouseProtocolMode, vt100::MouseProtocolEncoding) {
         let screen = self.fullscreen_parser.screen();
         let mode = screen.mouse_protocol_mode();
-        if screen.alternate_screen() || mode != vt100::MouseProtocolMode::None {
+        if screen.alternate_screen()
+            || self.ssh_session.is_some()
+            || mode != vt100::MouseProtocolMode::None
+        {
             return (mode, screen.mouse_protocol_encoding());
         }
         if let Some(parser) = self.active_block_parser() {
@@ -1249,6 +1331,47 @@ impl TerminalSessionView {
         {
             block.agent = Some(first);
         }
+        if self.ssh_session.is_none()
+            && matches!(
+                classify_ssh_command(&self.running_command),
+                SshClassification::NotSsh
+            )
+            && programs.iter().any(|program| is_ssh_process(program))
+        {
+            let target = sanitize_ssh_label(&self.running_command, SSH_TARGET_LIMIT);
+            let target = if target.is_empty() {
+                "ssh".to_string()
+            } else {
+                target
+            };
+            let early_output = self
+                .blocks
+                .iter()
+                .find(|b| b.token == token)
+                .map(|b| b.output.clone())
+                .unwrap_or_default();
+            let started_at = Instant::now();
+            let palette = OxideTheme::read(cx).palette;
+            if !early_output.is_empty() && !self.fullscreen_parser.screen().alternate_screen() {
+                self.feed_fullscreen_parser(early_output.as_bytes(), &palette, cx);
+            }
+            let title = self
+                .fullscreen_parser
+                .callbacks_mut()
+                .window_title
+                .take()
+                .and_then(|t| sanitize_ssh_title(&t));
+            let used_alt_screen = self.fullscreen_parser.screen().alternate_screen();
+            self.ssh_session = Some(ActiveSshSession {
+                target,
+                title,
+                started_at,
+                user_interacted: false,
+                used_alt_screen,
+            });
+            self.ssh_peek_blocks = false;
+            cx.notify();
+        }
         self.report_running_change(before.as_ref(), cx);
     }
 
@@ -1290,6 +1413,50 @@ impl TerminalSessionView {
                         self.feed_fullscreen_parser(text.as_bytes(), &palette, cx);
                         // No command is running to report for: don't let reports pile up.
                         self.fullscreen_parser.callbacks_mut().reports.clear();
+                        continue;
+                    }
+
+                    if self.ssh_session.is_some() {
+                        self.feed_fullscreen_parser(text.as_bytes(), &palette, cx);
+                        let ssh_title = self
+                            .fullscreen_parser
+                            .callbacks_mut()
+                            .window_title
+                            .take()
+                            .and_then(|t| sanitize_ssh_title(&t));
+                        let used_alt = self.fullscreen_parser.screen().alternate_screen();
+                        if let Some(ssh) = &mut self.ssh_session {
+                            if let Some(title) = ssh_title {
+                                ssh.title = Some(title);
+                            }
+                            if used_alt {
+                                ssh.used_alt_screen = true;
+                            }
+                        }
+                        if let Some(token) = &self.active_token
+                            && let Some(block) = self.blocks.iter_mut().find(|b| &b.token == token)
+                            && block.started
+                            && !block.ended
+                        {
+                            if used_alt {
+                                block.used_alt_screen = true;
+                            }
+                            if text.len() >= OUTPUT_LIMIT {
+                                let start = text.ceil_char_boundary(text.len() - OUTPUT_LIMIT);
+                                block.output.clear();
+                                block.output.push_str(&text[start..]);
+                                block.truncated = true;
+                            } else {
+                                block.output.push_str(&text);
+                                if block.output.len() > OUTPUT_LIMIT * 2 {
+                                    let cut = block.output.len() - OUTPUT_LIMIT;
+                                    let safe = block.output.ceil_char_boundary(cut);
+                                    block.output.drain(..safe);
+                                    block.truncated = true;
+                                }
+                            }
+                        }
+                        self.apply_reports(cx);
                         continue;
                     }
 
@@ -1390,6 +1557,8 @@ impl TerminalSessionView {
                 } => {
                     if self.active_token.as_deref() == Some(token.as_str()) {
                         force_notify = true;
+                        let ended_ssh = self.ssh_session.take();
+                        self.ssh_peek_blocks = false;
                         if let Some(block) = self.blocks.iter_mut().find(|b| b.token == token) {
                             block.ended = true;
                             block.exit_code = Some(exit_code);
@@ -1397,7 +1566,48 @@ impl TerminalSessionView {
                                 block.agent = detect_cli_agent_in_output(&block.output);
                             }
                             block.completed_at_ms = now_ms();
-                            compact_finished_block(block, self.pty_rows, self.pty_cols);
+                            if let Some(ssh) = ended_ssh {
+                                const WINDOWS_CTRL_C_EXIT: i32 = -1073741510;
+                                let ctrl_c_exit = matches!(exit_code, 130 | WINDOWS_CTRL_C_EXIT);
+                                let sustained = ssh.used_alt_screen
+                                    || ssh.user_interacted
+                                    || ssh.started_at.elapsed() >= Duration::from_secs(3);
+                                let quick_failure = exit_code != 0 && !ctrl_c_exit && !sustained;
+                                if quick_failure {
+                                    let mut filter = AltScreenFilter::default();
+                                    let split = filter.push(&block.output);
+                                    let (screen, has_visible, start_row, content_rows) =
+                                        if !split.main.is_empty() {
+                                            build_finished_block_screen(
+                                                &split.main,
+                                                self.pty_rows,
+                                                self.pty_cols,
+                                            )
+                                        } else {
+                                            let parser = vt100::Parser::new(
+                                                nz(self.pty_rows.max(24)),
+                                                nz(self.pty_cols),
+                                                0,
+                                            );
+                                            (parser.screen().clone(), false, 0, 1)
+                                        };
+                                    block.output = split.main;
+                                    block.screen_cache = Some(Rc::new(RefCell::new(screen)));
+                                    block.has_visible_output = has_visible;
+                                    block.start_row = start_row;
+                                    block.content_rows = content_rows;
+                                    block.wrapped_cols = self.pty_cols;
+                                } else {
+                                    block.output.clear();
+                                    block.has_visible_output = false;
+                                    block.ssh_ended_target = Some(ssh.target);
+                                    block.screen_cache = Some(Rc::new(RefCell::new(
+                                        vt100::Parser::new(nz(1), nz(1), 0).screen().clone(),
+                                    )));
+                                }
+                            } else {
+                                compact_finished_block(block, self.pty_rows, self.pty_cols);
+                            }
                         }
                         if !cwd.is_empty() {
                             self.shell_cwd = Some(cwd.clone());
@@ -1501,6 +1711,8 @@ impl TerminalSessionView {
         self.running_command = command;
         self._indicator_task = None;
         if !running {
+            self.ssh_session = None;
+            self.ssh_peek_blocks = false;
             self.show_running = false;
             self.refocus_composer = true;
             (self.on_running_change)(None, cx);
@@ -1511,8 +1723,27 @@ impl TerminalSessionView {
         self.outcome = None;
         self.publish_status(cx);
         self.history_modal = None;
-        // A command line that names the agent needs no look at its processes.
-        let probe = detect_cli_agent(Some(&self.running_command)).is_none();
+        let ssh_kind = classify_ssh_command(&self.running_command);
+        if let SshClassification::Interactive { target } = ssh_kind {
+            self.reset_fullscreen_parser();
+            self.ssh_session = Some(ActiveSshSession {
+                target,
+                title: None,
+                started_at: Instant::now(),
+                user_interacted: false,
+                used_alt_screen: false,
+            });
+            self.ssh_peek_blocks = false;
+        } else {
+            self.ssh_session = None;
+            self.ssh_peek_blocks = false;
+        }
+        // A command line that names the agent or SSH needs no look at its processes.
+        let probe = detect_cli_agent(Some(&self.running_command)).is_none()
+            && matches!(
+                classify_ssh_command(&self.running_command),
+                SshClassification::NotSsh
+            );
         self._indicator_task = Some(cx.spawn(async move |this, cx: &mut AsyncApp| {
             cx.background_executor()
                 .timer(RUNNING_INDICATOR_DELAY)
@@ -1714,6 +1945,9 @@ impl TerminalSessionView {
         } else {
             self.rewrap_generation = self.rewrap_generation.wrapping_add(1);
             self._rewrap_task = None;
+        }
+        if let Some(sink) = &self.pty_resize_sink {
+            sink(rows, cols);
         }
         let Some(id) = self.shell_id else {
             return;
@@ -1930,7 +2164,7 @@ impl TerminalSessionView {
             self.insert_dropped_paths(&paths, window, cx);
             return true;
         }
-        let pty_active = self.running || self.fullscreen_parser.screen().alternate_screen();
+        let pty_active = self.running || self.fullscreen_parser_active();
         if let Some(text) = item.text() {
             if pty_active {
                 self.paste_to_pty(&text, cx);
@@ -1956,7 +2190,7 @@ impl TerminalSessionView {
         let Some(text) = format_dropped_paths_text(paths, cfg!(windows)) else {
             return;
         };
-        if self.running || self.fullscreen_parser.screen().alternate_screen() {
+        if self.running || self.fullscreen_parser_active() {
             self.paste_to_pty(&text, cx);
             self.focus_handle.focus(window, cx);
         } else {
@@ -1987,7 +2221,8 @@ impl TerminalSessionView {
         self.insert_dropped_paths(std::slice::from_ref(&dragged.full_path), window, cx);
     }
 
-    fn paste_to_pty(&self, text: &str, cx: &App) {
+    fn paste_to_pty(&mut self, text: &str, cx: &App) {
+        self.mark_ssh_user_interacted();
         let bytes = encode_pty_paste(text, self.active_bracketed_paste());
         self.write_bytes(bytes, cx);
     }
@@ -2101,7 +2336,7 @@ impl TerminalSessionView {
         }
         let m = &event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
-        let alt_screen = self.fullscreen_parser.screen().alternate_screen();
+        let parser_active = self.fullscreen_parser_active();
 
         if (m.platform || (m.control && m.shift))
             && !m.alt
@@ -2113,7 +2348,7 @@ impl TerminalSessionView {
         }
 
         if (m.platform || (m.control && m.shift)) && !m.alt && key.eq_ignore_ascii_case("v") {
-            let pty_active = self.running || alt_screen;
+            let pty_active = self.running || parser_active;
             let allow_composer_text = m.control && m.shift;
             if self.paste_from_clipboard(window, cx, allow_composer_text) || pty_active {
                 cx.stop_propagation();
@@ -2128,8 +2363,9 @@ impl TerminalSessionView {
             && !m.alt
             && !m.shift
             && key.eq_ignore_ascii_case("c")
-            && (self.running || alt_screen)
+            && (self.running || parser_active)
         {
+            self.mark_ssh_user_interacted();
             self.write_bytes(vec![0x03], cx);
             cx.stop_propagation();
             return;
@@ -2140,7 +2376,8 @@ impl TerminalSessionView {
             && !m.alt
             && !m.shift
             && key.eq_ignore_ascii_case("l")
-            && !alt_screen
+            && !self.running
+            && !parser_active
         {
             self.blocks.clear();
             self.persist_terminal_state(cx);
@@ -2154,7 +2391,7 @@ impl TerminalSessionView {
         } else {
             m.control && !m.platform && !m.alt && !m.shift
         };
-        if history_shortcut && key.eq_ignore_ascii_case("r") && !self.running && !alt_screen {
+        if history_shortcut && key.eq_ignore_ascii_case("r") && !self.running && !parser_active {
             self.open_history_modal(window, cx);
             cx.stop_propagation();
             return;
@@ -2203,13 +2440,14 @@ impl TerminalSessionView {
             return;
         }
 
-        if (self.running || alt_screen)
+        if (self.running || parser_active)
             && let Some(bytes) = translate_pty_key(
                 event,
                 self.active_application_cursor(),
                 window.capslock().on,
             )
         {
+            self.mark_ssh_user_interacted();
             self.write_bytes(bytes, cx);
             self.scroll_handle.scroll_to_bottom();
             cx.stop_propagation();
@@ -2807,7 +3045,14 @@ fn format_block_duration(ms: i64) -> String {
 
 impl Render for TerminalSessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let alt_screen = self.fullscreen_parser.screen().alternate_screen();
+        let fullscreen = self.is_fullscreen_viewport();
+        let ssh_bar = self.ssh_session.as_ref().map(|ssh| {
+            (
+                ssh.target.clone(),
+                ssh.title.as_ref().filter(|t| *t != &ssh.target).cloned(),
+                self.ssh_peek_blocks,
+            )
+        });
         let view_entity = cx.entity();
         let palette = OxideTheme::read(cx).palette;
         let terminal_bg = palette.terminal_bg;
@@ -2824,7 +3069,7 @@ impl Render for TerminalSessionView {
         let view_focus_click = view_entity.clone();
         let view_ctx_bg = view_entity.clone();
         if std::mem::take(&mut self.refocus_composer)
-            && !alt_screen
+            && !fullscreen
             && self.focus_handle.is_focused(window)
         {
             self.focus_composer(window, cx);
@@ -2991,7 +3236,77 @@ impl Render for TerminalSessionView {
                         .child(err.clone()),
                 )
             })
-            .child(if alt_screen {
+            .when_some(ssh_bar, |col, (target, title, peeking)| {
+                col.child(
+                    h_flex()
+                        .id(("ssh-session-bar", self.tab_id))
+                        .flex_none()
+                        .w_full()
+                        .h(px(28.))
+                        .px(px(12.))
+                        .gap(px(8.))
+                        .items_center()
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface)
+                        .child(
+                            Icon::new(LucideIcon::Terminal)
+                                .size(px(12.))
+                                .text_color(palette.text_accent),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(palette.text_accent)
+                                .child("SSH"),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .max_w(px(260.))
+                                .text_xs()
+                                .font_medium()
+                                .text_color(palette.text_bright)
+                                .truncate()
+                                .child(target),
+                        )
+                        .when_some(title, |row, title| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .truncate()
+                                    .child(format!("— {title}")),
+                            )
+                        })
+                        .when(
+                            self.ssh_session
+                                .as_ref()
+                                .is_none_or(|s| s.title.as_ref().is_none_or(|t| t == &s.target)),
+                            |row| row.child(div().flex_1()),
+                        )
+                        .child(
+                            Button::new(("ssh-peek-toggle", self.tab_id))
+                                .outline()
+                                .xsmall()
+                                .h(px(20.))
+                                .px(px(7.))
+                                .label(if peeking {
+                                    "Return to SSH"
+                                } else {
+                                    "Command blocks"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_ssh_peek_blocks(cx);
+                                })),
+                        ),
+                )
+            })
+            .child(if fullscreen {
                 let screen = self
                     .fullscreen_screen
                     .get_or_insert_with(|| {
@@ -3362,6 +3677,35 @@ impl Render for TerminalSessionView {
                                                         )),
                                                 )
                                             })
+                                            .when_some(
+                                                block
+                                                    .ssh_ended_target
+                                                    .as_ref()
+                                                    .filter(|_| {
+                                                        finished && !block.has_visible_output
+                                                    })
+                                                    .cloned(),
+                                                |el, target| {
+                                                    el.child(
+                                                        h_flex()
+                                                            .ml(px(34.))
+                                                            .mr(px(20.))
+                                                            .pb(px(8.))
+                                                            .gap(px(6.))
+                                                            .items_center()
+                                                            .text_size(px(12.))
+                                                            .text_color(palette.text_muted)
+                                                            .child(
+                                                                Icon::new(LucideIcon::Terminal)
+                                                                    .size(px(12.))
+                                                                    .text_color(palette.text_muted),
+                                                            )
+                                                            .child(format!(
+                                                                "SSH session ended · {target}"
+                                                            )),
+                                                    )
+                                                },
+                                            )
                                             .when(
                                                 block.has_visible_output,
                                                 |el| {
@@ -3482,7 +3826,7 @@ impl Render for TerminalSessionView {
             })
             // The command line is the next prompt of the Terminal itself: no card or fill, and its $
             // lines up with the $ of the Command blocks above.
-            .when(!self.closed && !alt_screen && !self.show_running, |col| {
+            .when(!self.closed && !fullscreen && !self.show_running, |col| {
                 let current = self.composer.read(cx).value().to_string();
                 let ghost = suggestion
                     .as_deref()
@@ -5043,5 +5387,266 @@ mod tests {
         assert_eq!(ended_agent_banner(agy, true, true, true), None);
         // While running, no ended banner.
         assert_eq!(ended_agent_banner(agy, false, true, false), None);
+    }
+
+    fn attach_write_sink(
+        view: &Entity<TerminalSessionView>,
+        window: &mut gpui_kit::VisualTestContext,
+    ) -> Arc<std::sync::Mutex<Vec<Vec<u8>>>> {
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&writes);
+        view.update(window, |v, _| {
+            v.set_pty_write_sink(move |bytes| {
+                sink.lock_recover().push(bytes.to_vec());
+            });
+        });
+        writes
+    }
+
+    fn attach_resize_sink(
+        view: &Entity<TerminalSessionView>,
+        window: &mut gpui_kit::VisualTestContext,
+    ) -> Arc<std::sync::Mutex<Vec<(u16, u16)>>> {
+        let resizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&resizes);
+        view.update(window, |v, _| {
+            v.set_pty_resize_sink(move |rows, cols| {
+                sink.lock_recover().push((rows, cols));
+            });
+        });
+        resizes
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_interactive_command_enters_fullscreen_and_resizes_immediately(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let resizes = attach_resize_sink(&view, window);
+
+        for cmd in [
+            "ssh user@host",
+            "ssh -p 2222 -i key prod",
+            "ssh -t host tmux attach",
+            "ssh -o RequestTTY=force host cmd",
+            "mosh user@box",
+            "slogin alice@bastion",
+            "et dev@server",
+        ] {
+            view.update(window, |v, cx| start_block(v, cmd, cx));
+            window.run_until_parked();
+            view.read_with(window, |v, _| {
+                assert!(v.is_fullscreen_viewport(), "expected fullscreen for {cmd}");
+                assert!(v.ssh_session.is_some(), "expected ssh_session for {cmd}");
+            });
+            end_block(&view, window, cmd, 0);
+        }
+
+        resizes.lock_recover().clear();
+        view.update(window, |v, cx| start_block(v, "ssh user@host", cx));
+        window.run_until_parked();
+        view.update(window, |v, cx| v.resize_pty(42, 120, cx));
+        window.run_until_parked();
+
+        assert!(resizes.lock_recover().contains(&(42, 120)));
+        view.read_with(window, |v, _| {
+            let (rows, cols) = v.fullscreen_parser.screen().size();
+            assert_eq!((rows.get(), cols.get()), (42, 120));
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_aliased_command_promoted_by_foreground_process_probe(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        view.update(window, |v, cx| start_block(v, "prod-box", cx));
+        feed(&view, window, "Welcome to prod\r\n");
+
+        view.read_with(window, |v, _| {
+            assert!(!v.is_fullscreen_viewport());
+            assert!(v.ssh_session.is_none());
+        });
+
+        view.update(window, |v, cx| {
+            v.learn_foreground_programs("blk-prod-box", &["ssh".to_string()], cx);
+        });
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| {
+            assert!(v.is_fullscreen_viewport());
+            let ssh = v.ssh_session.as_ref().expect("promoted ssh session");
+            assert_eq!(ssh.target, "prod-box");
+            assert!(
+                v.fullscreen_parser
+                    .screen()
+                    .contents()
+                    .contains("Welcome to prod")
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_oneshot_commands_stay_inline_in_command_block(cx: &mut gpui_kit::TestAppContext) {
+        let (view, window, _) = view_reporting_running(cx);
+        for cmd in [
+            "ssh host 'ls -la'",
+            "ssh -T host uptime",
+            "ssh -N -L 8080:localhost:80 host",
+            "ssh -G host",
+            "ssh -V",
+        ] {
+            view.update(window, |v, cx| start_block(v, cmd, cx));
+            window.run_until_parked();
+            view.read_with(window, |v, _| {
+                assert!(!v.is_fullscreen_viewport(), "expected inline for {cmd}");
+                assert!(v.ssh_session.is_none(), "expected no ssh_session for {cmd}");
+            });
+            end_block(&view, window, cmd, 0);
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_bar_displays_sanitized_target_and_title_and_toggles_inline_blocks(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        view.update(window, |v, cx| start_block(v, "ssh user@prod.example", cx));
+        feed(&view, window, "\x1b]0;vim \u{202e}— remote\x07");
+
+        view.read_with(window, |v, _| {
+            let ssh = v.ssh_session.as_ref().expect("active ssh");
+            assert_eq!(ssh.target, "user@prod.example");
+            assert_eq!(ssh.title.as_deref(), Some("vim — remote"));
+            assert!(v.is_fullscreen_viewport());
+        });
+
+        view.update(window, |v, cx| v.toggle_ssh_peek_blocks(cx));
+        window.run_until_parked();
+        view.read_with(window, |v, _| {
+            assert!(v.ssh_session.is_some());
+            assert!(!v.is_fullscreen_viewport());
+        });
+
+        view.update(window, |v, cx| v.toggle_ssh_peek_blocks(cx));
+        window.run_until_parked();
+        view.read_with(window, |v, _| {
+            assert!(v.ssh_session.is_some());
+            assert!(v.is_fullscreen_viewport());
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn ctrl_l_sends_0x0c_to_pty_when_running_or_ssh_and_clears_blocks_when_idle(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+
+        // Idle: Ctrl+L clears local blocks without writing to PTY.
+        view.update(window, |v, cx| {
+            start_block(v, "echo hi", cx);
+        });
+        end_block(&view, window, "echo hi", 0);
+        view.read_with(window, |v, _| assert_eq!(v.blocks.len(), 1));
+
+        view.update_in(window, |v, window, cx| v.focus_handle.focus(window, cx));
+        window.simulate_keystrokes("ctrl-l");
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| assert_eq!(v.blocks.len(), 0));
+        assert!(writes.lock_recover().is_empty());
+
+        // Normal running command: Ctrl+L sends 0x0c to PTY and keeps blocks.
+        view.update(window, |v, cx| start_block(v, "cat", cx));
+        view.update_in(window, |v, window, cx| v.focus_handle.focus(window, cx));
+        window.simulate_keystrokes("ctrl-l");
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| assert_eq!(v.blocks.len(), 1));
+        assert_eq!(writes.lock_recover().as_slice(), &[vec![0x0c]]);
+        end_block(&view, window, "cat", 0);
+        writes.lock_recover().clear();
+
+        // Full-screen SSH: Ctrl+L sends 0x0c to PTY and keeps blocks.
+        view.update(window, |v, cx| start_block(v, "ssh prod", cx));
+        view.update_in(window, |v, window, cx| v.focus_handle.focus(window, cx));
+        window.simulate_keystrokes("ctrl-l");
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| assert_eq!(v.blocks.len(), 2));
+        assert_eq!(writes.lock_recover().as_slice(), &[vec![0x0c]]);
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_active_modes_read_from_fullscreen_parser_and_reset_on_clean_exit(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+
+        view.update_in(window, |v, window, cx| {
+            start_block(v, "ssh user@prod", cx);
+            v.focus_handle.focus(window, cx);
+        });
+        feed(&view, window, "\x1b[?2004h\x1b[?1h\x1b[?1000h\x1b[?1006h");
+
+        view.read_with(window, |v, _| {
+            assert!(v.active_bracketed_paste());
+            assert!(v.active_application_cursor());
+            assert_eq!(
+                v.active_mouse_protocol(),
+                (
+                    vt100::MouseProtocolMode::PressRelease,
+                    vt100::MouseProtocolEncoding::Sgr
+                )
+            );
+        });
+
+        // Simulate user interaction, then exit cleanly.
+        window.simulate_keystrokes("a");
+        window.run_until_parked();
+        assert!(writes.lock_recover().iter().any(|b| b == b"a"));
+
+        end_block(&view, window, "ssh user@prod", 0);
+        window.run_until_parked();
+
+        window.update(|window, cx| {
+            let v = view.read(cx);
+            assert!(!v.is_fullscreen_viewport());
+            assert!(v.ssh_session.is_none());
+            assert!(!v.active_bracketed_paste());
+            assert!(!v.active_application_cursor());
+            assert_eq!(v.active_mouse_protocol().0, vt100::MouseProtocolMode::None);
+            assert!(!v.fullscreen_parser.screen().alternate_screen());
+            assert!(v.composer.read(cx).focus_handle(cx).is_focused(window));
+            let last = v.blocks.last().expect("ssh summary block");
+            assert_eq!(last.ssh_ended_target.as_deref(), Some("user@prod"));
+            assert!(!last.has_visible_output);
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_quick_failure_preserves_visible_error_output_in_block(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        view.update(window, |v, cx| start_block(v, "ssh bad@host", cx));
+        feed(
+            &view,
+            window,
+            "ssh: connect to host bad port 22: Connection refused\r\n",
+        );
+        end_block(&view, window, "ssh bad@host", 255);
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| {
+            assert!(!v.is_fullscreen_viewport());
+            assert!(v.ssh_session.is_none());
+            let last = v.blocks.last().expect("failed ssh block");
+            assert!(last.ssh_ended_target.is_none());
+            assert!(last.has_visible_output);
+            assert!(last.output.contains("Connection refused"));
+        });
     }
 }
