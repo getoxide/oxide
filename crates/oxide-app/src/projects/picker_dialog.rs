@@ -15,8 +15,8 @@ use gpui_kit::component::{
 use gpui_kit::{
     App, AppContext as _, AsyncApp, Context, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, PathPromptOptions,
-    Render, StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
-    Window, div, prelude::FluentBuilder as _, px,
+    Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use oxide_core::{GithubRepository, ProjectSummary};
 
@@ -54,6 +54,7 @@ pub struct NewTerminalPicker {
     callbacks: PickerCallbacks,
     step: PickerStep,
     highlight_ix: usize,
+    scroll_handle: ScrollHandle,
     busy: bool,
     error: Option<String>,
     parent_dir: String,
@@ -117,6 +118,7 @@ impl NewTerminalPicker {
                         } else {
                             0
                         };
+                        this.scroll_to_highlighted(cx);
                         cx.notify();
                     }
                     InputEvent::PressEnter { .. } => {
@@ -162,12 +164,14 @@ impl NewTerminalPicker {
         ];
 
         let highlight_ix = initial_highlight(&picker_rows(&projects, ""), current_project);
+        let scroll_handle = ScrollHandle::new();
         Self {
             projects,
             current_project,
             callbacks,
             step: PickerStep::Browse,
             highlight_ix,
+            scroll_handle,
             busy: false,
             error: None,
             parent_dir: default_parent,
@@ -208,6 +212,17 @@ impl NewTerminalPicker {
     fn current_rows(&self, cx: &App) -> Vec<PickerRow> {
         let query = self.search_input.read(cx).value();
         picker_rows(&self.projects, &query)
+    }
+
+    fn scroll_to_highlighted(&self, cx: &App) {
+        let rows_len = self.current_rows(cx).len();
+        let child_ix = if self.highlight_ix >= rows_len {
+            // Account for the separator element rendered between project rows and actions.
+            self.highlight_ix + 1
+        } else {
+            self.highlight_ix
+        };
+        self.scroll_handle.scroll_to_item(child_ix);
     }
 
     fn activate_highlighted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -484,11 +499,13 @@ impl NewTerminalPicker {
         match event.keystroke.key.as_str() {
             "down" => {
                 self.highlight_ix = move_highlight(self.highlight_ix, total, 1);
+                self.scroll_to_highlighted(cx);
                 cx.notify();
                 cx.stop_propagation();
             }
             "up" => {
                 self.highlight_ix = move_highlight(self.highlight_ix, total, -1);
+                self.scroll_to_highlighted(cx);
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -552,8 +569,10 @@ impl Render for NewTerminalPicker {
                     })
                     .child(
                         v_flex()
+                            .id("picker-browse-list")
                             .max_h(px(320.))
-                            .overflow_y_scrollbar()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll_handle)
                             .gap_1()
                             .children(rows.iter().enumerate().map(|(ix, row)| {
                                 let selected = ix == highlight;
