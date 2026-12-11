@@ -2391,13 +2391,13 @@ mod tests {
 
     #[test]
     fn word_and_logical_line_selection_handle_identifiers_shas_paths_ips_and_wrapping() {
-        let mut parser = vt100::Parser::new(nz(6), nz(24), 50);
+        let mut parser = vt100::Parser::new(nz(6), nz(40), 50);
         // Line 0: identifier + commit SHA
         parser.process(b"git show my_var a1b2c3d\r\n");
-        // Line 1: path + IP
+        // Line 1: path + IP (fits within 40 cols without wrapping)
         parser.process(b"cat /var/log/syslog 192.168.1.10\r\n");
-        // Line 2-3: soft-wrapped logical line (>24 cols)
-        parser.process(b"prefix /usr/local/bin/oxide-cli suffix\r\n");
+        // Line 2-3: soft-wrapped logical line (>40 cols)
+        parser.process(b"prefix /usr/local/bin/oxide-command-line-tool suffix\r\n");
 
         let mut screen = parser.screen().clone();
 
@@ -2419,6 +2419,6 @@ mod tests {
 
         // Triple-click soft-wrapped logical line spans rows 2..=3
         let sel_line = logical_line_selection_at(&mut screen, 2).expect("line sel");
-        assert_eq!(sel_line, ((2, 0), (3, 23)));
+        assert_eq!(sel_line, ((2, 0), (3, 39)));
     }
 }

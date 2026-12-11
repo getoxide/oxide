@@ -737,6 +737,10 @@ Host *
     let core = Core::open_with_user_home(temporary.path().join("home"), &user_home).unwrap();
     let id = core.add_project(&project.to_string_lossy()).unwrap().id;
     let terminal = core.start_block_terminal(Some(id)).unwrap();
+    let rx = core.subscribe_terminal(terminal.id).unwrap();
+    core.run_terminal_block(terminal.id, "cd .", "ready")
+        .unwrap();
+    until(&core, terminal.id, &rx, "ready;end;0;");
 
     let ssh_res = core.complete_terminal(terminal.id, "ssh pr", 6).unwrap();
     let ssh_texts: Vec<&str> = ssh_res.matches.iter().map(|m| m.text.as_str()).collect();

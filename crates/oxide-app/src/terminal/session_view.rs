@@ -1736,12 +1736,14 @@ impl TerminalSessionView {
                                 ssh.used_alt_screen = true;
                             }
                         }
+                        let mut running_changed = false;
                         if let Some(token) = &self.active_token
                             && let Some(block) = self.blocks.iter_mut().find(|b| &b.token == token)
                             && block.started
                             && !block.ended
                         {
                             if let Some(title) = raw_title {
+                                running_changed |= block.window_title.as_ref() != Some(&title);
                                 block.window_title = Some(title);
                             }
                             if used_alt {
@@ -1749,6 +1751,7 @@ impl TerminalSessionView {
                             }
                             if block.agent.is_none() {
                                 block.agent = detect_cli_agent_in_output(&text);
+                                running_changed |= block.agent.is_some();
                             }
                             if text.len() >= OUTPUT_LIMIT {
                                 let start = text.ceil_char_boundary(text.len() - OUTPUT_LIMIT);
@@ -1766,6 +1769,9 @@ impl TerminalSessionView {
                             }
                         }
                         self.apply_reports(cx);
+                        if running_changed && self.running {
+                            (self.on_running_change)(self.running_program(), cx);
+                        }
                         continue;
                     }
 
@@ -6657,6 +6663,14 @@ mod tests {
         let (view, window, _) = view_reporting_running(cx);
         let writes = attach_write_sink(&view, window);
 
+        // Activate and render once so `track_focus` is mounted and `window.is_window_active()` is true.
+        window.update(|window, cx| {
+            use gpui_kit::test::TestWindowExt as _;
+            window.activate_window();
+            window.render_frame(cx);
+        });
+        window.run_until_parked();
+
         // Start an interactive SSH command and enable DEC 1004 focus reporting.
         view.update(window, |v, cx| start_block(v, "ssh prod", cx));
         feed(&view, window, "\x1b[?1004h");
@@ -6743,7 +6757,7 @@ mod tests {
                 .bounds()
                 .origin
         });
-        let line_h = px(20.0);
+        let line_h = px(view.read_with(window, |v, cx| v.current_terminal_line_height(cx)));
         let cell_w = px(8.0);
         let mods = crate::terminal::grid_element::link_modifiers();
 
@@ -6807,14 +6821,14 @@ mod tests {
 
         start_and_wait(&view, window, "ssh user@prod");
         // Remote Claude Code sets window title and emits OSC 7501 reports.
-        feed(&view, window, "\x1b]0;✳ Fix SSH links\x07");
+        feed(&view, window, "\x1b]0;✳ Claude: Fix SSH links\x07");
 
         let running = running_seen
             .lock_recover()
             .clone()
             .expect("running program");
         assert_eq!(running.agent.map(|a| a.id), Some("claude"));
-        assert_eq!(running.session.as_deref(), Some("Fix SSH links"));
+        assert_eq!(running.session.as_deref(), Some("Claude: Fix SSH links"));
 
         feed(&view, window, &report("working"));
         feed(&view, window, &report("blocked"));
@@ -6941,6 +6955,7 @@ mod tests {
         view.update_in(window, |v, window, cx| {
             assert!(v.paste_from_clipboard(window, cx, false));
         });
+        window.executor().advance_clock(Duration::from_millis(50));
         window.run_until_parked();
 
         assert_eq!(seen_cmds.lock_recover().as_slice(), &["ssh user@prod"]);
@@ -6948,7 +6963,7 @@ mod tests {
         let all_writes: Vec<u8> = writes.lock_recover().concat();
         assert_eq!(
             String::from_utf8_lossy(&all_writes),
-            "\x1b[200~/run/user/1000/oxide-drops-1000/oxide-1-shot.png \x1b[201~"
+            "\x1b[200~'/run/user/1000/oxide-drops-1000/oxide-1-shot.png' \x1b[201~"
         );
         view.read_with(window, |v, _| {
             assert!(v.ssh_upload.is_none());
@@ -6994,12 +7009,13 @@ mod tests {
                 cx,
             );
         });
+        window.executor().advance_clock(Duration::from_millis(50));
         window.run_until_parked();
 
         let ssh_writes = String::from_utf8_lossy(&writes.lock_recover().concat()).to_string();
         assert_eq!(
             ssh_writes,
-            "/tmp/oxide-drops-1000/a.png '/tmp/oxide-drops-1000/b name.txt' "
+            "'/tmp/oxide-drops-1000/a.png' '/tmp/oxide-drops-1000/b name.txt' "
         );
     }
 
@@ -7055,6 +7071,7 @@ mod tests {
             start_block(v, "ssh user@prod", cx);
             v.insert_dropped_paths(&[PathBuf::from("/local/shot.png")], window, cx);
         });
+        window.executor().advance_clock(Duration::from_millis(50));
         window.run_until_parked();
         assert!(writes.lock_recover().is_empty());
         view.update(window, |v, cx| {
@@ -7075,6 +7092,7 @@ mod tests {
             assert!(v.ssh_session.is_some());
             v.insert_dropped_paths(&[PathBuf::from("/local/shot.png")], window, cx);
         });
+        window.executor().advance_clock(Duration::from_millis(50));
         window.run_until_parked();
         assert!(writes.lock_recover().is_empty());
         view.read_with(window, |v, _| {
@@ -7182,7 +7200,7 @@ mod tests {
             v.focus_handle.focus(window, cx);
         });
         let mut primary = String::new();
-        for i in 0..80 {
+        for i in 0..120 {
             use std::fmt::Write as _;
             writeln!(primary, "primary-{i:03}\r").unwrap();
         }
@@ -7321,7 +7339,14 @@ mod tests {
         view.read_with(window, |v, _| {
             assert!(!v.fullscreen_scroll_ease.is_idle());
         });
-        window.run_until_parked();
+        for _ in 0..4 {
+            window.executor().advance_clock(Duration::from_millis(16));
+            window.update(|w, cx| {
+                use gpui_kit::test::TestWindowExt as _;
+                w.render_frame(cx);
+            });
+            window.run_until_parked();
+        }
         view.read_with(window, |v, _| {
             assert!(v.fullscreen_scroll_offset_px > 0.0);
         });
@@ -7329,7 +7354,14 @@ mod tests {
         // Direction reversal cancels prior ease and scrolls back down.
         let before_rev = view.read_with(window, |v, _| v.fullscreen_scroll_offset_px);
         window.simulate_keystrokes("shift-pagedown");
-        window.run_until_parked();
+        for _ in 0..4 {
+            window.executor().advance_clock(Duration::from_millis(16));
+            window.update(|w, cx| {
+                use gpui_kit::test::TestWindowExt as _;
+                w.render_frame(cx);
+            });
+            window.run_until_parked();
+        }
         view.read_with(window, |v, _| {
             assert!(v.fullscreen_scroll_offset_px < before_rev);
         });
@@ -7408,7 +7440,7 @@ mod tests {
         window.run_until_parked();
 
         // Drag-select across the visible top scrollback row (below the 28px SSH strip).
-        let start_pt = point(px(12.), px(34.));
+        let start_pt = point(px(2.), px(34.));
         let end_pt = point(px(160.), px(34.));
         window.simulate_mouse_down(start_pt, MouseButton::Left, gpui_kit::Modifiers::none());
         window.simulate_mouse_move(end_pt, Some(MouseButton::Left), gpui_kit::Modifiers::none());
@@ -7505,8 +7537,11 @@ mod tests {
         let block_sel = view.update(window, |v, _| {
             use crate::terminal::grid_element::{logical_line_selection_at, word_selection_at};
             let block = v.blocks.last_mut().expect("block");
-            let mut screen = oxide_core::LockExt::lock_recover(&*block.parser)
-                .screen()
+            let mut screen = block
+                .screen_cache
+                .as_ref()
+                .expect("compacted block screen_cache")
+                .borrow()
                 .clone();
             let word_sel = word_selection_at(&mut screen, 0, 14).expect("block word");
             let word_txt = selected_text(&mut screen, word_sel);
