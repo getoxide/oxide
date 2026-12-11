@@ -11,6 +11,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectState};
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Selectable as _, Sizable as _,
     Size, StyledExt as _, h_flex,
@@ -21,9 +22,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, AppContext as _, Bounds, ClipboardItem, Context,
     Entity, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment, ListState,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, TestSupportExt as _, Window, bounce, canvas, div, ease_in_out, fill, list,
-    px, size,
+    MouseButton, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, TestSupportExt as _, Window, bounce, canvas, div, ease_in_out,
+    fill, list, px, size,
 };
 use oxide_core::{
     CheckState, GithubAvailability, IssuesState, MergeMethod, MergeState, PullRequest,
@@ -326,6 +327,8 @@ pub struct PullRequestsSurface {
     title_expanded: bool,
     copied_link: bool,
     _copy_reset_task: Option<Task<()>>,
+    copied_branch: Option<SharedString>,
+    _branch_copy_reset_task: Option<Task<()>>,
 
     selected_merge_method: Option<MergeMethod>,
     delete_branch_on_merge: bool,
@@ -549,6 +552,8 @@ impl PullRequestsSurface {
             title_expanded: false,
             copied_link: false,
             _copy_reset_task: None,
+            copied_branch: None,
+            _branch_copy_reset_task: None,
             selected_merge_method: None,
             delete_branch_on_merge: false,
             auto_merge: false,
@@ -1122,6 +1127,21 @@ impl PullRequestsSurface {
                 .await;
             let _updated = weak.update(cx, |this, cx| {
                 this.copied_link = false;
+                cx.notify();
+            });
+        }));
+    }
+
+    fn copy_branch(&mut self, pill_id: SharedString, branch: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(branch.to_string()));
+        self.copied_branch = Some(pill_id);
+        cx.notify();
+        self._branch_copy_reset_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1500))
+                .await;
+            let _updated = weak.update(cx, |this, cx| {
+                this.copied_branch = None;
                 cx.notify();
             });
         }));
@@ -2311,7 +2331,12 @@ impl PullRequestsSurface {
                                 )
                             }),
                     )
-                    .child(render_branch_pair(&pr.head, &pr.base, cx)),
+                    .child(self.render_branch_pair(
+                        &format!("pr-row-{number}"),
+                        &pr.head,
+                        &pr.base,
+                        cx,
+                    )),
             )
             .when_some(status.as_ref(), |row, mb| {
                 row.child(card_status::glyph_strip(number, mb, &palette))
@@ -2562,7 +2587,7 @@ impl PullRequestsSurface {
     fn render_pr_hero_metadata(
         &self,
         props: PrHeroProps<'_>,
-        cx: &mut gpui_kit::App,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         let PrHeroProps {
             pid,
@@ -2651,7 +2676,7 @@ impl PullRequestsSurface {
                     .flex_wrap()
                     .gap_2()
                     .items_center()
-                    .child(render_branch_pair(head, base, cx))
+                    .child(self.render_branch_pair("pr-detail", head, base, cx))
                     .when_some(diff_stats, |row, (additions, deletions, changed_files)| {
                         row.when(additions > 0 || deletions > 0, |row| {
                             row.child(
@@ -4079,45 +4104,92 @@ fn render_merged_countdown_bar(
         .into_any_element()
 }
 
-fn render_branch_pair(head: &str, base: &str, cx: &gpui_kit::App) -> AnyElement {
-    let theme = cx.theme();
-    let palette = OxideTheme::read(cx).palette;
-    h_flex()
-        .flex_wrap()
-        .gap_1()
-        .items_center()
-        .child(
-            div()
-                .px(px(5.0))
-                .py(px(1.0))
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(palette.border)
-                .bg(palette.elevated)
-                .font_family(theme.mono_font_family.clone())
-                .text_size(px(11.5))
-                .text_color(palette.text_muted)
-                .child(head.to_string()),
-        )
-        .child(
-            Icon::new(LucideIcon::ArrowRight)
-                .size(px(12.0))
-                .text_color(palette.text_disabled),
-        )
-        .child(
-            div()
-                .px(px(5.0))
-                .py(px(1.0))
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(palette.border)
-                .bg(palette.elevated)
-                .font_family(theme.mono_font_family.clone())
-                .text_size(px(11.5))
-                .text_color(palette.text_muted)
-                .child(base.to_string()),
-        )
-        .into_any_element()
+impl PullRequestsSurface {
+    fn render_branch_pair(
+        &self,
+        id_prefix: &str,
+        head: &str,
+        base: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = OxideTheme::read(cx).palette;
+        h_flex()
+            .flex_wrap()
+            .gap_1()
+            .items_center()
+            .child(self.render_branch_pill(
+                SharedString::from(format!("{id_prefix}-head")),
+                head,
+                cx,
+            ))
+            .child(
+                Icon::new(LucideIcon::ArrowRight)
+                    .size(px(12.0))
+                    .text_color(palette.text_disabled),
+            )
+            .child(self.render_branch_pill(
+                SharedString::from(format!("{id_prefix}-base")),
+                base,
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    fn render_branch_pill(
+        &self,
+        pill_id: SharedString,
+        branch: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let palette = OxideTheme::read(cx).palette;
+        let is_copied = self.copied_branch.as_ref() == Some(&pill_id);
+        let branch_owned = branch.to_string();
+        let tip = if is_copied {
+            "Copied branch name"
+        } else {
+            "Copy branch name"
+        };
+        let id_for_click = pill_id.clone();
+
+        div()
+            .id(pill_id)
+            .test_support()
+            .px(px(5.0))
+            .py(px(1.0))
+            .rounded(px(4.0))
+            .border_1()
+            .border_color(if is_copied {
+                palette.success
+            } else {
+                palette.border
+            })
+            .bg(palette.elevated)
+            .font_family(theme.mono_font_family.clone())
+            .text_size(px(11.5))
+            .text_color(if is_copied {
+                palette.success
+            } else {
+                palette.text_muted
+            })
+            .cursor_pointer()
+            .when(!is_copied, |el| {
+                el.hover(|el| {
+                    el.border_color(palette.element_border)
+                        .text_color(palette.text_bright)
+                })
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.copy_branch(id_for_click.clone(), &branch_owned, cx);
+            }))
+            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+            .child(branch.to_string())
+            .into_any_element()
+    }
 }
 
 #[cfg(test)]
@@ -4564,6 +4636,58 @@ mod tests {
             window.render_frame(cx);
             assert!(window.try_find("pr-row-11").is_none());
             assert!(window.try_find("pr-row-merged-badge-11").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn clicking_branch_pill_copies_branch_without_opening_detail(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_temp, handle, surface) = setup_surface(cx);
+
+        cx.update_window(handle, |_, window, cx| {
+            GithubProjectCache::try_entity(cx)
+                .expect("cache global")
+                .update(cx, |cache, _| {
+                    cache.put_state(
+                        1,
+                        IssuesState {
+                            availability: GithubAvailability::Ready,
+                            guidance: None,
+                        },
+                    );
+                    cache.put_prs_list(1, (false, String::new()), vec![sample_pr(1, "PR One")]);
+                });
+
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("pr-row-1-head").is_some());
+            assert!(window.try_find("pr-row-1-base").is_some());
+
+            window.click("pr-row-1-head", cx);
+            window.render_frame(cx);
+
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some("feat/1".to_string())
+            );
+            surface.read_with(cx, |s, _| {
+                assert_eq!(s.copied_branch, Some(SharedString::from("pr-row-1-head")));
+                assert!(s.detail.is_none());
+            });
+        })
+        .unwrap();
+
+        cx.background_executor
+            .advance_clock(Duration::from_millis(1500));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, _, cx| {
+            surface.read_with(cx, |s, _| {
+                assert_eq!(s.copied_branch, None);
+            });
         })
         .unwrap();
     }
