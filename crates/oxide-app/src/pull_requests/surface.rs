@@ -3497,24 +3497,28 @@ impl PullRequestsSurface {
         let header = h_flex()
             .w_full()
             .px_3()
-            .py_3()
-            .gap_3()
+            .py_2()
+            .gap_2p5()
             .items_center()
             .bg(palette.tint(verdict_color, 0.08))
             .child(
                 Icon::new(verdict_icon)
-                    .size(px(28.0))
+                    .size(px(18.0))
                     .text_color(verdict_color)
                     .flex_shrink_0(),
             )
             .child(
-                v_flex()
+                h_flex()
                     .flex_1()
                     .min_w_0()
+                    .flex_wrap()
+                    .gap_x_2()
+                    .gap_y_0p5()
+                    .items_baseline()
                     .child(
                         div()
-                            .text_size(px(18.0))
-                            .font_bold()
+                            .text_sm()
+                            .font_semibold()
                             .text_color(if mb.verdict == Verdict::Draft {
                                 palette.text_bright
                             } else {
