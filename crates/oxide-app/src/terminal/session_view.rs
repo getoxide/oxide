@@ -2840,8 +2840,10 @@ impl TerminalSessionView {
     }
 
     /// On Windows, pastes a text-only clipboard on bare `Ctrl+V` instead of letting `0x16` go to
-    /// the PTY (while still passing `0x16` through when the clipboard has an image, file paths, or
-    /// is empty). When idle and the composer is already focused, returns `false` so `Textarea`'s
+    /// the PTY (while still passing `0x16` through when a local session has an image, file paths,
+    /// or an empty clipboard). In an active SSH session, images and file paths are uploaded via
+    /// SFTP/SCP just like `paste_from_clipboard` or drag-and-drop instead of sending `0x16` to the
+    /// remote host. When idle and the composer is already focused, returns `false` so `Textarea`'s
     /// own `InputPaste` binding handles it once without double-pasting.
     fn handle_windows_ctrl_v(
         &mut self,
@@ -2857,6 +2859,13 @@ impl TerminalSessionView {
         let Some(item) = cx.read_from_clipboard() else {
             return false;
         };
+        if self.ssh_session.is_some() {
+            let items = clipboard_upload_items_from_entries(item.entries());
+            if !items.is_empty() {
+                self.start_ssh_upload(items, window, cx);
+                return true;
+            }
+        }
         let Some(text) = clipboard_text_only(&item) else {
             return false;
         };
@@ -9337,7 +9346,15 @@ mod tests {
         assert!(!handled_non_win);
         assert!(oxide_core::LockExt::lock_recover(&*writes).is_empty());
 
-        // Image + companion text on Windows is not text-only, so 0x16 passes to PTY.
+        // Image + companion text on Windows in an SSH session uploads via SSH instead of sending 0x16.
+        let runner = Arc::new(FakeSshRunner {
+            mode: FakeSshMode::WaitForCancel,
+            seen_commands: Arc::new(std::sync::Mutex::new(Vec::new())),
+            seen_max_bytes: Arc::new(std::sync::Mutex::new(Vec::new())),
+        });
+        window.update(|_, cx| {
+            CoreGlobal::read(cx).core.set_ssh_transfer_runner(runner);
+        });
         let png = Image::from_bytes(ImageFormat::Png, vec![0x89, b'P', b'N', b'G']);
         let mut image_entries: Vec<_> = ClipboardItem::new_string("shot.png".into())
             .into_entries()
@@ -9347,6 +9364,21 @@ mod tests {
             cx.write_to_clipboard(ClipboardItem {
                 entries: image_entries,
             });
+        });
+        let handled_ssh_img = view.update_in(window, |v, window, cx| {
+            v.handle_windows_ctrl_v(true, &bare_ctrl_v, true, window, cx)
+        });
+        assert!(handled_ssh_img);
+        view.update_in(window, |v, _, cx| {
+            assert!(v.ssh_upload.is_some());
+            v.cancel_ssh_upload(cx);
+        });
+        window.run_until_parked();
+        assert!(oxide_core::LockExt::lock_recover(&*writes).is_empty());
+
+        // Image + companion text on Windows in a local session is not text-only, so 0x16 passes to PTY.
+        view.update_in(window, |v, _, cx| {
+            start_block(v, "claude", cx);
         });
         let handled_img = view.update_in(window, |v, window, cx| {
             v.handle_windows_ctrl_v(true, &bare_ctrl_v, true, window, cx)
