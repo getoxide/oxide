@@ -1,5 +1,6 @@
 //! Top-level [`WorkspaceShell`] view mounted inside `gpui_kit::open_window`.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,10 +16,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Axis, ClipboardItem, Context, Empty, Entity, FocusHandle,
+    App, AppContext as _, Axis, Bounds, ClipboardItem, Context, Empty, Entity, FocusHandle,
     HoverListenerMode, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
-    Render, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
-    TestSupportExt as _, Window, div, img, px, relative, transparent_black,
+    Pixels, Point, Render, StatefulInteractiveElement as _, StyleRefinement, Styled as _,
+    Subscription, TestSupportExt as _, Window, div, img, px, relative, transparent_black,
 };
 
 use super::model::{RightTool, TerminalTab, WorkspaceModel};
@@ -47,8 +48,14 @@ use crate::terminal::session_view::{
     GhPrCommandFinished, SshUploadChanged, SshUploadStatusSnapshot, TerminalSessionView,
     TerminalStatusChanged,
 };
+use crate::terminal::sidebar_drag::{
+    PART_GAP_PX, SidebarDragGhost, SidebarDragItem, SidebarDragPayload, SidebarDragState,
+    SidebarDropFlash, SidebarLayoutCache, fallback_spans, render_drop_flash, render_drop_indicator,
+    spans_from_bounds, wrap_parting_slot,
+};
 use crate::terminal::sidebar_entries::{
-    SidebarEntry, readable_path, sidebar_entries, sidebar_order, terminal_display_title,
+    SidebarEntry, SidebarTopKey, compute_drop_slot, drop_indicator_center_y, readable_path,
+    sidebar_entries, sidebar_order, terminal_display_title,
 };
 use crate::terminal::status::TerminalStatus;
 use crate::terminal::status_mark::{status_color, status_mark};
@@ -123,6 +130,10 @@ pub struct WorkspaceShell {
     renaming_tab: Option<(u32, Entity<InputState>, Subscription)>,
     /// The Terminal whose sidebar row is under the pointer.
     hovered_terminal: Option<u32>,
+    sidebar_drag: Option<SidebarDragState>,
+    sidebar_layout_cache: Rc<RefCell<SidebarLayoutCache>>,
+    sidebar_drop_flash: Option<SidebarDropFlash>,
+    sidebar_drop_flash_gen: u64,
     ssh_upload_popover_open: bool,
     last_synced: Option<LastSyncedChildren>,
     auto_start_terminals: bool,
@@ -291,6 +302,10 @@ impl WorkspaceShell {
             menu_bar,
             renaming_tab: None,
             hovered_terminal: None,
+            sidebar_drag: None,
+            sidebar_layout_cache: Rc::new(RefCell::new(SidebarLayoutCache::default())),
+            sidebar_drop_flash: None,
+            sidebar_drop_flash_gen: 0,
             ssh_upload_popover_open: false,
             last_synced: None,
             auto_start_terminals,
@@ -948,6 +963,194 @@ impl WorkspaceShell {
         cx.notify();
     }
 
+    fn begin_sidebar_drag(&mut self, payload: &SidebarDragPayload, cx: &mut Context<Self>) {
+        self.hovered_terminal = None;
+        self.renaming_tab = None;
+        self.sidebar_drop_flash = None;
+
+        let (entries, tabs_len_for_project) = {
+            let m = self.model.read(cx);
+            let entries = sidebar_entries(&m.tabs, &m.projects);
+            let group_len = match payload.item {
+                SidebarDragItem::ProjectTerminal { project_id, .. } => m
+                    .tabs
+                    .iter()
+                    .filter(|t| t.project_id == Some(project_id))
+                    .count(),
+                SidebarDragItem::TopLevel(_) => 0,
+            };
+            (entries, group_len)
+        };
+
+        let cache = self.sidebar_layout_cache.borrow();
+        let (source_ix, rest_spans) = match payload.item {
+            SidebarDragItem::TopLevel(key) => {
+                let Some(ix) = entries.iter().position(|e| e.top_key() == key) else {
+                    return;
+                };
+                let spans = if cache.top_spans.len() == entries.len() {
+                    cache.top_spans.clone()
+                } else {
+                    fallback_spans(entries.len(), 36.0, 2.0)
+                };
+                (ix, spans)
+            }
+            SidebarDragItem::ProjectTerminal { project_id, tab_id } => {
+                let Some(SidebarEntry::Group { tabs, .. }) = entries.iter().find(|e| {
+                    matches!(e, SidebarEntry::Group { project, .. } if project.id == project_id)
+                }) else {
+                    return;
+                };
+                let Some(ix) = tabs.iter().position(|t| t.id == tab_id) else {
+                    return;
+                };
+                let cached = cache.group_spans.get(&project_id);
+                let spans = if let Some(s) = cached
+                    && s.len() == tabs_len_for_project
+                {
+                    s.clone()
+                } else {
+                    fallback_spans(tabs.len(), 30.0, 2.0)
+                };
+                (ix, spans)
+            }
+        };
+        drop(cache);
+
+        let last_indicator_y = drop_indicator_center_y(&rest_spans, source_ix, PART_GAP_PX);
+        self.sidebar_drag = Some(SidebarDragState {
+            item: payload.item,
+            source_ix,
+            rest_spans,
+            target_slot: None,
+            last_indicator_y,
+            pointer_in_viewport: true,
+        });
+        cx.notify();
+    }
+
+    fn update_sidebar_drag_viewport(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.sidebar_drag.as_mut() else {
+            return;
+        };
+        let inside = pos.x >= bounds.left() - px(20.0)
+            && pos.x <= bounds.right() + px(28.0)
+            && pos.y >= bounds.top() - px(12.0)
+            && pos.y <= bounds.bottom() + px(12.0);
+        if drag.pointer_in_viewport != inside {
+            drag.pointer_in_viewport = inside;
+            if !inside && drag.target_slot.take().is_some() {
+                cx.notify();
+            }
+        }
+    }
+
+    fn update_sidebar_drag_top_level(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.sidebar_drag.as_mut() else {
+            return;
+        };
+        if !matches!(drag.item, SidebarDragItem::TopLevel(_)) || !drag.pointer_in_viewport {
+            return;
+        }
+        let local_y = f32::from(pos.y) - f32::from(bounds.top());
+        let next_slot = compute_drop_slot(&drag.rest_spans, local_y, drag.source_ix);
+        if next_slot != drag.target_slot {
+            drag.target_slot = next_slot;
+            if let Some(slot) = next_slot {
+                drag.last_indicator_y =
+                    drop_indicator_center_y(&drag.rest_spans, slot, PART_GAP_PX);
+            }
+            cx.notify();
+        }
+    }
+
+    fn update_sidebar_drag_group(
+        &mut self,
+        project_id: u32,
+        bounds: Bounds<Pixels>,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.sidebar_drag.as_mut() else {
+            return;
+        };
+        if !matches!(
+            drag.item,
+            SidebarDragItem::ProjectTerminal { project_id: pid, .. } if pid == project_id
+        ) {
+            return;
+        }
+        if !drag.pointer_in_viewport {
+            if drag.target_slot.take().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+        let local_y = f32::from(pos.y) - f32::from(bounds.top());
+        let height = f32::from(bounds.size.height);
+        let next_slot = if local_y < -4.0 || local_y > height + 4.0 {
+            None
+        } else {
+            compute_drop_slot(&drag.rest_spans, local_y, drag.source_ix)
+        };
+        if next_slot != drag.target_slot {
+            drag.target_slot = next_slot;
+            if let Some(slot) = next_slot {
+                drag.last_indicator_y =
+                    drop_indicator_center_y(&drag.rest_spans, slot, PART_GAP_PX);
+            }
+            cx.notify();
+        }
+    }
+
+    fn commit_sidebar_drag(&mut self, payload: &SidebarDragPayload, cx: &mut Context<Self>) {
+        let Some(state) = self.sidebar_drag.take() else {
+            return;
+        };
+        if state.item == payload.item
+            && let Some(target_slot) = state.target_slot
+        {
+            let reordered = match payload.item {
+                SidebarDragItem::TopLevel(source) => self
+                    .model
+                    .update(cx, |m, cx| m.reorder_sidebar_entry(source, target_slot, cx)),
+                SidebarDragItem::ProjectTerminal { project_id, tab_id } => {
+                    self.model.update(cx, |m, cx| {
+                        m.reorder_project_terminal(project_id, tab_id, target_slot, cx)
+                    })
+                }
+            };
+            if reordered {
+                self.sidebar_drop_flash_gen = self.sidebar_drop_flash_gen.saturating_add(1);
+                self.sidebar_drop_flash = Some(SidebarDropFlash {
+                    item: payload.item,
+                    generation: self.sidebar_drop_flash_gen,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn cancel_sidebar_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.sidebar_drag.take().is_some() {
+            cx.stop_active_drag(window);
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
     fn render_terminal_row(
         &self,
         tab: &TerminalTab,
@@ -973,6 +1176,32 @@ impl WorkspaceShell {
             .filter(|s| s.is_alert())
             .map(|s| status_color(s, &palette));
         let is_hovered = self.hovered_terminal == Some(tab_id);
+        let drag_item = if indented && let Some(pid) = project_id {
+            SidebarDragItem::ProjectTerminal {
+                project_id: pid,
+                tab_id,
+            }
+        } else if let Some(pid) = project_id {
+            SidebarDragItem::TopLevel(SidebarTopKey::Project(pid))
+        } else {
+            SidebarDragItem::TopLevel(SidebarTopKey::Terminal(tab_id))
+        };
+        let is_being_dragged = self
+            .sidebar_drag
+            .as_ref()
+            .is_some_and(|d| d.item == drag_item);
+        let drop_flash_gen = self
+            .sidebar_drop_flash
+            .filter(|f| f.item == drag_item)
+            .map(|f| f.generation);
+        let drag_payload = SidebarDragPayload {
+            item: drag_item,
+            label: title.clone().into(),
+            subtitle: subtitle.clone().map(Into::into),
+            agent,
+            group_count: None,
+        };
+        let shell_for_drag = cx.entity().downgrade();
 
         let model_select = self.model.clone();
         let model_close = self.model.clone();
@@ -1050,6 +1279,16 @@ impl WorkspaceShell {
                 None => row.hover(|s| s.bg(palette.elevated)),
             })
             .active(|s| s.bg(palette.element_active))
+            .when(is_being_dragged, |row| row.opacity(0.35))
+            .when(!is_renaming, |row| {
+                row.on_drag(drag_payload, move |drag, _, _, cx| {
+                    let _updated = shell_for_drag.update(cx, |shell, cx| {
+                        shell.begin_sidebar_drag(drag, cx);
+                    });
+                    let payload = drag.clone();
+                    cx.new(|_| SidebarDragGhost::new(payload))
+                })
+            })
             .on_click(
                 cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {
                     if ev.click_count() >= 2 {
@@ -1265,6 +1504,9 @@ impl WorkspaceShell {
                         )
                     }),
             )
+            .when_some(drop_flash_gen, |row, gen_id| {
+                row.child(render_drop_flash(gen_id, &palette))
+            })
     }
 
     fn render_sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1284,80 +1526,165 @@ impl WorkspaceShell {
         let model_for_reset = self.model.clone();
         let model_for_files_reset = self.model.clone();
         let model_for_files_drag = self.model.clone();
+        let drag_snapshot = self.sidebar_drag.clone();
+        let drop_flash = self.sidebar_drop_flash;
+        let is_any_drag = drag_snapshot.is_some();
+        let is_top_dragging = matches!(
+            drag_snapshot.as_ref().map(|d| d.item),
+            Some(SidebarDragItem::TopLevel(_))
+        );
+        let top_target_slot = if is_top_dragging {
+            drag_snapshot.as_ref().and_then(|d| d.target_slot)
+        } else {
+            None
+        };
+        let top_indicator_y = if is_top_dragging {
+            drag_snapshot.as_ref().and_then(|d| d.last_indicator_y)
+        } else {
+            None
+        };
 
+        let entry_count = entries.len();
         let sidebar_items: Vec<gpui_kit::AnyElement> = {
             entries
                 .into_iter()
-                .map(|entry| match entry {
-                    SidebarEntry::Terminal { tab, project } => {
-                        let subtitle = project
-                            .as_ref()
-                            .map(|p| p.name.clone())
-                            .or_else(|| tab.folder.as_deref().map(readable_path))
-                            // A Terminal outside any Project starts in the home folder.
-                            .or_else(|| Some("~".to_string()));
-                        self.render_terminal_row(&tab, subtitle, false, project.map(|p| p.id), cx)
+                .enumerate()
+                .map(|(entry_ix, entry)| {
+                    let top_key = entry.top_key();
+                    let entry_el = match entry {
+                        SidebarEntry::Terminal { tab, project } => {
+                            let subtitle = project
+                                .as_ref()
+                                .map(|p| p.name.clone())
+                                .or_else(|| tab.folder.as_deref().map(readable_path))
+                                // A Terminal outside any Project starts in the home folder.
+                                .or_else(|| Some("~".to_string()));
+                            self.render_terminal_row(
+                                &tab,
+                                subtitle,
+                                false,
+                                project.map(|p| p.id),
+                                cx,
+                            )
                             .into_any_element()
-                    }
-                    SidebarEntry::Group { project, tabs } => {
-                        let pid = project.id;
-                        let folded = folded_projects.contains(&pid);
-                        let is_active_project = active_project_id == Some(pid);
-                        let count = tabs.len();
-                        // Folded, the group speaks for the rows it hides.
-                        let group_status = folded
-                            .then(|| {
-                                TerminalStatus::most_urgent(tabs.iter().filter_map(|t| t.status))
-                            })
-                            .flatten();
-                        let group_name: gpui_kit::SharedString =
-                            format!("sidebar-group-{pid}").into();
-                        let model_fold = self.model.clone();
-                        let model_new = self.model.clone();
-                        let model_ctx_new = self.model.clone();
-                        let model_ctx_close_all = self.model.clone();
-                        let proj_path = project.path.clone();
-                        let proj_missing = project.missing;
-                        let child_rows: Vec<gpui_kit::AnyElement> = if folded {
-                            Vec::new()
-                        } else {
-                            tabs.iter()
-                                .map(|tab| {
-                                    self.render_terminal_row(tab, None, true, Some(pid), cx)
-                                        .into_any_element()
-                                })
-                                .collect()
-                        };
+                        }
+                        SidebarEntry::Group { project, tabs } => {
+                            let pid = project.id;
+                            let folded = folded_projects.contains(&pid);
+                            let is_active_project = active_project_id == Some(pid);
+                            let count = tabs.len();
+                            let group_drag_item =
+                                SidebarDragItem::TopLevel(SidebarTopKey::Project(pid));
+                            let is_group_self_dragged = drag_snapshot
+                                .as_ref()
+                                .is_some_and(|d| d.item == group_drag_item);
+                            let group_drop_flash_gen = drop_flash
+                                .filter(|f| f.item == group_drag_item)
+                                .map(|f| f.generation);
+                            let is_group_child_dragging = matches!(
+                                drag_snapshot.as_ref().map(|d| d.item),
+                                Some(SidebarDragItem::ProjectTerminal { project_id, .. })
+                                    if project_id == pid
+                            );
+                            let group_target_slot = if is_group_child_dragging {
+                                drag_snapshot.as_ref().and_then(|d| d.target_slot)
+                            } else {
+                                None
+                            };
+                            let group_indicator_y = if is_group_child_dragging {
+                                drag_snapshot.as_ref().and_then(|d| d.last_indicator_y)
+                            } else {
+                                None
+                            };
+                            let group_payload = SidebarDragPayload {
+                                item: group_drag_item,
+                                label: project.name.clone().into(),
+                                subtitle: None,
+                                agent: None,
+                                group_count: Some(count),
+                            };
+                            let shell_for_group_drag = cx.entity().downgrade();
+                            let layout_cache_group = Rc::clone(&self.sidebar_layout_cache);
 
-                        v_flex()
-                            .w_full()
-                            .gap_0p5()
-                            .child(
-                                h_flex()
-                                    .id(("sidebar-group", pid))
-                                    .group(group_name.clone())
-                                    .relative()
-                                    .w_full()
-                                    .px(px(8.0))
-                                    .py(px(6.0))
-                                    .gap(px(8.0))
-                                    .items_center()
-                                    .justify_between()
-                                    .rounded(px(6.0))
-                                    .cursor_pointer()
-                                    .when(is_active_project, |el| {
-                                        el.bg(palette.tint(palette.accent, 0.14))
-                                            .hover(|s| s.bg(palette.tint(palette.accent, 0.20)))
+                            // Folded, the group speaks for the rows it hides.
+                            let group_status = folded
+                                .then(|| {
+                                    TerminalStatus::most_urgent(
+                                        tabs.iter().filter_map(|t| t.status),
+                                    )
+                                })
+                                .flatten();
+                            let group_name: gpui_kit::SharedString =
+                                format!("sidebar-group-{pid}").into();
+                            let model_fold = self.model.clone();
+                            let model_new = self.model.clone();
+                            let model_ctx_new = self.model.clone();
+                            let model_ctx_close_all = self.model.clone();
+                            let proj_path = project.path.clone();
+                            let proj_missing = project.missing;
+                            let child_count = tabs.len();
+                            let child_rows: Vec<gpui_kit::AnyElement> = if folded {
+                                Vec::new()
+                            } else {
+                                tabs.iter()
+                                    .enumerate()
+                                    .map(|(child_ix, tab)| {
+                                        let row = self
+                                            .render_terminal_row(tab, None, true, Some(pid), cx)
+                                            .into_any_element();
+                                        wrap_parting_slot(
+                                            "sidebar-tab-mt",
+                                            "sidebar-tab-mb",
+                                            u64::from(tab.id),
+                                            child_ix,
+                                            child_count,
+                                            group_target_slot,
+                                            is_group_child_dragging,
+                                            row,
+                                        )
                                     })
-                                    .when(!is_active_project, |el| {
-                                        el.hover(|s| s.bg(palette.elevated))
-                                    })
-                                    .active(|s| s.bg(palette.element_active))
-                                    .on_click(move |_, _, cx| {
-                                        model_fold.update(cx, |m, cx| {
-                                            m.toggle_project_fold(pid, cx);
-                                        });
-                                    })
+                                    .collect()
+                            };
+
+                            v_flex()
+                                .w_full()
+                                .gap_0p5()
+                                .when(is_group_self_dragged, |col| col.opacity(0.35))
+                                .child(
+                                    h_flex()
+                                        .id(("sidebar-group", pid))
+                                        .test_support()
+                                        .group(group_name.clone())
+                                        .relative()
+                                        .w_full()
+                                        .px(px(8.0))
+                                        .py(px(6.0))
+                                        .gap(px(8.0))
+                                        .items_center()
+                                        .justify_between()
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .when(is_active_project, |el| {
+                                            el.bg(palette.tint(palette.accent, 0.14))
+                                                .hover(|s| s.bg(palette.tint(palette.accent, 0.20)))
+                                        })
+                                        .when(!is_active_project, |el| {
+                                            el.hover(|s| s.bg(palette.elevated))
+                                        })
+                                        .active(|s| s.bg(palette.element_active))
+                                        .on_drag(group_payload, move |drag, _, _, cx| {
+                                            let _updated =
+                                                shell_for_group_drag.update(cx, |shell, cx| {
+                                                    shell.begin_sidebar_drag(drag, cx);
+                                                });
+                                            let payload = drag.clone();
+                                            cx.new(|_| SidebarDragGhost::new(payload))
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            model_fold.update(cx, |m, cx| {
+                                                m.toggle_project_fold(pid, cx);
+                                            });
+                                        })
                                     .context_menu(move |menu, _, _| {
                                         let m_new = model_ctx_new.clone();
                                         let m_close = model_ctx_close_all.clone();
@@ -1514,25 +1841,77 @@ impl WorkspaceShell {
                                                             }),
                                                     ),
                                             ),
-                                    ),
+                                    )
+                                    .when_some(group_drop_flash_gen, |header, gen_id| {
+                                        header.child(render_drop_flash(gen_id, &palette))
+                                    }),
                             )
                             .when(!child_rows.is_empty(), |col| {
                                 col.child(
-                                    v_flex()
+                                    div()
+                                        .relative()
                                         .ml(px(14.0))
                                         .my(px(2.0))
                                         .pl(px(8.0))
-                                        .gap_0p5()
                                         .border_l_1()
-                                        .border_color(palette.element_border)
-                                        .children(child_rows),
+                                        .border_color(if is_group_child_dragging {
+                                            palette.accent.opacity(0.65)
+                                        } else {
+                                            palette.element_border
+                                        })
+                                        .on_drag_move::<SidebarDragPayload>(cx.listener(
+                                            move |this, ev: &gpui_kit::DragMoveEvent<SidebarDragPayload>, _, cx| {
+                                                this.update_sidebar_drag_group(
+                                                    pid,
+                                                    ev.bounds,
+                                                    ev.event.position,
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                        .child(
+                                            v_flex()
+                                                .w_full()
+                                                .gap_0p5()
+                                                .on_children_prepainted(move |bounds, _, _| {
+                                                    if !is_any_drag {
+                                                        layout_cache_group
+                                                            .borrow_mut()
+                                                            .group_spans
+                                                            .insert(pid, spans_from_bounds(&bounds));
+                                                    }
+                                                })
+                                                .children(child_rows),
+                                        )
+                                        .when(is_group_child_dragging, |wrap| {
+                                            wrap.when_some(group_indicator_y, |w, y| {
+                                                w.child(render_drop_indicator(
+                                                    u64::from(pid) + 1,
+                                                    y,
+                                                    group_target_slot.is_some(),
+                                                    &palette,
+                                                ))
+                                            })
+                                        }),
                                 )
                             })
                             .into_any_element()
-                    }
+                        }
+                    };
+                    wrap_parting_slot(
+                        "sidebar-top-mt",
+                        "sidebar-top-mb",
+                        top_key.element_key(),
+                        entry_ix,
+                        entry_count,
+                        top_target_slot,
+                        is_top_dragging,
+                        entry_el,
+                    )
                 })
                 .collect()
         };
+        let layout_cache_top = Rc::clone(&self.sidebar_layout_cache);
 
         v_flex()
             .id("workspace-sidebar")
@@ -1615,9 +1994,58 @@ impl WorkspaceShell {
                             .min_h_0()
                             .px_2()
                             .pb_2()
-                            .gap_0p5()
                             .overflow_y_scrollbar()
-                            .children(sidebar_items)
+                            .on_drag_move::<SidebarDragPayload>(cx.listener(
+                                |this, ev: &gpui_kit::DragMoveEvent<SidebarDragPayload>, _, cx| {
+                                    this.update_sidebar_drag_viewport(
+                                        ev.bounds,
+                                        ev.event.position,
+                                        cx,
+                                    );
+                                },
+                            ))
+                            .on_drop::<SidebarDragPayload>(cx.listener(|this, drag, _, cx| {
+                                this.commit_sidebar_drag(drag, cx);
+                            }))
+                            .child(
+                                div()
+                                    .relative()
+                                    .w_full()
+                                    .on_drag_move::<SidebarDragPayload>(cx.listener(
+                                        |this,
+                                         ev: &gpui_kit::DragMoveEvent<SidebarDragPayload>,
+                                         _,
+                                         cx| {
+                                            this.update_sidebar_drag_top_level(
+                                                ev.bounds,
+                                                ev.event.position,
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .child(
+                                        v_flex()
+                                            .w_full()
+                                            .gap_0p5()
+                                            .on_children_prepainted(move |bounds, _, _| {
+                                                if !is_any_drag {
+                                                    layout_cache_top.borrow_mut().top_spans =
+                                                        spans_from_bounds(&bounds);
+                                                }
+                                            })
+                                            .children(sidebar_items),
+                                    )
+                                    .when(is_top_dragging, |wrap| {
+                                        wrap.when_some(top_indicator_y, |w, y| {
+                                            w.child(render_drop_indicator(
+                                                0,
+                                                y,
+                                                top_target_slot.is_some(),
+                                                &palette,
+                                            ))
+                                        })
+                                    }),
+                            )
                             .into_any_element()
                     }),
             )
@@ -2145,6 +2573,9 @@ impl WorkspaceShell {
 
 impl Render for WorkspaceShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.sidebar_drag.is_some() && !cx.has_active_drag() {
+            self.sidebar_drag = None;
+        }
         let viewport_width: f32 = window.viewport_size().width.into();
         let m = self.model.read(cx);
         let layout = workspace_layout(
@@ -2243,6 +2674,11 @@ impl Render for WorkspaceShell {
             .on_action(cx.listener(Self::on_terminal_zoom_in))
             .on_action(cx.listener(Self::on_terminal_zoom_out))
             .on_action(cx.listener(Self::on_terminal_zoom_reset))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" && this.cancel_sidebar_drag(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .child(render_titlebar(
                 TitlebarProps {
                     sidebar_visible,
