@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
@@ -18,8 +18,9 @@ use gpui_kit::{
     TestSupportExt as _, Window, div, px, relative,
 };
 use oxide_core::{
-    AvailableShell, GithubAccountStatus, InstallChannel, InstallLocation, LanguageServerConfig,
-    LanguageTool, TerminalSettings, UpdateOperation,
+    AvailableShell, DEFAULT_SSH_UPLOAD_MAX_MB, GithubAccountStatus, InstallChannel,
+    InstallLocation, LanguageServerConfig, LanguageTool, MAX_SSH_UPLOAD_MAX_MB,
+    MIN_SSH_UPLOAD_MAX_MB, TerminalSettings, UpdateOperation,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -274,6 +275,7 @@ pub struct SettingsView {
     terminal_settings: TerminalSettings,
     terminal_error: Option<String>,
     shell_select: SelectEntity,
+    ssh_upload_max_mb_input: Entity<InputState>,
     merged_pr_linger_select: SelectEntity,
 
     code_settings: CodeEditorSettings,
@@ -529,6 +531,12 @@ impl SettingsView {
         ];
 
         let shell_select = new_select(Vec::new(), "", false, window, cx);
+        let ssh_upload_max_mb_input = cx.new(|cx| {
+            let mut input =
+                InputState::new(window, cx).placeholder(DEFAULT_SSH_UPLOAD_MAX_MB.to_string());
+            input.set_value(DEFAULT_SSH_UPLOAD_MAX_MB.to_string(), window, cx);
+            input
+        });
         let merged_pr_linger_select = new_select(
             merged_pr_linger_options(),
             &merged_pr_linger_secs(&storage).to_string(),
@@ -703,6 +711,18 @@ impl SettingsView {
                 }
             },
         ));
+        subscriptions.push(cx.subscribe(
+            &ssh_upload_max_mb_input,
+            |this, input, ev: &InputEvent, cx| {
+                if matches!(
+                    ev,
+                    InputEvent::Change | InputEvent::PressEnter { .. } | InputEvent::Blur
+                ) {
+                    let raw = input.read(cx).value().to_string();
+                    this.apply_ssh_upload_max_mb_input(&raw, cx);
+                }
+            },
+        ));
         Self::bind_code_select::<WordWrapOption>(
             &mut subscriptions,
             &code_selects.word_wrap,
@@ -745,6 +765,7 @@ impl SettingsView {
             terminal_settings: TerminalSettings::default(),
             terminal_error: None,
             shell_select,
+            ssh_upload_max_mb_input,
             merged_pr_linger_select,
             code_settings,
             code_selects,
@@ -893,11 +914,44 @@ impl SettingsView {
                             cx,
                         );
                     });
+                    this.ssh_upload_max_mb_input.update(cx, |input, cx| {
+                        input.set_value(
+                            this.terminal_settings.ssh_upload_max_mb.to_string(),
+                            window,
+                            cx,
+                        );
+                    });
                 });
                 cx.notify();
             },
         )
         .detach();
+    }
+
+    fn apply_ssh_upload_max_mb_input(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let trimmed = raw.trim();
+        let Ok(value) = trimmed.parse::<u32>() else {
+            self.terminal_error = Some(format!(
+                "SSH upload limit must be a whole number between {MIN_SSH_UPLOAD_MAX_MB} and {MAX_SSH_UPLOAD_MAX_MB} MiB."
+            ));
+            cx.notify();
+            return;
+        };
+        if !(MIN_SSH_UPLOAD_MAX_MB..=MAX_SSH_UPLOAD_MAX_MB).contains(&value) {
+            self.terminal_error = Some(format!(
+                "SSH upload limit must be between {MIN_SSH_UPLOAD_MAX_MB} and {MAX_SSH_UPLOAD_MAX_MB} MiB."
+            ));
+            cx.notify();
+            return;
+        }
+        self.terminal_error = None;
+        if value == self.terminal_settings.ssh_upload_max_mb {
+            cx.notify();
+            return;
+        }
+        let mut next = self.terminal_settings;
+        next.ssh_upload_max_mb = value;
+        self.save_terminal_settings(next, cx);
     }
 
     fn save_terminal_settings(&mut self, next: TerminalSettings, cx: &mut Context<Self>) {
@@ -1541,6 +1595,27 @@ impl SettingsView {
                         this.save_terminal_settings(next, cx);
                     }),
                 )),
+            ),
+            row(
+                label(
+                    p,
+                    "Maximum SSH upload size",
+                    Some(
+                        format!(
+                            "Maximum size in MiB for clipboard images and dropped files uploaded over SSH ({MIN_SSH_UPLOAD_MAX_MB}–{MAX_SSH_UPLOAD_MAX_MB} MiB)."
+                        )
+                        .into(),
+                    ),
+                    SECTION_NOTE_WIDTH,
+                ),
+                controls()
+                    .child(
+                        div()
+                            .w(px(96.0))
+                            .flex_none()
+                            .child(Input::new(&self.ssh_upload_max_mb_input).small()),
+                    )
+                    .child(note_text(p, "MiB", 40.0)),
             ),
         ];
         if let Some(err) = self.terminal_error.clone() {

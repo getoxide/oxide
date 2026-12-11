@@ -199,6 +199,7 @@ fn start_terminal_in(core: &Core, project_id: u32, shell: oxide_core::ShellKind)
     core.set_terminal_settings(oxide_core::TerminalSettings {
         shell,
         load_user_config: true,
+        ..Default::default()
     })
     .unwrap();
     core.start_block_terminal(Some(project_id)).unwrap().id
