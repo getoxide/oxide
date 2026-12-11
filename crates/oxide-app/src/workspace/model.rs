@@ -75,7 +75,8 @@ pub struct WorkspaceModel {
     pub next_tab_id: u32,
     pub folded_projects: BTreeSet<u32>,
     pub show_sidebar: bool,
-    pub show_tools: bool,
+    /// Projects (or `None` for projectless/Home Terminals) whose right dock is currently open.
+    tools_open_targets: BTreeSet<Option<u32>>,
     pub active_tool: RightTool,
     pub show_settings: bool,
     pub sidebar_width: Option<f32>,
@@ -166,7 +167,7 @@ impl WorkspaceModel {
             next_tab_id,
             folded_projects,
             show_sidebar: true,
-            show_tools: false,
+            tools_open_targets: BTreeSet::new(),
             active_tool: RightTool::Issues,
             show_settings: false,
             sidebar_width,
@@ -253,17 +254,38 @@ impl WorkspaceModel {
         cx.notify();
     }
 
+    /// Key for per-project right-dock visibility: the selected Terminal's non-hidden Project id,
+    /// or `None` when on a projectless/Home Terminal (or when no Terminal is selected).
+    /// Reads `selected_tab().project_id` directly (filtering out projects known to be hidden)
+    /// so visibility works immediately before async `load_projects` resolves.
+    fn active_tools_key(&self) -> Option<u32> {
+        let pid = self.selected_tab()?.project_id?;
+        if self.projects.iter().any(|p| p.id == pid && p.hidden) {
+            None
+        } else {
+            Some(pid)
+        }
+    }
+
+    /// Whether the right dock (Issues / Pull requests) is open for the currently selected Project.
+    pub fn show_tools(&self) -> bool {
+        self.tools_open_targets.contains(&self.active_tools_key())
+    }
+
     pub fn toggle_tools(&mut self, cx: &mut Context<Self>) {
-        self.show_tools = !self.show_tools;
-        if self.show_tools {
+        let key = self.active_tools_key();
+        if self.show_settings {
             self.show_settings = false;
+            self.tools_open_targets.insert(key);
+        } else if !self.tools_open_targets.remove(&key) {
+            self.tools_open_targets.insert(key);
         }
         cx.notify();
     }
 
     pub fn select_tool(&mut self, tool: RightTool, cx: &mut Context<Self>) {
         self.active_tool = tool;
-        self.show_tools = true;
+        self.tools_open_targets.insert(self.active_tools_key());
         self.show_settings = false;
         cx.notify();
     }

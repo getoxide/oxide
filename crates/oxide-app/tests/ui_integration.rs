@@ -11076,3 +11076,149 @@ fn inline_terminal_rename_updates_name_and_restores_focus(cx: &mut TestAppContex
     })
     .expect("update window");
 }
+
+#[gpui_kit::test]
+fn right_dock_visibility_is_scoped_per_project(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let p1_dir = temp.path().join("project1");
+    let p2_dir = temp.path().join("project2");
+    let p3_dir = temp.path().join("project3");
+    for dir in [&p1_dir, &p2_dir, &p3_dir] {
+        std::fs::create_dir_all(dir).expect("create project dir");
+    }
+    let project1 = core
+        .add_project(p1_dir.to_str().expect("utf8 path"))
+        .expect("add project1");
+    let project2 = core
+        .add_project(p2_dir.to_str().expect("utf8 path"))
+        .expect("add project2");
+    let project3 = core
+        .add_project(p3_dir.to_str().expect("utf8 path"))
+        .expect("add project3");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("workspace-tools-dock").is_none(),
+            "right dock must be closed by default"
+        );
+
+        let model = shell.read(cx).model().clone();
+        let tab_p1_a = model.update(cx, |m, cx| {
+            m.open_terminal(Some(project1.id), cx);
+            m.selected_tab_id.expect("tab_p1_a")
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-tools-dock").is_none());
+
+        // Open right dock in project1 -> stays open across terminals of project1.
+        window.click("titlebar-toggle-dock", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-tools-dock").is_some());
+
+        let tab_p1_b = model.update(cx, |m, cx| {
+            m.open_terminal(Some(project1.id), cx);
+            m.selected_tab_id.expect("tab_p1_b")
+        });
+        window.render_frame(cx);
+        assert!(
+            window.try_find("workspace-tools-dock").is_some(),
+            "another terminal in project1 must keep the dock open"
+        );
+
+        // Creating a terminal in project2 starts with the dock closed.
+        let tab_p2 = model.update(cx, |m, cx| {
+            m.open_terminal(Some(project2.id), cx);
+            m.selected_tab_id.expect("tab_p2")
+        });
+        window.render_frame(cx);
+        assert!(
+            window.try_find("workspace-tools-dock").is_none(),
+            "project2 must start with the dock closed"
+        );
+
+        // Switching back to project1 reopens it; switching to project2 closes it again.
+        model.update(cx, |m, cx| m.select_terminal(tab_p1_a, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-tools-dock").is_some());
+
+        model.update(cx, |m, cx| m.select_terminal(tab_p1_b, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-tools-dock").is_some());
+
+        model.update(cx, |m, cx| m.select_terminal(tab_p2, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-tools-dock").is_none());
+
+        // Opening the dock on project2 leaves Home and project3 closed.
+        window.click("titlebar-toggle-dock", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-tools-dock").is_some());
+
+        model.update(cx, |m, cx| m.open_terminal(None, cx));
+        window.render_frame(cx);
+        assert!(
+            window.try_find("workspace-tools-dock").is_none(),
+            "Home terminal must start with the dock closed"
+        );
+
+        let tab_p3 = model.update(cx, |m, cx| {
+            m.open_terminal(Some(project3.id), cx);
+            m.selected_tab_id.expect("tab_p3")
+        });
+        window.render_frame(cx);
+        assert!(
+            window.try_find("workspace-tools-dock").is_none(),
+            "project3 must start with the dock closed"
+        );
+
+        // Moving a terminal into project1 (e.g. via `cd`) adopts project1's dock state; moving
+        // back to Home closes it again.
+        model.update(cx, |m, cx| {
+            m.update_terminal_place(
+                tab_p3,
+                oxide_core::TerminalPlace {
+                    folder: p1_dir.to_string_lossy().into_owned(),
+                    project_id: Some(project1.id),
+                    repository: None,
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-tools-dock").is_some());
+
+        model.update(cx, |m, cx| {
+            m.update_terminal_place(
+                tab_p3,
+                oxide_core::TerminalPlace {
+                    folder: temp.path().to_string_lossy().into_owned(),
+                    project_id: None,
+                    repository: None,
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-tools-dock").is_none());
+
+        // Closing the dock on project1 does not close it on project2.
+        model.update(cx, |m, cx| m.select_terminal(tab_p1_a, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-tools-dock").is_some());
+        window.click("titlebar-toggle-dock", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-tools-dock").is_none());
+
+        model.update(cx, |m, cx| m.select_terminal(tab_p2, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-tools-dock").is_some());
+    })
+    .expect("update window");
+}
