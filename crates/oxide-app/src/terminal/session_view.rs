@@ -2940,6 +2940,11 @@ impl TerminalSessionView {
         self.on_open_file = Some(cb);
     }
 
+    #[cfg(test)]
+    pub(crate) fn on_open_file_for_test(&self) -> Option<OpenLocalFileCallback> {
+        self.on_open_file.clone()
+    }
+
     fn resolve_local_path_candidate(&self, raw: &str) -> Option<PathBuf> {
         if self.ssh_session.is_some() {
             return None;

@@ -553,7 +553,17 @@ impl WorkspaceShell {
             view.set_on_open_file(Rc::new(move |path, window, cx| {
                 let core = crate::CoreGlobal::read(cx).core.clone();
                 if path.is_file() {
-                    if let Some((project_id, rel)) = core.project_for_resolved_path(&path)
+                    let in_active_project =
+                        core.project_for_resolved_path(&path)
+                            .filter(|(project_id, _)| {
+                                shell_for_open_file
+                                    .read_with(cx, |shell, cx| {
+                                        shell.model.read(cx).active_code_target()
+                                            == Some(CodeTarget::Project(*project_id))
+                                    })
+                                    .unwrap_or(false)
+                            });
+                    if let Some((project_id, rel)) = in_active_project
                         && is_supported_code_file(&core, project_id, &rel)
                     {
                         let _updated = shell_for_open_file.update(cx, |shell, cx| {
@@ -2381,4 +2391,123 @@ fn is_supported_code_file(core: &oxide_core::Core, project_id: u32, rel: &str) -
     }
     core.read_file(project_id, rel)
         .is_ok_and(|content| !content.binary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{TestAppContext, VisualTestContext};
+    use oxide_core::{Core, LockExt as _};
+    use std::sync::Mutex;
+
+    #[gpui_kit::test]
+    fn terminal_file_link_routes_supported_project_files_to_code_and_others_to_os(
+        cx: &mut TestAppContext,
+    ) {
+        struct RecordingSystem(Arc<Mutex<Vec<std::path::PathBuf>>>);
+        impl oxide_core::System for RecordingSystem {
+            fn open_path(&self, path: &std::path::Path) {
+                self.0.lock_recover().push(path.to_path_buf());
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let repo_dir = temp.path().join("repo");
+        std::fs::create_dir_all(repo_dir.join("src")).expect("create src");
+        std::fs::write(repo_dir.join("src/main.rs"), "fn main() {}\n").expect("write rs");
+        std::fs::write(repo_dir.join("doc.pdf"), b"%PDF-1.4\0\x01\x02").expect("write pdf");
+        let outside_file = temp.path().join("outside.txt");
+        std::fs::write(&outside_file, "outside").expect("write outside");
+
+        let core = Arc::new(Core::open(temp.path()).expect("open core"));
+        let opened_paths = Arc::new(Mutex::new(Vec::new()));
+        core.set_system(Arc::new(RecordingSystem(Arc::clone(&opened_paths))));
+        let project = core
+            .add_project(repo_dir.to_str().expect("utf8 path"))
+            .expect("add project");
+        let storage = crate::UiStorage::in_memory();
+
+        cx.update(|cx| crate::init_app(&core, storage, cx));
+        let task = cx.update(|cx| {
+            gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+            })
+        });
+        cx.run_until_parked();
+        let (handle, shell) = {
+            use std::future::Future as _;
+            let mut task = std::pin::pin!(task);
+            match task
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            {
+                std::task::Poll::Ready(res) => res.expect("open test window"),
+                std::task::Poll::Pending => panic!("open_window task did not finish"),
+            }
+        };
+        let mut window = VisualTestContext::from_window(handle, cx);
+
+        window.update(|window, cx| {
+            let model = shell.read(cx).model().clone();
+            model.update(cx, |m, cx| m.open_terminal(Some(project.id), cx));
+            // Maximize Terminal to verify opening a file unmaximizes it and reveals Code.
+            model.update(cx, |m, cx| m.toggle_maximize_half(Half::Terminal, cx));
+            window.render_frame(cx);
+        });
+        window.run_until_parked();
+
+        let tv = window.update(|_, cx| {
+            shell
+                .read(cx)
+                .active_terminal_view(cx)
+                .expect("active terminal view")
+        });
+
+        // 1. Supported file inside active project -> opens in Code pane and clears Terminal maximize.
+        window.update(|window, cx| {
+            let cb = tv.read(cx).on_open_file_for_test().expect("on_open_file");
+            cb(
+                std::fs::canonicalize(repo_dir.join("src/main.rs")).unwrap(),
+                window,
+                cx,
+            );
+        });
+        window.run_until_parked();
+        window.update(|_, cx| {
+            let s = shell.read(cx);
+            assert!(
+                s.code_views
+                    .get(&CodeTarget::Project(project.id))
+                    .is_some_and(|cv| cv.read(cx).has_open_tabs())
+            );
+            assert_eq!(
+                s.model
+                    .read(cx)
+                    .layout_for_target(&CodeTarget::Project(project.id))
+                    .maximized,
+                None
+            );
+        });
+        assert!(opened_paths.lock_recover().is_empty());
+
+        // 2. Binary/unsupported file inside active project -> opens with OS default app.
+        let pdf_path = std::fs::canonicalize(repo_dir.join("doc.pdf")).unwrap();
+        window.update(|window, cx| {
+            let cb = tv.read(cx).on_open_file_for_test().expect("on_open_file");
+            cb(pdf_path.clone(), window, cx);
+        });
+        window.run_until_parked();
+        assert_eq!(*opened_paths.lock_recover(), vec![pdf_path]);
+
+        // 3. File outside active project -> opens with OS default app.
+        opened_paths.lock_recover().clear();
+        let outside_path = std::fs::canonicalize(&outside_file).unwrap();
+        window.update(|window, cx| {
+            let cb = tv.read(cx).on_open_file_for_test().expect("on_open_file");
+            cb(outside_path.clone(), window, cx);
+        });
+        window.run_until_parked();
+        assert_eq!(*opened_paths.lock_recover(), vec![outside_path]);
+    }
 }
