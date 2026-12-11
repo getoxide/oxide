@@ -5,13 +5,15 @@ use crate::{Error, Result};
 use oxide_platform::command::{find_in, resolved_command};
 use oxide_platform::diag;
 use oxide_platform::process::hide_console;
-use std::ffi::OsStr;
+use oxide_platform::sync::LockExt;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -23,6 +25,7 @@ static NEXT_REMOTE_SEQ: AtomicU64 = AtomicU64::new(1);
 const WRAPPERS: &[&str] = &[
     "env",
     "sudo",
+    "doas",
     "command",
     "exec",
     "nohup",
@@ -33,9 +36,11 @@ const WRAPPERS: &[&str] = &[
     "setsid",
     "caffeinate",
     "stdbuf",
+    "sshpass",
 ];
 
-const SSH_VALUE_FLAGS: &[char] = &[
+/// OpenSSH single-letter flags that consume the following argument (or inline suffix).
+pub const SSH_VALUE_FLAGS: &[char] = &[
     'B', 'b', 'c', 'D', 'E', 'e', 'F', 'I', 'i', 'J', 'L', 'l', 'm', 'O', 'o', 'p', 'Q', 'R', 'S',
     'W', 'w',
 ];
@@ -108,7 +113,16 @@ pub trait SshTransferRunner: Send + Sync + 'static {
     ) -> Result<Vec<String>>;
 }
 
-pub(crate) struct RealSshTransferRunner;
+#[derive(Default)]
+pub(crate) struct RealSshTransferRunner {
+    search_path: Mutex<Option<Vec<PathBuf>>>,
+}
+
+impl RealSshTransferRunner {
+    pub(crate) fn set_search_path(&self, dirs: Option<Vec<PathBuf>>) {
+        *self.search_path.lock_recover() = dirs;
+    }
+}
 
 impl SshTransferRunner for RealSshTransferRunner {
     fn upload_files(
@@ -119,7 +133,15 @@ impl SshTransferRunner for RealSshTransferRunner {
         cancel: &SshUploadCancel,
         on_progress: &mut dyn FnMut(SshUploadProgress),
     ) -> Result<Vec<String>> {
-        upload_files_real(ssh_command, items, max_bytes, cancel, on_progress)
+        let search_path = self.search_path.lock_recover().clone();
+        upload_files_real(
+            ssh_command,
+            items,
+            max_bytes,
+            search_path.as_deref(),
+            cancel,
+            on_progress,
+        )
     }
 }
 
@@ -180,36 +202,14 @@ pub fn parse_ssh_upload_target(ssh_command: &str) -> Result<SshUploadTarget> {
         ));
     }
 
-    let mut index = 0;
-    while index < tokens.len() {
-        let word = &tokens[index];
-        if is_env_assignment(word) {
-            index += 1;
-            continue;
-        }
-        let base = normalize_token(word);
-        if WRAPPERS.contains(&base.as_str()) {
-            index += 1;
-            let value_flags = wrapper_value_flags(&base);
-            while index < tokens.len() && tokens[index].starts_with('-') {
-                let flag = tokens[index].as_str();
-                if flag == "--" {
-                    index += 1;
-                    break;
-                }
-                index += if value_flags.contains(&flag) { 2 } else { 1 };
-            }
-            continue;
-        }
-        break;
-    }
+    let index = strip_command_wrappers(&tokens);
 
     let Some(head) = tokens.get(index) else {
         return Err(Error::Terminal(
             "Cannot infer SSH target from this command.".into(),
         ));
     };
-    let prog = normalize_token(head);
+    let prog = normalize_command_token(head);
     if prog != "ssh" && prog != "slogin" {
         return Err(Error::Terminal(
             "Cannot infer SSH target from this command. File upload is supported for direct `ssh` sessions only.".into(),
@@ -248,8 +248,7 @@ pub fn parse_ssh_upload_target(ssh_command: &str) -> Result<SshUploadTarget> {
             continue;
         }
 
-        let mut chars = arg[1..].char_indices();
-        while let Some((offset, flag)) = chars.next() {
+        for (offset, flag) in arg[1..].char_indices() {
             if SSH_VALUE_FLAGS.contains(&flag) {
                 let inline_val = &arg[1 + offset + flag.len_utf8()..];
                 let val = if !inline_val.is_empty() {
@@ -408,25 +407,25 @@ pub fn remote_upload_command(safe_name: &str) -> Result<String> {
     ))
 }
 
-/// Resolves the `ssh` binary via `oxide-platform::command::find_in` (and Windows OpenSSH fallback).
-pub fn resolve_ssh_executable() -> Result<PathBuf> {
-    let path_env = std::env::var_os("PATH").unwrap_or_default();
+/// Resolves the `ssh` binary via `oxide-platform::command::find_in` (and platform fallback).
+fn resolve_ssh_executable_in(search_path: Option<&[PathBuf]>) -> Result<PathBuf> {
     let pathext = std::env::var_os("PATHEXT");
+    if let Some(dirs) = search_path {
+        let joined = std::env::join_paths(dirs).unwrap_or_else(|_| OsString::new());
+        if let Some(found) = find_in(&joined, OsStr::new("ssh"), pathext.as_deref()) {
+            return Ok(found);
+        }
+        return Err(Error::Terminal(
+            "Could not find `ssh` executable on PATH.".into(),
+        ));
+    }
+
+    let path_env = std::env::var_os("PATH").unwrap_or_default();
     if let Some(found) = find_in(&path_env, OsStr::new("ssh"), pathext.as_deref()) {
         return Ok(found);
     }
-    if cfg!(windows) {
-        let root = std::env::var("SystemRoot")
-            .ok()
-            .filter(|r| !r.is_empty())
-            .unwrap_or_else(|| "C:\\Windows".to_string());
-        let candidate = PathBuf::from(root.trim_end_matches('\\'))
-            .join("System32")
-            .join("OpenSSH")
-            .join("ssh.exe");
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
+    if let Some(fallback) = oxide_platform::env::fallback_ssh_executable() {
+        return Ok(fallback);
     }
     Err(Error::Terminal(
         "Could not find `ssh` executable on PATH.".into(),
@@ -437,6 +436,7 @@ fn upload_files_real(
     ssh_command: &str,
     items: &[SshUploadItem],
     max_bytes: u64,
+    search_path: Option<&[PathBuf]>,
     cancel: &SshUploadCancel,
     on_progress: &mut dyn FnMut(SshUploadProgress),
 ) -> Result<Vec<String>> {
@@ -444,7 +444,7 @@ fn upload_files_real(
         return Ok(Vec::new());
     }
     let target = parse_ssh_upload_target(ssh_command)?;
-    let ssh_exe = resolve_ssh_executable()?;
+    let ssh_exe = resolve_ssh_executable_in(search_path)?;
 
     let mut validated: Vec<(PathBuf, u64, String)> = Vec::with_capacity(items.len());
     let limit_mb = (max_bytes / (1024 * 1024)).max(1);
@@ -487,15 +487,17 @@ fn upload_files_real(
             return Err(Error::Terminal("SSH upload cancelled.".into()));
         }
         let remote_path = upload_single_file(
-            &ssh_exe,
-            &target,
-            &path,
-            &file_name,
-            file_index,
-            file_count,
-            total_bytes,
-            max_bytes,
-            cancel,
+            &SingleFileUpload {
+                ssh_exe: &ssh_exe,
+                target: &target,
+                local_path: &path,
+                file_name: &file_name,
+                file_index,
+                file_count,
+                total_bytes,
+                max_bytes,
+                cancel,
+            },
             on_progress,
         )?;
         remote_paths.push(remote_path);
@@ -503,24 +505,27 @@ fn upload_files_real(
     Ok(remote_paths)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn upload_single_file(
-    ssh_exe: &Path,
-    target: &SshUploadTarget,
-    local_path: &Path,
-    file_name: &str,
+struct SingleFileUpload<'a> {
+    ssh_exe: &'a Path,
+    target: &'a SshUploadTarget,
+    local_path: &'a Path,
+    file_name: &'a str,
     file_index: usize,
     file_count: usize,
     total_bytes: u64,
     max_bytes: u64,
-    cancel: &SshUploadCancel,
+    cancel: &'a SshUploadCancel,
+}
+
+fn upload_single_file(
+    req: &SingleFileUpload<'_>,
     on_progress: &mut dyn FnMut(SshUploadProgress),
 ) -> Result<String> {
-    let safe_name = safe_remote_filename(local_path);
+    let safe_name = safe_remote_filename(req.local_path);
     let remote_cmd = remote_upload_command(&safe_name)?;
-    let args = target.build_args(&remote_cmd);
+    let args = req.target.build_args(&remote_cmd);
 
-    let mut cmd = resolved_command(ssh_exe);
+    let mut cmd = resolved_command(req.ssh_exe);
     hide_console(&mut cmd);
     cmd.args(&args)
         .stdin(Stdio::piped())
@@ -548,22 +553,20 @@ fn upload_single_file(
     let stderr_handle = std::thread::spawn(move || read_bounded(stderr_pipe, MAX_STDERR_BYTES));
 
     on_progress(SshUploadProgress {
-        file_index,
-        file_count,
-        file_name: file_name.to_string(),
+        file_index: req.file_index,
+        file_count: req.file_count,
+        file_name: req.file_name.to_string(),
         bytes_sent: 0,
-        total_bytes,
+        total_bytes: req.total_bytes,
     });
 
-    let mut file = match File::open(local_path) {
+    let mut file = match File::open(req.local_path) {
         Ok(f) => f,
         Err(source) => {
             drop(stdin_pipe);
-            kill_and_reap(&mut child);
-            let _ = stdout_handle.join();
-            let _ = stderr_handle.join();
+            abort_ssh_child(&mut child, stdout_handle, stderr_handle);
             return Err(Error::Io {
-                path: local_path.to_path_buf(),
+                path: req.local_path.to_path_buf(),
                 source,
             });
         }
@@ -574,7 +577,7 @@ fn upload_single_file(
     let mut stream_err: Option<Error> = None;
 
     loop {
-        if cancel.is_cancelled() {
+        if req.cancel.is_cancelled() {
             stream_err = Some(Error::Terminal("SSH upload cancelled.".into()));
             break;
         }
@@ -583,21 +586,21 @@ fn upload_single_file(
             Ok(n) => n,
             Err(source) => {
                 stream_err = Some(Error::Io {
-                    path: local_path.to_path_buf(),
+                    path: req.local_path.to_path_buf(),
                     source,
                 });
                 break;
             }
         };
         let next_sent = bytes_sent.saturating_add(n as u64);
-        if next_sent > max_bytes {
+        if next_sent > req.max_bytes {
             stream_err = Some(Error::Terminal(
                 "File grew past the configured SSH upload limit while streaming.".into(),
             ));
             break;
         }
         if let Err(err) = stdin_pipe.write_all(&buf[..n]) {
-            if cancel.is_cancelled() {
+            if req.cancel.is_cancelled() {
                 stream_err = Some(Error::Terminal("SSH upload cancelled.".into()));
             } else {
                 // Broken pipe can happen when ssh exits early (e.g. auth failure); let stderr
@@ -608,20 +611,18 @@ fn upload_single_file(
         }
         bytes_sent = next_sent;
         on_progress(SshUploadProgress {
-            file_index,
-            file_count,
-            file_name: file_name.to_string(),
+            file_index: req.file_index,
+            file_count: req.file_count,
+            file_name: req.file_name.to_string(),
             bytes_sent,
-            total_bytes: total_bytes.max(bytes_sent),
+            total_bytes: req.total_bytes.max(bytes_sent),
         });
     }
 
     drop(stdin_pipe);
 
     if let Some(err) = stream_err {
-        kill_and_reap(&mut child);
-        let _ = stdout_handle.join();
-        let _ = stderr_handle.join();
+        abort_ssh_child(&mut child, stdout_handle, stderr_handle);
         return Err(err);
     }
 
@@ -631,7 +632,7 @@ fn upload_single_file(
     let stdout_bytes = stdout_handle.join().unwrap_or_default();
     let stderr_bytes = stderr_handle.join().unwrap_or_default();
 
-    if cancel.is_cancelled() {
+    if req.cancel.is_cancelled() {
         return Err(Error::Terminal("SSH upload cancelled.".into()));
     }
 
@@ -655,6 +656,16 @@ fn upload_single_file(
     }
 
     Ok(stdout_text)
+}
+
+fn abort_ssh_child(
+    child: &mut Child,
+    stdout_handle: JoinHandle<Vec<u8>>,
+    stderr_handle: JoinHandle<Vec<u8>>,
+) {
+    kill_and_reap(child);
+    diag::joined("ssh_upload: stdout reader", stdout_handle.join());
+    diag::joined("ssh_upload: stderr reader", stderr_handle.join());
 }
 
 fn kill_and_reap(child: &mut Child) {
@@ -702,6 +713,35 @@ fn format_ssh_failure(stderr: &str, exit_code: Option<i32>) -> String {
     }
 }
 
+/// Returns the index of the first non-wrapper command token after stripping leading
+/// `KEY=VALUE` env assignments and command wrappers (`env`, `sudo`, `doas`, `sshpass`, etc.).
+pub fn strip_command_wrappers<S: AsRef<str>>(tokens: &[S]) -> usize {
+    let mut index = 0;
+    while index < tokens.len() {
+        let word = tokens[index].as_ref();
+        if is_env_assignment(word) {
+            index += 1;
+            continue;
+        }
+        let base = normalize_command_token(word);
+        if WRAPPERS.contains(&base.as_str()) {
+            index += 1;
+            let value_flags = wrapper_value_flags(&base);
+            while index < tokens.len() && tokens[index].as_ref().starts_with('-') {
+                let flag = tokens[index].as_ref();
+                if flag == "--" {
+                    index += 1;
+                    break;
+                }
+                index += if value_flags.contains(&flag) { 2 } else { 1 };
+            }
+            continue;
+        }
+        break;
+    }
+    index
+}
+
 fn is_env_assignment(token: &str) -> bool {
     let Some((name, _)) = token.split_once('=') else {
         return false;
@@ -709,7 +749,8 @@ fn is_env_assignment(token: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn normalize_token(token: &str) -> String {
+/// Normalizes a command token to its lowercase basename without `.exe`.
+pub fn normalize_command_token(token: &str) -> String {
     let base = token
         .rsplit(['/', '\\'])
         .next()
@@ -721,15 +762,20 @@ fn normalize_token(token: &str) -> String {
 fn wrapper_value_flags(wrapper: &str) -> &'static [&'static str] {
     match wrapper {
         "env" => &["-u", "-C", "-S"],
-        "sudo" => &["-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-t"],
+        "sudo" => &[
+            "-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-t", "-r", "-U",
+        ],
+        "doas" => &["-u", "-C"],
         "nice" => &["-n"],
         "stdbuf" => &["-i", "-o", "-e"],
         "ionice" => &["-c", "-n", "-p", "-P", "-u"],
+        "sshpass" => &["-p", "-f", "-d", "-e", "-P"],
         _ => &[],
     }
 }
 
-fn tokenize_first_segment(command: &str) -> Vec<String> {
+/// Splits the first non-empty command line up to `;`, `|`, or `&` into shell-unquoted tokens.
+pub fn tokenize_first_segment(command: &str) -> Vec<String> {
     let Some(line) = command.lines().find(|l| !l.trim().is_empty()) else {
         return Vec::new();
     };

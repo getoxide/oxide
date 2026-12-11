@@ -137,29 +137,7 @@ impl SshCommand {
             return false;
         };
         match self {
-            Self::Ssh => matches!(
-                last,
-                'B' | 'b'
-                    | 'c'
-                    | 'D'
-                    | 'E'
-                    | 'e'
-                    | 'F'
-                    | 'I'
-                    | 'i'
-                    | 'J'
-                    | 'L'
-                    | 'l'
-                    | 'm'
-                    | 'O'
-                    | 'o'
-                    | 'p'
-                    | 'Q'
-                    | 'R'
-                    | 'S'
-                    | 'W'
-                    | 'w'
-            ),
+            Self::Ssh => crate::ssh_upload::SSH_VALUE_FLAGS.contains(&last),
             Self::Scp => matches!(last, 'c' | 'D' | 'F' | 'i' | 'J' | 'l' | 'o' | 'P' | 'S'),
             Self::Sftp => matches!(
                 last,
@@ -278,14 +256,16 @@ fn ssh_host_completion(line: &str, cursor: usize, user_home: &Path) -> Option<Te
         (tokens.as_slice(), "")
     };
 
-    let cmd_token = preceding.first()?;
+    let preceding_texts: Vec<&str> = preceding.iter().map(|t| t.text.as_str()).collect();
+    let cmd_idx = crate::ssh_upload::strip_command_wrappers(&preceding_texts);
+    let cmd_token = preceding.get(cmd_idx)?;
     let cmd = SshCommand::from_token(&cmd_token.text)?;
 
     let mut after_double_dash = false;
     let mut expecting_flag_value = false;
     let mut positional_count = 0usize;
 
-    for arg in &preceding[1..] {
+    for arg in &preceding[cmd_idx + 1..] {
         if expecting_flag_value {
             expecting_flag_value = false;
             continue;

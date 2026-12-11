@@ -69,8 +69,9 @@ pub use language_server::{LanguageServerConfig, LanguageServerSummary, LanguageT
 pub use oxide_platform::{AvailableShell, ShellKind};
 pub use place::TerminalPlace;
 pub use ssh_upload::{
-    SshTransferRunner, SshUploadCancel, SshUploadItem, SshUploadProgress, SshUploadTarget,
-    parse_ssh_upload_target, remote_upload_command, safe_remote_filename,
+    SSH_VALUE_FLAGS, SshTransferRunner, SshUploadCancel, SshUploadItem, SshUploadProgress,
+    SshUploadTarget, normalize_command_token, parse_ssh_upload_target, remote_upload_command,
+    safe_remote_filename, strip_command_wrappers, tokenize_first_segment,
 };
 pub use system::{System, system_fonts};
 pub use terminal::TerminalSummary;
@@ -193,6 +194,7 @@ pub struct Core {
     git: git::GitState,
     gh: Arc<github::Gh>,
     system: Mutex<Arc<dyn System>>,
+    real_ssh_transfer_runner: Arc<ssh_upload::RealSshTransferRunner>,
     ssh_transfer_runner: Mutex<Arc<dyn SshTransferRunner>>,
     updates: updates::UpdateTracker,
 }
@@ -251,6 +253,8 @@ impl Core {
             Some(_) => known_project_rows(&db).unwrap_or_default(),
         };
         let known_projects = Arc::new(Mutex::new(Arc::new(known_projects(rows))));
+        let real_ssh_transfer_runner = Arc::new(ssh_upload::RealSshTransferRunner::default());
+        let ssh_transfer_runner: Arc<dyn SshTransferRunner> = real_ssh_transfer_runner.clone();
         Ok(Self {
             home,
             user_home: user_home_dir(),
@@ -266,7 +270,8 @@ impl Core {
             git: git::GitState::default(),
             gh: Arc::new(github::Gh::default()),
             system: Mutex::new(Arc::new(NoSystem)),
-            ssh_transfer_runner: Mutex::new(Arc::new(ssh_upload::RealSshTransferRunner)),
+            real_ssh_transfer_runner,
+            ssh_transfer_runner: Mutex::new(ssh_transfer_runner),
             updates: updates::UpdateTracker::new(),
         })
     }
@@ -321,6 +326,13 @@ impl Core {
     /// Replaces the SSH file transfer runner (used by tests to inject a deterministic runner).
     pub fn set_ssh_transfer_runner(&self, runner: Arc<dyn SshTransferRunner>) {
         *self.ssh_transfer_runner.lock_recover() = runner;
+    }
+
+    /// Replaces the directories `ssh` is looked up in for real SSH file uploads (default: the
+    /// process `PATH` plus platform fallback). Tests put a fake `ssh` alone on it without
+    /// mutating the process environment.
+    pub fn set_ssh_search_path(&self, dirs: Option<Vec<PathBuf>>) {
+        self.real_ssh_transfer_runner.set_search_path(dirs);
     }
 
     /// Streams local files over `ssh` stdin into a private per-user remote directory, enforcing
