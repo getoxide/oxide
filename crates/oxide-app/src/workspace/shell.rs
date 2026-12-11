@@ -42,7 +42,9 @@ use crate::shortcuts::{
     TerminalZoomOut, TerminalZoomReset, ToggleMaximizeHalf, ToggleSidebar, ToggleTools,
     WORKSPACE_CONTEXT,
 };
-use crate::terminal::session_view::{TerminalSessionView, TerminalStatusChanged};
+use crate::terminal::session_view::{
+    GhPrCommandFinished, TerminalSessionView, TerminalStatusChanged,
+};
 use crate::terminal::sidebar_entries::{
     SidebarEntry, readable_path, sidebar_entries, sidebar_order, terminal_display_title,
 };
@@ -232,6 +234,7 @@ impl WorkspaceShell {
                     .update(cx, |m, cx| m.set_window_active(active, cx));
                 if active {
                     this.restore_terminal_focus_if_unfocused(window, cx);
+                    this.prs_view.update(cx, |pv, cx| pv.poll_if_active(cx));
                 }
             }),
             cx.observe_window_bounds(window, |this, window, cx| {
@@ -519,6 +522,12 @@ impl WorkspaceShell {
                     .update(cx, |m, cx| m.set_terminal_status(tab_id, event.0, cx));
             },
         )
+        .detach();
+        cx.subscribe(&entity, move |this, _, event: &GhPrCommandFinished, cx| {
+            this.prs_view.update(cx, |pv, cx| {
+                pv.on_external_pr_mutation(event.project_id, cx)
+            });
+        })
         .detach();
         self.terminal_views.insert(tab_id, entity.clone());
         entity
