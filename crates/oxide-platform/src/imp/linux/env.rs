@@ -11,3 +11,8 @@ const FALLBACK_DIRS: [&str; 3] = [
 pub fn inherit_login_shell_path() {
     crate::posix::env::inherit_login_shell_path("/bin/bash", &FALLBACK_DIRS);
 }
+
+/// Linux expects `ssh` on `PATH` (no separate system fallback).
+pub fn fallback_ssh_executable() -> Option<std::path::PathBuf> {
+    None
+}

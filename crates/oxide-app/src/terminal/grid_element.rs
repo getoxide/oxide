@@ -1,15 +1,15 @@
 //! Custom low-level GPUI [`Element`] for GPU-accelerated `vt100::Screen` terminal rendering.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, Bounds, CursorStyle, Element, ElementId, Font, FontStyle, FontWeight, GlobalElementId,
-    Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Rgba, ScrollEvent, ShapedLine,
-    SharedString, Size, Style, TextAlign, TextRun, UnderlineStyle, Window, fill, point, px, rgb,
-    size,
+    App, Bounds, ContentMask, CursorStyle, Element, ElementId, Font, FontStyle, FontWeight,
+    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, Modifiers,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Rgba, ScrollDelta,
+    ScrollEvent, ShapedLine, SharedString, Size, Style, TextAlign, TextRun, UnderlineStyle, Window,
+    fill, point, px, rgb, size,
 };
 use oxide_core::diag;
 
@@ -18,8 +18,16 @@ use crate::theme::OxideTheme;
 
 pub type TerminalResizeCallback = Rc<dyn Fn(u16, u16, &mut App)>;
 pub type TerminalSelectionCallback = Rc<dyn Fn(Option<((u32, u16), (u32, u16))>, &mut App)>;
-/// A wheel turn over the grid: lines (positive scrolls up, fractional on trackpads) and the cell under the pointer.
-pub type TerminalScrollCallback = Rc<dyn Fn(f32, u16, u16, &mut App)>;
+/// A wheel or trackpad scroll event over the grid with pixel delta, line height, and cell under pointer.
+#[derive(Debug, Clone, Copy)]
+pub struct TerminalGridScroll {
+    pub delta_px: f32,
+    pub line_height: f32,
+    pub is_pixels: bool,
+    pub row: u16,
+    pub col: u16,
+}
+pub type TerminalScrollCallback = Rc<dyn Fn(TerminalGridScroll, &mut App)>;
 pub type TerminalMouseCallback =
     Rc<dyn Fn(TerminalMouseKind, u16, u16, Modifiers, &mut Window, &mut App)>;
 
@@ -73,6 +81,8 @@ pub type LineShapeCache = Rc<RefCell<TerminalLineCache>>;
 
 pub type TerminalOpenUrlCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
+pub type TerminalMiddleClickCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
 type DragAnchorState = Rc<Cell<Option<(u32, u16)>>>;
 
 /// Renders a `vt100::Screen` snapshot directly via GPUI quads and shaped text runs.
@@ -86,6 +96,7 @@ pub struct TerminalGridElement {
     measure_only: bool,
     start_row: u32,
     content_rows: Option<u32>,
+    scroll_offset_px: f32,
     selection: Option<((u32, u16), (u32, u16))>,
     drag_anchor: Option<DragAnchorState>,
     mouse_track: Option<MouseTrackState>,
@@ -95,6 +106,8 @@ pub struct TerminalGridElement {
     on_scroll: Option<TerminalScrollCallback>,
     on_mouse: Option<TerminalMouseCallback>,
     on_open_url: Option<TerminalOpenUrlCallback>,
+    on_middle_click: Option<TerminalMiddleClickCallback>,
+    osc8_links: Option<Rc<Osc8Snapshot>>,
 }
 
 impl TerminalGridElement {
@@ -110,6 +123,7 @@ impl TerminalGridElement {
             measure_only: false,
             start_row: 0,
             content_rows: None,
+            scroll_offset_px: 0.0,
             selection: None,
             drag_anchor: None,
             mouse_track: None,
@@ -119,7 +133,14 @@ impl TerminalGridElement {
             on_scroll: None,
             on_mouse: None,
             on_open_url: None,
+            on_middle_click: None,
+            osc8_links: None,
         }
+    }
+
+    pub fn osc8_links(mut self, links: Rc<Osc8Snapshot>) -> Self {
+        self.osc8_links = Some(links);
+        self
     }
 
     pub fn line_cache(mut self, cache: LineShapeCache) -> Self {
@@ -127,8 +148,17 @@ impl TerminalGridElement {
         self
     }
 
-    pub fn on_scroll(mut self, cb: impl Fn(f32, u16, u16, &mut App) + 'static) -> Self {
+    pub fn on_scroll(mut self, cb: impl Fn(TerminalGridScroll, &mut App) + 'static) -> Self {
         self.on_scroll = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn scroll_offset_px(mut self, offset_px: f32) -> Self {
+        self.scroll_offset_px = if offset_px.is_finite() {
+            offset_px.max(0.0)
+        } else {
+            0.0
+        };
         self
     }
 
@@ -208,6 +238,11 @@ impl TerminalGridElement {
         cb: impl Fn(Option<((u32, u16), (u32, u16))>, &mut App) + 'static,
     ) -> Self {
         self.on_selection = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_middle_click(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_middle_click = Some(Rc::new(cb));
         self
     }
 }
@@ -372,6 +407,45 @@ pub fn has_visible_content(screen: &vt100::Screen) -> bool {
 }
 
 /// Encodes a pointer event into xterm mouse protocol bytes when reporting is enabled.
+/// Even integer line height (~1.25x) keeps half-blocks and box-drawing arms exact.
+/// Even integer line height (~1.25x) keeps half-blocks and box-drawing arms exact.
+pub(crate) fn terminal_cell_line_height(font_size: f32) -> f32 {
+    let raw_lh = (font_size * 1.25).round().max(10.0) as u32;
+    let even_lh = if raw_lh % 2 == 1 { raw_lh + 1 } else { raw_lh };
+    even_lh as f32
+}
+
+/// Computes `(scrollback_len, start_row, visible_rows, subpixel_shift_px)` for a `fill_height`
+/// viewport given `scroll_offset_px` (pixels scrolled above live bottom).
+pub(crate) fn fullscreen_scroll_window(
+    screen_scrollback_len: usize,
+    screen_rows: u16,
+    viewport_height: f32,
+    line_height: f32,
+    scroll_offset_px: f32,
+    alt_screen: bool,
+) -> (u32, u32, u32, f32) {
+    if alt_screen || line_height <= 0.0 {
+        return (0, 0, u32::from(screen_rows), 0.0);
+    }
+    let scrollback_len = u32::try_from(screen_scrollback_len).unwrap_or(u32::MAX);
+    let max_scroll_px = (scrollback_len as f32) * line_height;
+    let clamped_offset = if scroll_offset_px.is_finite() {
+        scroll_offset_px.clamp(0.0, max_scroll_px)
+    } else {
+        0.0
+    };
+    let top_offset_rows = (scrollback_len as f32) - (clamped_offset / line_height);
+    let first_row = top_offset_rows.floor().max(0.0) as u32;
+    let subpixel_shift = (first_row as f32 - top_offset_rows) * line_height;
+    let total_rows = scrollback_len.saturating_add(u32::from(screen_rows));
+    let needed_rows = ((viewport_height - subpixel_shift) / line_height)
+        .ceil()
+        .max(0.0) as u32;
+    let visible_rows = needed_rows.min(total_rows.saturating_sub(first_row));
+    (scrollback_len, first_row, visible_rows, subpixel_shift)
+}
+
 pub fn encode_mouse_event(
     mode: vt100::MouseProtocolMode,
     encoding: vt100::MouseProtocolEncoding,
@@ -583,10 +657,7 @@ impl Element for TerminalGridElement {
             .into();
         let font_size = px(f32::from(style_spec.size));
         let font_weight = weight_from_u16(style_spec.weight);
-        // Even integer line height (~1.25x) keeps half-blocks and box-drawing arms exact.
-        let raw_lh = (f32::from(style_spec.size) * 1.25).round().max(10.0) as u32;
-        let even_lh = if raw_lh % 2 == 1 { raw_lh + 1 } else { raw_lh };
-        let line_height = px(even_lh as f32);
+        let line_height = px(terminal_cell_line_height(f32::from(style_spec.size)));
 
         #[derive(Clone, Copy)]
         struct CellMetrics {
@@ -751,24 +822,24 @@ impl Element for TerminalGridElement {
 
         let mut screen = self.screen.borrow_mut();
         let (screen_rows, screen_cols) = screen.size();
-        let scrollback_len = if self.fill_height {
-            0u32
+        let (scrollback_len, start_row, visible_rows, subpixel_shift) = if self.fill_height {
+            fullscreen_scroll_window(
+                screen.scrollback_len(),
+                screen_rows.get(),
+                f32::from(bounds.size.height),
+                f32::from(layout.line_height),
+                self.scroll_offset_px,
+                screen.alternate_screen(),
+            )
         } else {
-            u32::try_from(screen.scrollback_len()).unwrap_or(u32::MAX)
-        };
-        let start_row = if self.fill_height {
-            0
-        } else {
-            layout.start_row
-        };
-        let total_rows = scrollback_len.saturating_add(u32::from(screen_rows.get()));
-        let visible_rows = if self.fill_height {
-            u32::from(screen_rows.get())
-        } else {
-            layout
+            let sb = u32::try_from(screen.scrollback_len()).unwrap_or(u32::MAX);
+            let total = sb.saturating_add(u32::from(screen_rows.get()));
+            let vis = layout
                 .content_rows
-                .min(total_rows.saturating_sub(start_row))
+                .min(total.saturating_sub(layout.start_row));
+            (sb, layout.start_row, vis, 0.0)
         };
+        let row_origin_y = bounds.origin.y + px(subpixel_shift);
         let cols = screen_cols.get();
         let (cursor_row, cursor_col) = screen.cursor_position();
         let cursor_style = screen.cursor_style();
@@ -805,27 +876,290 @@ impl Element for TerminalGridElement {
             }
         }
 
-        for visual_row in 0..visible_rows {
-            let row = start_row + visual_row;
-            let y0 = row_y(bounds.origin.y, layout.line_height, visual_row);
-            let y1 = row_y(bounds.origin.y, layout.line_height, visual_row + 1);
-            if y0 >= bounds.bottom() || y0 >= visible.bottom() {
-                break;
-            }
-            if y1 <= visible.top() {
-                continue;
-            }
-            let row_h = (y1 - y0).max(px(1.));
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for visual_row in 0..visible_rows {
+                let row = start_row + visual_row;
+                let y0 = row_y(row_origin_y, layout.line_height, visual_row);
+                let y1 = row_y(row_origin_y, layout.line_height, visual_row + 1);
+                if y0 >= bounds.bottom() || y0 >= visible.bottom() {
+                    break;
+                }
+                if y1 <= bounds.top() || y1 <= visible.top() {
+                    continue;
+                }
+                let row_h = (y1 - y0).max(px(1.));
 
-            if let Some(cache) = &self.line_cache
-                && let Some(cached) = cache.borrow().rows.get(&row)
-            {
-                for &(start_col, end_col, bg) in &cached.bg_runs {
+                if let Some(cache) = &self.line_cache
+                    && let Some(cached) = cache.borrow().rows.get(&row)
+                {
+                    for &(start_col, end_col, bg) in &cached.bg_runs {
+                        let x0 = col_x(bounds.origin.x, layout.cell_width, start_col);
+                        let x1 = col_x(bounds.origin.x, layout.cell_width, end_col);
+                        window
+                            .paint_quad(fill(Bounds::new(point(x0, y0), size(x1 - x0, row_h)), bg));
+                    }
+                    for &(col, ch, fg) in &cached.custom_cells {
+                        let x0 = col_x(bounds.origin.x, layout.cell_width, col);
+                        let x1 = col_x(bounds.origin.x, layout.cell_width, col + 1);
+                        let cell_bounds = Bounds::new(point(x0, y0), size(x1 - x0, row_h));
+                        if let Some(quads) = custom_cell_quads(ch, cell_bounds, fg) {
+                            for (q_bounds, q_color) in quads {
+                                window.paint_quad(fill(q_bounds, q_color));
+                            }
+                        }
+                    }
+                    for span in &cached.text_spans {
+                        paint_text_span(span, bounds.origin.x, y0, row_h, layout, window, cx);
+                    }
+                    if let Some((col, style)) = cached.cursor_overlay {
+                        paint_cursor_overlay(
+                            col,
+                            style,
+                            bounds.origin.x,
+                            y0,
+                            y1,
+                            layout.cell_width,
+                            palette.terminal_cursor,
+                            window,
+                        );
+                    }
+                    continue;
+                }
+
+                let mut bg_runs: Vec<(u16, u16, Hsla)> = Vec::new();
+                let mut custom_cells: Vec<(u16, char, Hsla)> = Vec::new();
+                let mut text_spans: Vec<ShapedSpan> = Vec::new();
+                let mut cursor_overlay: Option<(u16, vt100::CursorStyle)> = None;
+
+                let mut line_text = String::new();
+                let mut runs: Vec<TextRun> = Vec::new();
+                let mut span_start_col: u16 = 0;
+
+                let grid_row = if row < scrollback_len {
+                    let offset = usize::try_from(scrollback_len - row).unwrap_or(usize::MAX);
+                    screen.set_scrollback(offset);
+                    0
+                } else {
+                    screen.set_scrollback(0);
+                    u16::try_from(row - scrollback_len).unwrap_or(u16::MAX)
+                };
+
+                for col in 0..cols {
+                    let selected = cell_in_selection(row, col, self.selection);
+                    let is_cursor = active_cursor == Some((row, col));
+
+                    let cell = screen.cell(grid_row, col);
+                    let (
+                        ch_str,
+                        mut fg,
+                        mut bg,
+                        bold,
+                        dim,
+                        italic,
+                        underline,
+                        inverse,
+                        wide,
+                        wide_cont,
+                    ) = match cell {
+                        Some(c) => (
+                            if c.has_contents() { c.contents() } else { " " },
+                            resolve_vt_color(c.fgcolor(), fg_default, &palette.terminal_ansi),
+                            resolve_vt_color(c.bgcolor(), bg_default, &palette.terminal_ansi),
+                            c.bold(),
+                            c.dim(),
+                            c.italic(),
+                            c.underline(),
+                            c.inverse(),
+                            c.is_wide(),
+                            c.is_wide_continuation(),
+                        ),
+                        None => (
+                            " ", fg_default, bg_default, false, false, false, false, false, false,
+                            false,
+                        ),
+                    };
+
+                    if inverse {
+                        std::mem::swap(&mut fg, &mut bg);
+                    }
+                    if dim {
+                        let mut rgb_val: Rgba = fg.to_rgb();
+                        rgb_val.a *= 0.65;
+                        fg = rgb_val.into();
+                    }
+
+                    if selected {
+                        bg = palette.terminal_selection_bg;
+                    }
+                    if is_cursor {
+                        match cursor_style {
+                            vt100::CursorStyle::BlinkVerticalBar
+                            | vt100::CursorStyle::SteadyVerticalBar
+                            | vt100::CursorStyle::BlinkUnderline
+                            | vt100::CursorStyle::SteadyUnderline => {
+                                cursor_overlay = Some((col, cursor_style));
+                            }
+                            _ => {
+                                bg = palette.terminal_cursor;
+                                fg = bg_default;
+                            }
+                        }
+                    }
+                    if bg != bg_default {
+                        if let Some((_, end_col, last_bg)) = bg_runs.last_mut()
+                            && *end_col == col
+                            && *last_bg == bg
+                        {
+                            *end_col = col + 1;
+                        } else {
+                            bg_runs.push((col, col + 1, bg));
+                        }
+                    }
+
+                    if wide_cont {
+                        continue;
+                    }
+
+                    let mut single_char = None;
+                    {
+                        let mut chars = ch_str.chars();
+                        if let Some(first) = chars.next()
+                            && chars.next().is_none()
+                        {
+                            single_char = Some(first);
+                        }
+                    }
+
+                    if let Some(ch) = single_char
+                        && !wide
+                        && is_custom_cell_char(ch)
+                    {
+                        custom_cells.push((col, ch, fg));
+                        // Keep column alignment in the text span by emitting a space.
+                        let byte_len = 1;
+                        line_text.push(' ');
+                        if let Some(last) = runs.last_mut() {
+                            last.len += byte_len;
+                        } else {
+                            runs.push(TextRun {
+                                len: byte_len,
+                                font: Font {
+                                    family: layout.font_family.clone(),
+                                    features: Default::default(),
+                                    fallbacks: None,
+                                    weight: layout.font_weight,
+                                    style: FontStyle::Normal,
+                                },
+                                color: fg,
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            });
+                        }
+                        continue;
+                    }
+
+                    let weight = if bold {
+                        FontWeight::BOLD
+                    } else {
+                        layout.font_weight
+                    };
+                    let style = if italic {
+                        FontStyle::Italic
+                    } else {
+                        FontStyle::Normal
+                    };
+                    let underline_style = underline.then_some(UnderlineStyle {
+                        thickness: px(1.),
+                        color: Some(fg),
+                        wavy: false,
+                    });
+
+                    // Isolate wide and non-ASCII cells into their own single-cell spans so fallback
+                    // glyphs with narrow or non-monospace advances (<= 0.5 * cell_width, e.g. `⬝` or
+                    // `■`) are never misclassified as combining marks by GPUI's `force_width` layout
+                    // and cannot shift subsequent columns in the row.
+                    if wide || !ch_str.is_ascii() {
+                        push_text_span(
+                            &mut line_text,
+                            &mut runs,
+                            span_start_col,
+                            layout.font_size,
+                            Some(layout.cell_width),
+                            window,
+                            &mut text_spans,
+                        );
+                        let mut cell_text = ch_str.to_string();
+                        let mut cell_runs = vec![TextRun {
+                            len: ch_str.len(),
+                            font: Font {
+                                family: layout.font_family.clone(),
+                                features: Default::default(),
+                                fallbacks: None,
+                                weight,
+                                style,
+                            },
+                            color: fg,
+                            background_color: None,
+                            underline: underline_style,
+                            strikethrough: None,
+                        }];
+                        push_text_span(
+                            &mut cell_text,
+                            &mut cell_runs,
+                            col,
+                            layout.font_size,
+                            None,
+                            window,
+                            &mut text_spans,
+                        );
+                        span_start_col = col.saturating_add(if wide { 2 } else { 1 });
+                        continue;
+                    }
+
+                    let byte_len = ch_str.len();
+                    line_text.push_str(ch_str);
+                    if let Some(last) = runs.last_mut()
+                        && last.color == fg
+                        && last.font.weight == weight
+                        && last.font.style == style
+                        && last.underline == underline_style
+                    {
+                        last.len += byte_len;
+                    } else {
+                        runs.push(TextRun {
+                            len: byte_len,
+                            font: Font {
+                                family: layout.font_family.clone(),
+                                features: Default::default(),
+                                fallbacks: None,
+                                weight,
+                                style,
+                            },
+                            color: fg,
+                            background_color: None,
+                            underline: underline_style,
+                            strikethrough: None,
+                        });
+                    }
+                }
+
+                push_text_span(
+                    &mut line_text,
+                    &mut runs,
+                    span_start_col,
+                    layout.font_size,
+                    Some(layout.cell_width),
+                    window,
+                    &mut text_spans,
+                );
+
+                for &(start_col, end_col, bg) in &bg_runs {
                     let x0 = col_x(bounds.origin.x, layout.cell_width, start_col);
                     let x1 = col_x(bounds.origin.x, layout.cell_width, end_col);
                     window.paint_quad(fill(Bounds::new(point(x0, y0), size(x1 - x0, row_h)), bg));
                 }
-                for &(col, ch, fg) in &cached.custom_cells {
+                for &(col, ch, fg) in &custom_cells {
                     let x0 = col_x(bounds.origin.x, layout.cell_width, col);
                     let x1 = col_x(bounds.origin.x, layout.cell_width, col + 1);
                     let cell_bounds = Bounds::new(point(x0, y0), size(x1 - x0, row_h));
@@ -835,10 +1169,10 @@ impl Element for TerminalGridElement {
                         }
                     }
                 }
-                for span in &cached.text_spans {
+                for span in &text_spans {
                     paint_text_span(span, bounds.origin.x, y0, row_h, layout, window, cx);
                 }
-                if let Some((col, style)) = cached.cursor_overlay {
+                if let Some((col, style)) = cursor_overlay {
                     paint_cursor_overlay(
                         col,
                         style,
@@ -850,280 +1184,20 @@ impl Element for TerminalGridElement {
                         window,
                     );
                 }
-                continue;
-            }
 
-            let mut bg_runs: Vec<(u16, u16, Hsla)> = Vec::new();
-            let mut custom_cells: Vec<(u16, char, Hsla)> = Vec::new();
-            let mut text_spans: Vec<ShapedSpan> = Vec::new();
-            let mut cursor_overlay: Option<(u16, vt100::CursorStyle)> = None;
-
-            let mut line_text = String::new();
-            let mut runs: Vec<TextRun> = Vec::new();
-            let mut span_start_col: u16 = 0;
-
-            let grid_row = if row < scrollback_len {
-                let offset = usize::try_from(scrollback_len - row).unwrap_or(usize::MAX);
-                screen.set_scrollback(offset);
-                0
-            } else {
-                screen.set_scrollback(0);
-                u16::try_from(row - scrollback_len).unwrap_or(u16::MAX)
-            };
-
-            for col in 0..cols {
-                let selected = cell_in_selection(row, col, self.selection);
-                let is_cursor = active_cursor == Some((row, col));
-
-                let cell = screen.cell(grid_row, col);
-                let (
-                    ch_str,
-                    mut fg,
-                    mut bg,
-                    bold,
-                    dim,
-                    italic,
-                    underline,
-                    inverse,
-                    wide,
-                    wide_cont,
-                ) = match cell {
-                    Some(c) => (
-                        if c.has_contents() { c.contents() } else { " " },
-                        resolve_vt_color(c.fgcolor(), fg_default, &palette.terminal_ansi),
-                        resolve_vt_color(c.bgcolor(), bg_default, &palette.terminal_ansi),
-                        c.bold(),
-                        c.dim(),
-                        c.italic(),
-                        c.underline(),
-                        c.inverse(),
-                        c.is_wide(),
-                        c.is_wide_continuation(),
-                    ),
-                    None => (
-                        " ", fg_default, bg_default, false, false, false, false, false, false,
-                        false,
-                    ),
-                };
-
-                if inverse {
-                    std::mem::swap(&mut fg, &mut bg);
-                }
-                if dim {
-                    let mut rgb_val: Rgba = fg.to_rgb();
-                    rgb_val.a *= 0.65;
-                    fg = rgb_val.into();
-                }
-
-                if selected {
-                    bg = palette.terminal_selection_bg;
-                }
-                if is_cursor {
-                    match cursor_style {
-                        vt100::CursorStyle::BlinkVerticalBar
-                        | vt100::CursorStyle::SteadyVerticalBar
-                        | vt100::CursorStyle::BlinkUnderline
-                        | vt100::CursorStyle::SteadyUnderline => {
-                            cursor_overlay = Some((col, cursor_style));
-                        }
-                        _ => {
-                            bg = palette.terminal_cursor;
-                            fg = bg_default;
-                        }
-                    }
-                }
-                if bg != bg_default {
-                    if let Some((_, end_col, last_bg)) = bg_runs.last_mut()
-                        && *end_col == col
-                        && *last_bg == bg
-                    {
-                        *end_col = col + 1;
-                    } else {
-                        bg_runs.push((col, col + 1, bg));
-                    }
-                }
-
-                if wide_cont {
-                    continue;
-                }
-
-                let mut single_char = None;
-                {
-                    let mut chars = ch_str.chars();
-                    if let Some(first) = chars.next()
-                        && chars.next().is_none()
-                    {
-                        single_char = Some(first);
-                    }
-                }
-
-                if let Some(ch) = single_char
-                    && !wide
-                    && is_custom_cell_char(ch)
-                {
-                    custom_cells.push((col, ch, fg));
-                    // Keep column alignment in the text span by emitting a space.
-                    let byte_len = 1;
-                    line_text.push(' ');
-                    if let Some(last) = runs.last_mut() {
-                        last.len += byte_len;
-                    } else {
-                        runs.push(TextRun {
-                            len: byte_len,
-                            font: Font {
-                                family: layout.font_family.clone(),
-                                features: Default::default(),
-                                fallbacks: None,
-                                weight: layout.font_weight,
-                                style: FontStyle::Normal,
-                            },
-                            color: fg,
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        });
-                    }
-                    continue;
-                }
-
-                let weight = if bold {
-                    FontWeight::BOLD
-                } else {
-                    layout.font_weight
-                };
-                let style = if italic {
-                    FontStyle::Italic
-                } else {
-                    FontStyle::Normal
-                };
-                let underline_style = underline.then_some(UnderlineStyle {
-                    thickness: px(1.),
-                    color: Some(fg),
-                    wavy: false,
-                });
-
-                // Isolate wide and non-ASCII cells into their own single-cell spans so fallback
-                // glyphs with narrow or non-monospace advances (<= 0.5 * cell_width, e.g. `⬝` or
-                // `■`) are never misclassified as combining marks by GPUI's `force_width` layout
-                // and cannot shift subsequent columns in the row.
-                if wide || !ch_str.is_ascii() {
-                    push_text_span(
-                        &mut line_text,
-                        &mut runs,
-                        span_start_col,
-                        layout.font_size,
-                        Some(layout.cell_width),
-                        window,
-                        &mut text_spans,
-                    );
-                    let mut cell_text = ch_str.to_string();
-                    let mut cell_runs = vec![TextRun {
-                        len: ch_str.len(),
-                        font: Font {
-                            family: layout.font_family.clone(),
-                            features: Default::default(),
-                            fallbacks: None,
-                            weight,
-                            style,
+                if let Some(cache) = &self.line_cache {
+                    cache.borrow_mut().rows.insert(
+                        row,
+                        CachedTerminalRow {
+                            bg_runs,
+                            custom_cells,
+                            text_spans,
+                            cursor_overlay,
                         },
-                        color: fg,
-                        background_color: None,
-                        underline: underline_style,
-                        strikethrough: None,
-                    }];
-                    push_text_span(
-                        &mut cell_text,
-                        &mut cell_runs,
-                        col,
-                        layout.font_size,
-                        None,
-                        window,
-                        &mut text_spans,
                     );
-                    span_start_col = col.saturating_add(if wide { 2 } else { 1 });
-                    continue;
-                }
-
-                let byte_len = ch_str.len();
-                line_text.push_str(ch_str);
-                if let Some(last) = runs.last_mut()
-                    && last.color == fg
-                    && last.font.weight == weight
-                    && last.font.style == style
-                    && last.underline == underline_style
-                {
-                    last.len += byte_len;
-                } else {
-                    runs.push(TextRun {
-                        len: byte_len,
-                        font: Font {
-                            family: layout.font_family.clone(),
-                            features: Default::default(),
-                            fallbacks: None,
-                            weight,
-                            style,
-                        },
-                        color: fg,
-                        background_color: None,
-                        underline: underline_style,
-                        strikethrough: None,
-                    });
                 }
             }
-
-            push_text_span(
-                &mut line_text,
-                &mut runs,
-                span_start_col,
-                layout.font_size,
-                Some(layout.cell_width),
-                window,
-                &mut text_spans,
-            );
-
-            for &(start_col, end_col, bg) in &bg_runs {
-                let x0 = col_x(bounds.origin.x, layout.cell_width, start_col);
-                let x1 = col_x(bounds.origin.x, layout.cell_width, end_col);
-                window.paint_quad(fill(Bounds::new(point(x0, y0), size(x1 - x0, row_h)), bg));
-            }
-            for &(col, ch, fg) in &custom_cells {
-                let x0 = col_x(bounds.origin.x, layout.cell_width, col);
-                let x1 = col_x(bounds.origin.x, layout.cell_width, col + 1);
-                let cell_bounds = Bounds::new(point(x0, y0), size(x1 - x0, row_h));
-                if let Some(quads) = custom_cell_quads(ch, cell_bounds, fg) {
-                    for (q_bounds, q_color) in quads {
-                        window.paint_quad(fill(q_bounds, q_color));
-                    }
-                }
-            }
-            for span in &text_spans {
-                paint_text_span(span, bounds.origin.x, y0, row_h, layout, window, cx);
-            }
-            if let Some((col, style)) = cursor_overlay {
-                paint_cursor_overlay(
-                    col,
-                    style,
-                    bounds.origin.x,
-                    y0,
-                    y1,
-                    layout.cell_width,
-                    palette.terminal_cursor,
-                    window,
-                );
-            }
-
-            if let Some(cache) = &self.line_cache {
-                cache.borrow_mut().rows.insert(
-                    row,
-                    CachedTerminalRow {
-                        bg_runs,
-                        custom_cells,
-                        text_spans,
-                        cursor_overlay,
-                    },
-                );
-            }
-        }
+        });
         screen.set_scrollback(0);
         drop(screen);
 
@@ -1147,20 +1221,31 @@ impl Element for TerminalGridElement {
             let hitbox = paint_state.hitbox.clone();
             let cell_w = layout.cell_width;
             let line_h = layout.line_height;
-            let origin = bounds.origin;
+            let origin_x = bounds.origin.x;
             let on_scroll = Rc::clone(on_scroll);
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase.bubble() && hitbox.is_hovered(window) {
-                    let lines = event.delta.pixel_delta(line_h).y / line_h;
-                    let col = (((event.position.x - origin.x) / cell_w).floor().max(0.0) as u16)
+                    let is_pixels = matches!(event.delta, ScrollDelta::Pixels(_));
+                    let delta_px = f32::from(event.delta.pixel_delta(line_h).y);
+                    let col = (((event.position.x - origin_x) / cell_w).floor().max(0.0) as u16)
                         .min(max_col);
-                    let visual_row =
-                        ((event.position.y - origin.y) / line_h).floor().max(0.0) as u32;
+                    let visual_row = ((event.position.y - row_origin_y) / line_h)
+                        .floor()
+                        .max(0.0) as u32;
                     let logical_row = visual_row.saturating_add(start_row).min(max_logical_row);
                     let pty_row = u16::try_from(logical_row.saturating_sub(viewport_row_offset))
                         .unwrap_or(max_pty_row)
                         .min(max_pty_row);
-                    on_scroll(lines, pty_row, col, cx);
+                    on_scroll(
+                        TerminalGridScroll {
+                            delta_px,
+                            line_height: f32::from(line_h),
+                            is_pixels,
+                            row: pty_row,
+                            col,
+                        },
+                        cx,
+                    );
                     cx.stop_propagation();
                 }
             });
@@ -1169,9 +1254,10 @@ impl Element for TerminalGridElement {
         if let Some(on_open_url) = &self.on_open_url {
             let hitbox = paint_state.hitbox.clone();
             let screen = Rc::clone(&self.screen);
+            let osc8_links = self.osc8_links.clone();
             let cell_w = layout.cell_width;
             let line_h = layout.line_height;
-            let origin = bounds.origin;
+            let origin_x = bounds.origin.x;
             let on_open_url = Rc::clone(on_open_url);
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                 if event.button == MouseButton::Left
@@ -1179,15 +1265,19 @@ impl Element for TerminalGridElement {
                     && hitbox.is_hovered(window)
                     && phase.bubble()
                 {
-                    let col = (((event.position.x - origin.x) / cell_w).floor().max(0.0) as u16)
+                    let col = (((event.position.x - origin_x) / cell_w).floor().max(0.0) as u16)
                         .min(max_col);
-                    let visual_row =
-                        ((event.position.y - origin.y) / line_h).floor().max(0.0) as u32;
+                    let visual_row = ((event.position.y - row_origin_y) / line_h)
+                        .floor()
+                        .max(0.0) as u32;
                     let row = visual_row.saturating_add(start_row).min(max_logical_row);
-                    let url = {
-                        let mut guard = screen.borrow_mut();
-                        url_at_cell(&mut guard, row, col)
-                    };
+                    let url = osc8_links
+                        .as_ref()
+                        .and_then(|links| links.url_at_cell(row, col))
+                        .or_else(|| {
+                            let mut guard = screen.borrow_mut();
+                            url_at_cell(&mut guard, row, col)
+                        });
                     if let Some(url) = url {
                         on_open_url(url, window, cx);
                         cx.stop_propagation();
@@ -1202,14 +1292,14 @@ impl Element for TerminalGridElement {
             let hitbox = paint_state.hitbox.clone();
             let cell_w = layout.cell_width;
             let line_h = layout.line_height;
-            let origin = bounds.origin;
+            let origin_x = bounds.origin.x;
             let track = self
                 .mouse_track
                 .clone()
                 .unwrap_or_else(|| Rc::new(RefCell::new(TerminalMouseTrack::default())));
             let cell_at = move |pos: gpui_kit::Point<Pixels>| -> (u16, u16) {
-                let col = (((pos.x - origin.x) / cell_w).floor().max(0.0) as u16).min(max_col);
-                let visual_row = ((pos.y - origin.y) / line_h).floor().max(0.0) as u32;
+                let col = (((pos.x - origin_x) / cell_w).floor().max(0.0) as u16).min(max_col);
+                let visual_row = ((pos.y - row_origin_y) / line_h).floor().max(0.0) as u32;
                 let logical_row = visual_row.saturating_add(start_row).min(max_logical_row);
                 let pty_row = u16::try_from(logical_row.saturating_sub(viewport_row_offset))
                     .unwrap_or(max_pty_row)
@@ -1319,11 +1409,28 @@ impl Element for TerminalGridElement {
             });
         }
 
+        if let Some(on_middle_click) = &self.on_middle_click
+            && !mouse_reporting
+        {
+            let hitbox = paint_state.hitbox.clone();
+            let on_middle = Rc::clone(on_middle_click);
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if phase.bubble()
+                    && event.button == MouseButton::Middle
+                    && hitbox.is_hovered(window)
+                {
+                    on_middle(window, cx);
+                    cx.stop_propagation();
+                }
+            });
+        }
+
         if let Some(on_selection) = &self.on_selection {
             let hitbox = paint_state.hitbox.clone();
+            let screen_sel = Rc::clone(&self.screen);
             let cell_w = layout.cell_width;
             let line_h = layout.line_height;
-            let origin = bounds.origin;
+            let origin_x = bounds.origin.x;
             let on_sel_down = Rc::clone(on_selection);
             let drag_anchor = self
                 .drag_anchor
@@ -1337,13 +1444,30 @@ impl Element for TerminalGridElement {
                     && hitbox.is_hovered(window)
                     && phase.bubble()
                 {
-                    let col = (((event.position.x - origin.x) / cell_w).floor().max(0.0) as u16)
+                    let col = (((event.position.x - origin_x) / cell_w).floor().max(0.0) as u16)
                         .min(max_col);
-                    let visual_row =
-                        ((event.position.y - origin.y) / line_h).floor().max(0.0) as u32;
+                    let visual_row = ((event.position.y - row_origin_y) / line_h)
+                        .floor()
+                        .max(0.0) as u32;
                     let row = visual_row.saturating_add(start_row).min(max_logical_row);
-                    anchor_down.set(Some((row, col)));
-                    on_sel_down(None, cx);
+                    if event.click_count >= 3 {
+                        anchor_down.set(None);
+                        let sel = {
+                            let mut guard = screen_sel.borrow_mut();
+                            logical_line_selection_at(&mut guard, row)
+                        };
+                        on_sel_down(sel, cx);
+                    } else if event.click_count == 2 {
+                        anchor_down.set(None);
+                        let sel = {
+                            let mut guard = screen_sel.borrow_mut();
+                            word_selection_at(&mut guard, row, col)
+                        };
+                        on_sel_down(sel, cx);
+                    } else {
+                        anchor_down.set(Some((row, col)));
+                        on_sel_down(None, cx);
+                    }
                 }
             });
 
@@ -1353,10 +1477,11 @@ impl Element for TerminalGridElement {
                 if phase.bubble()
                     && let Some(start) = anchor_move.get()
                 {
-                    let col = (((event.position.x - origin.x) / cell_w).floor().max(0.0) as u16)
+                    let col = (((event.position.x - origin_x) / cell_w).floor().max(0.0) as u16)
                         .min(max_col);
-                    let visual_row =
-                        ((event.position.y - origin.y) / line_h).floor().max(0.0) as u32;
+                    let visual_row = ((event.position.y - row_origin_y) / line_h)
+                        .floor()
+                        .max(0.0) as u32;
                     let row = visual_row.saturating_add(start_row).min(max_logical_row);
                     if (row, col) != start {
                         on_sel_move(Some((start, (row, col))), cx);
@@ -1414,6 +1539,15 @@ fn is_link_modifier(modifiers: Modifiers) -> bool {
         modifiers.platform && !modifiers.control && !modifiers.alt
     } else {
         modifiers.control && !modifiers.platform && !modifiers.alt
+    }
+}
+
+#[cfg(test)]
+pub(super) fn link_modifiers() -> Modifiers {
+    if cfg!(target_os = "macos") {
+        Modifiers::command()
+    } else {
+        Modifiers::control()
     }
 }
 
@@ -1491,6 +1625,114 @@ fn url_end_offset(s: &str) -> usize {
     end
 }
 
+fn is_terminal_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '~' | ':' | '@' | '+')
+}
+
+fn logical_line_row_range(
+    screen: &mut vt100::Screen,
+    row: u32,
+    scrollback_len: u32,
+    total_rows: u32,
+    cols: u16,
+) -> (u32, u32) {
+    let mut first_row = row;
+    while first_row > 0 {
+        let (_, _, wrapped) = read_terminal_row(screen, first_row - 1, scrollback_len, cols);
+        if !wrapped {
+            break;
+        }
+        first_row -= 1;
+    }
+
+    let mut last_row = row;
+    while last_row + 1 < total_rows {
+        let (_, _, wrapped) = read_terminal_row(screen, last_row, scrollback_len, cols);
+        if !wrapped {
+            break;
+        }
+        last_row += 1;
+    }
+
+    (first_row, last_row)
+}
+
+/// Selects the full logical line (joining soft-wrapped rows) at `row`.
+pub fn logical_line_selection_at(
+    screen: &mut vt100::Screen,
+    row: u32,
+) -> Option<((u32, u16), (u32, u16))> {
+    let (screen_rows, screen_cols) = screen.size();
+    let cols = screen_cols.get();
+    let scrollback_len = u32::try_from(screen.scrollback_len()).unwrap_or(u32::MAX);
+    let total_rows = scrollback_len.saturating_add(u32::from(screen_rows.get()));
+    if row >= total_rows || cols == 0 {
+        return None;
+    }
+    let (first_row, last_row) =
+        logical_line_row_range(screen, row, scrollback_len, total_rows, cols);
+    screen.set_scrollback(0);
+    Some(((first_row, 0), (last_row, cols.saturating_sub(1))))
+}
+
+/// Selects the word (identifier, commit SHA, path, IP) under `(row, col)`.
+pub fn word_selection_at(
+    screen: &mut vt100::Screen,
+    row: u32,
+    col: u16,
+) -> Option<((u32, u16), (u32, u16))> {
+    let (screen_rows, screen_cols) = screen.size();
+    let cols = screen_cols.get();
+    let scrollback_len = u32::try_from(screen.scrollback_len()).unwrap_or(u32::MAX);
+    let total_rows = scrollback_len.saturating_add(u32::from(screen_rows.get()));
+    if row >= total_rows || col >= cols {
+        return None;
+    }
+    let (first_row, last_row) =
+        logical_line_row_range(screen, row, scrollback_len, total_rows, cols);
+
+    let mut cells: Vec<(u32, u16, char)> = Vec::new();
+    let mut target_idx = None;
+    for r in first_row..=last_row {
+        let grid_row = logical_row_grid_index(screen, r, scrollback_len);
+        for c in 0..cols {
+            let ch = screen
+                .cell(grid_row, c)
+                .and_then(|cell| {
+                    if cell.has_contents() {
+                        cell.contents().chars().next()
+                    } else {
+                        Some(' ')
+                    }
+                })
+                .unwrap_or(' ');
+            if r == row && c == col {
+                target_idx = Some(cells.len());
+            }
+            cells.push((r, c, ch));
+        }
+    }
+    screen.set_scrollback(0);
+
+    let idx = target_idx?;
+    let target_ch = cells[idx].2;
+    if !is_terminal_word_char(target_ch) {
+        return Some(((row, col), (row, col)));
+    }
+    let mut start_idx = idx;
+    while start_idx > 0 && is_terminal_word_char(cells[start_idx - 1].2) {
+        start_idx -= 1;
+    }
+    let mut end_idx = idx;
+    while end_idx + 1 < cells.len() && is_terminal_word_char(cells[end_idx + 1].2) {
+        end_idx += 1;
+    }
+    Some((
+        (cells[start_idx].0, cells[start_idx].1),
+        (cells[end_idx].0, cells[end_idx].1),
+    ))
+}
+
 /// Returns the `http://` or `https://` URL under `(row, col)`, joining soft-wrapped terminal rows.
 pub fn url_at_cell(screen: &mut vt100::Screen, row: u32, col: u16) -> Option<String> {
     let (screen_rows, screen_cols) = screen.size();
@@ -1557,6 +1799,187 @@ pub fn url_at_cell(screen: &mut vt100::Screen, row: u32, col: u16) -> Option<Str
         search_from = raw_end.max(start + 1);
     }
     None
+}
+
+/// Maximum byte length accepted for an OSC 8 hyperlink URL payload (ADR-0016).
+pub const MAX_OSC8_URL_BYTES: usize = 4096;
+const MAX_OSC8_SPANS: usize = 512;
+
+/// Validates an OSC 8 hyperlink URL payload: UTF-8, bounded length, and `http://` or `https://`
+/// with no whitespace, control characters, or embedded credentials.
+pub fn validate_osc8_url(raw: &[u8]) -> Option<String> {
+    if raw.is_empty() || raw.len() > MAX_OSC8_URL_BYTES {
+        return None;
+    }
+    let s = std::str::from_utf8(raw).ok()?;
+    oxide_core::validate_terminal_url(s)
+        .ok()
+        .map(str::to_string)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Osc8Span {
+    pub url: String,
+    pub alt_screen: bool,
+    pub start_abs_row: u64,
+    pub start_col: u16,
+    pub end_abs_row: u64,
+    pub end_col: u16,
+}
+
+impl Osc8Span {
+    pub fn contains(&self, alt_screen: bool, abs_row: u64, col: u16) -> bool {
+        if self.alt_screen != alt_screen
+            || abs_row < self.start_abs_row
+            || abs_row > self.end_abs_row
+        {
+            return false;
+        }
+        if self.start_abs_row == self.end_abs_row {
+            col >= self.start_col && col < self.end_col
+        } else if abs_row == self.start_abs_row {
+            col >= self.start_col
+        } else if abs_row == self.end_abs_row {
+            col < self.end_col
+        } else {
+            true
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct OpenOsc8 {
+    url: String,
+    alt_screen: bool,
+    start_abs_row: u64,
+    start_col: u16,
+}
+
+/// Snapshot of OSC 8 hyperlinks for a `vt100::Screen` at render/click time.
+#[derive(Debug, Clone, Default)]
+pub struct Osc8Snapshot {
+    alt_screen: bool,
+    scrolled_off: u64,
+    spans: Vec<Osc8Span>,
+}
+
+impl Osc8Snapshot {
+    /// Returns the validated `http://` or `https://` OSC 8 URL at logical `(row, col)`, if any.
+    pub fn url_at_cell(&self, row: u32, col: u16) -> Option<String> {
+        let abs_row = self.scrolled_off.saturating_add(u64::from(row));
+        self.spans
+            .iter()
+            .rev()
+            .find(|span| span.contains(self.alt_screen, abs_row, col))
+            .map(|span| span.url.clone())
+    }
+}
+
+/// Tracks OSC 8 hyperlink spans across primary/alternate screens and scrollback eviction.
+#[derive(Debug, Default)]
+pub struct Osc8Tracker {
+    scrolled_off_primary: u64,
+    scrolled_off_alt: u64,
+    open: Option<OpenOsc8>,
+    spans: VecDeque<Osc8Span>,
+}
+
+impl Osc8Tracker {
+    fn scrolled_off_for(&self, alt_screen: bool) -> u64 {
+        if alt_screen {
+            self.scrolled_off_alt
+        } else {
+            self.scrolled_off_primary
+        }
+    }
+
+    fn current_abs_row(&self, screen: &vt100::Screen) -> u64 {
+        let scrolled_off = self.scrolled_off_for(screen.alternate_screen());
+        let scrollback = u64::try_from(screen.scrollback_len()).unwrap_or(0);
+        let cursor_row = u64::from(screen.cursor_position().0);
+        scrolled_off
+            .saturating_add(scrollback)
+            .saturating_add(cursor_row)
+    }
+
+    /// Processes an OSC 8 sequence (`\x1b]8;params;url\x07` or `\x1b]8;;\x07`).
+    pub fn handle_osc8(&mut self, screen: &vt100::Screen, params: &[&[u8]]) {
+        let alt_screen = screen.alternate_screen();
+        let end_abs_row = self.current_abs_row(screen);
+        let end_col = screen.cursor_position().1;
+
+        if let Some(open) = self.open.take()
+            && open.alt_screen == alt_screen
+            && (end_abs_row, end_col) > (open.start_abs_row, open.start_col)
+        {
+            if self.spans.len() >= MAX_OSC8_SPANS {
+                self.spans.pop_front();
+            }
+            self.spans.push_back(Osc8Span {
+                url: open.url,
+                alt_screen: open.alt_screen,
+                start_abs_row: open.start_abs_row,
+                start_col: open.start_col,
+                end_abs_row,
+                end_col,
+            });
+        }
+
+        let [_tag, _link_params, url_parts @ ..] = params else {
+            return;
+        };
+        let raw_url = url_parts.join(&b';');
+        if let Some(url) = validate_osc8_url(&raw_url) {
+            self.open = Some(OpenOsc8 {
+                url,
+                alt_screen,
+                start_abs_row: end_abs_row,
+                start_col: end_col,
+            });
+        }
+    }
+
+    /// Records a row evicted from the top of scrollback so logical row coordinates stay exact.
+    pub fn on_scroll(&mut self, alternate_screen: bool) {
+        if alternate_screen {
+            self.scrolled_off_alt = self.scrolled_off_alt.saturating_add(1);
+        } else {
+            self.scrolled_off_primary = self.scrolled_off_primary.saturating_add(1);
+        }
+    }
+
+    /// Captures a lightweight snapshot for `TerminalGridElement` hit-testing.
+    pub fn snapshot(&self, screen: &vt100::Screen) -> Osc8Snapshot {
+        let alt_screen = screen.alternate_screen();
+        let scrolled_off = self.scrolled_off_for(alt_screen);
+        let mut spans: Vec<Osc8Span> = self
+            .spans
+            .iter()
+            .filter(|s| s.alt_screen == alt_screen)
+            .cloned()
+            .collect();
+        if let Some(open) = &self.open
+            && open.alt_screen == alt_screen
+        {
+            let end_abs_row = self.current_abs_row(screen);
+            let end_col = screen.cursor_position().1;
+            if (end_abs_row, end_col) > (open.start_abs_row, open.start_col) {
+                spans.push(Osc8Span {
+                    url: open.url.clone(),
+                    alt_screen,
+                    start_abs_row: open.start_abs_row,
+                    start_col: open.start_col,
+                    end_abs_row,
+                    end_col,
+                });
+            }
+        }
+        Osc8Snapshot {
+            alt_screen,
+            scrolled_off,
+            spans,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1799,5 +2222,203 @@ mod tests {
         let primary_baseline = row_h * 0.5 + (13.0 - 3.0) * 0.5;
         let shifted_fallback_baseline = f32::from(shift) + row_h * 0.5 + (10.0 - 4.0) * 0.5;
         assert!((shifted_fallback_baseline - primary_baseline).abs() < 1e-5);
+    }
+
+    #[test]
+    fn osc8_tracker_records_single_and_wrapped_http_links_and_scrollback() {
+        struct TrackerCallbacks(Osc8Tracker);
+        impl vt100::Callbacks for TrackerCallbacks {
+            fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
+                if params.first().copied() == Some(b"8") {
+                    self.0.handle_osc8(screen, params);
+                }
+            }
+            fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+                self.0.on_scroll(alternate_screen);
+            }
+        }
+
+        let mut parser = vt100::Parser::new_with_callbacks(
+            nz(4),
+            nz(20),
+            2,
+            TrackerCallbacks(Osc8Tracker::default()),
+        );
+
+        // Link with ';' in URL and wrapped across row 0 -> row 1.
+        parser.process(
+            b"See \x1b]8;id=1;https://example.com/a;b\x07click here to open link\x1b]8;;\x07!\r\n",
+        );
+        let snap = parser.callbacks().0.snapshot(parser.screen());
+        assert_eq!(
+            snap.url_at_cell(0, 4).as_deref(),
+            Some("https://example.com/a;b")
+        );
+        assert_eq!(
+            snap.url_at_cell(1, 3).as_deref(),
+            Some("https://example.com/a;b")
+        );
+        assert_eq!(snap.url_at_cell(0, 2), None);
+        assert_eq!(snap.url_at_cell(1, 7), None);
+
+        // Scroll past scrollback capacity (2): logical row coordinates remain accurate.
+        for i in 0..6 {
+            parser.process(format!("line {i}\r\n").as_bytes());
+        }
+        // Row 0/1 have been evicted from the 2-row scrollback, so let's add a new link after scrolling.
+        parser.process(b"\x1b]8;;http://localhost:8080/ok\x07docs\x1b]8;;\x07\r\n");
+        let snap2 = parser.callbacks().0.snapshot(parser.screen());
+        // Scrollback has 2 rows, cursor is on row 3 (scrolled up by \r\n), so link is at logical row 2 + 2 = 4.
+        assert_eq!(
+            snap2.url_at_cell(4, 1).as_deref(),
+            Some("http://localhost:8080/ok")
+        );
+        assert_eq!(snap2.url_at_cell(4, 5), None);
+    }
+
+    #[test]
+    fn osc8_validate_rejects_non_http_schemes_and_oversized_or_malformed_payloads() {
+        assert_eq!(
+            validate_osc8_url(b"https://oxide.dev/docs?a=1;b=2").as_deref(),
+            Some("https://oxide.dev/docs?a=1;b=2")
+        );
+        assert_eq!(
+            validate_osc8_url(b"http://127.0.0.1:3000").as_deref(),
+            Some("http://127.0.0.1:3000")
+        );
+        assert_eq!(validate_osc8_url(b"file:///etc/passwd"), None);
+        assert_eq!(validate_osc8_url(b"ssh://user@host"), None);
+        assert_eq!(validate_osc8_url(b"javascript:alert(1)"), None);
+        assert_eq!(validate_osc8_url(b"https://user:pass@example.com"), None);
+        assert_eq!(validate_osc8_url(b"https://example.com/\n"), None);
+        assert_eq!(validate_osc8_url(b""), None);
+        assert_eq!(validate_osc8_url(&[b'a'; MAX_OSC8_URL_BYTES + 1]), None);
+        assert_eq!(validate_osc8_url(&[0xff, 0xfe]), None);
+    }
+
+    #[test]
+    fn fullscreen_scroll_window_computes_subpixel_offsets_and_ignores_alt_screen() {
+        // 100 lines of scrollback, 10-row screen, 16px line height, 160px viewport.
+        assert_eq!(
+            fullscreen_scroll_window(100, 10, 160.0, 16.0, 0.0, false),
+            (100, 100, 10, 0.0)
+        );
+        // Half-row sub-pixel scroll up (8px): starts at row 99, shifts up by -8px, needs 11 rows.
+        assert_eq!(
+            fullscreen_scroll_window(100, 10, 160.0, 16.0, 8.0, false),
+            (100, 99, 11, -8.0)
+        );
+        // Clamps above max scrollback (100 * 16 = 1600px).
+        assert_eq!(
+            fullscreen_scroll_window(100, 10, 160.0, 16.0, 5000.0, false),
+            (100, 0, 10, 0.0)
+        );
+        // Alternate screen ignores scrollback and scroll_offset_px completely.
+        assert_eq!(
+            fullscreen_scroll_window(100, 10, 160.0, 16.0, 80.0, true),
+            (0, 0, 10, 0.0)
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn fullscreen_grid_renders_subpixel_primary_scrollback_and_clips_cleanly(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::{ParentElement as _, Styled as _};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = std::sync::Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let storage = crate::storage::UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::init_app(&core, storage, cx);
+        });
+
+        struct ScrollGridHarness {
+            screen: Rc<RefCell<vt100::Screen>>,
+            line_cache: LineShapeCache,
+            scroll_offset_px: f32,
+        }
+
+        impl gpui_kit::Render for ScrollGridHarness {
+            fn render(
+                &mut self,
+                _: &mut Window,
+                _: &mut gpui_kit::Context<Self>,
+            ) -> impl gpui_kit::IntoElement {
+                gpui_kit::div().size_full().child(
+                    TerminalGridElement::new("scroll-test-grid", Rc::clone(&self.screen))
+                        .fill_height(true)
+                        .scroll_offset_px(self.scroll_offset_px)
+                        .line_cache(Rc::clone(&self.line_cache)),
+                )
+            }
+        }
+
+        let mut parser = vt100::Parser::new(nz(4), nz(40), 100);
+        for i in 0..20 {
+            parser.process(format!("line-{i:02}\r\n").as_bytes());
+        }
+        let screen = Rc::new(RefCell::new(parser.screen().clone()));
+        let line_cache: LineShapeCache = Rc::new(RefCell::new(TerminalLineCache::default()));
+
+        // Scroll up by 1.5 lines (~24px) so a scrollback row and partial boundary rows are cached.
+        let (view, window) = cx.add_window_view(|_, _| ScrollGridHarness {
+            screen: Rc::clone(&screen),
+            line_cache: Rc::clone(&line_cache),
+            scroll_offset_px: 24.0,
+        });
+        window.run_until_parked();
+
+        let sb_len = u32::try_from(screen.borrow().scrollback_len()).expect("scrollback len");
+        assert!(sb_len >= 16);
+        assert!(
+            line_cache.borrow().rows.keys().any(|&row| row < sb_len),
+            "expected scrollback rows to be painted when scrolled up"
+        );
+
+        // Switching to alternate screen ignores scroll_offset_px and paints only alt rows [0..4).
+        parser.process(b"\x1b[?1049halt-line\r\n");
+        *screen.borrow_mut() = parser.screen().clone();
+        line_cache.borrow_mut().clear();
+        view.update(window, |_, cx| cx.notify());
+        window.run_until_parked();
+
+        assert!(
+            line_cache.borrow().rows.keys().all(|&row| row < 4),
+            "expected only alternate-screen rows when alt screen is active"
+        );
+    }
+
+    #[test]
+    fn word_and_logical_line_selection_handle_identifiers_shas_paths_ips_and_wrapping() {
+        let mut parser = vt100::Parser::new(nz(6), nz(40), 50);
+        // Line 0: identifier + commit SHA
+        parser.process(b"git show my_var a1b2c3d\r\n");
+        // Line 1: path + IP (fits within 40 cols without wrapping)
+        parser.process(b"cat /var/log/syslog 192.168.1.10\r\n");
+        // Line 2-3: soft-wrapped logical line (>40 cols)
+        parser.process(b"prefix /usr/local/bin/oxide-command-line-tool suffix\r\n");
+
+        let mut screen = parser.screen().clone();
+
+        // Double-click identifier `my_var`
+        let sel_ident = word_selection_at(&mut screen, 0, 10).expect("ident sel");
+        assert_eq!(selected_text(&mut screen, sel_ident), "my_var");
+
+        // Double-click commit SHA `a1b2c3d`
+        let sel_sha = word_selection_at(&mut screen, 0, 18).expect("sha sel");
+        assert_eq!(selected_text(&mut screen, sel_sha), "a1b2c3d");
+
+        // Double-click path `/var/log/syslog`
+        let sel_path = word_selection_at(&mut screen, 1, 8).expect("path sel");
+        assert_eq!(selected_text(&mut screen, sel_path), "/var/log/syslog");
+
+        // Double-click IP `192.168.1.10`
+        let sel_ip = word_selection_at(&mut screen, 1, 22).expect("ip sel");
+        assert_eq!(selected_text(&mut screen, sel_ip), "192.168.1.10");
+
+        // Triple-click soft-wrapped logical line spans rows 2..=3
+        let sel_line = logical_line_selection_at(&mut screen, 2).expect("line sel");
+        assert_eq!(sel_line, ((2, 0), (3, 39)));
     }
 }

@@ -8,6 +8,11 @@ pub fn inherit_login_shell_path() {
     crate::posix::env::inherit_login_shell_path("/bin/zsh", &FALLBACK_DIRS);
 }
 
+/// macOS expects `ssh` on `PATH` (no separate system fallback).
+pub fn fallback_ssh_executable() -> Option<std::path::PathBuf> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
