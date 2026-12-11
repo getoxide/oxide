@@ -704,6 +704,8 @@ fn is_gh_pr_mutation(command: &str) -> bool {
 }
 
 /// Retained terminal view for one sidebar Terminal tab.
+pub type OpenLocalFileCallback = Rc<dyn Fn(PathBuf, &mut Window, &mut App) + 'static>;
+
 pub struct TerminalSessionView {
     tab_id: u32,
     project_id: Option<u32>,
@@ -715,6 +717,7 @@ pub struct TerminalSessionView {
     ssh_peek_blocks: bool,
     ssh_upload: Option<ActiveSshUpload>,
     ssh_upload_error: Option<String>,
+    on_open_file: Option<OpenLocalFileCallback>,
     cwd: String,
     shell_cwd: Option<String>,
     restore_cwd: Option<String>,
@@ -1124,6 +1127,7 @@ impl TerminalSessionView {
             ssh_peek_blocks: false,
             ssh_upload: None,
             ssh_upload_error: None,
+            on_open_file: None,
             cwd: readable_path(initial_cwd),
             shell_cwd: restored_cwd.clone(),
             restore_cwd: restored_cwd,
@@ -2905,6 +2909,35 @@ impl TerminalSessionView {
         }
     }
 
+    pub fn set_on_open_file(&mut self, cb: OpenLocalFileCallback) {
+        self.on_open_file = Some(cb);
+    }
+
+    fn resolve_local_path_candidate(&self, raw: &str) -> Option<PathBuf> {
+        if self.ssh_session.is_some() {
+            return None;
+        }
+        let expanded = if raw == "~" || raw.starts_with("~/") {
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from)?;
+            if raw == "~" {
+                home
+            } else {
+                home.join(&raw[2..])
+            }
+        } else {
+            let p = std::path::Path::new(raw);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                let base = self.shell_cwd.as_deref().unwrap_or(&self.cwd);
+                std::path::Path::new(base).join(p)
+            }
+        };
+        std::fs::canonicalize(&expanded).ok()
+    }
+
     pub fn cancel_ssh_upload(&mut self, cx: &mut Context<Self>) {
         let had_upload = self.ssh_upload.is_some();
         if let Some(upload) = self.ssh_upload.take() {
@@ -4303,7 +4336,7 @@ impl Render for TerminalSessionView {
                 let view_mouse = view_entity.clone();
                 let view_sel = view_entity.clone();
                 let view_middle = view_entity.clone();
-                let view_ctx_fs = view_entity;
+                let view_ctx_fs = view_entity.clone();
                 let sel = self.fullscreen_selection;
                 let anchor = self.drag_anchor.clone();
                 let mouse_track = self.mouse_track.clone();
@@ -4409,7 +4442,23 @@ impl Render for TerminalSessionView {
                                     "open terminal link",
                                     CoreGlobal::read(cx).core.open_terminal_link(&url),
                                 );
-                            }),
+                            })
+                            .when_some(
+                                (self.ssh_session.is_none())
+                                    .then(|| self.on_open_file.clone())
+                                    .flatten(),
+                                |grid, on_open_file| {
+                                    let view_open = view_entity.clone();
+                                    grid.on_open_file(move |raw, window, cx| {
+                                        let resolved = view_open.read_with(cx, |this, _| {
+                                            this.resolve_local_path_candidate(&raw)
+                                        });
+                                        if let Some(path) = resolved {
+                                            on_open_file(path, window, cx);
+                                        }
+                                    })
+                                },
+                            ),
                     )
                     .into_any_element()
             } else {
@@ -4797,21 +4846,39 @@ impl Render for TerminalSessionView {
                                                                 .core
                                                                 .open_terminal_link(&url),
                                                         );
-                                                    });
+                                                    })
+                                                    .osc8_links(Rc::new({
+                                                        let guard =
+                                                            oxide_core::LockExt::lock_recover(
+                                                                &*block.parser,
+                                                            );
+                                                        guard
+                                                            .callbacks()
+                                                            .osc8
+                                                            .snapshot(guard.screen())
+                                                    }))
+                                                    .when_some(
+                                                        self.on_open_file.clone(),
+                                                        |grid, on_open_file| {
+                                                            let view_open = view_entity.clone();
+                                                            grid.on_open_file(
+                                                                move |raw, window, cx| {
+                                                                    let resolved = view_open
+                                                                        .read_with(cx, |this, _| {
+                                                                            this.resolve_local_path_candidate(&raw)
+                                                                        });
+                                                                    if let Some(path) = resolved {
+                                                                        on_open_file(
+                                                                            path, window, cx,
+                                                                        );
+                                                                    }
+                                                                },
+                                                            )
+                                                        },
+                                                    );
                                                     if is_running {
-                                                        let osc8_links = Rc::new({
-                                                            let guard =
-                                                                oxide_core::LockExt::lock_recover(
-                                                                    &*block.parser,
-                                                                );
-                                                            guard
-                                                                .callbacks()
-                                                                .osc8
-                                                                .snapshot(guard.screen())
-                                                        });
                                                         let view_mouse = view_entity.clone();
                                                         grid = grid
-                                                            .osc8_links(osc8_links)
                                                             .mouse_track(self.mouse_track.clone())
                                                             .on_mouse(
                                                                 move |kind, row, col, mods, window, cx| {
@@ -7582,6 +7649,30 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn local_block_resolves_local_files_for_cmd_click_and_ssh_ignores_them(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target_file = tmp.path().join("notes.md");
+        std::fs::write(&target_file, "# hi").expect("write file");
+        let canonical = std::fs::canonicalize(&target_file).expect("canonicalize");
+
+        let (view, window, _) = view_reporting_running(cx);
+        view.update(window, |v, _| {
+            v.shell_cwd = Some(tmp.path().to_string_lossy().into_owned());
+        });
+
+        let resolved_local =
+            view.read_with(window, |v, _| v.resolve_local_path_candidate("notes.md"));
+        assert_eq!(resolved_local.as_ref(), Some(&canonical));
+
+        view.update(window, |v, cx| start_block(v, "ssh prod.example", cx));
+        let resolved_ssh =
+            view.read_with(window, |v, _| v.resolve_local_path_candidate("notes.md"));
+        assert_eq!(resolved_ssh, None);
+    }
+
+    #[gpui_kit::test]
     async fn idle_ssh_session_shows_sanitized_target_with_no_working_status(
         cx: &mut gpui_kit::TestAppContext,
     ) {
@@ -8232,9 +8323,9 @@ mod tests {
         });
         window.run_until_parked();
 
-        // Drag-select across the visible top scrollback row (below the 28px SSH strip).
-        let start_pt = point(px(2.), px(34.));
-        let end_pt = point(px(160.), px(34.));
+        // Drag-select across the visible top scrollback row.
+        let start_pt = point(px(2.), px(8.));
+        let end_pt = point(px(160.), px(8.));
         window.simulate_mouse_down(start_pt, MouseButton::Left, gpui_kit::Modifiers::none());
         window.simulate_mouse_move(end_pt, Some(MouseButton::Left), gpui_kit::Modifiers::none());
         window.simulate_mouse_up(end_pt, MouseButton::Left, gpui_kit::Modifiers::none());
@@ -8283,8 +8374,8 @@ mod tests {
             "commit a1b2c3d /var/log/syslog 192.168.1.10\r\n",
         );
 
-        // Double-click inside `a1b2c3d` on row 0 (below 28px SSH strip).
-        let sha_pt = point(px(72.), px(36.));
+        // Double-click inside `a1b2c3d` on row 0.
+        let sha_pt = point(px(72.), px(8.));
         window.simulate_event(MouseDownEvent {
             position: sha_pt,
             modifiers: gpui_kit::Modifiers::none(),
@@ -8366,8 +8457,8 @@ mod tests {
         feed(&view, window, &out);
 
         // Shift+Click & Shift+Drag bypasses remote mouse reporting and selects locally.
-        let p1 = point(px(12.), px(34.));
-        let p2 = point(px(120.), px(34.));
+        let p1 = point(px(12.), px(8.));
+        let p2 = point(px(120.), px(8.));
         window.simulate_mouse_down(p1, MouseButton::Left, gpui_kit::Modifiers::shift());
         window.simulate_mouse_move(p2, Some(MouseButton::Left), gpui_kit::Modifiers::shift());
         window.simulate_mouse_up(p2, MouseButton::Left, gpui_kit::Modifiers::shift());

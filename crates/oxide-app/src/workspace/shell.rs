@@ -549,6 +549,30 @@ impl WorkspaceShell {
             cx.notify();
         })
         .detach();
+        let shell_for_open_file = cx.entity().downgrade();
+        entity.update(cx, |view, _| {
+            view.set_on_open_file(Rc::new(move |path, window, cx| {
+                let core = crate::CoreGlobal::read(cx).core.clone();
+                if path.is_file() {
+                    if let Some((project_id, rel)) = core.project_for_resolved_path(&path) {
+                        let _updated = shell_for_open_file.update(cx, |shell, cx| {
+                            shell.open_file_in_project(project_id, rel, true, window, cx);
+                        });
+                    } else if let (Some(parent), Some(name)) = (
+                        path.parent().and_then(|p| p.to_str()),
+                        path.file_name().and_then(|n| n.to_str()),
+                    ) {
+                        let parent = parent.to_string();
+                        let name = name.to_string();
+                        let _updated = shell_for_open_file.update(cx, |shell, cx| {
+                            shell.open_file_in_folder(parent, name, true, window, cx);
+                        });
+                    }
+                } else if path.is_dir() {
+                    core.reveal_local_path(&path);
+                }
+            }));
+        });
         self.terminal_views.insert(tab_id, entity.clone());
         entity
     }
