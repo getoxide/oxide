@@ -2491,6 +2491,14 @@ mod tests {
         });
         assert!(opened_paths.lock_recover().is_empty());
 
+        let canonical_opened = || {
+            opened_paths
+                .lock_recover()
+                .iter()
+                .map(|p| std::fs::canonicalize(p).unwrap())
+                .collect::<Vec<_>>()
+        };
+
         // 2. Binary/unsupported file inside active project -> opens with OS default app.
         let pdf_path = std::fs::canonicalize(repo_dir.join("doc.pdf")).unwrap();
         window.update(|window, cx| {
@@ -2498,7 +2506,7 @@ mod tests {
             cb(pdf_path.clone(), window, cx);
         });
         window.run_until_parked();
-        assert_eq!(*opened_paths.lock_recover(), vec![pdf_path]);
+        assert_eq!(canonical_opened(), vec![pdf_path]);
 
         // 3. File outside active project -> opens with OS default app.
         opened_paths.lock_recover().clear();
@@ -2508,6 +2516,6 @@ mod tests {
             cb(outside_path.clone(), window, cx);
         });
         window.run_until_parked();
-        assert_eq!(*opened_paths.lock_recover(), vec![outside_path]);
+        assert_eq!(canonical_opened(), vec![outside_path]);
     }
 }
