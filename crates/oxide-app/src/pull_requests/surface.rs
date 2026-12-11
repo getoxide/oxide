@@ -1354,7 +1354,7 @@ impl PullRequestsSurface {
         .detach();
     }
 
-    fn insert_created_pr(&mut self, pid: u32, pr: PullRequest, cx: &mut Context<Self>) {
+    fn insert_created_pr(&mut self, pid: u32, pr: &PullRequest, cx: &mut Context<Self>) {
         let search_empty = self.search_input.read(cx).value().trim().is_empty();
         if self.project_id == Some(pid)
             && search_empty
@@ -1412,7 +1412,7 @@ impl PullRequestsSurface {
                 this.submitting = false;
                 match result {
                     Ok(pr) => {
-                        this.insert_created_pr(pid, pr.clone(), cx);
+                        this.insert_created_pr(pid, &pr, cx);
                         this.open_detail(pr.number, cx);
                     }
                     Err(err) => {
@@ -4621,7 +4621,7 @@ mod tests {
 
             surface.update(cx, |s, cx| {
                 s.set_project(Some(1), cx);
-                s.insert_created_pr(1, sample_pr(2, "PR Two"), cx);
+                s.insert_created_pr(1, &sample_pr(2, "PR Two"), cx);
             });
             window.render_frame(cx);
 
