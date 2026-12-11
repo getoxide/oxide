@@ -701,3 +701,97 @@ fn completion_follows_a_cd_typed_outside_a_block() {
     );
     core.close_terminal(terminal.id).unwrap();
 }
+
+#[test]
+fn ssh_config_host_completion_end_to_end_in_complete_terminal() {
+    let temporary = tempfile::tempdir().unwrap();
+    let project = temporary.path().join("project");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::write(project.join("id_key.pem"), "key").unwrap();
+
+    let user_home = temporary.path().join("user_home");
+    let ssh_dir = user_home.join(".ssh");
+    let conf_d = ssh_dir.join("conf.d");
+    std::fs::create_dir_all(&conf_d).unwrap();
+    let exec_marker = temporary.path().join("should_not_exist");
+
+    std::fs::write(
+        ssh_dir.join("config"),
+        format!(
+            "\
+# User SSH config
+Include conf.d/*.conf
+Match exec \"touch '{}'\"
+Host prod prod-eu !bastion *.internal web-?
+  HostName 10.0.0.1
+Host *
+  ServerAliveInterval 60
+",
+            exec_marker.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(conf_d.join("extra.conf"), "Host included-host\n").unwrap();
+
+    let core = Core::open_with_user_home(temporary.path().join("home"), &user_home).unwrap();
+    let id = core.add_project(&project.to_string_lossy()).unwrap().id;
+    let terminal = core.start_block_terminal(Some(id)).unwrap();
+
+    let ssh_res = core.complete_terminal(terminal.id, "ssh pr", 6).unwrap();
+    let ssh_texts: Vec<&str> = ssh_res.matches.iter().map(|m| m.text.as_str()).collect();
+    assert_eq!(ssh_texts, ["prod", "prod-eu"]);
+    assert_eq!(ssh_res.replacement_index, 4);
+
+    let flag_user_line = "ssh -p 2222 deploy@pr";
+    let flag_user_res = core
+        .complete_terminal(terminal.id, flag_user_line, flag_user_line.len())
+        .unwrap();
+    let flag_user_texts: Vec<&str> = flag_user_res
+        .matches
+        .iter()
+        .map(|m| m.text.as_str())
+        .collect();
+    assert_eq!(flag_user_texts, ["prod", "prod-eu"]);
+    assert_eq!(flag_user_res.replacement_index, "ssh -p 2222 deploy@".len());
+
+    for (cmd, prefix, expected) in [
+        ("scp pr", "scp pr", &["prod", "prod-eu"][..]),
+        ("sftp in", "sftp in", &["included-host"][..]),
+        ("mosh pr", "mosh pr", &["prod", "prod-eu"][..]),
+    ] {
+        let res = core
+            .complete_terminal(terminal.id, cmd, prefix.len())
+            .unwrap();
+        let texts: Vec<&str> = res.matches.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, expected, "for `{cmd}`");
+    }
+
+    // Non-host argument (`-i <keyfile>`) and non-SSH commands continue completing files normally.
+    let key_res = core
+        .complete_terminal(terminal.id, "ssh -i id_", "ssh -i id_".len())
+        .unwrap();
+    assert!(
+        key_res
+            .matches
+            .iter()
+            .any(|m| m.text.contains("id_key.pem")),
+        "{key_res:?}"
+    );
+
+    let cat_res = core
+        .complete_terminal(terminal.id, "cat id_", "cat id_".len())
+        .unwrap();
+    assert!(
+        cat_res
+            .matches
+            .iter()
+            .any(|m| m.text.contains("id_key.pem")),
+        "{cat_res:?}"
+    );
+
+    assert!(
+        !exec_marker.exists(),
+        "Match exec must never execute commands"
+    );
+    core.close_terminal(terminal.id).unwrap();
+}
