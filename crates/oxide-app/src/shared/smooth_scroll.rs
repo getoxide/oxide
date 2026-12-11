@@ -11,15 +11,17 @@ use std::time::Instant;
 use gpui_kit::base::{Root, RootPlugin};
 use gpui_kit::{
     AnyElement, App, Bounds, Context, DispatchPhase, Element, ElementId, Empty, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, Modifiers, Pixels, PlatformInput, Point, Render,
-    ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, Window, point,
+    InspectorElementId, IntoElement, KeyDownEvent, LayoutId, Modifiers, Pixels, PlatformInput,
+    Point, Render, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, Window, point,
 };
 
 const SMOOTH_TAU_SECS: f32 = 0.045;
 const MIN_DT_SECS: f32 = 1.0 / 240.0;
 const MAX_DT_SECS: f32 = 0.050;
 const SNAP_EPSILON_LINES: f32 = 0.015;
+const SNAP_EPSILON_PX: f32 = 0.25;
 const MAX_REMAINING_LINES: f32 = 120.0;
+const MAX_REMAINING_PX: f32 = 250_000.0;
 
 /// Pure exponential-smoothing accumulator for mouse-wheel line deltas.
 #[derive(Debug, Default)]
@@ -83,34 +85,106 @@ impl SmoothWheelCore {
             return None;
         }
 
-        let dt = self
-            .last_step_at
-            .map_or(MIN_DT_SECS, |prev| {
-                now.saturating_duration_since(prev).as_secs_f32()
-            })
-            .clamp(MIN_DT_SECS, MAX_DT_SECS);
-        let alpha = 1.0 - (-dt / SMOOTH_TAU_SECS).exp();
+        let dt = elapsed_dt(self.last_step_at, now);
+        let alpha = ease_alpha(dt);
 
-        let step_x = step_axis(&mut self.remaining_x, alpha);
-        let step_y = step_axis(&mut self.remaining_y, alpha);
+        let step_x = step_axis(&mut self.remaining_x, alpha, SNAP_EPSILON_LINES);
+        let step_y = step_axis(&mut self.remaining_y, alpha, SNAP_EPSILON_LINES);
 
         self.last_step_at = (!self.is_idle()).then_some(now);
         Some((step_x, step_y))
     }
 }
 
-fn step_axis(remaining: &mut f32, alpha: f32) -> f32 {
+/// Pure exponential-smoothing accumulator for pixel-based scroll jumps (e.g. `Shift+PageUp`).
+#[derive(Debug, Default)]
+pub struct SmoothPixelEase {
+    remaining: f32,
+    last_step_at: Option<Instant>,
+}
+
+impl SmoothPixelEase {
+    /// Queues a pixel delta, canceling any opposite-direction remainder immediately.
+    pub fn push(&mut self, delta_px: f32, now: Instant) -> bool {
+        if !delta_px.is_finite() || delta_px == 0.0 {
+            return !self.is_idle();
+        }
+        if self.remaining != 0.0 && self.remaining.signum() != delta_px.signum() {
+            self.remaining = 0.0;
+        }
+        self.remaining = (self.remaining + delta_px).clamp(-MAX_REMAINING_PX, MAX_REMAINING_PX);
+        if self.last_step_at.is_none() {
+            self.last_step_at = Some(now);
+        }
+        !self.is_idle()
+    }
+
+    /// Replaces any pending distance with an exact target delta (e.g. `Shift+Home` / `Shift+End`).
+    pub fn set_target(&mut self, delta_px: f32, now: Instant) -> bool {
+        self.remaining = 0.0;
+        self.push(delta_px, now)
+    }
+
+    /// Discards any pending scroll distance and resets the timer.
+    pub fn cancel(&mut self) {
+        self.remaining = 0.0;
+        self.last_step_at = None;
+    }
+
+    /// Returns `true` when no remaining scroll distance is queued.
+    pub fn is_idle(&self) -> bool {
+        self.remaining == 0.0
+    }
+
+    /// Drains all remaining scroll distance in a single step (used when reduce-motion is active).
+    pub fn drain_all(&mut self) -> Option<f32> {
+        if self.is_idle() {
+            self.last_step_at = None;
+            return None;
+        }
+        let step = self.remaining;
+        self.cancel();
+        Some(step)
+    }
+
+    /// Advances the exponential ease by one frame at `now`, returning the pixel step to apply.
+    pub fn advance(&mut self, now: Instant) -> Option<f32> {
+        if self.is_idle() {
+            self.last_step_at = None;
+            return None;
+        }
+        let dt = elapsed_dt(self.last_step_at, now);
+        let alpha = ease_alpha(dt);
+        let step = step_axis(&mut self.remaining, alpha, SNAP_EPSILON_PX);
+        self.last_step_at = (!self.is_idle()).then_some(now);
+        Some(step)
+    }
+}
+
+fn elapsed_dt(last_step_at: Option<Instant>, now: Instant) -> f32 {
+    last_step_at
+        .map_or(MIN_DT_SECS, |prev| {
+            now.saturating_duration_since(prev).as_secs_f32()
+        })
+        .clamp(MIN_DT_SECS, MAX_DT_SECS)
+}
+
+fn ease_alpha(dt: f32) -> f32 {
+    1.0 - (-dt / SMOOTH_TAU_SECS).exp()
+}
+
+fn step_axis(remaining: &mut f32, alpha: f32, snap_epsilon: f32) -> f32 {
     if *remaining == 0.0 {
         return 0.0;
     }
-    if remaining.abs() <= SNAP_EPSILON_LINES {
+    if remaining.abs() <= snap_epsilon {
         let step = *remaining;
         *remaining = 0.0;
         return step;
     }
     let mut step = *remaining * alpha;
     *remaining -= step;
-    if remaining.abs() <= SNAP_EPSILON_LINES {
+    if remaining.abs() <= snap_epsilon {
         step += *remaining;
         *remaining = 0.0;
     }
@@ -276,6 +350,13 @@ impl Element for SmoothWheelElement {
             }
         });
 
+        let state_key = Rc::clone(&self.state);
+        window.on_key_event(move |event: &KeyDownEvent, phase, _window, _cx| {
+            if phase == DispatchPhase::Capture && !event.keystroke.key.is_empty() {
+                state_key.borrow_mut().core.cancel();
+            }
+        });
+
         self.child.paint(window, cx);
     }
 }
@@ -395,5 +476,40 @@ mod tests {
         core.cancel();
         assert!(core.is_idle());
         assert_eq!(core.advance(t0 + Duration::from_millis(16)), None);
+    }
+
+    #[test]
+    fn pixel_ease_conserves_distance_and_cancels_on_reversal() {
+        for frame_ms in [16u64, 8u64] {
+            let mut ease = SmoothPixelEase::default();
+            let t0 = Instant::now();
+            assert!(ease.push(240.0, t0));
+
+            let mut total = 0.0_f32;
+            let mut frames = 0_u32;
+            let mut t = t0;
+            while let Some(step) = ease.advance({
+                t += Duration::from_millis(frame_ms);
+                t
+            }) {
+                total += step;
+                frames += 1;
+                assert!(frames < 120, "failed to settle within 120 frames");
+            }
+            assert!(frames > 2);
+            assert!((total - 240.0).abs() < 1e-3, "got {total}");
+            assert!(ease.is_idle());
+        }
+
+        let mut ease = SmoothPixelEase::default();
+        let t0 = Instant::now();
+        assert!(ease.push(200.0, t0));
+        let _ = ease.advance(t0 + Duration::from_millis(16));
+        assert!(ease.push(-100.0, t0 + Duration::from_millis(20)));
+        let reversed = ease.advance(t0 + Duration::from_millis(32)).unwrap();
+        assert!(
+            reversed < 0.0,
+            "expected immediate negative reversal, got {reversed}"
+        );
     }
 }
