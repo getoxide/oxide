@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::storage::UiStorage;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Copy as InputCopy, Enter as InputEnter, Escape as InputEscape, IndentInline, Input, InputEvent,
     InputState, MoveDown, MoveRight, MoveUp, OutdentInline, Paste as InputPaste, Position,
@@ -24,9 +24,9 @@ use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp, ClipboardEntry, ClipboardItem,
     Context, Div, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable as _, Hsla, Image,
     ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement as _, Render, Rgba, ScrollHandle, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, TestSupportExt as _, Window, div, img,
-    prelude::FluentBuilder as _, px, relative,
+    ParentElement as _, Render, Rgba, ScrollEvent, ScrollHandle, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    div, img, point, prelude::FluentBuilder as _, px, relative,
 };
 use oxide_core::{
     BranchChoice, LockExt as _, SshUploadCancel, SshUploadItem, SshUploadProgress, TerminalBranch,
@@ -45,9 +45,9 @@ use super::branch_chip::{
 };
 use super::completion_menu::CompletionMenu;
 use super::grid_element::{
-    LineShapeCache, MouseTrackState, TerminalGridElement, TerminalLineCache, TerminalMouseKind,
-    TerminalMouseTrack, encode_mouse_event, first_content_row, has_visible_content, selected_text,
-    total_content_rows,
+    LineShapeCache, MouseTrackState, TerminalGridElement, TerminalGridScroll, TerminalLineCache,
+    TerminalMouseKind, TerminalMouseTrack, encode_mouse_event, first_content_row,
+    has_visible_content, selected_text, terminal_cell_line_height, total_content_rows,
 };
 use super::history_modal::{TerminalHistoryModal, deduplicate_history};
 use super::sidebar_entries::readable_path;
@@ -60,6 +60,7 @@ use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, bridge_byte_channel_until_end, bridge_channel, run_core};
 use crate::editor::files_view::DraggedFilePath;
 use crate::shared::menu::context_menu_item;
+use crate::shared::smooth_scroll::SmoothPixelEase;
 use crate::shortcuts::{
     ParsedShortcut, ShortcutActionId, ShortcutsGlobal, TERMINAL_CONTEXT, TerminalTab,
     TerminalTabPrev,
@@ -539,6 +540,12 @@ pub struct TerminalSessionView {
     pty_screen: Rc<RefCell<vt100::Screen>>,
     /// Wheel lines not yet sent to a full-screen program (trackpads scroll in fractions).
     wheel_lines: f32,
+    /// Pixels scrolled above live bottom in full-screen SSH primary-screen scrollback.
+    fullscreen_scroll_offset_px: f32,
+    fullscreen_scroll_ease: SmoothPixelEase,
+    fullscreen_scroll_tick_scheduled: bool,
+    inline_scroll_ease: SmoothPixelEase,
+    inline_scroll_tick_scheduled: bool,
     fullscreen_selection: Option<((u32, u16), (u32, u16))>,
     drag_anchor: Rc<Cell<Option<(u32, u16)>>>,
     mouse_track: MouseTrackState,
@@ -569,6 +576,7 @@ pub struct TerminalSessionView {
 }
 
 const MAX_COMMAND_HISTORY: usize = 300;
+const FULLSCREEN_SCROLLBACK_LINES: usize = 10_000;
 const LEGACY_TERMINAL_HISTORY_PREFIX: &str = "oxide:terminal-history:";
 static NEXT_CLIPBOARD_DROP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -867,7 +875,7 @@ impl TerminalSessionView {
             fullscreen_parser: vt100::Parser::new_with_callbacks(
                 nz(pty_rows),
                 nz(pty_cols),
-                1000,
+                FULLSCREEN_SCROLLBACK_LINES,
                 TerminalQueryHandler::default(),
             ),
             fullscreen_screen: None,
@@ -877,6 +885,11 @@ impl TerminalSessionView {
                     .clone(),
             )),
             wheel_lines: 0.0,
+            fullscreen_scroll_offset_px: 0.0,
+            fullscreen_scroll_ease: SmoothPixelEase::default(),
+            fullscreen_scroll_tick_scheduled: false,
+            inline_scroll_ease: SmoothPixelEase::default(),
+            inline_scroll_tick_scheduled: false,
             fullscreen_selection: None,
             drag_anchor: Rc::new(Cell::new(None)),
             mouse_track: Rc::new(RefCell::new(TerminalMouseTrack::default())),
@@ -1101,12 +1114,136 @@ impl TerminalSessionView {
             self.fullscreen_screen = None;
             self.fullscreen_selection = None;
             self.wheel_lines = 0.0;
+            self.fullscreen_scroll_offset_px = 0.0;
+            self.fullscreen_scroll_ease.cancel();
         }
     }
 
+    fn current_terminal_line_height(&self, cx: &App) -> f32 {
+        let size = f32::from(
+            OxideTheme::read(cx)
+                .appearance
+                .font_style(crate::theme::FontRole::Terminal)
+                .size,
+        );
+        terminal_cell_line_height(size)
+    }
+
+    fn max_fullscreen_scroll_px(&self, line_height: f32) -> f32 {
+        (self.fullscreen_parser.screen().scrollback_len() as f32) * line_height
+    }
+
+    fn is_fullscreen_scrolled_up(&self) -> bool {
+        self.ssh_session.is_some()
+            && !self.ssh_peek_blocks
+            && !self.fullscreen_parser.screen().alternate_screen()
+            && self.fullscreen_scroll_offset_px > 0.5
+    }
+
+    fn cancel_scroll_animations(&mut self) {
+        self.fullscreen_scroll_ease.cancel();
+        self.inline_scroll_ease.cancel();
+    }
+
+    fn snap_fullscreen_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.fullscreen_scroll_ease.cancel();
+        if self.fullscreen_scroll_offset_px != 0.0 {
+            self.fullscreen_scroll_offset_px = 0.0;
+            cx.notify();
+        }
+    }
+
+    fn schedule_fullscreen_scroll_tick(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.fullscreen_scroll_tick_scheduled || self.fullscreen_scroll_ease.is_idle() {
+            return;
+        }
+        self.fullscreen_scroll_tick_scheduled = true;
+        let entity = cx.entity();
+        window.on_next_frame(move |window, cx| {
+            entity.update(cx, |this, cx| {
+                this.fullscreen_scroll_tick_scheduled = false;
+                let now = cx.background_executor().now();
+                let step = if cx.reduce_motion() {
+                    this.fullscreen_scroll_ease.drain_all()
+                } else {
+                    this.fullscreen_scroll_ease.advance(now)
+                };
+                if let Some(delta_px) = step {
+                    let line_h = this.current_terminal_line_height(cx);
+                    let max_px = this.max_fullscreen_scroll_px(line_h);
+                    let next = (this.fullscreen_scroll_offset_px + delta_px).clamp(0.0, max_px);
+                    if (next - this.fullscreen_scroll_offset_px).abs() > 1e-4 {
+                        this.fullscreen_scroll_offset_px = next;
+                        cx.notify();
+                    }
+                    if next <= 0.0 && delta_px < 0.0 || next >= max_px && delta_px > 0.0 {
+                        this.fullscreen_scroll_ease.cancel();
+                    }
+                }
+                if !this.fullscreen_scroll_ease.is_idle() {
+                    this.schedule_fullscreen_scroll_tick(window, cx);
+                }
+            });
+        });
+    }
+
+    fn schedule_inline_scroll_tick(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.inline_scroll_tick_scheduled || self.inline_scroll_ease.is_idle() {
+            return;
+        }
+        self.inline_scroll_tick_scheduled = true;
+        let entity = cx.entity();
+        window.on_next_frame(move |window, cx| {
+            entity.update(cx, |this, cx| {
+                this.inline_scroll_tick_scheduled = false;
+                let now = cx.background_executor().now();
+                let step = if cx.reduce_motion() {
+                    this.inline_scroll_ease.drain_all()
+                } else {
+                    this.inline_scroll_ease.advance(now)
+                };
+                if let Some(delta_y) = step {
+                    let cur = this.scroll_handle.offset();
+                    let max_y = f32::from(this.scroll_handle.max_offset().y).max(0.0);
+                    let next_y = (f32::from(cur.y) + delta_y).clamp(-max_y, 0.0);
+                    this.scroll_handle.set_offset(point(cur.x, px(next_y)));
+                    cx.notify();
+                    if (next_y >= 0.0 && delta_y > 0.0) || (next_y <= -max_y && delta_y < 0.0) {
+                        this.inline_scroll_ease.cancel();
+                    }
+                }
+                if !this.inline_scroll_ease.is_idle() {
+                    this.schedule_inline_scroll_tick(window, cx);
+                }
+            });
+        });
+    }
+
     /// Sends a wheel turn to the full-screen program: as mouse wheel events when it asked for the
-    /// mouse, as arrow keys otherwise (the alternate scroll mode of other terminals).
-    fn scroll_fullscreen(&mut self, lines: f32, row: u16, col: u16, cx: &mut Context<Self>) {
+    /// mouse, as arrow keys in alternate screen, or as 1:1 sub-pixel primary-screen scrollback in SSH.
+    fn scroll_fullscreen(&mut self, scroll: TerminalGridScroll, cx: &mut Context<Self>) {
+        let (mouse_mode, mouse_encoding) = self.active_mouse_protocol();
+        let screen = self.fullscreen_parser.screen();
+        if mouse_mode == vt100::MouseProtocolMode::None && !screen.alternate_screen() {
+            if self.ssh_session.is_some() && scroll.line_height > 0.0 {
+                if scroll.is_pixels {
+                    self.fullscreen_scroll_ease.cancel();
+                }
+                let max_px = self.max_fullscreen_scroll_px(scroll.line_height);
+                let next = (self.fullscreen_scroll_offset_px + scroll.delta_px).clamp(0.0, max_px);
+                if (next - self.fullscreen_scroll_offset_px).abs() > 1e-4 {
+                    self.fullscreen_scroll_offset_px = next;
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
+        let lines = if scroll.line_height > 0.0 {
+            scroll.delta_px / scroll.line_height
+        } else {
+            return;
+        };
         self.wheel_lines += lines;
         let steps = self.wheel_lines.trunc();
         if steps == 0.0 {
@@ -1115,12 +1252,10 @@ impl TerminalSessionView {
         self.wheel_lines -= steps;
         let up = steps > 0.0;
         let count = steps.abs().min(50.0) as usize;
-        let screen = self.fullscreen_parser.screen();
-        let (mouse_mode, mouse_encoding) = self.active_mouse_protocol();
         let mut bytes = Vec::new();
         if mouse_mode != vt100::MouseProtocolMode::None {
             let button: u16 = if up { 64 } else { 65 };
-            let (x, y) = (col.saturating_add(1), row.saturating_add(1));
+            let (x, y) = (scroll.col.saturating_add(1), scroll.row.saturating_add(1));
             for _ in 0..count {
                 match mouse_encoding {
                     vt100::MouseProtocolEncoding::Sgr => {
@@ -1183,11 +1318,13 @@ impl TerminalSessionView {
         self.fullscreen_parser = vt100::Parser::new_with_callbacks(
             nz(self.pty_rows),
             nz(self.pty_cols),
-            1000,
+            FULLSCREEN_SCROLLBACK_LINES,
             TerminalQueryHandler::default(),
         );
         self.fullscreen_screen = None;
         self.fullscreen_selection = None;
+        self.fullscreen_scroll_offset_px = 0.0;
+        self.fullscreen_scroll_ease.cancel();
     }
 
     fn feed_parser_with_callbacks(
@@ -1274,6 +1411,8 @@ impl TerminalSessionView {
         palette: &OxidePalette,
         cx: &mut Context<Self>,
     ) {
+        let prev_sb = self.fullscreen_parser.screen().scrollback_len();
+        let was_alt = self.fullscreen_parser.screen().alternate_screen();
         let normalized = normalize_vt_sequences(bytes);
         let (replies, sync_output) = Self::feed_parser_with_callbacks(
             &mut self.fullscreen_parser,
@@ -1282,6 +1421,15 @@ impl TerminalSessionView {
             self.sync_output,
         );
         self.fullscreen_screen = None;
+        let next_sb = self.fullscreen_parser.screen().scrollback_len();
+        let is_alt = self.fullscreen_parser.screen().alternate_screen();
+        if !was_alt && !is_alt && self.fullscreen_scroll_offset_px > 0.0 && next_sb > prev_sb {
+            let line_h = self.current_terminal_line_height(cx);
+            let max_px = self.max_fullscreen_scroll_px(line_h);
+            let delta = (next_sb - prev_sb) as f32 * line_h;
+            self.fullscreen_scroll_offset_px =
+                (self.fullscreen_scroll_offset_px + delta).clamp(0.0, max_px);
+        }
         if !replies.is_empty() {
             self.write_bytes(replies, cx);
         }
@@ -2287,7 +2435,9 @@ impl TerminalSessionView {
         self.insert_dropped_paths(std::slice::from_ref(&dragged.full_path), window, cx);
     }
 
-    fn paste_to_pty(&mut self, text: &str, cx: &App) {
+    fn paste_to_pty(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.cancel_scroll_animations();
+        self.snap_fullscreen_to_bottom(cx);
         self.mark_ssh_user_interacted();
         let bytes = encode_pty_paste(text, self.active_bracketed_paste());
         self.write_bytes(bytes, cx);
@@ -2517,6 +2667,76 @@ impl TerminalSessionView {
         cx.notify();
     }
 
+    fn handle_scroll_jump_key(
+        &mut self,
+        key: &str,
+        fullscreen: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = cx.background_executor().now();
+        if fullscreen {
+            let line_h = self.current_terminal_line_height(cx);
+            let page_px = (f32::from(self.pty_rows) * line_h).max(line_h * 4.0) * 0.9;
+            let max_px = self.max_fullscreen_scroll_px(line_h);
+            match key {
+                "pageup" => {
+                    self.fullscreen_scroll_ease.push(page_px, now);
+                }
+                "pagedown" => {
+                    self.fullscreen_scroll_ease.push(-page_px, now);
+                }
+                "home" => {
+                    self.fullscreen_scroll_ease
+                        .set_target(max_px - self.fullscreen_scroll_offset_px, now);
+                }
+                "end" => {
+                    self.fullscreen_scroll_ease
+                        .set_target(-self.fullscreen_scroll_offset_px, now);
+                }
+                _ => return,
+            }
+            if cx.reduce_motion() {
+                if let Some(delta_px) = self.fullscreen_scroll_ease.drain_all() {
+                    let next = (self.fullscreen_scroll_offset_px + delta_px).clamp(0.0, max_px);
+                    self.fullscreen_scroll_offset_px = next;
+                    cx.notify();
+                }
+            } else {
+                self.schedule_fullscreen_scroll_tick(window, cx);
+            }
+        } else {
+            let viewport_h = f32::from(self.scroll_handle.bounds().size.height).max(200.0);
+            let cur_y = f32::from(self.scroll_handle.offset().y);
+            let max_y = f32::from(self.scroll_handle.max_offset().y).max(0.0);
+            match key {
+                "pageup" => {
+                    self.inline_scroll_ease.push(viewport_h * 0.9, now);
+                }
+                "pagedown" => {
+                    self.inline_scroll_ease.push(-viewport_h * 0.9, now);
+                }
+                "home" => {
+                    self.inline_scroll_ease.set_target(0.0 - cur_y, now);
+                }
+                "end" => {
+                    self.inline_scroll_ease.set_target(-max_y - cur_y, now);
+                }
+                _ => return,
+            }
+            if cx.reduce_motion() {
+                if let Some(delta_y) = self.inline_scroll_ease.drain_all() {
+                    let cur = self.scroll_handle.offset();
+                    let next_y = (f32::from(cur.y) + delta_y).clamp(-max_y, 0.0);
+                    self.scroll_handle.set_offset(point(cur.x, px(next_y)));
+                    cx.notify();
+                }
+            } else {
+                self.schedule_inline_scroll_tick(window, cx);
+            }
+        }
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.history_modal.is_some() {
             return;
@@ -2543,6 +2763,20 @@ impl TerminalSessionView {
             }
         }
 
+        if m.shift
+            && !m.control
+            && !m.alt
+            && !m.platform
+            && matches!(key, "pageup" | "pagedown" | "home" | "end")
+        {
+            let fullscreen = self.is_fullscreen_viewport();
+            if !fullscreen || !self.fullscreen_parser.screen().alternate_screen() {
+                self.handle_scroll_jump_key(key, fullscreen, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+
         // Terminal priority: Ctrl+C sends 0x03 to the PTY so programs (like Antigravity) can
         // handle single/double Ctrl+C themselves; the Interrupt button force-stops if needed.
         if m.control
@@ -2552,6 +2786,8 @@ impl TerminalSessionView {
             && key.eq_ignore_ascii_case("c")
             && (self.running || parser_active)
         {
+            self.cancel_scroll_animations();
+            self.snap_fullscreen_to_bottom(cx);
             self.mark_ssh_user_interacted();
             self.write_bytes(vec![0x03], cx);
             cx.stop_propagation();
@@ -2634,11 +2870,17 @@ impl TerminalSessionView {
                 window.capslock().on,
             )
         {
+            self.cancel_scroll_animations();
+            self.snap_fullscreen_to_bottom(cx);
             self.mark_ssh_user_interacted();
             self.write_bytes(bytes, cx);
             self.scroll_handle.scroll_to_bottom();
             cx.stop_propagation();
             return;
+        }
+
+        if !key.is_empty() {
+            self.cancel_scroll_animations();
         }
 
         if key == "right"
@@ -2681,7 +2923,9 @@ impl TerminalSessionView {
     /// Tab completes the command line, or goes to the running program; Shift+Tab goes to the
     /// program only. Neither moves focus out of the Terminal.
     fn on_tab(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running || self.fullscreen_parser.screen().alternate_screen() {
+        if self.running || self.fullscreen_parser_active() {
+            self.cancel_scroll_animations();
+            self.snap_fullscreen_to_bottom(cx);
             self.write_bytes(
                 if back {
                     b"\x1b[Z".to_vec()
@@ -3076,9 +3320,13 @@ fn translate_pty_key(event: &KeyDownEvent, app_cursor: bool, capslock: bool) -> 
             "\\" => return Some(vec![0x1c]),
             "]" => return Some(vec![0x1d]),
             "6" | "^" => return Some(vec![0x1e]),
-            "-" | "_" => return Some(vec![0x1f]),
+            "-" | "_" | "/" => return Some(vec![0x1f]),
+            "backspace" => return Some(vec![0x08]),
             _ => {}
         }
+    }
+    if m.control && m.alt && !m.platform && key == "backspace" {
+        return Some(b"\x1b\x08".to_vec());
     }
     if m.alt && !m.platform && !m.control {
         match key {
@@ -3110,17 +3358,39 @@ fn translate_pty_key(event: &KeyDownEvent, app_cursor: bool, capslock: bool) -> 
     if !m.platform
         && let Some(mod_code) = xterm_modifier_code(m)
     {
-        let suffix = match key {
+        let csi_one_suffix = match key {
             "up" => Some('A'),
             "down" => Some('B'),
             "right" => Some('C'),
             "left" => Some('D'),
             "end" => Some('F'),
             "home" => Some('H'),
+            "f1" => Some('P'),
+            "f2" => Some('Q'),
+            "f3" => Some('R'),
+            "f4" => Some('S'),
             _ => None,
         };
-        if let Some(ch) = suffix {
+        if let Some(ch) = csi_one_suffix {
             return Some(format!("\x1b[1;{mod_code}{ch}").into_bytes());
+        }
+        let tilde_code = match key {
+            "insert" => Some(2),
+            "delete" => Some(3),
+            "pageup" => Some(5),
+            "pagedown" => Some(6),
+            "f5" => Some(15),
+            "f6" => Some(17),
+            "f7" => Some(18),
+            "f8" => Some(19),
+            "f9" => Some(20),
+            "f10" => Some(21),
+            "f11" => Some(23),
+            "f12" => Some(24),
+            _ => None,
+        };
+        if let Some(code) = tilde_code {
+            return Some(format!("\x1b[{code};{mod_code}~").into_bytes());
         }
     }
     if m.shift && !m.control && !m.alt && !m.platform && key == "enter" {
@@ -3233,11 +3503,13 @@ fn format_block_duration(ms: i64) -> String {
 impl Render for TerminalSessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fullscreen = self.is_fullscreen_viewport();
+        let ssh_scrolled_up = self.is_fullscreen_scrolled_up();
         let ssh_bar = self.ssh_session.as_ref().map(|ssh| {
             (
                 ssh.target.clone(),
                 ssh.title.as_ref().filter(|t| *t != &ssh.target).cloned(),
                 self.ssh_peek_blocks,
+                ssh_scrolled_up,
             )
         });
         let view_entity = cx.entity();
@@ -3423,7 +3695,7 @@ impl Render for TerminalSessionView {
                         .child(err.clone()),
                 )
             })
-            .when_some(ssh_bar, |col, (target, title, peeking)| {
+            .when_some(ssh_bar, |col, (target, title, peeking, scrolled_up)| {
                 col.child(
                     h_flex()
                         .id(("ssh-session-bar", self.tab_id))
@@ -3476,6 +3748,19 @@ impl Render for TerminalSessionView {
                                 .is_none_or(|s| s.title.as_ref().is_none_or(|t| t == &s.target)),
                             |row| row.child(div().flex_1()),
                         )
+                        .when(scrolled_up, |row| {
+                            row.child(
+                                Button::new(("ssh-jump-bottom", self.tab_id))
+                                    .ghost()
+                                    .xsmall()
+                                    .h(px(20.))
+                                    .px(px(7.))
+                                    .label("Jump to bottom")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.snap_fullscreen_to_bottom(cx);
+                                    })),
+                            )
+                        })
                         .child(
                             Button::new(("ssh-peek-toggle", self.tab_id))
                                 .outline()
@@ -3661,6 +3946,7 @@ impl Render for TerminalSessionView {
                     .child(
                         TerminalGridElement::new(("terminal-alt-grid", self.tab_id), screen)
                             .fill_height(true)
+                            .scroll_offset_px(self.fullscreen_scroll_offset_px)
                             .show_cursor(true)
                             .selection(sel)
                             .drag_anchor(anchor)
@@ -3668,9 +3954,9 @@ impl Render for TerminalSessionView {
                             .on_resize(move |rows, cols, cx| {
                                 view_resize.update(cx, |this, cx| this.resize_pty(rows, cols, cx));
                             })
-                            .on_scroll(move |lines, row, col, cx| {
+                            .on_scroll(move |scroll, cx| {
                                 view_scroll.update(cx, |this, cx| {
-                                    this.scroll_fullscreen(lines, row, col, cx);
+                                    this.scroll_fullscreen(scroll, cx);
                                 });
                             })
                             .on_mouse(move |kind, row, col, mods, window, cx| {
@@ -3746,6 +4032,9 @@ impl Render for TerminalSessionView {
                             // macOS bounce.
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll_handle)
+                            .on_scroll(cx.listener(|this, _event: &ScrollEvent, _, _| {
+                                this.inline_scroll_ease.cancel();
+                            }))
                             .pt(px(4.))
                             .context_menu(move |menu, _, _| {
                                 let v_copy = view_ctx_bg.clone();
@@ -4092,15 +4381,11 @@ impl Render for TerminalSessionView {
                                                     }
                                                     if mouse_active {
                                                         let view_scroll = view_entity.clone();
-                                                        grid = grid.on_scroll(
-                                                            move |lines, row, col, cx| {
-                                                                view_scroll.update(cx, |this, cx| {
-                                                                    this.scroll_fullscreen(
-                                                                        lines, row, col, cx,
-                                                                    );
-                                                                });
-                                                            },
-                                                        );
+                                                        grid = grid.on_scroll(move |scroll, cx| {
+                                                            view_scroll.update(cx, |this, cx| {
+                                                                this.scroll_fullscreen(scroll, cx);
+                                                            });
+                                                        });
                                                     }
                                                     el.child(
                                                         div()
@@ -4992,6 +5277,134 @@ mod tests {
             translate_pty_key(&make_event("c", true, false, false), false, true),
             Some(vec![0x03])
         );
+        // Extended Ctrl combos.
+        assert_eq!(
+            translate_pty_key(&make_event("/", true, false, false), false, false),
+            Some(vec![0x1f])
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("space", true, false, false), false, false),
+            Some(vec![0x00])
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("[", true, false, false), false, false),
+            Some(vec![0x1b])
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("\\", true, false, false), false, false),
+            Some(vec![0x1c])
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("]", true, false, false), false, false),
+            Some(vec![0x1d])
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("^", true, false, true), false, false),
+            Some(vec![0x1e])
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("_", true, false, true), false, false),
+            Some(vec![0x1f])
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("backspace", true, false, false), false, false),
+            Some(vec![0x08])
+        );
+        // Modified Delete / Insert / PageUp / PageDown.
+        assert_eq!(
+            translate_pty_key(&make_event("delete", false, true, false), false, false),
+            Some(b"\x1b[3;3~".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("delete", true, false, false), false, false),
+            Some(b"\x1b[3;5~".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("delete", false, false, true), false, false),
+            Some(b"\x1b[3;2~".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("pageup", false, false, true), false, false),
+            Some(b"\x1b[5;2~".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("pagedown", true, false, false), false, false),
+            Some(b"\x1b[6;5~".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("insert", false, true, false), false, false),
+            Some(b"\x1b[2;3~".to_vec())
+        );
+        // Modified F1-F12.
+        assert_eq!(
+            translate_pty_key(&make_event("f1", false, false, true), false, false),
+            Some(b"\x1b[1;2P".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("f2", false, true, false), false, false),
+            Some(b"\x1b[1;3Q".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("f3", true, false, false), false, false),
+            Some(b"\x1b[1;5R".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("f4", true, false, true), false, false),
+            Some(b"\x1b[1;6S".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("f5", false, false, true), false, false),
+            Some(b"\x1b[15;2~".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("f6", false, true, false), false, false),
+            Some(b"\x1b[17;3~".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("f7", true, false, false), false, false),
+            Some(b"\x1b[18;5~".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("f8", true, true, false), false, false),
+            Some(b"\x1b[19;7~".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("f9", false, false, true), false, false),
+            Some(b"\x1b[20;2~".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("f10", false, true, false), false, false),
+            Some(b"\x1b[21;3~".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("f11", true, false, false), false, false),
+            Some(b"\x1b[23;5~".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("f12", true, false, true), false, false),
+            Some(b"\x1b[24;6~".to_vec())
+        );
+        // Modified arrows / Home / End & Tab / Shift+Tab.
+        assert_eq!(
+            translate_pty_key(&make_event("down", false, true, false), false, false),
+            Some(b"\x1b[1;3B".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("home", false, false, true), false, false),
+            Some(b"\x1b[1;2H".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("end", true, false, false), false, false),
+            Some(b"\x1b[1;5F".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("tab", false, false, false), false, false),
+            Some(b"\t".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("tab", false, false, true), false, false),
+            Some(b"\x1b[Z".to_vec())
+        );
     }
 
     #[gpui_kit::test]
@@ -5359,12 +5772,12 @@ mod tests {
 
         // Click in the empty scroll area above the composer.
         window.simulate_mouse_down(
-            gpui_kit::point(px(100.), px(100.)),
+            point(px(100.), px(100.)),
             MouseButton::Left,
             gpui_kit::Modifiers::none(),
         );
         window.simulate_mouse_up(
-            gpui_kit::point(px(100.), px(100.)),
+            point(px(100.), px(100.)),
             MouseButton::Left,
             gpui_kit::Modifiers::none(),
         );
@@ -6232,6 +6645,294 @@ mod tests {
                     .as_deref()
                     .is_some_and(|e| e.contains("Cannot infer SSH target"))
             );
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_fullscreen_retains_10k_scrollback_and_scrolls_subpixel_with_jump_and_snap(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+
+        view.update_in(window, |v, window, cx| {
+            start_block(v, "ssh user@prod", cx);
+            v.focus_handle.focus(window, cx);
+        });
+        window.run_until_parked();
+
+        // Feed > 10,000 lines to verify primary-screen scrollback retention.
+        let mut bulk = String::with_capacity(10_500 * 12);
+        for i in 0..10_500 {
+            use std::fmt::Write as _;
+            let _ = writeln!(bulk, "line-{i:05}\r");
+        }
+        feed(&view, window, &bulk);
+
+        view.read_with(window, |v, _| {
+            assert!(
+                v.fullscreen_parser.screen().scrollback_len() >= 10_000,
+                "expected >= 10,000 scrollback lines, got {}",
+                v.fullscreen_parser.screen().scrollback_len()
+            );
+            assert!(!v.is_fullscreen_scrolled_up());
+        });
+
+        // Sub-pixel trackpad scroll tracks 1:1 and exposes Jump to bottom.
+        view.update(window, |v, cx| {
+            v.scroll_fullscreen(
+                TerminalGridScroll {
+                    delta_px: 37.5,
+                    line_height: 16.0,
+                    is_pixels: true,
+                    row: 0,
+                    col: 0,
+                },
+                cx,
+            );
+        });
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| {
+            assert!((v.fullscreen_scroll_offset_px - 37.5).abs() < 1e-4);
+            assert!(v.is_fullscreen_scrolled_up());
+        });
+
+        // Clicking Jump to bottom returns to live bottom.
+        view.update(window, |v, cx| v.snap_fullscreen_to_bottom(cx));
+        window.run_until_parked();
+        view.read_with(window, |v, _| {
+            assert_eq!(v.fullscreen_scroll_offset_px, 0.0);
+            assert!(!v.is_fullscreen_scrolled_up());
+        });
+
+        // Scroll up again, then type a keystroke -> snaps back to bottom and writes key to PTY.
+        view.update(window, |v, cx| {
+            v.scroll_fullscreen(
+                TerminalGridScroll {
+                    delta_px: 22.25,
+                    line_height: 16.0,
+                    is_pixels: true,
+                    row: 0,
+                    col: 0,
+                },
+                cx,
+            );
+        });
+        window.run_until_parked();
+        view.read_with(window, |v, _| assert!(v.is_fullscreen_scrolled_up()));
+
+        window.simulate_keystrokes("a");
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| {
+            assert_eq!(v.fullscreen_scroll_offset_px, 0.0);
+            assert!(!v.is_fullscreen_scrolled_up());
+        });
+        assert!(writes.lock_recover().iter().any(|b| b == b"a"));
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_nested_alternate_screen_preserves_scrollback_and_routes_mouse_and_wheel(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+
+        view.update_in(window, |v, window, cx| {
+            start_block(v, "ssh user@prod", cx);
+            v.focus_handle.focus(window, cx);
+        });
+        let mut primary = String::new();
+        for i in 0..80 {
+            use std::fmt::Write as _;
+            let _ = writeln!(primary, "primary-{i:03}\r");
+        }
+        feed(&view, window, &primary);
+
+        let sb_before =
+            view.read_with(window, |v, _| v.fullscreen_parser.screen().scrollback_len());
+        assert!(sb_before >= 50);
+
+        view.update(window, |v, cx| {
+            v.scroll_fullscreen(
+                TerminalGridScroll {
+                    delta_px: 48.0,
+                    line_height: 16.0,
+                    is_pixels: true,
+                    row: 0,
+                    col: 0,
+                },
+                cx,
+            );
+        });
+        window.run_until_parked();
+
+        // Enter nested alternate-screen TUI (1049h): primary scrollback is hidden, wheel sends arrows.
+        feed(&view, window, "\x1b[?1049hTUI-SCREEN\r\n");
+        view.read_with(window, |v, _| {
+            assert!(v.fullscreen_parser.screen().alternate_screen());
+            assert!(!v.is_fullscreen_scrolled_up());
+        });
+
+        writes.lock_recover().clear();
+        view.update(window, |v, cx| {
+            v.scroll_fullscreen(
+                TerminalGridScroll {
+                    delta_px: 32.0,
+                    line_height: 16.0,
+                    is_pixels: false,
+                    row: 2,
+                    col: 3,
+                },
+                cx,
+            );
+        });
+        window.run_until_parked();
+        assert_eq!(
+            writes.lock_recover().as_slice(),
+            &[b"\x1b[A\x1b[A".to_vec()]
+        );
+
+        // Enable SGR mouse reporting (AnyMotion 1003h + SGR 1006h): clicks, drags, and wheel forward.
+        feed(&view, window, "\x1b[?1003h\x1b[?1006h");
+        writes.lock_recover().clear();
+        view.update_in(window, |v, window, cx| {
+            v.handle_mouse_event(
+                TerminalMouseKind::Down(MouseButton::Left),
+                4,
+                9,
+                gpui_kit::Modifiers::default(),
+                window,
+                cx,
+            );
+            v.handle_mouse_event(
+                TerminalMouseKind::Move(Some(MouseButton::Left)),
+                5,
+                10,
+                gpui_kit::Modifiers::default(),
+                window,
+                cx,
+            );
+            v.handle_mouse_event(
+                TerminalMouseKind::Up(MouseButton::Left),
+                5,
+                10,
+                gpui_kit::Modifiers::default(),
+                window,
+                cx,
+            );
+            v.scroll_fullscreen(
+                TerminalGridScroll {
+                    delta_px: 16.0,
+                    line_height: 16.0,
+                    is_pixels: false,
+                    row: 5,
+                    col: 10,
+                },
+                cx,
+            );
+        });
+        window.run_until_parked();
+        assert_eq!(
+            writes.lock_recover().as_slice(),
+            &[
+                b"\x1b[<0;10;5M".to_vec(),
+                b"\x1b[<32;11;6M".to_vec(),
+                b"\x1b[<0;11;6m".to_vec(),
+                b"\x1b[<64;11;6M".to_vec(),
+            ]
+        );
+
+        // Exit nested alternate-screen TUI (1049l): stays in full-screen SSH and restores scrollback.
+        feed(&view, window, "\x1b[?1003l\x1b[?1006l\x1b[?1049l");
+        view.read_with(window, |v, _| {
+            assert!(!v.fullscreen_parser.screen().alternate_screen());
+            assert!(v.is_fullscreen_viewport());
+            assert!(v.ssh_session.is_some());
+            assert_eq!(v.fullscreen_parser.screen().scrollback_len(), sb_before);
+            assert!(
+                v.fullscreen_parser
+                    .screen()
+                    .contents()
+                    .contains("primary-079")
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn keyboard_scroll_jumps_ease_and_cancel_on_reversal_or_typing_in_both_modes(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let _writes = attach_write_sink(&view, window);
+
+        // 1. Full-screen SSH mode: Shift+PageUp / Shift+PageDown / Shift+Home / Shift+End.
+        view.update_in(window, |v, window, cx| {
+            start_block(v, "ssh user@prod", cx);
+            v.focus_handle.focus(window, cx);
+        });
+        let mut bulk = String::new();
+        for i in 0..200 {
+            use std::fmt::Write as _;
+            let _ = writeln!(bulk, "row-{i:03}\r");
+        }
+        feed(&view, window, &bulk);
+
+        window.simulate_keystrokes("shift-pageup");
+        view.read_with(window, |v, _| {
+            assert!(!v.fullscreen_scroll_ease.is_idle());
+        });
+        window.run_until_parked();
+        view.read_with(window, |v, _| {
+            assert!(v.fullscreen_scroll_offset_px > 0.0);
+        });
+
+        // Direction reversal cancels prior ease and scrolls back down.
+        let before_rev = view.read_with(window, |v, _| v.fullscreen_scroll_offset_px);
+        window.simulate_keystrokes("shift-pagedown");
+        window.run_until_parked();
+        view.read_with(window, |v, _| {
+            assert!(v.fullscreen_scroll_offset_px < before_rev);
+        });
+
+        // Shift+Home eases to top, typing cancels and snaps to live bottom.
+        window.simulate_keystrokes("shift-home");
+        view.read_with(window, |v, _| {
+            assert!(!v.fullscreen_scroll_ease.is_idle());
+        });
+        window.simulate_keystrokes("x");
+        window.run_until_parked();
+        view.read_with(window, |v, _| {
+            assert!(v.fullscreen_scroll_ease.is_idle());
+            assert_eq!(v.fullscreen_scroll_offset_px, 0.0);
+        });
+
+        // 2. Normal inline mode: Shift+PageUp eases inline_scroll_ease and cancels on typing.
+        end_block(&view, window, "ssh user@prod", 0);
+        window.run_until_parked();
+        for i in 0..40 {
+            let cmd = format!("echo {i}");
+            view.update(window, |v, cx| start_block(v, &cmd, cx));
+            feed(&view, window, &format!("output-{i}\r\noutput-{i}-b\r\n"));
+            end_block(&view, window, &cmd, 0);
+        }
+        window.run_until_parked();
+
+        view.update_in(window, |v, window, cx| {
+            v.scroll_handle.scroll_to_bottom();
+            v.focus_handle.focus(window, cx);
+        });
+        window.run_until_parked();
+
+        window.simulate_keystrokes("shift-pageup");
+        view.read_with(window, |v, _| {
+            assert!(!v.inline_scroll_ease.is_idle());
+        });
+        window.simulate_keystrokes("z");
+        window.run_until_parked();
+        view.read_with(window, |v, _| {
+            assert!(v.inline_scroll_ease.is_idle());
         });
     }
 }
