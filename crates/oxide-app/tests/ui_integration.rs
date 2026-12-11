@@ -11640,3 +11640,138 @@ fn sidebar_terminals_and_projects_reorder_via_drag_and_drop(cx: &mut TestAppCont
     })
     .expect("update window");
 }
+
+fn dispatch_middle_mouse(
+    window: &mut Window,
+    down_at: gpui_kit::Point<gpui_kit::Pixels>,
+    up_at: gpui_kit::Point<gpui_kit::Pixels>,
+    cx: &mut gpui_kit::App,
+) {
+    window.dispatch_event(
+        gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+            button: MouseButton::Middle,
+            position: down_at,
+            modifiers: gpui_kit::Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        }),
+        cx,
+    );
+    window.dispatch_event(
+        gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+            button: MouseButton::Middle,
+            position: up_at,
+            modifiers: gpui_kit::Modifiers::default(),
+            click_count: 1,
+        }),
+        cx,
+    );
+}
+
+#[gpui_kit::test]
+fn middle_click_on_sidebar_terminal_closes_it(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project_dir = temp.path().join("proj");
+    std::fs::create_dir_all(&project_dir).expect("create project dir");
+    let project = core
+        .add_project(project_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            let initial_ids: Vec<u32> = m.tabs.iter().map(|t| t.id).collect();
+            for id in initial_ids {
+                m.close_terminal(id, cx);
+            }
+            m.open_terminal(Some(project.id), cx);
+            m.open_terminal(Some(project.id), cx);
+        });
+        window.render_frame(cx);
+        let tabs = &model.read(cx).tabs;
+        assert_eq!(tabs.len(), 2);
+        let first_tab_id = tabs[0].id;
+        let second_tab_id = tabs[1].id;
+
+        // Pressing middle mouse on a terminal and releasing outside does not close it.
+        let center = window
+            .find(("sidebar-terminal", first_tab_id))
+            .bounds()
+            .center();
+        let outside = point(px(1200.0), px(700.0));
+        dispatch_middle_mouse(window, center, outside, cx);
+        window.render_frame(cx);
+        assert_eq!(model.read(cx).tabs.len(), 2);
+
+        // Middle-clicking a terminal row closes it.
+        dispatch_middle_mouse(window, center, center, cx);
+        window.render_frame(cx);
+        let tabs = &model.read(cx).tabs;
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].id, second_tab_id);
+        assert!(
+            window
+                .try_find(("sidebar-terminal", first_tab_id))
+                .is_none()
+        );
+        assert!(
+            window
+                .try_find(("sidebar-terminal", second_tab_id))
+                .is_some()
+        );
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn middle_click_on_code_tab_closes_it(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("a.rs"), "fn a() {}\n").expect("write a.rs");
+    std::fs::write(repo_dir.join("b.rs"), "fn b() {}\n").expect("write b.rs");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+    let window = &mut window;
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("a.rs".to_string(), true, win, cx);
+            view.open_file("b.rs".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(win.try_find(("code-tab", 0usize)).is_some());
+        assert!(win.try_find(("code-tab", 1usize)).is_some());
+
+        // Pressing middle mouse on a tab and releasing outside does not close it.
+        let tab0_center = win.find(("code-tab", 0usize)).bounds().center();
+        let outside = point(px(900.0), px(650.0));
+        dispatch_middle_mouse(win, tab0_center, outside, cx);
+        win.render_frame(cx);
+        assert!(win.try_find(("code-tab", 0usize)).is_some());
+        assert!(win.try_find(("code-tab", 1usize)).is_some());
+
+        // Middle-clicking the first code tab closes it, leaving only one tab.
+        dispatch_middle_mouse(win, tab0_center, tab0_center, cx);
+        win.render_frame(cx);
+        assert!(win.try_find(("code-tab", 0usize)).is_some());
+        assert!(win.try_find(("code-tab", 1usize)).is_none());
+    });
+}
