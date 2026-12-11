@@ -69,6 +69,35 @@ const CHECKS_FAST_POLL_SECS: u64 = 6;
 const UNKNOWN_MERGE_STATE_MAX_POLLS: u32 = 10;
 /// How long the list keeps polling quickly for conflicts GitHub is still computing.
 const CONFLICTS_RECOMPUTE_WINDOW_SECS: u64 = 60;
+const REFRESH_DIM_OPACITY: f32 = 0.62;
+const REFRESH_PULSE_MIN_OPACITY: f32 = 0.55;
+const REFRESH_PULSE_DURATION_MS: u64 = 420;
+
+/// Dims a surface section while a refresh is in flight, or plays a brief opacity dip
+/// when background polling delivers updated content.
+fn apply_refresh_opacity<E>(
+    el: E,
+    refreshing: bool,
+    pulse_id: (&'static str, u64),
+    pulse_gen: u64,
+) -> AnyElement
+where
+    E: gpui_kit::Styled + gpui_kit::AnimationExt + IntoElement + 'static,
+{
+    if refreshing {
+        el.opacity(REFRESH_DIM_OPACITY).into_any_element()
+    } else if pulse_gen > 0 {
+        el.with_animation(
+            pulse_id,
+            Animation::new(Duration::from_millis(REFRESH_PULSE_DURATION_MS))
+                .with_easing(bounce(ease_in_out)),
+            |el, delta| el.opacity(1.0 - (1.0 - REFRESH_PULSE_MIN_OPACITY) * delta),
+        )
+        .into_any_element()
+    } else {
+        el.into_any_element()
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrMode {
@@ -300,6 +329,7 @@ pub struct PullRequestsSurface {
     mine_filter: bool,
     search_input: Entity<InputState>,
     loading: bool,
+    list_refresh_pulse_gen: u64,
     awaiting_prefetch: bool,
     list_request_id: u64,
     _list_fetch_task: Option<Task<()>>,
@@ -313,6 +343,8 @@ pub struct PullRequestsSurface {
     detail_slots: Vec<PrDetailSlot>,
     markdown_views: Rc<RefCell<MarkdownViewCache>>,
     detail_loading: bool,
+    detail_refreshing: bool,
+    detail_refresh_pulse_gen: u64,
     detail_request_id: u64,
     detail_scroll_generation: u64,
     detail_list_state: ListState,
@@ -527,6 +559,7 @@ impl PullRequestsSurface {
             mine_filter: false,
             search_input,
             loading: false,
+            list_refresh_pulse_gen: 0,
             awaiting_prefetch: false,
             list_request_id: 0,
             _list_fetch_task: None,
@@ -539,6 +572,8 @@ impl PullRequestsSurface {
             detail_slots: Vec::new(),
             markdown_views: Rc::new(RefCell::new(MarkdownViewCache::new())),
             detail_loading: false,
+            detail_refreshing: false,
+            detail_refresh_pulse_gen: 0,
             detail_request_id: 0,
             detail_scroll_generation: 0,
             detail_list_state: ListState::new(0, ListAlignment::Top, px(240.0)),
@@ -623,8 +658,12 @@ impl PullRequestsSurface {
                 has_data = true;
                 fresh = GithubProjectCache::is_fresh(*st_at);
             } else if let Some((list, list_at)) = cache.get_prs_list(pid, &key) {
+                let changed = !self.prs.is_empty() && self.prs != *list;
                 self.prs = list.clone();
                 self.pr_list_generation = self.pr_list_generation.wrapping_add(1);
+                if changed {
+                    self.list_refresh_pulse_gen = self.list_refresh_pulse_gen.wrapping_add(1);
+                }
                 has_data = true;
                 fresh =
                     GithubProjectCache::is_fresh(*st_at) && GithubProjectCache::is_fresh(*list_at);
@@ -688,6 +727,8 @@ impl PullRequestsSurface {
             self.title_expanded = false;
             self.clear_detail();
             self.detail_loading = false;
+            self.detail_refreshing = false;
+            self.detail_refresh_pulse_gen = 0;
             self.detail_request_id = self.detail_request_id.wrapping_add(1);
             self._detail_fetch_task = None;
             self.editing_comment = None;
@@ -707,6 +748,9 @@ impl PullRequestsSurface {
         self.pr_list_generation = self.pr_list_generation.wrapping_add(1);
         self.clear_detail();
         self.detail_loading = false;
+        self.detail_refreshing = false;
+        self.detail_refresh_pulse_gen = 0;
+        self.list_refresh_pulse_gen = 0;
         self.detail_request_id = self.detail_request_id.wrapping_add(1);
         self.detail_scroll_generation = self.detail_scroll_generation.wrapping_add(1);
         self._detail_fetch_task = None;
@@ -810,8 +854,10 @@ impl PullRequestsSurface {
         cx: &mut Context<Self>,
     ) {
         // Only a list of the same project, filter and search can tell that a pull request left.
-        let left = self.list_key.as_ref() == Some(&key) && any_pull_request_left(&self.prs, &list);
-        if self.list_key.as_ref() != Some(&key) {
+        let same_key = self.list_key.as_ref() == Some(&key);
+        let left = same_key && any_pull_request_left(&self.prs, &list);
+        let changed = same_key && !self.prs.is_empty() && self.prs != list;
+        if !same_key {
             self.conflicts_recompute_since = None;
             self.conflicts_before.clear();
             self.conflicts_gave_up.clear();
@@ -827,6 +873,9 @@ impl PullRequestsSurface {
         self.track_conflicts(left, cx);
         if reordered {
             self.pr_list_generation = self.pr_list_generation.wrapping_add(1);
+        }
+        if changed && !self.loading {
+            self.list_refresh_pulse_gen = self.list_refresh_pulse_gen.wrapping_add(1);
         }
     }
 
@@ -984,10 +1033,15 @@ impl PullRequestsSurface {
                 if req_id != this.list_request_id || this.project_id != Some(pid) {
                     return;
                 }
+                let was_loading = this.loading;
                 this.loading = false;
                 match result {
                     Ok(list) => {
                         this.replace_list(list, list_key, cx);
+                        if was_loading {
+                            // Clear any stale pulse so returning from `loading` doesn't double-dip.
+                            this.list_refresh_pulse_gen = 0;
+                        }
                     }
                     Err(err) => this.error = Some(err.to_string()),
                 }
@@ -1015,8 +1069,10 @@ impl PullRequestsSurface {
         };
         let switching_pr = self.mode != PrMode::Detail(number);
         self.mode = PrMode::Detail(number);
+        self.list_refresh_pulse_gen = 0;
         if switching_pr {
             self.detail_scroll_generation = self.detail_scroll_generation.wrapping_add(1);
+            self.detail_refresh_pulse_gen = 0;
             self.markdown_views.borrow_mut().clear();
             self.title_expanded = false;
             self.description_open = false;
@@ -1045,17 +1101,20 @@ impl PullRequestsSurface {
                 detail.default_merge_method,
             );
             self.delete_branch_on_merge = detail.delete_branch_on_merge;
-            self.set_detail(detail);
             self.detail_loading = false;
+            self.detail_refreshing = true;
+            self.set_detail(detail);
         } else if self
             .detail
             .as_ref()
             .is_some_and(|d| d.pull_request.number == number)
         {
             self.detail_loading = false;
+            self.detail_refreshing = true;
         } else {
             self.clear_detail();
             self.detail_loading = true;
+            self.detail_refreshing = false;
         }
         cx.notify();
 
@@ -1097,6 +1156,7 @@ impl PullRequestsSurface {
             return;
         }
         self.detail_loading = false;
+        self.detail_refreshing = false;
         match result {
             Ok((detail, candidates)) => {
                 self.selected_merge_method = default_merge_method(
@@ -1253,6 +1313,9 @@ impl PullRequestsSurface {
         };
         self.mode = PrMode::Create;
         self.detail_loading = false;
+        self.detail_refreshing = false;
+        self.detail_refresh_pulse_gen = 0;
+        self.list_refresh_pulse_gen = 0;
         self.detail_request_id = self.detail_request_id.wrapping_add(1);
         self._detail_fetch_task = None;
         self.error = None;
@@ -1688,6 +1751,12 @@ impl PullRequestsSurface {
     }
 
     fn set_detail(&mut self, detail: PullRequestDetail) {
+        let same_pr_changed = self.detail.as_ref().is_some_and(|prev| {
+            prev.pull_request.number == detail.pull_request.number && **prev != detail
+        });
+        if same_pr_changed && !self.detail_refreshing {
+            self.detail_refresh_pulse_gen = self.detail_refresh_pulse_gen.wrapping_add(1);
+        }
         let arc = Arc::new(detail);
         self.detail_cache = Some(PrDetailCache::from_detail(&arc));
         self.detail = Some(arc);
@@ -2227,7 +2296,7 @@ impl Render for PullRequestsSurface {
                             }
                             let list_state = self.pr_list_state.clone();
                             let surface = cx.entity();
-                            div()
+                            let list_el = div()
                                 .id("prs-list-scroll")
                                 .relative()
                                 .flex_1()
@@ -2242,8 +2311,13 @@ impl Render for PullRequestsSurface {
                                     })
                                     .size_full(),
                                 )
-                                .child(Scrollbar::vertical(&list_state))
-                                .into_any_element()
+                                .child(Scrollbar::vertical(&list_state));
+                            apply_refresh_opacity(
+                                list_el,
+                                self.loading,
+                                ("prs-list-refresh-pulse", self.list_refresh_pulse_gen),
+                                self.list_refresh_pulse_gen,
+                            )
                         }
                     })
                     .into_any_element()
@@ -2952,15 +3026,20 @@ impl PullRequestsSurface {
             // Sticky footer (.pr-merge)
             let footer = self.render_merge_footer(number, &d, verdict, cx);
 
-            v_flex()
+            let detail_el = v_flex()
                 .id("pr-detail-loaded")
                 .test_support()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .child(scroll_area)
-                .child(footer)
-                .into_any_element()
+                .child(footer);
+            apply_refresh_opacity(
+                detail_el,
+                self.detail_refreshing,
+                ("pr-detail-refresh-pulse", self.detail_refresh_pulse_gen),
+                self.detail_refresh_pulse_gen,
+            )
         } else if self.detail_loading {
             let summary_hero = summary.as_ref().map(|pr| {
                 let phase = if pr.draft {
@@ -4840,6 +4919,125 @@ mod tests {
                 cached.iter().map(|p| p.number).collect::<Vec<_>>(),
                 vec![2, 1]
             );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn entering_cached_pr_dims_until_refresh_finishes_and_detail_updates_pulse(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_temp, handle, surface) = setup_surface(cx);
+        let d1 = sample_pr_detail(10, "PR Ten", "Body ten");
+        let mut d1_updated = sample_pr_detail(10, "PR Ten", "Body ten");
+        d1_updated.checks.push(oxide_core::PullRequestCheck {
+            name: "ci/build".to_string(),
+            state: CheckState::Success,
+            url: None,
+            required: true,
+        });
+
+        cx.update_window(handle, |_, window, cx| {
+            GithubProjectCache::try_entity(cx)
+                .expect("cache global")
+                .update(cx, |cache, _| {
+                    cache.put_state(
+                        1,
+                        IssuesState {
+                            availability: GithubAvailability::Ready,
+                            guidance: None,
+                        },
+                    );
+                    cache.put_prs_list(1, (false, String::new()), vec![sample_pr(10, "PR Ten")]);
+                    cache.put_pr_detail(1, 10, d1.clone());
+                });
+
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+                s.open_detail(10, cx);
+            });
+            window.render_frame(cx);
+
+            let req_id = {
+                let state = surface.read(cx);
+                assert!(state.detail_refreshing);
+                assert_eq!(state.detail_refresh_pulse_gen, 0);
+                assert!(window.try_find("pr-detail-loaded").is_some());
+                state.detail_request_id
+            };
+
+            // Identical refresh finishes: clears `detail_refreshing` without pulsing.
+            surface.update(cx, |s, cx| {
+                s.apply_detail_result(req_id, 1, 10, Ok((d1.clone(), None)), cx);
+            });
+            window.render_frame(cx);
+            {
+                let state = surface.read(cx);
+                assert!(!state.detail_refreshing);
+                assert_eq!(state.detail_refresh_pulse_gen, 0);
+            }
+
+            // Background poll delivers identical data: no pulse.
+            surface.update(cx, |s, cx| {
+                s.set_detail(d1.clone());
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(surface.read(cx).detail_refresh_pulse_gen, 0);
+
+            // Background poll delivers updated checks: triggers a brief opacity pulse.
+            surface.update(cx, |s, cx| {
+                s.set_detail(d1_updated);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(surface.read(cx).detail_refresh_pulse_gen, 1);
+            assert!(window.try_find("pr-detail-loaded").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn updating_pr_list_pulses_only_when_entries_change(cx: &mut gpui_kit::TestAppContext) {
+        let (_temp, handle, surface) = setup_surface(cx);
+        let p1 = sample_pr(1, "PR One");
+        let mut p1_updated = sample_pr(1, "PR One");
+        p1_updated.title = "PR One (updated)".to_string();
+
+        cx.update_window(handle, |_, window, cx| {
+            GithubProjectCache::try_entity(cx)
+                .expect("cache global")
+                .update(cx, |cache, _| {
+                    cache.put_state(
+                        1,
+                        IssuesState {
+                            availability: GithubAvailability::Ready,
+                            guidance: None,
+                        },
+                    );
+                    cache.put_prs_list(1, (false, String::new()), vec![p1.clone()]);
+                });
+
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(surface.read(cx).list_refresh_pulse_gen, 0);
+
+            let key = (Some(1), false, String::new());
+            surface.update(cx, |s, cx| {
+                s.replace_list(vec![p1.clone()], key.clone(), cx);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(surface.read(cx).list_refresh_pulse_gen, 0);
+
+            surface.update(cx, |s, cx| {
+                s.replace_list(vec![p1_updated], key, cx);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(surface.read(cx).list_refresh_pulse_gen, 1);
         })
         .unwrap();
     }
