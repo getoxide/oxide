@@ -43,6 +43,12 @@ use super::block_parser::{
 use super::branch_chip::{
     BranchBadgeKind, BranchTone, branch_chip_view, checks_remote, choice_state,
 };
+
+#[derive(Clone, Copy)]
+enum ScrollTarget {
+    Fullscreen,
+    Inline,
+}
 use super::completion_menu::CompletionMenu;
 use super::grid_element::{
     LineShapeCache, MouseTrackState, Osc8Tracker, TerminalGridElement, TerminalGridScroll,
@@ -1222,67 +1228,80 @@ impl TerminalSessionView {
         cx.notify();
     }
 
-    fn schedule_fullscreen_scroll_tick(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.fullscreen_scroll_tick_scheduled || self.fullscreen_scroll_ease.is_idle() {
+    fn schedule_scroll_tick(
+        &mut self,
+        target: ScrollTarget,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (scheduled, ease) = match target {
+            ScrollTarget::Fullscreen => (
+                &mut self.fullscreen_scroll_tick_scheduled,
+                &mut self.fullscreen_scroll_ease,
+            ),
+            ScrollTarget::Inline => (
+                &mut self.inline_scroll_tick_scheduled,
+                &mut self.inline_scroll_ease,
+            ),
+        };
+        if *scheduled || ease.is_idle() {
             return;
         }
-        self.fullscreen_scroll_tick_scheduled = true;
+        *scheduled = true;
         let entity = cx.entity();
         window.on_next_frame(move |window, cx| {
             entity.update(cx, |this, cx| {
-                this.fullscreen_scroll_tick_scheduled = false;
                 let now = cx.background_executor().now();
-                let step = if cx.reduce_motion() {
-                    this.fullscreen_scroll_ease.drain_all()
-                } else {
-                    this.fullscreen_scroll_ease.advance(now)
+                let reduce_motion = cx.reduce_motion();
+                let (scheduled, ease) = match target {
+                    ScrollTarget::Fullscreen => (
+                        &mut this.fullscreen_scroll_tick_scheduled,
+                        &mut this.fullscreen_scroll_ease,
+                    ),
+                    ScrollTarget::Inline => (
+                        &mut this.inline_scroll_tick_scheduled,
+                        &mut this.inline_scroll_ease,
+                    ),
                 };
-                if let Some(delta_px) = step {
-                    let line_h = this.current_terminal_line_height(cx);
-                    let max_px = this.max_fullscreen_scroll_px(line_h);
-                    let next = (this.fullscreen_scroll_offset_px + delta_px).clamp(0.0, max_px);
-                    if (next - this.fullscreen_scroll_offset_px).abs() > 1e-4 {
-                        this.fullscreen_scroll_offset_px = next;
-                        cx.notify();
-                    }
-                    if next <= 0.0 && delta_px < 0.0 || next >= max_px && delta_px > 0.0 {
-                        this.fullscreen_scroll_ease.cancel();
-                    }
-                }
-                if !this.fullscreen_scroll_ease.is_idle() {
-                    this.schedule_fullscreen_scroll_tick(window, cx);
-                }
-            });
-        });
-    }
-
-    fn schedule_inline_scroll_tick(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.inline_scroll_tick_scheduled || self.inline_scroll_ease.is_idle() {
-            return;
-        }
-        self.inline_scroll_tick_scheduled = true;
-        let entity = cx.entity();
-        window.on_next_frame(move |window, cx| {
-            entity.update(cx, |this, cx| {
-                this.inline_scroll_tick_scheduled = false;
-                let now = cx.background_executor().now();
-                let step = if cx.reduce_motion() {
-                    this.inline_scroll_ease.drain_all()
+                *scheduled = false;
+                let step = if reduce_motion {
+                    ease.drain_all()
                 } else {
-                    this.inline_scroll_ease.advance(now)
+                    ease.advance(now)
                 };
-                if let Some(delta_y) = step {
-                    let cur = this.scroll_handle.offset();
-                    let max_y = f32::from(this.scroll_handle.max_offset().y).max(0.0);
-                    let next_y = (f32::from(cur.y) + delta_y).clamp(-max_y, 0.0);
-                    this.scroll_handle.set_offset(point(cur.x, px(next_y)));
-                    cx.notify();
-                    if (next_y >= 0.0 && delta_y > 0.0) || (next_y <= -max_y && delta_y < 0.0) {
-                        this.inline_scroll_ease.cancel();
-                    }
+                let mut hit_bound = false;
+                if let Some(delta) = step {
+                    hit_bound = match target {
+                        ScrollTarget::Fullscreen => {
+                            let line_h = this.current_terminal_line_height(cx);
+                            let max_px = this.max_fullscreen_scroll_px(line_h);
+                            let next =
+                                (this.fullscreen_scroll_offset_px + delta).clamp(0.0, max_px);
+                            if (next - this.fullscreen_scroll_offset_px).abs() > 1e-4 {
+                                this.fullscreen_scroll_offset_px = next;
+                                cx.notify();
+                            }
+                            (next <= 0.0 && delta < 0.0) || (next >= max_px && delta > 0.0)
+                        }
+                        ScrollTarget::Inline => {
+                            let cur = this.scroll_handle.offset();
+                            let max_y = f32::from(this.scroll_handle.max_offset().y).max(0.0);
+                            let next_y = (f32::from(cur.y) + delta).clamp(-max_y, 0.0);
+                            this.scroll_handle.set_offset(point(cur.x, px(next_y)));
+                            cx.notify();
+                            (next_y >= 0.0 && delta > 0.0) || (next_y <= -max_y && delta < 0.0)
+                        }
+                    };
                 }
-                if !this.inline_scroll_ease.is_idle() {
-                    this.schedule_inline_scroll_tick(window, cx);
+                let ease = match target {
+                    ScrollTarget::Fullscreen => &mut this.fullscreen_scroll_ease,
+                    ScrollTarget::Inline => &mut this.inline_scroll_ease,
+                };
+                if hit_bound {
+                    ease.cancel();
+                }
+                if !ease.is_idle() {
+                    this.schedule_scroll_tick(target, window, cx);
                 }
             });
         });
@@ -2824,7 +2843,7 @@ impl TerminalSessionView {
                     cx.notify();
                 }
             } else {
-                self.schedule_fullscreen_scroll_tick(window, cx);
+                self.schedule_scroll_tick(ScrollTarget::Fullscreen, window, cx);
             }
         } else {
             let viewport_h = f32::from(self.scroll_handle.bounds().size.height).max(200.0);
@@ -2853,7 +2872,7 @@ impl TerminalSessionView {
                     cx.notify();
                 }
             } else {
-                self.schedule_inline_scroll_tick(window, cx);
+                self.schedule_scroll_tick(ScrollTarget::Inline, window, cx);
             }
         }
     }
@@ -3919,11 +3938,11 @@ impl Render for TerminalSessionView {
                         0,
                     ),
                 };
-                let pct = if total > 0 {
-                    ((sent.saturating_mul(100)) / total).min(100)
-                } else {
-                    0
-                };
+                let pct = sent
+                    .saturating_mul(100)
+                    .checked_div(total)
+                    .unwrap_or(0)
+                    .min(100);
                 let fraction = if total > 0 {
                     (sent as f32 / total as f32).clamp(0.0, 1.0)
                 } else {
@@ -7084,7 +7103,7 @@ mod tests {
         let mut bulk = String::with_capacity(10_500 * 12);
         for i in 0..10_500 {
             use std::fmt::Write as _;
-            let _ = writeln!(bulk, "line-{i:05}\r");
+            writeln!(bulk, "line-{i:05}\r").unwrap();
         }
         feed(&view, window, &bulk);
 
@@ -7165,7 +7184,7 @@ mod tests {
         let mut primary = String::new();
         for i in 0..80 {
             use std::fmt::Write as _;
-            let _ = writeln!(primary, "primary-{i:03}\r");
+            writeln!(primary, "primary-{i:03}\r").unwrap();
         }
         feed(&view, window, &primary);
 
@@ -7294,7 +7313,7 @@ mod tests {
         let mut bulk = String::new();
         for i in 0..200 {
             use std::fmt::Write as _;
-            let _ = writeln!(bulk, "row-{i:03}\r");
+            writeln!(bulk, "row-{i:03}\r").unwrap();
         }
         feed(&view, window, &bulk);
 

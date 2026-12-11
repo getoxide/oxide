@@ -1,4 +1,8 @@
 //! Core integration and security negative tests for hardened SSH file upload (ADR-0016).
+#![allow(
+    clippy::unwrap_used,
+    reason = "integration tests: a failed unwrap is a test failure"
+)]
 
 mod support;
 
@@ -7,50 +11,13 @@ use oxide_core::{
     TerminalSettings, parse_ssh_upload_target, remote_upload_command, safe_remote_filename,
 };
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-
-struct EnvVarGuard {
-    key: &'static str,
-    prev: Option<std::ffi::OsString>,
-}
-
-impl EnvVarGuard {
-    #[allow(unsafe_code, reason = "serialized by test mutex")]
-    fn set(key: &'static str, value: &std::ffi::OsStr) -> Self {
-        let prev = std::env::var_os(key);
-        // SAFETY: tests modifying PATH/XDG_RUNTIME_DIR hold ENV_LOCK.
-        unsafe { std::env::set_var(key, value) };
-        Self { key, prev }
-    }
-}
-
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        // SAFETY: tests modifying PATH/XDG_RUNTIME_DIR hold ENV_LOCK.
-        unsafe {
-            match &self.prev {
-                Some(v) => std::env::set_var(self.key, v),
-                None => std::env::remove_var(self.key),
-            }
-        }
-    }
-}
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+use std::sync::Arc;
 
 fn write_fake_ssh(dir: &Path, body: &str) -> PathBuf {
     let path = dir.join("ssh");
     std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
     oxide_platform::fs::make_executable(&path).unwrap();
     path
-}
-
-fn prepend_path(dir: &Path) -> EnvVarGuard {
-    let old = std::env::var_os("PATH").unwrap_or_default();
-    let mut joined = std::ffi::OsString::from(dir.as_os_str());
-    joined.push(if cfg!(windows) { ";" } else { ":" });
-    joined.push(old);
-    EnvVarGuard::set("PATH", &joined)
 }
 
 #[test]
@@ -101,6 +68,24 @@ fn parses_transport_safe_flags_and_builds_hardened_arg_array() {
 }
 
 #[test]
+fn strips_doas_and_sshpass_wrappers_in_upload_target() {
+    let doas_target = parse_ssh_upload_target("doas -u ops ssh -p 2222 prod").unwrap();
+    assert_eq!(doas_target.destination, "prod");
+    assert_eq!(doas_target.forwarded_args, vec!["-p", "2222"]);
+
+    for cmd in [
+        "sshpass -p secret ssh prod",
+        "sshpass -f /tmp/pw ssh prod",
+        "sshpass -d 3 ssh prod",
+        "sshpass -e SSHPASS ssh prod",
+        "sshpass -P 'Password:' ssh prod",
+    ] {
+        let target = parse_ssh_upload_target(cmd).unwrap();
+        assert_eq!(target.destination, "prod", "cmd: {cmd}");
+    }
+}
+
+#[test]
 fn rejects_dangerous_options_flag_injection_and_control_bytes() {
     for dangerous_opt in [
         "LocalCommand=id",
@@ -146,7 +131,6 @@ fn streams_file_in_chunks_reports_progress_and_cleans_up_temp_files() {
     if !support::unix_only("fake ssh shell script") {
         return;
     }
-    let _lock = ENV_LOCK.lock().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let bin_dir = tmp.path().join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
@@ -172,9 +156,9 @@ printf '%s/%s\n' "{remote_dir}" "$name"
             remote_dir = remote_drop_dir.display(),
         ),
     );
-    let _path_guard = prepend_path(&bin_dir);
 
     let core = Core::open(tmp.path().join("core")).unwrap();
+    core.set_ssh_search_path(Some(vec![bin_dir]));
     let payload: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
     let temp_file = tmp.path().join("pasted-image.png");
     let keep_file = tmp.path().join("user-doc.txt");
@@ -240,7 +224,6 @@ fn cancellation_kills_child_process_and_cleans_up_temp_files() {
     if !support::unix_only("fake ssh shell script") {
         return;
     }
-    let _lock = ENV_LOCK.lock().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let bin_dir = tmp.path().join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
@@ -256,9 +239,9 @@ sleep 30
             pid_file = pid_file.display()
         ),
     );
-    let _path_guard = prepend_path(&bin_dir);
 
     let core = Core::open(tmp.path().join("core")).unwrap();
+    core.set_ssh_search_path(Some(vec![bin_dir]));
     let temp_file = tmp.path().join("large.bin");
     std::fs::write(&temp_file, vec![42u8; 100_000]).unwrap();
 
@@ -350,7 +333,6 @@ fn bounds_stderr_and_redacts_url_credentials() {
     if !support::unix_only("fake ssh shell script") {
         return;
     }
-    let _lock = ENV_LOCK.lock().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let bin_dir = tmp.path().join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
@@ -363,9 +345,9 @@ printf '%10000s' '' | tr ' ' 'x' >&2
 exit 255
 "#,
     );
-    let _path_guard = prepend_path(&bin_dir);
 
     let core = Core::open(tmp.path().join("core")).unwrap();
+    core.set_ssh_search_path(Some(vec![bin_dir]));
     let f = tmp.path().join("note.txt");
     std::fs::write(&f, b"hi").unwrap();
     let err = core

@@ -1,7 +1,8 @@
 //! Pure SSH command classification, target extraction, and label sanitization.
 
-use super::agent_icons::{
-    WRAPPERS, is_env_assignment, is_invisible, normalize_token, wrapper_value_flags,
+use super::agent_icons::is_invisible;
+use oxide_core::{
+    SSH_VALUE_FLAGS, normalize_command_token, strip_command_wrappers, tokenize_first_segment,
 };
 
 /// Maximum length (in chars) for a displayed SSH target label.
@@ -27,34 +28,12 @@ pub fn classify_ssh_command(command: &str) -> SshClassification {
         return SshClassification::NotSsh;
     }
 
-    let mut index = 0;
-    while index < tokens.len() {
-        let word = &tokens[index];
-        if is_env_assignment(word) {
-            index += 1;
-            continue;
-        }
-        let base = normalize_token(word);
-        if WRAPPERS.contains(&base.as_str()) {
-            index += 1;
-            let value_flags = wrapper_value_flags(&base);
-            while index < tokens.len() && tokens[index].starts_with('-') {
-                let flag = tokens[index].as_str();
-                if flag == "--" {
-                    index += 1;
-                    break;
-                }
-                index += if value_flags.contains(&flag) { 2 } else { 1 };
-            }
-            continue;
-        }
-        break;
-    }
+    let index = strip_command_wrappers(&tokens);
 
     let Some(head) = tokens.get(index) else {
         return SshClassification::NotSsh;
     };
-    let prog = normalize_token(head);
+    let prog = normalize_command_token(head);
     let args = &tokens[index + 1..];
     match prog.as_str() {
         "ssh" | "slogin" => classify_openssh(args),
@@ -67,7 +46,7 @@ pub fn classify_ssh_command(command: &str) -> SshClassification {
 /// Returns `true` if a foreground process name indicates an interactive SSH client.
 pub fn is_ssh_process(program: &str) -> bool {
     matches!(
-        normalize_token(program).as_str(),
+        normalize_command_token(program).as_str(),
         "ssh" | "slogin" | "mosh" | "mosh-client" | "et"
     )
 }
@@ -104,93 +83,10 @@ pub fn sanitize_ssh_title(raw: &str) -> Option<String> {
     (!title.is_empty()).then_some(title)
 }
 
-fn tokenize_first_segment(command: &str) -> Vec<String> {
-    let Some(line) = command.lines().find(|l| !l.trim().is_empty()) else {
-        return Vec::new();
-    };
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_token = false;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-
-    let chars: Vec<char> = line.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
-        if escaped {
-            current.push(ch);
-            in_token = true;
-            escaped = false;
-            i += 1;
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            } else {
-                current.push(ch);
-            }
-            in_token = true;
-            i += 1;
-            continue;
-        }
-        if in_double {
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            } else {
-                current.push(ch);
-            }
-            in_token = true;
-            i += 1;
-            continue;
-        }
-
-        match ch {
-            '\\' => {
-                escaped = true;
-                in_token = true;
-            }
-            '\'' => {
-                in_single = true;
-                in_token = true;
-            }
-            '"' => {
-                in_double = true;
-                in_token = true;
-            }
-            ';' | '|' | '&' => break,
-            c if c.is_whitespace() => {
-                if in_token {
-                    tokens.push(std::mem::take(&mut current));
-                    in_token = false;
-                }
-            }
-            '(' | '{' if tokens.is_empty() && !in_token => {}
-            _ => {
-                current.push(ch);
-                in_token = true;
-            }
-        }
-        i += 1;
-    }
-    if in_token {
-        tokens.push(current);
-    }
-    tokens
-}
-
 fn classify_openssh(args: &[String]) -> SshClassification {
-    const VALUE_FLAGS: &[char] = &[
-        'B', 'b', 'c', 'D', 'E', 'e', 'F', 'I', 'i', 'J', 'L', 'l', 'm', 'O', 'o', 'p', 'Q', 'R',
-        'S', 'W', 'w',
-    ];
-
     let mut force_tty: Option<bool> = None;
     let mut non_interactive_flag = false;
+    let mut non_interactive_unless_tty = false;
     let mut login_user: Option<&str> = None;
     let mut destination: Option<&str> = None;
     let mut has_remote_command = false;
@@ -215,12 +111,13 @@ fn classify_openssh(args: &[String]) -> SshClassification {
             continue;
         }
 
-        let mut chars = arg[1..].char_indices();
-        while let Some((offset, flag)) = chars.next() {
+        for (offset, flag) in arg[1..].char_indices() {
             if flag == 'O' {
                 non_interactive_flag = true;
+            } else if flag == 'W' {
+                non_interactive_unless_tty = true;
             }
-            if VALUE_FLAGS.contains(&flag) {
+            if SSH_VALUE_FLAGS.contains(&flag) {
                 let inline_val = &arg[1 + offset + flag.len_utf8()..];
                 let val = if !inline_val.is_empty() {
                     Some(inline_val)
@@ -241,13 +138,14 @@ fn classify_openssh(args: &[String]) -> SshClassification {
                 't' => force_tty = Some(true),
                 'T' => force_tty = Some(false),
                 'N' | 'G' | 'V' => non_interactive_flag = true,
+                'f' => non_interactive_unless_tty = true,
                 _ => {}
             }
         }
         i += 1;
     }
 
-    if non_interactive_flag {
+    if non_interactive_flag || (non_interactive_unless_tty && force_tty != Some(true)) {
         return SshClassification::OneShot;
     }
     let Some(dest) = destination else {
@@ -455,6 +353,27 @@ mod tests {
                 target: "bastion".into()
             }
         );
+        assert_eq!(
+            classify_ssh_command("doas -u ops ssh bastion"),
+            SshClassification::Interactive {
+                target: "bastion".into()
+            }
+        );
+        for cmd in [
+            "sshpass -p secret ssh prod",
+            "sshpass -f /tmp/pw ssh prod",
+            "sshpass -d 3 ssh prod",
+            "sshpass -e SSHPASS ssh prod",
+            "sshpass -P 'Password:' ssh prod",
+        ] {
+            assert_eq!(
+                classify_ssh_command(cmd),
+                SshClassification::Interactive {
+                    target: "prod".into()
+                },
+                "cmd: {cmd}"
+            );
+        }
     }
 
     #[test]
@@ -484,6 +403,26 @@ mod tests {
             SshClassification::OneShot
         );
         assert_eq!(classify_ssh_command("ssh -V"), SshClassification::OneShot);
+        assert_eq!(
+            classify_ssh_command("ssh -W host:port bastion"),
+            SshClassification::OneShot
+        );
+        assert_eq!(
+            classify_ssh_command("ssh -f host"),
+            SshClassification::OneShot
+        );
+        assert_eq!(
+            classify_ssh_command("ssh -f -t host"),
+            SshClassification::Interactive {
+                target: "host".into()
+            }
+        );
+        assert_eq!(
+            classify_ssh_command("ssh -W host:port -o RequestTTY=yes bastion"),
+            SshClassification::Interactive {
+                target: "bastion".into()
+            }
+        );
     }
 
     #[test]
