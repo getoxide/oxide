@@ -4302,11 +4302,15 @@ impl Render for TerminalSessionView {
             .on_action(cx.listener(|this, _: &InputCopy, _, cx| {
                 if this.copy_selection(cx) {
                     cx.stop_propagation();
+                } else {
+                    cx.propagate();
                 }
             }))
             .on_action(cx.listener(|this, _: &InputPaste, window, cx| {
                 if this.paste_from_clipboard(window, cx, true) {
                     cx.stop_propagation();
+                } else {
+                    cx.propagate();
                 }
             }))
             .on_action(cx.listener(|_, action: &InputEnter, _, cx| {

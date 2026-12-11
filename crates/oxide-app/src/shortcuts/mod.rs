@@ -957,12 +957,45 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
     let shortcuts = cx.global::<ShortcutsGlobal>().clone();
     let mut bindings = Vec::new();
 
+    let root_terminal_excluded =
+        KeyBindingContextPredicate::parse(&format!("Root && !{TERMINAL_CONTEXT}"))
+            .ok()
+            .map(Rc::new);
     let preserved: Vec<KeyBinding> = cx
         .key_bindings()
         .borrow()
         .bindings()
         .filter(|binding| !binding.action().name().starts_with("oxide::"))
-        .cloned()
+        .map(|binding| {
+            // `gpui-base` `Root` binds `ctrl-c` to `input::Copy` on non-macOS. Exclude
+            // `OxideTerminal` so bare `Ctrl+C` reaches the terminal's `on_key_down` and sends
+            // `0x03` to running programs instead of being consumed by `Root`'s Copy action.
+            let is_root_ctrl_c = !cfg!(target_os = "macos")
+                && binding.action().type_id() == std::any::TypeId::of::<InputCopy>()
+                && binding.predicate().is_some_and(|p| p.to_string() == "Root")
+                && matches!(
+                    binding.keystrokes(),
+                    [ks] if ks.modifiers().control
+                        && !ks.modifiers().platform
+                        && !ks.modifiers().alt
+                        && !ks.modifiers().shift
+                        && ks.key().eq_ignore_ascii_case("c")
+                );
+            if is_root_ctrl_c
+                && let Some(predicate) = root_terminal_excluded.clone()
+                && let Ok(scoped) = KeyBinding::load(
+                    "ctrl-c",
+                    binding.action().boxed_clone(),
+                    Some(predicate),
+                    false,
+                    binding.action_input(),
+                    cx,
+                )
+            {
+                return scoped;
+            }
+            binding.clone()
+        })
         .collect();
 
     // Tab belongs to the Terminal (completion, or the running program), not to focus traversal.
@@ -1605,6 +1638,37 @@ mod tests {
         let toggle_tools = ParsedShortcut::parse("Mod+\\").expect("valid Mod+\\");
         assert!(!toggle_tools.is_terminal_conflict(true));
         assert!(toggle_tools.is_terminal_conflict(false));
+    }
+
+    #[gpui_kit::test]
+    fn root_ctrl_c_excludes_terminal_context_on_non_macos(cx: &mut gpui_kit::TestAppContext) {
+        if cfg!(target_os = "macos") {
+            return;
+        }
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(ShortcutsGlobal::from_overrides(BTreeMap::new()));
+            apply_keybindings_and_menus(cx);
+
+            let key_bindings_ref = cx.key_bindings();
+            let key_bindings = key_bindings_ref.borrow();
+            let root_copy = key_bindings
+                .bindings()
+                .find(|b| {
+                    b.action().type_id() == std::any::TypeId::of::<InputCopy>()
+                        && b.keystrokes().len() == 1
+                        && b.keystrokes()[0].modifiers().control
+                        && b.keystrokes()[0].key().eq_ignore_ascii_case("c")
+                        && b.predicate()
+                            .is_some_and(|p| p.to_string().contains("Root"))
+                })
+                .expect("Root ctrl-c Copy keybinding registered");
+            let predicate = root_copy.predicate().expect("Root predicate");
+            assert_eq!(
+                predicate.to_string(),
+                format!("Root && !{TERMINAL_CONTEXT}")
+            );
+        });
     }
 
     #[test]
