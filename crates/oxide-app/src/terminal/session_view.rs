@@ -594,7 +594,7 @@ impl vt100::Callbacks for TerminalQueryHandler {
                     }
                 }
             }
-            (Some(b'?'), 'u') => {
+            (Some(b'?'), 'u') if !cfg!(windows) => {
                 if params.is_empty() || (params.len() == 1 && params[0].first().copied() == Some(0))
                 {
                     let flags = self.kitty_keyboard.flags(screen.alternate_screen());
@@ -602,15 +602,15 @@ impl vt100::Callbacks for TerminalQueryHandler {
                         .extend_from_slice(format!("\x1b[?{flags}u").as_bytes());
                 }
             }
-            (Some(b'>'), 'u') => {
+            (Some(b'>'), 'u') if !cfg!(windows) => {
                 let flags = params.first().and_then(|p| p.first().copied()).unwrap_or(0);
                 self.kitty_keyboard.push(screen.alternate_screen(), flags);
             }
-            (Some(b'<'), 'u') => {
+            (Some(b'<'), 'u') if !cfg!(windows) => {
                 let count = params.first().and_then(|p| p.first().copied()).unwrap_or(1);
                 self.kitty_keyboard.pop(screen.alternate_screen(), count);
             }
-            (Some(b'='), 'u') => {
+            (Some(b'='), 'u') if !cfg!(windows) => {
                 let flags = params.first().and_then(|p| p.first().copied()).unwrap_or(0);
                 let mode = params.get(1).and_then(|p| p.first().copied()).unwrap_or(1);
                 self.kitty_keyboard
@@ -1756,6 +1756,11 @@ impl TerminalSessionView {
     }
 
     fn active_kitty_keyboard_flags(&self) -> u8 {
+        // Windows ConPTY drops Kitty `CSI u` input sequences (including `CSI 99;5 u` for Ctrl+C)
+        // instead of forwarding them to the child process; keep legacy byte encoding on Windows.
+        if cfg!(windows) {
+            return 0;
+        }
         let screen = self.fullscreen_parser.screen();
         if screen.alternate_screen() || self.ssh_session.is_some() {
             return self
@@ -6443,6 +6448,9 @@ mod tests {
 
     #[test]
     fn kitty_keyboard_protocol_query_push_pop_set_and_alt_screen_stacks() {
+        if cfg!(windows) {
+            return;
+        }
         let mut parser =
             vt100::Parser::new_with_callbacks(nz(24), nz(80), 0, TerminalQueryHandler::default());
         let feed_and_take_replies =
@@ -9121,6 +9129,9 @@ mod tests {
     async fn ssh_session_supports_kitty_keyboard_disambiguate_and_resets_on_exit(
         cx: &mut gpui_kit::TestAppContext,
     ) {
+        if cfg!(windows) {
+            return;
+        }
         let (view, window, _) = view_reporting_running(cx);
         let writes = attach_write_sink(&view, window);
 
@@ -9183,6 +9194,39 @@ mod tests {
             v.leave_fullscreen();
             assert_eq!(v.active_kitty_keyboard_flags(), 0);
         });
+    }
+
+    #[gpui_kit::test]
+    async fn windows_conpty_ignores_kitty_keyboard_protocol_and_sends_legacy_ctrl_c(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        if !cfg!(windows) {
+            return;
+        }
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+
+        view.update_in(window, |v, window, cx| {
+            start_block(v, "agy", cx);
+            v.focus_handle.focus(window, cx);
+        });
+
+        // Program queries Kitty keyboard support and tries to enable disambiguate mode.
+        // Windows ConPTY does not forward Kitty `CSI u` sequences, so Oxide must not advertise it
+        // or switch Ctrl+C / Escape away from legacy bytes.
+        feed(&view, window, "\x1b[?u\x1b[>1u\x1b[c");
+        assert_eq!(
+            oxide_core::LockExt::lock_recover(&*writes).concat(),
+            b"\x1b[?62;22c"
+        );
+        oxide_core::LockExt::lock_recover(&*writes).clear();
+
+        window.simulate_keystrokes("escape shift-enter shift-tab ctrl-c");
+        window.run_until_parked();
+        assert_eq!(
+            oxide_core::LockExt::lock_recover(&*writes).concat(),
+            b"\x1b\x1b\r\x1b[Z\x03"
+        );
     }
 
     #[test]
