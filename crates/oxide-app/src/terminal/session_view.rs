@@ -6498,8 +6498,8 @@ mod tests {
         });
         feed(&view, window, "\x1b[?2004h");
 
-        let img = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, vec![1, 2, 3, 4]);
-        window.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&img));
+        let img = Image::from_bytes(ImageFormat::Png, vec![1, 2, 3, 4]);
+        window.write_to_clipboard(ClipboardItem::new_image(&img));
         view.update_in(window, |v, window, cx| {
             assert!(v.paste_from_clipboard(window, cx, false));
         });
