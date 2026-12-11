@@ -14,6 +14,7 @@ use gpui_kit::component::input::{
     InputState, MoveDown, MoveRight, MoveUp, OutdentInline, Paste as InputPaste, Position,
     Textarea, TextareaState,
 };
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{
@@ -22,11 +23,11 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp, ClipboardEntry, ClipboardItem,
-    Context, Div, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable as _, Hsla, Image,
-    ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement as _, Render, Rgba, ScrollEvent, ScrollHandle, Stateful,
+    Context, Div, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable as _, FontWeight,
+    Hsla, Image, ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, ParentElement as _, Render, Rgba, ScrollEvent, ScrollHandle, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
-    div, img, point, prelude::FluentBuilder as _, px,
+    deferred, div, img, point, prelude::FluentBuilder as _, px,
 };
 use oxide_core::{
     BranchChoice, LockExt as _, SshUploadCancel, SshUploadItem, SshUploadProgress, TerminalBranch,
@@ -49,12 +50,20 @@ enum ScrollTarget {
     Fullscreen,
     Inline,
 }
+
+#[derive(Clone, Debug)]
+struct TerminalLinkHint {
+    target: TerminalLinkTarget,
+    display: String,
+    resolved_path: Option<PathBuf>,
+    position: gpui_kit::Point<gpui_kit::Pixels>,
+}
 use super::completion_menu::CompletionMenu;
 use super::grid_element::{
     LineShapeCache, MouseTrackState, Osc8Tracker, TerminalGridElement, TerminalGridScroll,
-    TerminalLineCache, TerminalMouseKind, TerminalMouseTrack, encode_mouse_event,
-    first_content_row, has_visible_content, selected_text, terminal_cell_line_height,
-    total_content_rows,
+    TerminalLineCache, TerminalLinkTarget, TerminalMouseKind, TerminalMouseTrack,
+    encode_mouse_event, first_content_row, has_visible_content, selected_text,
+    terminal_cell_line_height, total_content_rows,
 };
 use super::history_modal::{TerminalHistoryModal, deduplicate_history};
 use super::sidebar_entries::readable_path;
@@ -761,6 +770,7 @@ pub struct TerminalSessionView {
     inline_scroll_ease: SmoothPixelEase,
     inline_scroll_tick_scheduled: bool,
     fullscreen_selection: Option<((u32, u16), (u32, u16))>,
+    link_hint: Option<TerminalLinkHint>,
     drag_anchor: Rc<Cell<Option<(u32, u16)>>>,
     mouse_track: MouseTrackState,
     scroll_handle: ScrollHandle,
@@ -1172,6 +1182,7 @@ impl TerminalSessionView {
             inline_scroll_ease: SmoothPixelEase::default(),
             inline_scroll_tick_scheduled: false,
             fullscreen_selection: None,
+            link_hint: None,
             drag_anchor: Rc::new(Cell::new(None)),
             mouse_track: Rc::new(RefCell::new(TerminalMouseTrack::default())),
             scroll_handle: ScrollHandle::new(),
@@ -1538,6 +1549,9 @@ impl TerminalSessionView {
     /// Sends a wheel turn to the full-screen program: as mouse wheel events when it asked for the
     /// mouse, as arrow keys in alternate screen, or as 1:1 sub-pixel primary-screen scrollback in SSH.
     fn scroll_fullscreen(&mut self, scroll: TerminalGridScroll, cx: &mut Context<Self>) {
+        if self.link_hint.take().is_some() {
+            cx.notify();
+        }
         let (mouse_mode, mouse_encoding) = self.active_mouse_protocol();
         let screen = self.fullscreen_parser.screen();
         if mouse_mode == vt100::MouseProtocolMode::None && !screen.alternate_screen() {
@@ -3258,6 +3272,17 @@ impl TerminalSessionView {
         }
         let m = &event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
+        if key == "escape"
+            && !m.control
+            && !m.alt
+            && !m.platform
+            && !m.shift
+            && self.link_hint.take().is_some()
+        {
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         let parser_active = self.fullscreen_parser_active();
 
         if (m.platform || (m.control && m.shift))
@@ -4228,6 +4253,11 @@ impl Render for TerminalSessionView {
                 if this.history_modal.is_some() {
                     return;
                 }
+                if this.link_hint.take().is_some() {
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
+                }
                 if let Some(menu) = this.completion.as_mut() {
                     menu.unselect();
                     this.show_completion(window, cx);
@@ -4437,11 +4467,27 @@ impl Render for TerminalSessionView {
                                     cx.notify();
                                 });
                             })
-                            .on_open_url(move |url, _, cx| {
-                                diag::best_effort(
-                                    "open terminal link",
-                                    CoreGlobal::read(cx).core.open_terminal_link(&url),
-                                );
+                            .on_open_url({
+                                let view_open = view_entity.clone();
+                                move |url, _, cx| {
+                                    view_open.update(cx, |this, cx| {
+                                        if this.link_hint.take().is_some() {
+                                            cx.notify();
+                                        }
+                                    });
+                                    diag::best_effort(
+                                        "open terminal link",
+                                        CoreGlobal::read(cx).core.open_terminal_link(&url),
+                                    );
+                                }
+                            })
+                            .on_hint_link({
+                                let view_hint = view_entity.clone();
+                                move |target, pos, _, cx| {
+                                    view_hint.update(cx, |this, cx| {
+                                        this.handle_link_hint(target, pos, cx);
+                                    });
+                                }
                             })
                             .when_some(
                                 (self.ssh_session.is_none())
@@ -4450,7 +4496,10 @@ impl Render for TerminalSessionView {
                                 |grid, on_open_file| {
                                     let view_open = view_entity.clone();
                                     grid.on_open_file(move |raw, window, cx| {
-                                        let resolved = view_open.read_with(cx, |this, _| {
+                                        let resolved = view_open.update(cx, |this, cx| {
+                                            if this.link_hint.take().is_some() {
+                                                cx.notify();
+                                            }
                                             this.resolve_local_path_candidate(&raw)
                                         });
                                         if let Some(path) = resolved {
@@ -4839,13 +4888,31 @@ impl Render for TerminalSessionView {
                                                             }
                                                         });
                                                     })
-                                                    .on_open_url(move |url, _, cx| {
-                                                        diag::best_effort(
-                                                            "open terminal link",
-                                                            CoreGlobal::read(cx)
-                                                                .core
-                                                                .open_terminal_link(&url),
-                                                        );
+                                                    .on_open_url({
+                                                        let view_open = view_entity.clone();
+                                                        move |url, _, cx| {
+                                                            view_open.update(cx, |this, cx| {
+                                                                if this.link_hint.take().is_some() {
+                                                                    cx.notify();
+                                                                }
+                                                            });
+                                                            diag::best_effort(
+                                                                "open terminal link",
+                                                                CoreGlobal::read(cx)
+                                                                    .core
+                                                                    .open_terminal_link(&url),
+                                                            );
+                                                        }
+                                                    })
+                                                    .on_hint_link({
+                                                        let view_hint = view_entity.clone();
+                                                        move |target, pos, _, cx| {
+                                                            view_hint.update(cx, |this, cx| {
+                                                                this.handle_link_hint(
+                                                                    target, pos, cx,
+                                                                );
+                                                            });
+                                                        }
                                                     })
                                                     .osc8_links(Rc::new({
                                                         let guard =
@@ -4864,7 +4931,10 @@ impl Render for TerminalSessionView {
                                                             grid.on_open_file(
                                                                 move |raw, window, cx| {
                                                                     let resolved = view_open
-                                                                        .read_with(cx, |this, _| {
+                                                                        .update(cx, |this, cx| {
+                                                                            if this.link_hint.take().is_some() {
+                                                                                cx.notify();
+                                                                            }
                                                                             this.resolve_local_path_candidate(&raw)
                                                                         });
                                                                     if let Some(path) = resolved {
@@ -5144,6 +5214,159 @@ impl Render for TerminalSessionView {
                         }),
                 )
             })
+            .when_some(self.link_hint.clone(), |col, hint| {
+                col.child(self.render_link_hint_popover(hint, window, cx))
+            })
+    }
+}
+
+impl TerminalSessionView {
+    fn handle_link_hint(
+        &mut self,
+        target: TerminalLinkTarget,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let (display, resolved_path) = match &target {
+            TerminalLinkTarget::Url(url) => (url.clone(), None),
+            TerminalLinkTarget::File(raw) => {
+                let Some(path) = self.resolve_local_path_candidate(raw) else {
+                    return;
+                };
+                (path.display().to_string(), Some(path))
+            }
+        };
+        self.link_hint = Some(TerminalLinkHint {
+            target,
+            display,
+            resolved_path,
+            position,
+        });
+        cx.notify();
+    }
+
+    fn open_link_hint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hint) = self.link_hint.take() else {
+            return;
+        };
+        match hint.target {
+            TerminalLinkTarget::Url(url) => {
+                diag::best_effort(
+                    "open terminal link",
+                    CoreGlobal::read(cx).core.open_terminal_link(&url),
+                );
+            }
+            TerminalLinkTarget::File(_) => {
+                if let (Some(cb), Some(path)) = (&self.on_open_file, hint.resolved_path) {
+                    cb(path, window, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_link_hint_popover(
+        &self,
+        hint: TerminalLinkHint,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        const MAX_WIDTH: f32 = 340.0;
+        const EST_HEIGHT: f32 = 58.0;
+        const MARGIN: f32 = 12.0;
+        const OFFSET_Y: f32 = 14.0;
+
+        let viewport = window.viewport_size();
+        let max_x = (f32::from(viewport.width) - MAX_WIDTH - MARGIN).max(MARGIN);
+        let x = f32::from(hint.position.x).clamp(MARGIN, max_x);
+        let click_y = f32::from(hint.position.y);
+        let max_y = (f32::from(viewport.height) - EST_HEIGHT - MARGIN).max(MARGIN);
+        let y = if click_y - EST_HEIGHT - OFFSET_Y >= MARGIN {
+            click_y - EST_HEIGHT - OFFSET_Y
+        } else {
+            (click_y + OFFSET_Y).min(max_y)
+        };
+        let modifier_label = if cfg!(target_os = "macos") {
+            "⌘"
+        } else {
+            "Ctrl"
+        };
+
+        deferred(
+            v_flex()
+                .id(("terminal-link-hint-popover", self.tab_id))
+                .test_support()
+                .occlude()
+                .absolute()
+                .left(px(x))
+                .top(px(y))
+                .min_w(px(210.))
+                .max_w(px(MAX_WIDTH))
+                .px(px(10.))
+                .py(px(8.))
+                .gap(px(6.))
+                .bg(cx.theme().popover)
+                .border_1()
+                .border_color(cx.theme().border)
+                .rounded(cx.theme().radius_lg)
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    if this.link_hint.take().is_some() {
+                        cx.notify();
+                    }
+                }))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .min_w_0()
+                        .child(
+                            Icon::new(IconName::ExternalLink)
+                                .size(px(12.))
+                                .text_color(cx.theme().muted_foreground),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(cx.theme().popover_foreground)
+                                .child(hint.display),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(Kbd::label(modifier_label))
+                                .child("Click to open"),
+                        )
+                        .child(
+                            Button::new(("terminal-link-hint-open", self.tab_id))
+                                .outline()
+                                .xsmall()
+                                .h(px(20.))
+                                .px(px(8.))
+                                .label("Open")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_link_hint(window, cx);
+                                })),
+                        ),
+                ),
+        )
+        .into_any_element()
     }
 }
 
@@ -7645,6 +7868,110 @@ mod tests {
         assert_eq!(
             *opened.lock_recover(),
             vec!["https://oxide.dev/osc8".to_string(), wrapped_url,]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_plain_click_shows_link_hint_popover_and_escape_or_open_dismisses(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        struct RecordingSystem(Arc<std::sync::Mutex<Vec<String>>>);
+        impl oxide_core::System for RecordingSystem {
+            fn open_url(&self, url: &str) {
+                self.0.lock_recover().push(url.to_string());
+            }
+        }
+
+        let (view, window, _) = view_reporting_running(cx);
+        let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let system = Arc::new(RecordingSystem(Arc::clone(&opened)));
+        window.update(|_, cx| {
+            CoreGlobal::read(cx).core.set_system(system);
+        });
+
+        view.update_in(window, |v, window, cx| {
+            v.focus_handle.focus(window, cx);
+            start_block(v, "ssh user@prod", cx);
+        });
+        window.run_until_parked();
+
+        let origin = window.update(|window, cx| {
+            use gpui_kit::test::TestWindowExt as _;
+            window.render_frame(cx);
+            window
+                .find(("terminal-alt-container", 104u32))
+                .bounds()
+                .origin
+        });
+
+        feed(
+            &view,
+            window,
+            "PR: https://github.com/getoxide/oxide/pull/807\r\n",
+        );
+        window.update(|window, cx| {
+            use gpui_kit::test::TestWindowExt as _;
+            window.render_frame(cx);
+        });
+        window.run_until_parked();
+
+        let cell_w = px(8.0);
+        let url_pt = point(origin.x + cell_w * 8.0 + px(2.0), origin.y + px(6.0));
+        let drag_end = point(origin.x + cell_w * 14.0 + px(2.0), origin.y + px(6.0));
+
+        // 1. Dragging across cells starting on a URL selects text without showing the hint popover.
+        window.simulate_mouse_down(url_pt, MouseButton::Left, gpui_kit::Modifiers::none());
+        window.simulate_mouse_move(drag_end, MouseButton::Left, gpui_kit::Modifiers::none());
+        window.simulate_mouse_up(drag_end, MouseButton::Left, gpui_kit::Modifiers::none());
+        window.run_until_parked();
+        assert!(
+            view.read_with(window, |v, _| v.link_hint.is_none()),
+            "dragging over a link must not open link hint popover"
+        );
+        assert!(opened.lock_recover().is_empty());
+
+        // 2. Plain single click on the URL shows the hint popover without opening the browser.
+        window.simulate_mouse_down(url_pt, MouseButton::Left, gpui_kit::Modifiers::none());
+        window.simulate_mouse_up(url_pt, MouseButton::Left, gpui_kit::Modifiers::none());
+        window.run_until_parked();
+        assert!(opened.lock_recover().is_empty());
+        let hint_url = view.read_with(window, |v, _| {
+            v.link_hint.as_ref().map(|h| h.display.clone())
+        });
+        assert_eq!(
+            hint_url.as_deref(),
+            Some("https://github.com/getoxide/oxide/pull/807")
+        );
+
+        // 3. Escape dismisses the popover without opening the URL.
+        window.simulate_keystrokes("escape");
+        window.run_until_parked();
+        assert!(view.read_with(window, |v, _| v.link_hint.is_none()));
+        assert!(opened.lock_recover().is_empty());
+
+        // 4. Plain click again, then click the "Open" button inside the popover to open the URL.
+        window.simulate_mouse_down(url_pt, MouseButton::Left, gpui_kit::Modifiers::none());
+        window.simulate_mouse_up(url_pt, MouseButton::Left, gpui_kit::Modifiers::none());
+        window.run_until_parked();
+        window.update(|window, cx| {
+            use gpui_kit::test::TestWindowExt as _;
+            window.render_frame(cx);
+        });
+        let open_center = window.update(|window, _| {
+            use gpui_kit::test::TestWindowExt as _;
+            window
+                .find(("terminal-link-hint-open", 104u32))
+                .bounds()
+                .center()
+        });
+        window.simulate_mouse_down(open_center, MouseButton::Left, gpui_kit::Modifiers::none());
+        window.simulate_mouse_up(open_center, MouseButton::Left, gpui_kit::Modifiers::none());
+        window.run_until_parked();
+
+        assert!(view.read_with(window, |v, _| v.link_hint.is_none()));
+        assert_eq!(
+            *opened.lock_recover(),
+            vec!["https://github.com/getoxide/oxide/pull/807".to_string()]
         );
     }
 
