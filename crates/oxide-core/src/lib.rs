@@ -1191,6 +1191,11 @@ impl Core {
         self.system().reveal_in_finder(dunce::simplified(path));
     }
 
+    /// Opens an existing local file or folder with the OS default application.
+    pub fn open_local_path(&self, path: &Path) {
+        self.system().open_path(dunce::simplified(path));
+    }
+
     /// The Terminal's folder, refusing one that is no longer `expected`.
     fn terminal_folder(&self, terminal_id: u32, expected: &str) -> Result<String> {
         let folder = self.terminal(terminal_id)?.live_cwd();

@@ -6,6 +6,8 @@ use std::path::Path;
 pub trait System: Send + Sync + 'static {
     /// Opens a web page in the user's browser.
     fn open_url(&self, _url: &str) {}
+    /// Opens a local file or folder with the OS default application.
+    fn open_path(&self, _path: &Path) {}
     /// Shows a file or folder in Finder or File Explorer.
     fn reveal_in_finder(&self, _path: &Path) {}
 }

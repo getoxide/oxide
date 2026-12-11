@@ -398,8 +398,7 @@ impl WorkspaceShell {
         code.update(cx, |view, cx| {
             view.open_file(path, pin, window, cx);
         });
-        self.model
-            .update(cx, |m, cx| m.set_last_half(Half::Code, cx));
+        self.model.update(cx, |m, cx| m.reveal_code_half(cx));
         cx.notify();
     }
 
@@ -415,8 +414,7 @@ impl WorkspaceShell {
         code.update(cx, |view, cx| {
             view.open_file(path, pin, window, cx);
         });
-        self.model
-            .update(cx, |m, cx| m.set_last_half(Half::Code, cx));
+        self.model.update(cx, |m, cx| m.reveal_code_half(cx));
         cx.notify();
     }
 
@@ -555,22 +553,17 @@ impl WorkspaceShell {
             view.set_on_open_file(Rc::new(move |path, window, cx| {
                 let core = crate::CoreGlobal::read(cx).core.clone();
                 if path.is_file() {
-                    if let Some((project_id, rel)) = core.project_for_resolved_path(&path) {
+                    if let Some((project_id, rel)) = core.project_for_resolved_path(&path)
+                        && is_supported_code_file(&core, project_id, &rel)
+                    {
                         let _updated = shell_for_open_file.update(cx, |shell, cx| {
                             shell.open_file_in_project(project_id, rel, true, window, cx);
                         });
-                    } else if let (Some(parent), Some(name)) = (
-                        path.parent().and_then(|p| p.to_str()),
-                        path.file_name().and_then(|n| n.to_str()),
-                    ) {
-                        let parent = parent.to_string();
-                        let name = name.to_string();
-                        let _updated = shell_for_open_file.update(cx, |shell, cx| {
-                            shell.open_file_in_folder(parent, name, true, window, cx);
-                        });
+                    } else {
+                        core.open_local_path(&path);
                     }
                 } else if path.is_dir() {
-                    core.reveal_local_path(&path);
+                    core.open_local_path(&path);
                 }
             }));
         });
@@ -2377,4 +2370,15 @@ fn render_narrow_half_tab(
         .on_click(move |_, _, cx| on_select(cx))
         .child(Icon::new(icon).size(px(16.0)))
         .child(label)
+}
+
+/// Returns whether `rel` inside `project_id` can be opened in Oxide's Code pane (text, dual-mode
+/// preview, or raster image); binary/unsupported files fall back to the OS default application.
+fn is_supported_code_file(core: &oxide_core::Core, project_id: u32, rel: &str) -> bool {
+    let cap = crate::editor::preview::preview_capability(rel, None);
+    if cap.is_preview_only() || cap.is_dual_mode() {
+        return true;
+    }
+    core.read_file(project_id, rel)
+        .is_ok_and(|content| !content.binary)
 }
