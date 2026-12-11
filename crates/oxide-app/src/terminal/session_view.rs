@@ -943,6 +943,26 @@ fn clipboard_paths_from_entries(entries: &[ClipboardEntry]) -> Vec<PathBuf> {
         .collect()
 }
 
+fn is_bare_ctrl_v(keystroke: &gpui_kit::Keystroke) -> bool {
+    let m = &keystroke.modifiers;
+    m.control && !m.shift && !m.alt && !m.platform && keystroke.key.eq_ignore_ascii_case("v")
+}
+
+/// Returns the clipboard text only when the clipboard holds plain text without any image or
+/// external file entries alongside it.
+fn clipboard_text_only(item: &ClipboardItem) -> Option<String> {
+    let has_non_text = item.entries().iter().any(|entry| {
+        matches!(
+            entry,
+            ClipboardEntry::Image(_) | ClipboardEntry::ExternalPaths(_)
+        )
+    });
+    if has_non_text {
+        return None;
+    }
+    item.text().filter(|text| !text.is_empty())
+}
+
 fn format_ssh_upload_bytes(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
@@ -2760,6 +2780,40 @@ impl TerminalSessionView {
         false
     }
 
+    /// On Windows, pastes a text-only clipboard on bare `Ctrl+V` instead of letting `0x16` go to
+    /// the PTY (while still passing `0x16` through when the clipboard has an image, file paths, or
+    /// is empty). When idle and the composer is already focused, returns `false` so `Textarea`'s
+    /// own `InputPaste` binding handles it once without double-pasting.
+    fn handle_windows_ctrl_v(
+        &mut self,
+        windows: bool,
+        keystroke: &gpui_kit::Keystroke,
+        pty_active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !windows || !is_bare_ctrl_v(keystroke) {
+            return false;
+        }
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        let Some(text) = clipboard_text_only(&item) else {
+            return false;
+        };
+        if pty_active {
+            self.paste_to_pty(&text, cx);
+            return true;
+        }
+        if !self.composer.read(cx).focus_handle(cx).is_focused(window) {
+            self.composer.update(cx, |input, cx| {
+                input.insert(&text, window, cx);
+            });
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn insert_dropped_paths(
         &mut self,
         paths: &[PathBuf],
@@ -3141,6 +3195,17 @@ impl TerminalSessionView {
                 cx.stop_propagation();
                 return;
             }
+        }
+
+        if self.handle_windows_ctrl_v(
+            cfg!(windows),
+            &event.keystroke,
+            self.running || parser_active,
+            window,
+            cx,
+        ) {
+            cx.stop_propagation();
+            return;
         }
 
         if m.shift
@@ -8682,6 +8747,164 @@ mod tests {
             assert_eq!(v.active_kitty_keyboard_flags(), KITTY_DISAMBIGUATE);
             v.leave_fullscreen();
             assert_eq!(v.active_kitty_keyboard_flags(), 0);
+        });
+    }
+
+    #[test]
+    fn clipboard_text_only_accepts_plain_text_and_rejects_images_paths_and_empty() {
+        assert_eq!(
+            clipboard_text_only(&ClipboardItem::new_string("hello".into())).as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            clipboard_text_only(&ClipboardItem::new_string(String::new())),
+            None
+        );
+
+        let png = Image::from_bytes(ImageFormat::Png, vec![0x89, b'P', b'N', b'G']);
+        let mut image_entries: Vec<_> = ClipboardItem::new_string("shot.png".into())
+            .into_entries()
+            .collect();
+        image_entries.push(ClipboardEntry::Image(png));
+        assert_eq!(
+            clipboard_text_only(&ClipboardItem {
+                entries: image_entries,
+            }),
+            None
+        );
+
+        let mut path_entries: Vec<_> = ClipboardItem::new_string("file.txt".into())
+            .into_entries()
+            .collect();
+        path_entries.push(ClipboardEntry::ExternalPaths(ExternalPaths(
+            vec![PathBuf::from("/tmp/file.txt")].into(),
+        )));
+        assert_eq!(
+            clipboard_text_only(&ClipboardItem {
+                entries: path_entries,
+            }),
+            None
+        );
+
+        let key = |key: &str, control: bool, shift: bool, alt: bool, platform: bool| {
+            gpui_kit::Keystroke {
+                modifiers: gpui_kit::Modifiers {
+                    control,
+                    shift,
+                    alt,
+                    platform,
+                    function: false,
+                },
+                key: key.into(),
+                key_char: None,
+            }
+        };
+        assert!(is_bare_ctrl_v(&key("v", true, false, false, false)));
+        assert!(is_bare_ctrl_v(&key("V", true, false, false, false)));
+        assert!(!is_bare_ctrl_v(&key("v", true, true, false, false)));
+        assert!(!is_bare_ctrl_v(&key("v", true, false, true, false)));
+        assert!(!is_bare_ctrl_v(&key("v", false, false, false, true)));
+        assert!(!is_bare_ctrl_v(&key("v", false, false, false, false)));
+    }
+
+    #[gpui_kit::test]
+    async fn windows_ctrl_v_pastes_text_only_clipboard_and_passes_non_text_to_pty(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+
+        view.update_in(window, |v, window, cx| {
+            v.focus_handle.focus(window, cx);
+            start_block(v, "ssh prod.example.com", cx);
+        });
+        feed(&view, window, "\x1b[?2004hready\r\n");
+
+        let bare_ctrl_v = gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                control: true,
+                shift: false,
+                alt: false,
+                platform: false,
+                function: false,
+            },
+            key: "v".into(),
+            key_char: None,
+        };
+
+        // Text-only clipboard on Windows with active PTY pastes to PTY.
+        window.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("line1\r\nline2".into()));
+        });
+        let handled = view.update_in(window, |v, window, cx| {
+            v.handle_windows_ctrl_v(true, &bare_ctrl_v, true, window, cx)
+        });
+        assert!(handled);
+        window.run_until_parked();
+        assert_eq!(
+            oxide_core::LockExt::lock_recover(&*writes).concat(),
+            b"\x1b[200~line1\rline2\x1b[201~"
+        );
+        oxide_core::LockExt::lock_recover(&*writes).clear();
+
+        // Non-Windows ignores bare Ctrl+V so 0x16 goes to PTY.
+        let handled_non_win = view.update_in(window, |v, window, cx| {
+            v.handle_windows_ctrl_v(false, &bare_ctrl_v, true, window, cx)
+        });
+        assert!(!handled_non_win);
+        assert!(oxide_core::LockExt::lock_recover(&*writes).is_empty());
+
+        // Image + companion text on Windows is not text-only, so 0x16 passes to PTY.
+        let png = Image::from_bytes(ImageFormat::Png, vec![0x89, b'P', b'N', b'G']);
+        let mut image_entries: Vec<_> = ClipboardItem::new_string("shot.png".into())
+            .into_entries()
+            .collect();
+        image_entries.push(ClipboardEntry::Image(png));
+        window.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem {
+                entries: image_entries,
+            });
+        });
+        let handled_img = view.update_in(window, |v, window, cx| {
+            v.handle_windows_ctrl_v(true, &bare_ctrl_v, true, window, cx)
+        });
+        assert!(!handled_img);
+        assert!(oxide_core::LockExt::lock_recover(&*writes).is_empty());
+
+        // Empty text clipboard does not intercept Ctrl+V.
+        window.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+        });
+        let handled_empty = view.update_in(window, |v, window, cx| {
+            v.handle_windows_ctrl_v(true, &bare_ctrl_v, true, window, cx)
+        });
+        assert!(!handled_empty);
+        assert!(oxide_core::LockExt::lock_recover(&*writes).is_empty());
+
+        // When idle and composer is NOT focused, Windows Ctrl+V inserts into composer.
+        window.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("echo hi".into()));
+        });
+        let handled_idle_unfocused = view.update_in(window, |v, window, cx| {
+            v.focus_handle.focus(window, cx);
+            v.handle_windows_ctrl_v(true, &bare_ctrl_v, false, window, cx)
+        });
+        assert!(handled_idle_unfocused);
+        view.update(window, |v, cx| {
+            assert_eq!(v.composer.read(cx).value(), "echo hi");
+        });
+
+        // When idle and composer IS focused, returns false so Textarea handles InputPaste once.
+        window.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(" more".into()));
+        });
+        let handled_idle_focused = view.update_in(window, |v, window, cx| {
+            v.composer.read(cx).focus_handle(cx).focus(window, cx);
+            v.handle_windows_ctrl_v(true, &bare_ctrl_v, false, window, cx)
+        });
+        assert!(!handled_idle_focused);
+        view.update(window, |v, cx| {
+            assert_eq!(v.composer.read(cx).value(), "echo hi");
         });
     }
 }
