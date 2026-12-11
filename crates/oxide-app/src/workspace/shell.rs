@@ -18,9 +18,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Axis, Bounds, ClipboardItem, Context, Empty, Entity,
     FocusHandle, HoverListenerMode, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Pixels, Point, Render, StatefulInteractiveElement as _, StyleRefinement,
-    Styled as _, Subscription, TestSupportExt as _, Window, div, img, px, relative,
-    transparent_black,
+    MouseButton, ParentElement as _, Pixels, Point, Render, StatefulInteractiveElement as _,
+    StyleRefinement, Styled as _, Subscription, TestSupportExt as _, Window, div, img, px,
+    relative, transparent_black,
 };
 
 use super::model::{RightTool, TerminalTab, WorkspaceModel};
@@ -1214,6 +1214,7 @@ impl WorkspaceShell {
 
         let model_select = self.model.clone();
         let model_close = self.model.clone();
+        let model_middle_close = self.model.clone();
         let model_ctx_new = self.model.clone();
         let model_ctx_add = self.model.clone();
         let model_ctx_close = self.model.clone();
@@ -1307,6 +1308,17 @@ impl WorkspaceShell {
                     }
                 }),
             )
+            .when(!is_renaming, |row| {
+                row.on_mouse_down(MouseButton::Middle, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_up(MouseButton::Middle, move |_, window, cx| {
+                    cx.stop_propagation();
+                    model_middle_close.update(cx, |m, cx| {
+                        m.request_close_terminal(tab_id, window, cx);
+                    });
+                })
+            })
             .context_menu(move |menu, _, _| {
                 let weak_rename = shell_weak.clone();
                 let m_new = model_ctx_new.clone();

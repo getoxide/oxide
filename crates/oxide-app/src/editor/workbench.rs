@@ -6771,6 +6771,7 @@ impl Render for CodeWorkbenchView {
                                 let is_dirty = tab.dirty;
                                 let is_unpinned = tab.unpinned;
                                 let p_select = path.clone();
+                                let p_middle_close = path.clone();
                                 let p_close = path.clone();
                                 let p_ctx = path;
                                 let tab_group: SharedString = format!("code-tab-grp-{idx}").into();
@@ -6778,6 +6779,7 @@ impl Render for CodeWorkbenchView {
 
                                 h_flex()
                                     .id(("code-tab", idx))
+                                    .test_support()
                                     .group(tab_group.clone())
                                     .relative()
                                     .px_3()
@@ -6799,6 +6801,16 @@ impl Render for CodeWorkbenchView {
                                             );
                                         },
                                     ))
+                                    .on_mouse_down(MouseButton::Middle, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_mouse_up(
+                                        MouseButton::Middle,
+                                        cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.request_close_tab(&p_middle_close, window, cx);
+                                        }),
+                                    )
                                     .context_menu(move |menu, _, _| {
                                         let pc1 = p_ctx.clone();
                                         let pc2 = p_ctx.clone();
