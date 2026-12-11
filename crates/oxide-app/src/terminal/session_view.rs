@@ -6732,6 +6732,16 @@ mod tests {
         view.update(window, |v, cx| start_block(v, "ssh user@prod", cx));
         window.run_until_parked();
 
+        // Render once first so `fullscreen_parser` is sized to the test viewport width before we wrap a URL.
+        let origin = window.update(|window, cx| {
+            use gpui_kit::test::TestWindowExt as _;
+            window.render_frame(cx);
+            window
+                .find(("terminal-alt-container", 104u32))
+                .bounds()
+                .origin
+        });
+
         // Feed an OSC 8 link, several disallowed OSC 8 links, and a soft-wrapped plain HTTPS URL.
         let cols = view.read_with(window, |v, _| v.fullscreen_parser.screen().size().1.get());
         let pad = "a".repeat(usize::from(cols).saturating_add(4));
@@ -6747,16 +6757,11 @@ mod tests {
                  {wrapped_url}\r\n"
             ),
         );
-        window.run_until_parked();
-
-        let origin = window.update(|window, cx| {
+        window.update(|window, cx| {
             use gpui_kit::test::TestWindowExt as _;
             window.render_frame(cx);
-            window
-                .find(("terminal-alt-container", 104u32))
-                .bounds()
-                .origin
         });
+        window.run_until_parked();
         let line_h = px(view.read_with(window, |v, cx| v.current_terminal_line_height(cx)));
         let cell_w = px(8.0);
         let mods = crate::terminal::grid_element::link_modifiers();
@@ -7342,8 +7347,7 @@ mod tests {
         for _ in 0..4 {
             window.executor().advance_clock(Duration::from_millis(16));
             window.update(|w, cx| {
-                use gpui_kit::test::TestWindowExt as _;
-                w.render_frame(cx);
+                w.simulate_next_frame(cx);
             });
             window.run_until_parked();
         }
@@ -7357,8 +7361,7 @@ mod tests {
         for _ in 0..4 {
             window.executor().advance_clock(Duration::from_millis(16));
             window.update(|w, cx| {
-                use gpui_kit::test::TestWindowExt as _;
-                w.render_frame(cx);
+                w.simulate_next_frame(cx);
             });
             window.run_until_parked();
         }
