@@ -12,3 +12,11 @@ use crate::imp::env as imp;
 pub fn inherit_login_shell_path() {
     imp::inherit_login_shell_path();
 }
+
+/// Returns the platform's fallback OpenSSH client binary when `ssh` is not on `PATH`
+/// (on Windows, `%SystemRoot%\System32\OpenSSH\ssh.exe` if present on disk).
+///
+/// Returns `None` on macOS and Linux, where `ssh` is expected on `PATH`.
+pub fn fallback_ssh_executable() -> Option<std::path::PathBuf> {
+    imp::fallback_ssh_executable()
+}

@@ -413,6 +413,7 @@ impl WorkspaceModel {
         }
         let storage = &CoreGlobal::read(cx).storage;
         storage.remove(&keys::terminal_session(&tab_id.to_string()));
+        storage.remove(&keys::terminal_history(&tab_id.to_string()));
         self.persist_session(storage);
         cx.notify();
     }
@@ -1029,6 +1030,42 @@ mod tests {
         assert!(
             both.contains("Still running in your terminals: node."),
             "{both}"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn closing_a_terminal_clears_its_history_but_keeps_global_history(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::AppContext as _;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let storage = UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::init_app(&core, storage.clone(), cx);
+        });
+
+        let model = cx.new(WorkspaceModel::new);
+        cx.run_until_parked();
+
+        storage.write(&keys::terminal_session("1"), &"session".to_string());
+        storage.write(&keys::terminal_history("1"), &vec!["echo tab1".to_string()]);
+        storage.write(keys::TERMINAL_HISTORY, &vec!["echo global".to_string()]);
+
+        model.update(cx, |m, cx| {
+            m.close_terminal(1, cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(storage.read::<String>(&keys::terminal_session("1")), None);
+        assert_eq!(
+            storage.read::<Vec<String>>(&keys::terminal_history("1")),
+            None
+        );
+        assert_eq!(
+            storage.read::<Vec<String>>(keys::TERMINAL_HISTORY),
+            Some(vec!["echo global".to_string()])
         );
     }
 }

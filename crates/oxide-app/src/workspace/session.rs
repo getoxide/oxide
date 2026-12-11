@@ -65,6 +65,7 @@ pub fn set_restore_session(storage: &UiStorage, enabled: bool) {
     if !enabled {
         storage.remove(keys::SESSION);
         storage.remove_with_prefix("oxide:terminal-session:");
+        storage.remove_with_prefix_except("oxide:terminal-history:", keys::TERMINAL_HISTORY);
     }
 }
 
@@ -82,6 +83,7 @@ pub fn read_session(storage: &UiStorage) -> Option<SessionSnapshot> {
     });
     if snapshot.terminals.tabs.is_empty() {
         storage.remove_with_prefix("oxide:terminal-session:");
+        storage.remove_with_prefix_except("oxide:terminal-history:", keys::TERMINAL_HISTORY);
         return None;
     }
     if !snapshot
@@ -132,10 +134,22 @@ mod tests {
             folded: vec![],
         };
         write_session(&storage, &snap);
+        storage.write(&keys::terminal_session("1"), &"session".to_string());
+        storage.write(&keys::terminal_history("1"), &vec!["echo hi".to_string()]);
+        storage.write(keys::TERMINAL_HISTORY, &vec!["echo global".to_string()]);
         assert!(read_session(&storage).is_some());
 
         set_restore_session(&storage, false);
         assert!(read_session(&storage).is_none());
+        assert_eq!(storage.read::<String>(&keys::terminal_session("1")), None);
+        assert_eq!(
+            storage.read::<Vec<String>>(&keys::terminal_history("1")),
+            None
+        );
+        assert_eq!(
+            storage.read::<Vec<String>>(keys::TERMINAL_HISTORY),
+            Some(vec!["echo global".to_string()])
+        );
     }
 
     #[test]

@@ -64,7 +64,7 @@ use crate::theme::{FontRole, OxideTheme};
 use crate::workspace::model::WorkspaceModel;
 
 const SEARCH_DELAY_MS: u64 = 350;
-const AUTO_REFRESH_SECS: u64 = 60;
+const AUTO_REFRESH_SECS: u64 = 15;
 const CHECKS_FAST_POLL_SECS: u64 = 6;
 const UNKNOWN_MERGE_STATE_MAX_POLLS: u32 = 10;
 /// How long the list keeps polling quickly for conflicts GitHub is still computing.
@@ -323,7 +323,7 @@ pub struct PullRequestsSurface {
     checks_open: bool,
     /// Progress of the job list height transition, 0 (closed) to 1 (open).
     checks_anim: f32,
-    _checks_anim_task: Option<Task<()>>,
+    checks_anim_gen: u64,
     title_expanded: bool,
     copied_link: bool,
     _copy_reset_task: Option<Task<()>>,
@@ -548,7 +548,7 @@ impl PullRequestsSurface {
             description_open: false,
             checks_open: false,
             checks_anim: 0.0,
-            _checks_anim_task: None,
+            checks_anim_gen: 0,
             title_expanded: false,
             copied_link: false,
             _copy_reset_task: None,
@@ -650,29 +650,35 @@ impl PullRequestsSurface {
         self.active = active;
         if active && let Some(pid) = self.project_id {
             let needs_poll = match self.mode {
-                PrMode::List => {
-                    let key = self.list_cache_key(cx);
-                    GithubProjectCache::try_entity(cx).is_none_or(|c| {
-                        let cache = c.read(cx);
-                        if cache.is_prefetching(pid) {
-                            return false;
-                        }
-                        match cache.get_prs_list(pid, &key) {
-                            Some((_, at)) => !GithubProjectCache::is_fresh(*at),
-                            None => true,
-                        }
-                    })
-                }
-                PrMode::Detail(num) => GithubProjectCache::try_entity(cx).is_none_or(|c| {
-                    c.read(cx)
-                        .get_pr_detail(pid, num)
-                        .is_none_or(|(_, at)| !GithubProjectCache::is_fresh(*at))
-                }),
+                PrMode::List => GithubProjectCache::try_entity(cx)
+                    .is_none_or(|c| !c.read(cx).is_prefetching(pid)),
+                PrMode::Detail(_) => true,
                 PrMode::Create => false,
             };
             if needs_poll {
                 self.silent_poll(cx);
             }
+        }
+    }
+
+    /// Triggers a background refresh if this surface is currently active and bound to a project.
+    pub fn poll_if_active(&mut self, cx: &mut Context<Self>) {
+        if self.active && self.project_id.is_some() {
+            self.silent_poll(cx);
+        }
+    }
+
+    /// Invalidates cached PR lists after an external `gh pr` mutation (e.g. from a terminal)
+    /// and refreshes immediately if this surface is active on the matching project.
+    pub fn on_external_pr_mutation(&mut self, project_id: Option<u32>, cx: &mut Context<Self>) {
+        let target_pid = project_id.or(self.project_id);
+        if let Some(pid) = target_pid
+            && let Some(cache) = GithubProjectCache::try_entity(cx)
+        {
+            cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
+        }
+        if self.active && (project_id.is_none() || project_id == self.project_id) {
+            self.silent_poll(cx);
         }
     }
 
@@ -994,7 +1000,7 @@ impl PullRequestsSurface {
         self.description_open = false;
         self.checks_open = false;
         self.checks_anim = 0.0;
-        self._checks_anim_task = None;
+        self.checks_anim_gen = self.checks_anim_gen.wrapping_add(1);
         self.title_expanded = false;
         self.auto_merge = false;
         self.manual_merge_chosen = false;
@@ -1016,7 +1022,7 @@ impl PullRequestsSurface {
             self.description_open = false;
             self.checks_open = false;
             self.checks_anim = 0.0;
-            self._checks_anim_task = None;
+            self.checks_anim_gen = self.checks_anim_gen.wrapping_add(1);
             self.auto_merge = false;
             self.manual_merge_chosen = false;
             self.merge_menu_open = false;
@@ -1368,6 +1374,36 @@ impl PullRequestsSurface {
         .detach();
     }
 
+    fn insert_created_pr(&mut self, pid: u32, pr: &PullRequest, cx: &mut Context<Self>) {
+        let search_empty = self.search_input.read(cx).value().trim().is_empty();
+        if self.project_id == Some(pid)
+            && search_empty
+            && !self.prs.iter().any(|existing| existing.number == pr.number)
+        {
+            self.prs.insert(0, pr.clone());
+            self.pr_list_generation = self.pr_list_generation.wrapping_add(1);
+        }
+        if let Some(cache) = GithubProjectCache::try_entity(cx) {
+            cache.update(cx, |c, _| {
+                let mut updated_lists = Vec::new();
+                for mine in [false, true] {
+                    let key = (mine, String::new());
+                    if let Some((list, _)) = c.get_prs_list(pid, &key) {
+                        let mut next = list.clone();
+                        if !next.iter().any(|existing| existing.number == pr.number) {
+                            next.insert(0, pr.clone());
+                        }
+                        updated_lists.push((key, next));
+                    }
+                }
+                c.invalidate_prs_lists(pid);
+                for (key, next) in updated_lists {
+                    c.put_prs_list(pid, key, next);
+                }
+            });
+        }
+    }
+
     fn submit_create(&mut self, cx: &mut Context<Self>) {
         let Some(pid) = self.project_id else {
             return;
@@ -1396,11 +1432,8 @@ impl PullRequestsSurface {
                 this.submitting = false;
                 match result {
                     Ok(pr) => {
-                        if let Some(cache) = GithubProjectCache::try_entity(cx) {
-                            cache.update(cx, |c, _| c.invalidate_prs_lists(pid));
-                        }
+                        this.insert_created_pr(pid, &pr, cx);
                         this.open_detail(pr.number, cx);
-                        this.load_list(cx);
                     }
                     Err(err) => {
                         this.error = Some(format_create_pr_error(&err.to_string()));
@@ -1675,36 +1708,60 @@ impl PullRequestsSurface {
         }
     }
 
-    /// Opens or closes the job list with a single eased height transition (about 250 ms).
-    fn toggle_checks(&mut self, cx: &mut Context<Self>) {
+    /// Opens or closes the job list with a smooth, monitor-refresh-rate height transition.
+    fn toggle_checks(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.checks_open = !self.checks_open;
+        self.checks_anim_gen = self.checks_anim_gen.wrapping_add(1);
         let target = if self.checks_open { 1.0_f32 } else { 0.0 };
-        let mut last = std::time::Instant::now();
-        self._checks_anim_task = Some(cx.spawn(async move |weak, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
-                let done = weak
-                    .update(cx, |this, cx| {
-                        let now = std::time::Instant::now();
-                        let step = now.duration_since(last).as_secs_f32() / 0.25;
-                        last = now;
-                        this.checks_anim = if target > this.checks_anim {
-                            (this.checks_anim + step).min(target)
-                        } else {
-                            (this.checks_anim - step).max(target)
-                        };
-                        this.remeasure_slot(PrDetailSlot::MergeBox);
-                        cx.notify();
-                        this.checks_anim == target
-                    })
-                    .unwrap_or(true);
-                if done {
-                    break;
-                }
+        if cx.reduce_motion() {
+            self.checks_anim = target;
+            self.remeasure_slot(PrDetailSlot::MergeBox);
+            cx.notify();
+            return;
+        }
+        let anim_gen = self.checks_anim_gen;
+        let start = self.checks_anim;
+        let started_at = std::time::Instant::now();
+        Self::schedule_checks_anim_frame(
+            cx.entity().downgrade(),
+            anim_gen,
+            start,
+            target,
+            started_at,
+            window,
+        );
+    }
+
+    fn schedule_checks_anim_frame(
+        weak: gpui_kit::WeakEntity<Self>,
+        anim_gen: u64,
+        start: f32,
+        target: f32,
+        started_at: std::time::Instant,
+        window: &Window,
+    ) {
+        const DURATION_SECS: f32 = 0.22;
+        window.on_next_frame(move |window, cx| {
+            let should_continue = weak
+                .update(cx, |this, cx| {
+                    if this.checks_anim_gen != anim_gen {
+                        return false;
+                    }
+                    let t = (started_at.elapsed().as_secs_f32() / DURATION_SECS).clamp(0.0, 1.0);
+                    this.checks_anim = if t >= 1.0 {
+                        target
+                    } else {
+                        start + (target - start) * t
+                    };
+                    this.remeasure_slot(PrDetailSlot::MergeBox);
+                    cx.notify();
+                    t < 1.0
+                })
+                .unwrap_or(false);
+            if should_continue {
+                Self::schedule_checks_anim_frame(weak, anim_gen, start, target, started_at, window);
             }
-        }));
+        });
     }
 
     fn remeasure_slot(&mut self, slot: PrDetailSlot) {
@@ -3523,24 +3580,28 @@ impl PullRequestsSurface {
         let header = h_flex()
             .w_full()
             .px_3()
-            .py_3()
-            .gap_3()
+            .py_2()
+            .gap_2p5()
             .items_center()
             .bg(palette.tint(verdict_color, 0.08))
             .child(
                 Icon::new(verdict_icon)
-                    .size(px(28.0))
+                    .size(px(18.0))
                     .text_color(verdict_color)
                     .flex_shrink_0(),
             )
             .child(
-                v_flex()
+                h_flex()
                     .flex_1()
                     .min_w_0()
+                    .flex_wrap()
+                    .gap_x_2()
+                    .gap_y_0p5()
+                    .items_baseline()
                     .child(
                         div()
-                            .text_size(px(18.0))
-                            .font_bold()
+                            .text_sm()
+                            .font_semibold()
                             .text_color(if mb.verdict == Verdict::Draft {
                                 palette.text_bright
                             } else {
@@ -3593,7 +3654,9 @@ impl PullRequestsSurface {
                     .when(expandable, |r| {
                         r.cursor_pointer()
                             .hover(|s| s.bg(palette.tint(color, 0.12)))
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_checks(cx)))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_checks(window, cx)),
+                            )
                     })
                     .child(
                         div()
@@ -4735,6 +4798,48 @@ mod tests {
             surface.read_with(cx, |s, _| {
                 assert_eq!(s.copied_branch, None);
             });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn insert_created_pr_updates_list_and_cache_immediately(cx: &mut gpui_kit::TestAppContext) {
+        let (_temp, handle, surface) = setup_surface(cx);
+
+        cx.update_window(handle, |_, window, cx| {
+            GithubProjectCache::try_entity(cx)
+                .expect("cache global")
+                .update(cx, |cache, _| {
+                    cache.put_state(
+                        1,
+                        IssuesState {
+                            availability: GithubAvailability::Ready,
+                            guidance: None,
+                        },
+                    );
+                    cache.put_prs_list(1, (false, String::new()), vec![sample_pr(1, "PR One")]);
+                });
+
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+                s.insert_created_pr(1, &sample_pr(2, "PR Two"), cx);
+            });
+            window.render_frame(cx);
+
+            assert!(window.try_find("pr-row-2").is_some());
+            assert!(window.try_find("pr-row-1").is_some());
+
+            let cache = GithubProjectCache::try_entity(cx).expect("cache global");
+            let cached = cache
+                .read(cx)
+                .get_prs_list(1, &(false, String::new()))
+                .expect("cached list")
+                .0
+                .clone();
+            assert_eq!(
+                cached.iter().map(|p| p.number).collect::<Vec<_>>(),
+                vec![2, 1]
+            );
         })
         .unwrap();
     }

@@ -13,6 +13,7 @@ The sidebar showed one still blue dot for any running command, so an agent CLI w
 - A program that sends OSC 7501 (the Program Status Protocol) reports is believed, and Oxide answers its `7501;?` query. Claude Code, Codex, OpenCode and Antigravity CLI do so with no configuration. A turn that ends in `idle` instead of `done` is done.
 - Any other command is working while it runs and, when it ends, done (exit 0) or failed; exit 130, the user's own Ctrl+C, leaves nothing.
 - A recognised agent CLI that sends no report has no mark while it runs: being open is not working.
+- An open interactive SSH session without OSC 7501 reports has no `working` mark while open: sitting at a remote shell is not working.
 - The status is never read from screen text or window titles (recognising which agent runs, ADR-0028, may use them), and Oxide adds no launch flags, hooks or provider configuration. The status changes only how the row looks.
 
 ## Considered options

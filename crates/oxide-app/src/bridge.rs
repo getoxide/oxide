@@ -634,14 +634,15 @@ mod tests {
             }),
             space_available: Condvar::new(),
         });
-        let handle =
-            spawn_byte_bridge_reader(rx, Arc::clone(&queue)).expect("spawn byte bridge reader");
-
         let payload_chunk = vec![b'x'; 16 * 1024];
         for _ in 0..64 {
             tx.send(payload_chunk.clone()).expect("send");
         }
         drop(tx);
+
+        // Spawn after queuing so the reader sees all chunks without racing the producer thread.
+        let handle =
+            spawn_byte_bridge_reader(rx, Arc::clone(&queue)).expect("spawn byte bridge reader");
         handle.join().expect("byte bridge reader should exit");
 
         let guard = queue.state.lock_recover();

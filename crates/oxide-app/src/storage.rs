@@ -249,6 +249,19 @@ impl UiStorage {
         self.notify_dirty();
     }
 
+    /// Removes all keys starting with `prefix`, keeping `keep` if present.
+    pub fn remove_with_prefix_except(&self, prefix: &str, keep: &str) {
+        {
+            let mut guard = self.inner.state.lock_recover();
+            let before = guard.len();
+            guard.retain(|k, _| k == keep || !k.starts_with(prefix));
+            if guard.len() == before {
+                return;
+            }
+        }
+        self.notify_dirty();
+    }
+
     fn notify_dirty(&self) {
         let Some(worker) = self.inner.worker.as_ref() else {
             return;
@@ -321,6 +334,29 @@ mod tests {
         storage.flush_sync();
         let reopened = UiStorage::open(dir.path());
         assert_eq!(reopened.read::<bool>(keys::RESTORE_SESSION), Some(true));
+    }
+
+    #[test]
+    fn remove_with_prefix_except_preserves_excluded_key() {
+        let storage = UiStorage::in_memory();
+        storage.write(keys::TERMINAL_HISTORY, &vec!["global".to_string()]);
+        storage.write(&keys::terminal_history("1"), &vec!["tab1".to_string()]);
+        storage.write(&keys::terminal_history("2"), &vec!["tab2".to_string()]);
+
+        storage.remove_with_prefix_except("oxide:terminal-history:", keys::TERMINAL_HISTORY);
+
+        assert_eq!(
+            storage.read::<Vec<String>>(keys::TERMINAL_HISTORY),
+            Some(vec!["global".to_string()])
+        );
+        assert_eq!(
+            storage.read::<Vec<String>>(&keys::terminal_history("1")),
+            None
+        );
+        assert_eq!(
+            storage.read::<Vec<String>>(&keys::terminal_history("2")),
+            None
+        );
     }
 
     #[test]

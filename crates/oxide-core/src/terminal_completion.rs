@@ -26,6 +26,7 @@ pub fn complete(
     line: &str,
     cursor: usize,
     cwd: &str,
+    user_home: &Path,
 ) -> Result<TerminalCompletion> {
     if line.len() > 64 * 1024 || cursor > line.encode_utf16().count() {
         return Err(Error::Terminal("Invalid completion position.".into()));
@@ -38,6 +39,9 @@ pub fn complete(
             replacement_length: 0,
             matches: Vec::new(),
         });
+    }
+    if let Some(ssh) = ssh_host_completion(line, cursor, user_home) {
+        return Ok(ssh);
     }
     static SEQUENCE: AtomicU32 = AtomicU32::new(1);
     let token = SEQUENCE.fetch_add(1, Ordering::Relaxed);
@@ -84,6 +88,247 @@ pub fn complete(
     Err(Error::Terminal(
         "Shell completion timed out. Try Tab again when the shell is idle.".into(),
     ))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SshCommand {
+    Ssh,
+    Scp,
+    Sftp,
+    Mosh,
+}
+
+impl SshCommand {
+    fn from_token(token: &str) -> Option<Self> {
+        let base = token.rsplit(['/', '\\']).next().unwrap_or(token);
+        let name = base
+            .strip_suffix(".exe")
+            .or_else(|| base.strip_suffix(".EXE"))
+            .unwrap_or(base);
+        match name {
+            "ssh" => Some(Self::Ssh),
+            "scp" => Some(Self::Scp),
+            "sftp" => Some(Self::Sftp),
+            "mosh" => Some(Self::Mosh),
+            _ => None,
+        }
+    }
+
+    fn takes_value(self, flag: &str) -> bool {
+        if !flag.starts_with('-') || flag == "--" || flag == "-" {
+            return false;
+        }
+        if flag.starts_with("--") {
+            return self == Self::Mosh
+                && matches!(
+                    flag,
+                    "--port"
+                        | "--ssh"
+                        | "--bind-server"
+                        | "--family"
+                        | "--client"
+                        | "--server"
+                        | "--predict"
+                );
+        }
+        // Single-dash flags: if the final character in `-...x` is a value-taking option,
+        // the next token holds its argument (e.g. `-p 2222`, `-vp 2222`).
+        let Some(last) = flag.chars().last() else {
+            return false;
+        };
+        match self {
+            Self::Ssh => crate::ssh_upload::SSH_VALUE_FLAGS.contains(&last),
+            Self::Scp => matches!(last, 'c' | 'D' | 'F' | 'i' | 'J' | 'l' | 'o' | 'P' | 'S'),
+            Self::Sftp => matches!(
+                last,
+                'b' | 'B' | 'c' | 'D' | 'F' | 'i' | 'J' | 'l' | 'o' | 'P' | 'R' | 'S' | 's'
+            ),
+            Self::Mosh => last == 'p',
+        }
+    }
+}
+
+struct ShellToken {
+    start: usize,
+    text: String,
+}
+
+/// Splits `input` (the command line up to `cursor`) into the tokens of the last simple command
+/// (after any unquoted `;`, `|`, `&&`, `||`) plus the byte start offset of the token at `cursor`.
+fn tokenize_simple_command(input: &str) -> (Vec<ShellToken>, usize) {
+    let mut tokens: Vec<ShellToken> = Vec::new();
+    let mut current = String::new();
+    let mut current_start: Option<usize> = None;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut chars = input.char_indices().peekable();
+
+    while let Some((i, ch)) = chars.next() {
+        if escaped {
+            escaped = false;
+            if current_start.is_none() {
+                current_start = Some(i);
+            }
+            current.push(ch);
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            if current_start.is_none() {
+                current_start = Some(i);
+            }
+            continue;
+        }
+        if Some(ch) == quote {
+            quote = None;
+            continue;
+        }
+        if quote.is_none() && (ch == '\'' || ch == '"') {
+            quote = Some(ch);
+            if current_start.is_none() {
+                current_start = Some(i);
+            }
+            continue;
+        }
+        if quote.is_none() && (ch == ';' || ch == '|' || ch == '&') {
+            // Command separator (`;`, `|`, `||`, `&&`): start a fresh simple command.
+            if (ch == '|' || ch == '&')
+                && let Some((_, next)) = chars.peek()
+                && *next == ch
+            {
+                chars.next();
+            }
+            tokens.clear();
+            current.clear();
+            current_start = None;
+            continue;
+        }
+        if quote.is_none() && ch.is_whitespace() {
+            if let Some(start) = current_start.take() {
+                tokens.push(ShellToken {
+                    start,
+                    text: std::mem::take(&mut current),
+                });
+            }
+            continue;
+        }
+        if current_start.is_none() {
+            current_start = Some(i);
+        }
+        current.push(ch);
+    }
+
+    let word_start = current_start.unwrap_or(input.len());
+    if current_start.is_some() {
+        tokens.push(ShellToken {
+            start: word_start,
+            text: current,
+        });
+    }
+    (tokens, word_start)
+}
+
+fn utf16_offset_to_byte_index(line: &str, cursor: usize) -> usize {
+    let mut units = 0;
+    line.char_indices()
+        .find_map(|(i, ch)| {
+            if units == cursor {
+                Some(i)
+            } else {
+                units += ch.len_utf16();
+                None
+            }
+        })
+        .unwrap_or(line.len())
+}
+
+fn ssh_host_completion(line: &str, cursor: usize, user_home: &Path) -> Option<TerminalCompletion> {
+    let end = utf16_offset_to_byte_index(line, cursor);
+    let input = &line[..end];
+    let (tokens, word_start) = tokenize_simple_command(input);
+    let ends_with_token = tokens
+        .last()
+        .is_some_and(|t| t.start == word_start && word_start < input.len());
+    let (preceding, current_word) = if ends_with_token {
+        let split = tokens.len() - 1;
+        (&tokens[..split], tokens[split].text.as_str())
+    } else {
+        (tokens.as_slice(), "")
+    };
+
+    let preceding_texts: Vec<&str> = preceding.iter().map(|t| t.text.as_str()).collect();
+    let cmd_idx = crate::ssh_upload::strip_command_wrappers(&preceding_texts);
+    let cmd_token = preceding.get(cmd_idx)?;
+    let cmd = SshCommand::from_token(&cmd_token.text)?;
+
+    let mut after_double_dash = false;
+    let mut expecting_flag_value = false;
+    let mut positional_count = 0usize;
+
+    for arg in &preceding[cmd_idx + 1..] {
+        if expecting_flag_value {
+            expecting_flag_value = false;
+            continue;
+        }
+        if !after_double_dash && arg.text == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash && arg.text.starts_with('-') {
+            expecting_flag_value = cmd.takes_value(&arg.text);
+            continue;
+        }
+        positional_count += 1;
+    }
+
+    if expecting_flag_value {
+        return None;
+    }
+    if !after_double_dash && current_word.starts_with('-') {
+        return None;
+    }
+    if cmd != SshCommand::Scp && positional_count > 0 {
+        return None;
+    }
+    if current_word.contains(['/', '\\', ':'])
+        || current_word.starts_with('~')
+        || current_word.starts_with('.')
+    {
+        return None;
+    }
+
+    let (replace_byte_start, host_prefix) = if let Some((_, prefix)) = current_word.split_once('@')
+        && let Some(at_offset) = input[word_start..].find('@')
+    {
+        (word_start + at_offset + 1, prefix)
+    } else {
+        (word_start, current_word)
+    };
+
+    let mut matches: Vec<TerminalMatch> = crate::ssh_config::parse_hosts(user_home)
+        .into_iter()
+        .filter(|host| host.starts_with(host_prefix))
+        .map(|host| TerminalMatch {
+            text: host.clone(),
+            label: host,
+            detail: "SSH Host".into(),
+        })
+        .collect();
+    matches.sort_by(|a, b| a.text.cmp(&b.text));
+    matches.dedup_by(|a, b| a.text == b.text);
+    matches.truncate(200);
+
+    if cmd == SshCommand::Scp && matches.is_empty() {
+        return None;
+    }
+
+    let replacement_index = input[..replace_byte_start].encode_utf16().count();
+    let replacement_length = cursor - replacement_index;
+    Some(TerminalCompletion {
+        replacement_index,
+        replacement_length,
+        matches,
+    })
 }
 
 /// Files and commands of `path_var` (Oxide's own `PATH`, not the shell's), without evaluating
@@ -237,5 +482,83 @@ mod tests {
         let result = path_completion("", 0, root.path(), Some(bin.path().as_os_str()));
         let texts: Vec<&str> = result.matches.iter().map(|m| m.text.as_str()).collect();
         assert_eq!(texts, ["2to3-3.12"]);
+    }
+
+    #[test]
+    fn ssh_completes_matching_host_aliases_from_ssh_config() {
+        let home = tempfile::tempdir().unwrap();
+        let ssh_dir = home.path().join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::write(
+            ssh_dir.join("config"),
+            "Host prod prod-eu staging\nHost *\n",
+        )
+        .unwrap();
+
+        let result = ssh_host_completion("ssh pr", 6, home.path()).unwrap();
+        let texts: Vec<&str> = result.matches.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(result.replacement_index, 4);
+        assert_eq!(result.replacement_length, 2);
+        assert_eq!(texts, ["prod", "prod-eu"]);
+    }
+
+    #[test]
+    fn supports_scp_sftp_mosh_leading_flags_and_user_at_prefix() {
+        let home = tempfile::tempdir().unwrap();
+        let ssh_dir = home.path().join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::write(ssh_dir.join("config"), "Host prod staging\n").unwrap();
+
+        for line in [
+            "ssh -p 2222 pr",
+            "ssh -v -l deploy pr",
+            "ssh -- pr",
+            "scp pr",
+            "scp local.txt pr",
+            "sftp pr",
+            "mosh --port 60001 pr",
+            "echo hi && ssh pr",
+        ] {
+            let result = ssh_host_completion(line, line.len(), home.path()).unwrap();
+            let texts: Vec<&str> = result.matches.iter().map(|m| m.text.as_str()).collect();
+            assert_eq!(texts, ["prod"], "for line `{line}`");
+            assert_eq!(
+                result.replacement_index,
+                line.len() - 2,
+                "for line `{line}`"
+            );
+            assert_eq!(result.replacement_length, 2, "for line `{line}`");
+        }
+
+        let user_at = "ssh deploy@pr";
+        let result = ssh_host_completion(user_at, user_at.len(), home.path()).unwrap();
+        let texts: Vec<&str> = result.matches.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["prod"]);
+        assert_eq!(result.replacement_index, "ssh deploy@".len());
+        assert_eq!(result.replacement_length, 2);
+    }
+
+    #[test]
+    fn non_host_arguments_and_non_ssh_commands_fall_back_to_normal_completion() {
+        let home = tempfile::tempdir().unwrap();
+        let ssh_dir = home.path().join(".ssh");
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::write(ssh_dir.join("config"), "Host prod staging\n").unwrap();
+
+        for line in [
+            "ssh",
+            "cat pr",
+            "ssh -",
+            "ssh -i ",
+            "ssh -F conf",
+            "ssh prod ls ",
+            "ssh prod:/var/",
+            "sftp prod:/tmp/",
+        ] {
+            assert!(
+                ssh_host_completion(line, line.len(), home.path()).is_none(),
+                "expected None for `{line}`"
+            );
+        }
     }
 }
