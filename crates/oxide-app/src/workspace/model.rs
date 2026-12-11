@@ -16,6 +16,9 @@ use crate::bridge::{CoreGlobal, run_core};
 use crate::shared::github_cache::GithubProjectCache;
 use crate::storage::{UiStorage, keys};
 use crate::terminal::agent_icons::CliAgent;
+use crate::terminal::sidebar_entries::{
+    SidebarTopKey, reorder_project_terminal, reorder_top_level_entry,
+};
 use crate::terminal::status::TerminalStatus;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -546,6 +549,41 @@ impl WorkspaceModel {
         }
         self.persist_session(&CoreGlobal::read(cx).storage);
         cx.notify();
+    }
+
+    pub fn reorder_sidebar_entry(
+        &mut self,
+        source: SidebarTopKey,
+        target_slot: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !reorder_top_level_entry(&mut self.tabs, &self.projects, source, target_slot) {
+            return false;
+        }
+        self.persist_session(&CoreGlobal::read(cx).storage);
+        cx.notify();
+        true
+    }
+
+    pub fn reorder_project_terminal(
+        &mut self,
+        project_id: u32,
+        tab_id: u32,
+        target_slot: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !reorder_project_terminal(
+            &mut self.tabs,
+            &self.projects,
+            project_id,
+            tab_id,
+            target_slot,
+        ) {
+            return false;
+        }
+        self.persist_session(&CoreGlobal::read(cx).storage);
+        cx.notify();
+        true
     }
 
     pub fn add_terminal_as_project(&mut self, tab_id: u32, cx: &mut Context<Self>) {
@@ -1118,5 +1156,48 @@ mod tests {
             storage.read::<Vec<String>>(keys::TERMINAL_HISTORY),
             Some(vec!["echo global".to_string()])
         );
+    }
+
+    #[gpui_kit::test]
+    async fn reordering_terminals_persists_through_session_restore(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::AppContext as _;
+        use oxide_core::ProjectSummary;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let storage = UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::init_app(&core, storage.clone(), cx);
+        });
+
+        let model = cx.new(WorkspaceModel::new);
+        cx.run_until_parked();
+
+        model.update(cx, |m, cx| {
+            m.projects = vec![ProjectSummary {
+                id: 10,
+                name: "oxide".into(),
+                path: temp.path().display().to_string(),
+                hidden: false,
+                missing: false,
+                last_used: None,
+            }];
+            m.open_terminal(Some(10), cx);
+            m.open_terminal(Some(10), cx);
+            m.open_terminal(None, cx);
+            // Initial order: [1 (None), 2 (proj 10), 3 (proj 10), 4 (None)]
+            assert!(m.reorder_project_terminal(10, 3, 0, cx));
+            assert!(m.reorder_sidebar_entry(SidebarTopKey::Terminal(4), 0, cx));
+        });
+        cx.run_until_parked();
+
+        let restored = cx.new(WorkspaceModel::new);
+        cx.run_until_parked();
+        restored.read_with(cx, |m, _| {
+            let ids: Vec<u32> = m.tabs.iter().map(|t| t.id).collect();
+            assert_eq!(ids, vec![4, 1, 3, 2]);
+        });
     }
 }

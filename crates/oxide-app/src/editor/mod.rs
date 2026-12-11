@@ -45,9 +45,11 @@ pub(crate) fn spawn_watch_poll<T: 'static>(
             if let Some(handle) = window_handle.get() {
                 // `AsyncApp::update_window` uses `try_borrow_mut()`, so a re-entrant
                 // `RefCell` borrow skips this tick instead of panicking.
-                let _ = cx.update_window(handle, |_, _, app| {
-                    let _ = weak.update(app, |this, cx| on_tick(this, cx));
-                });
+                let _ = cx
+                    .update_window(handle, |_, _, app| {
+                        let _ = weak.update(app, |this, cx| on_tick(this, cx)).ok();
+                    })
+                    .ok();
             } else if weak.update(cx, |this, cx| on_tick(this, cx)).is_err() {
                 break;
             }
@@ -82,7 +84,7 @@ mod tests {
         let window = cx.add_window(|_, cx| {
             let ticks = t.clone();
             TestWatchView {
-                ticks: ticks.clone(),
+                ticks,
                 _task: spawn_watch_poll(
                     Duration::from_millis(100),
                     wh.clone(),

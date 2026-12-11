@@ -35,7 +35,7 @@ One of the two tools in the right dock: Issues or Pull request. They are plain G
 _Avoid_: Tab, pane, widget
 
 **Terminals view**:
-The top of the sidebar, above the **Files view**: the Terminals, in the order they were created. A Project shows up only through its Terminals: with one, as the first line of that Terminal's two-line row; with two or more, as a foldable group headed by its name, placed where its oldest Terminal is. A folded group shows its Terminal count and unfolds when one of its Terminals is selected. The selected Terminal's Project is marked with the accent. A group header offers New terminal here, Reveal, Copy path and Close all terminals.
+The top of the sidebar, above the **Files view**: the Terminals, initially in the order they were created. A Project shows up only through its Terminals: with one, as the first line of that Terminal's two-line row; with two or more, as a foldable group headed by its name, placed where its oldest Terminal is. Terminals within a Project group, Projects (whether single-Terminal, folded, or unfolded), and single open Terminals can be dragged to reorder, and **Session restore** preserves that order. A folded group shows its Terminal count and unfolds when one of its Terminals is selected. The selected Terminal's Project is marked with the accent. A group header offers New terminal here, Reveal, Copy path and Close all terminals.
 _Avoid_: Terminals tab, Projects view
 
 **Files view**:
