@@ -11394,3 +11394,249 @@ fn empty_terminal_centre_shows_projects_and_opens_on_click(cx: &mut TestAppConte
     })
     .expect("update window");
 }
+
+#[gpui_kit::test]
+fn sidebar_terminals_and_projects_reorder_via_drag_and_drop(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+    use oxide_app_lib::shortcuts::NextTerminal;
+    use oxide_app_lib::terminal::sidebar_entries::{SidebarEntry, SidebarTopKey, sidebar_entries};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let p1_dir = temp.path().join("alpha");
+    let p2_dir = temp.path().join("beta");
+    let p3_dir = temp.path().join("gamma");
+    std::fs::create_dir_all(&p1_dir).expect("create p1 dir");
+    std::fs::create_dir_all(&p2_dir).expect("create p2 dir");
+    std::fs::create_dir_all(&p3_dir).expect("create p3 dir");
+    let p1 = core
+        .add_project(p1_dir.to_str().expect("utf8 path"))
+        .expect("add p1");
+    let p2 = core
+        .add_project(p2_dir.to_str().expect("utf8 path"))
+        .expect("add p2");
+    let p3 = core
+        .add_project(p3_dir.to_str().expect("utf8 path"))
+        .expect("add p3");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        // Initial tab 1 is projectless. Add 3 tabs in p1, 2 tabs in p2, 1 tab in p3, and 1 projectless.
+        model.update(cx, |m, cx| {
+            m.open_terminal(Some(p1.id), cx); // 2
+            m.open_terminal(Some(p1.id), cx); // 3
+            m.open_terminal(Some(p1.id), cx); // 4
+            m.open_terminal(Some(p2.id), cx); // 5
+            m.open_terminal(Some(p2.id), cx); // 6
+            m.open_terminal(Some(p3.id), cx); // 7 (single-terminal project)
+            m.open_terminal(None, cx); // 8 (single projectless)
+        });
+        window.render_frame(cx);
+
+        // 1) Reorder terminals within multi-terminal Project p1: drag tab 2 below tab 4.
+        let from_2 = window.find(("sidebar-terminal", 2u32)).bounds().center();
+        let b4 = window.find(("sidebar-terminal", 4u32)).bounds();
+        let below_4 = point(b4.center().x, b4.bottom() - px(2.0));
+        window.drag(from_2, below_4, cx);
+        window.render_frame(cx);
+
+        model.read_with(cx, |m, _| {
+            let entries = sidebar_entries(&m.tabs, &m.projects);
+            let top_keys: Vec<SidebarTopKey> = entries.iter().map(SidebarEntry::top_key).collect();
+            assert_eq!(
+                top_keys,
+                vec![
+                    SidebarTopKey::Terminal(1),
+                    SidebarTopKey::Project(p1.id),
+                    SidebarTopKey::Project(p2.id),
+                    SidebarTopKey::Project(p3.id),
+                    SidebarTopKey::Terminal(8),
+                ]
+            );
+            match &entries[1] {
+                SidebarEntry::Group { tabs, .. } => {
+                    let ids: Vec<u32> = tabs.iter().map(|t| t.id).collect();
+                    assert_eq!(ids, vec![3, 4, 2]);
+                }
+                _ => panic!("expected p1 group"),
+            }
+        });
+
+        // Verify NextTerminal follows the new sidebar order.
+        model.update(cx, |m, cx| m.select_terminal(3, cx));
+        let focus = shell.read(cx).focus_handle().clone();
+        focus.focus(window, cx);
+        window.render_frame(cx);
+        focus.dispatch_action(&NextTerminal, window, cx);
+        window.render_frame(cx);
+        assert_eq!(model.read(cx).selected_tab_id, Some(4));
+        focus.dispatch_action(&NextTerminal, window, cx);
+        window.render_frame(cx);
+        assert_eq!(model.read(cx).selected_tab_id, Some(2));
+
+        // 2) Dragging child terminal of p1 outside p1 (onto p2) does NOT move it into p2.
+        let from_3 = window.find(("sidebar-terminal", 3u32)).bounds().center();
+        let onto_p2 = window.find(("sidebar-group", p2.id)).bounds().center();
+        window.drag(from_3, onto_p2, cx);
+        window.render_frame(cx);
+        model.read_with(cx, |m, _| {
+            let p1_ids: Vec<u32> = m
+                .tabs
+                .iter()
+                .filter(|t| t.project_id == Some(p1.id))
+                .map(|t| t.id)
+                .collect();
+            assert_eq!(p1_ids, vec![3, 4, 2]);
+        });
+
+        // 3) Reorder unfolded Project group p1 below Project group p2 by dragging group header.
+        let p1_header = window.find(("sidebar-group", p1.id)).bounds().center();
+        let b6 = window.find(("sidebar-terminal", 6u32)).bounds();
+        let p2_last = point(b6.center().x, b6.bottom() - px(2.0));
+        window.drag(p1_header, p2_last, cx);
+        window.render_frame(cx);
+
+        model.read_with(cx, |m, _| {
+            let entries = sidebar_entries(&m.tabs, &m.projects);
+            let top_keys: Vec<SidebarTopKey> = entries.iter().map(SidebarEntry::top_key).collect();
+            assert_eq!(
+                top_keys,
+                vec![
+                    SidebarTopKey::Terminal(1),
+                    SidebarTopKey::Project(p2.id),
+                    SidebarTopKey::Project(p1.id),
+                    SidebarTopKey::Project(p3.id),
+                    SidebarTopKey::Terminal(8),
+                ]
+            );
+        });
+
+        // 4) Fold p1 and reorder folded p1 above p2.
+        window.click(("sidebar-group", p1.id), cx);
+        window.render_frame(cx);
+        assert!(model.read(cx).folded_projects.contains(&p1.id));
+
+        let p1_folded_header = window.find(("sidebar-group", p1.id)).bounds().center();
+        let bp2 = window.find(("sidebar-group", p2.id)).bounds();
+        let above_p2 = point(bp2.center().x, bp2.top() + px(2.0));
+        window.drag(p1_folded_header, above_p2, cx);
+        window.render_frame(cx);
+
+        model.read_with(cx, |m, _| {
+            let entries = sidebar_entries(&m.tabs, &m.projects);
+            let top_keys: Vec<SidebarTopKey> = entries.iter().map(SidebarEntry::top_key).collect();
+            assert_eq!(
+                top_keys,
+                vec![
+                    SidebarTopKey::Terminal(1),
+                    SidebarTopKey::Project(p1.id),
+                    SidebarTopKey::Project(p2.id),
+                    SidebarTopKey::Project(p3.id),
+                    SidebarTopKey::Terminal(8),
+                ]
+            );
+        });
+
+        // 5) Reorder single open terminals: projectless tab 8 to top, and single-terminal project p3 above p2.
+        let from_8 = window.find(("sidebar-terminal", 8u32)).bounds().center();
+        let b1 = window.find(("sidebar-terminal", 1u32)).bounds();
+        let above_1 = point(b1.center().x, b1.top() + px(2.0));
+        window.drag(from_8, above_1, cx);
+        window.render_frame(cx);
+
+        let from_p3 = window.find(("sidebar-terminal", 7u32)).bounds().center();
+        let bp2_again = window.find(("sidebar-group", p2.id)).bounds();
+        let above_p2_again = point(bp2_again.center().x, bp2_again.top() + px(2.0));
+        window.drag(from_p3, above_p2_again, cx);
+        window.render_frame(cx);
+
+        let expected_top = vec![
+            SidebarTopKey::Terminal(8),
+            SidebarTopKey::Terminal(1),
+            SidebarTopKey::Project(p1.id),
+            SidebarTopKey::Project(p3.id),
+            SidebarTopKey::Project(p2.id),
+        ];
+        model.read_with(cx, |m, _| {
+            let entries = sidebar_entries(&m.tabs, &m.projects);
+            let top_keys: Vec<SidebarTopKey> = entries.iter().map(SidebarEntry::top_key).collect();
+            assert_eq!(top_keys, expected_top);
+        });
+
+        // Dragging outside the sidebar cancels without reordering.
+        let from_8_cancel = window.find(("sidebar-terminal", 8u32)).bounds().center();
+        window.drag(from_8_cancel, point(px(600.), from_8_cancel.y), cx);
+        window.render_frame(cx);
+        model.read_with(cx, |m, _| {
+            let entries = sidebar_entries(&m.tabs, &m.projects);
+            let top_keys: Vec<SidebarTopKey> = entries.iter().map(SidebarEntry::top_key).collect();
+            assert_eq!(top_keys, expected_top);
+        });
+
+        // 6) Verify live drop indicator appears mid-drag and disappears on release,
+        //    and click/double-click still work normally.
+        let start = window.find(("sidebar-terminal", 8u32)).bounds().center();
+        let b7 = window.find(("sidebar-terminal", 7u32)).bounds();
+        let target = point(b7.center().x, b7.bottom() - px(2.0));
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position: start,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: start + point(px(0.), px(12.)),
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::default(),
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position: target,
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::default(),
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(
+            window.try_find("sidebar-drop-indicator").is_some(),
+            "drop indicator must be visible while hovering a valid landing slot"
+        );
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                button: MouseButton::Left,
+                position: target,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(
+            window.try_find("sidebar-drop-indicator").is_none(),
+            "drop indicator must disappear after drop"
+        );
+
+        // Click selects terminal and double-click opens inline rename.
+        window.click(("sidebar-terminal", 1u32), cx);
+        window.render_frame(cx);
+        assert_eq!(model.read(cx).selected_tab_id, Some(1));
+        window.double_click(("sidebar-terminal", 1u32), cx);
+        window.render_frame(cx);
+        assert!(window.try_find("terminal-rename-input").is_some());
+    })
+    .expect("update window");
+}
