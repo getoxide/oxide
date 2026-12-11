@@ -588,6 +588,13 @@ fn active_oxide_control_path(
     if dir_str.len() + 42 > 104 {
         return None;
     }
+    let has_socket = std::fs::read_dir(dir)
+        .ok()
+        .and_then(|mut entries| entries.next())
+        .is_some();
+    if !has_socket {
+        return None;
+    }
     let control_path = dir.join("%C");
     let check_args = target.build_control_check_args(&control_path)?;
     let mut check_cmd = resolved_command(ssh_exe);
