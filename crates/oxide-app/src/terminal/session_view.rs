@@ -843,24 +843,29 @@ fn load_terminal_history(
         }
         return entries;
     }
-    restored
-        .map(|session| {
-            session
-                .blocks
-                .iter()
-                .map(|block| CommandHistory {
-                    command: block.command.clone(),
-                    at: block.at,
-                    exit_code: block.exit_code,
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    if let Some(session) = restored
+        && !session.blocks.is_empty()
+    {
+        return session
+            .blocks
+            .iter()
+            .map(|block| CommandHistory {
+                command: block.command.clone(),
+                at: block.at,
+                exit_code: block.exit_code,
+            })
+            .collect();
+    }
+    load_shared_history(storage)
 }
 
 fn record_shared_history_entry(storage: &UiStorage, entry: CommandHistory) {
     let mut shared = load_shared_history(storage);
+    let needs_sort = shared.last().is_some_and(|last| last.at > entry.at);
     shared.push(entry);
+    if needs_sort {
+        shared.sort_by_key(|e| e.at);
+    }
     if shared.len() > MAX_COMMAND_HISTORY {
         let excess = shared.len() - MAX_COMMAND_HISTORY;
         shared.drain(..excess);
@@ -1025,7 +1030,7 @@ impl TerminalSessionView {
         let history = if restore_session_enabled(&storage) {
             load_terminal_history(&storage, &tab_key, restored.as_ref())
         } else {
-            Vec::new()
+            load_shared_history(&storage)
         };
 
         let pty_rows = 24;
@@ -4961,7 +4966,10 @@ impl Render for TerminalSessionView {
                 let current = self.composer.read(cx).value().to_string();
                 let ghost = suggestion
                     .as_deref()
-                    .and_then(|s| s.strip_prefix(current.as_str()))
+                    .and_then(|s| {
+                        s.strip_prefix(current.as_str())
+                            .or_else(|| s.get(current.len()..))
+                    })
                     .filter(|rest| !rest.is_empty())
                     .map(str::to_string);
                 let menu_rows: Vec<AnyElement> = if let Some(menu) = &self.completion {
@@ -6619,7 +6627,8 @@ mod tests {
             assert_eq!(v.composer.read(cx).value(), "echo from-first");
         });
 
-        // A brand-new tab starts with empty per-terminal history while its modal still sees shared history.
+        // A brand-new tab starts with the merged chronological history from earlier terminals,
+        // supporting both Up/Down navigation and inline autocomplete.
         let tab3 = window.update(|window, cx| {
             cx.new(|cx| {
                 TerminalSessionView::new(
@@ -6637,10 +6646,43 @@ mod tests {
             })
         });
         tab3.read_with(window, |v, cx| {
-            assert!(v.history.is_empty());
+            assert_eq!(
+                v.history
+                    .iter()
+                    .map(|e| e.command.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["echo from-first", "echo from-second"]
+            );
             let shared = v.shared_history(cx);
             assert!(shared.iter().any(|e| e.command == "echo from-first"));
             assert!(shared.iter().any(|e| e.command == "echo from-second"));
+        });
+        tabs.update_in(window, |t, window, cx| {
+            t.active = tab3.clone();
+            tab3.update(cx, |v, cx| {
+                v.focus_composer(window, cx);
+            });
+            cx.notify();
+        });
+        window.run_until_parked();
+        window.simulate_keystrokes("up");
+        window.run_until_parked();
+        tab3.read_with(window, |v, cx| {
+            assert_eq!(v.composer.read(cx).value(), "echo from-second");
+        });
+        window.simulate_keystrokes("up");
+        window.run_until_parked();
+        tab3.read_with(window, |v, cx| {
+            assert_eq!(v.composer.read(cx).value(), "echo from-first");
+        });
+        tab3.update_in(window, |v, window, cx| {
+            v.composer.update(cx, |input, cx| {
+                set_command_line(input, "e", window, cx);
+            });
+        });
+        window.run_until_parked();
+        tab3.read_with(window, |v, cx| {
+            assert_eq!(v.inline_suggestion(cx).as_deref(), Some("echo from-second"));
         });
 
         // Reopening from disk restores each terminal's own history.
@@ -6713,6 +6755,18 @@ mod tests {
         let from_blocks = load_terminal_history(&storage, "401", Some(&restored));
         assert_eq!(from_blocks.len(), 1);
         assert_eq!(from_blocks[0].command, "echo block");
+
+        record_shared_history_entry(
+            &storage,
+            CommandHistory {
+                command: "echo shared".into(),
+                at: 150,
+                exit_code: Some(0),
+            },
+        );
+        let from_shared = load_terminal_history(&storage, "402", None);
+        assert_eq!(from_shared.len(), 1);
+        assert_eq!(from_shared[0].command, "echo shared");
 
         storage.write(
             &keys::terminal_history("401"),
