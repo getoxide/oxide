@@ -1,0 +1,496 @@
+//! Core integration and security negative tests for hardened SSH file upload (ADR-0016).
+
+mod support;
+
+use oxide_core::{
+    Core, ShellKind, SshTransferRunner, SshUploadCancel, SshUploadItem, SshUploadProgress,
+    TerminalSettings, parse_ssh_upload_target, remote_upload_command, safe_remote_filename,
+};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+struct EnvVarGuard {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl EnvVarGuard {
+    #[allow(unsafe_code, reason = "serialized by test mutex")]
+    fn set(key: &'static str, value: &std::ffi::OsStr) -> Self {
+        let prev = std::env::var_os(key);
+        // SAFETY: tests modifying PATH/XDG_RUNTIME_DIR hold ENV_LOCK.
+        unsafe { std::env::set_var(key, value) };
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        // SAFETY: tests modifying PATH/XDG_RUNTIME_DIR hold ENV_LOCK.
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn write_fake_ssh(dir: &Path, body: &str) -> PathBuf {
+    let path = dir.join("ssh");
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    oxide_platform::fs::make_executable(&path).unwrap();
+    path
+}
+
+fn prepend_path(dir: &Path) -> EnvVarGuard {
+    let old = std::env::var_os("PATH").unwrap_or_default();
+    let mut joined = std::ffi::OsString::from(dir.as_os_str());
+    joined.push(if cfg!(windows) { ";" } else { ":" });
+    joined.push(old);
+    EnvVarGuard::set("PATH", &joined)
+}
+
+#[test]
+fn parses_transport_safe_flags_and_builds_hardened_arg_array() {
+    let target = parse_ssh_upload_target(
+        "env FOO=1 ssh -t -v -4 -p 2222 -i ~/.ssh/id_ed25519 -J jump -F /tmp/ssh_cfg -l deploy -S /tmp/mux -c aes256-gcm@openssh.com -b 127.0.0.1 -B eth0 -L 8080:localhost:80 -o ControlMaster=auto -o ServerAliveInterval=30 prod.example",
+    )
+    .unwrap();
+
+    assert_eq!(target.destination, "prod.example");
+    let args = target.build_args("echo ok");
+    assert_eq!(
+        args,
+        vec![
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-T",
+            "-4",
+            "-p",
+            "2222",
+            "-i",
+            "~/.ssh/id_ed25519",
+            "-J",
+            "jump",
+            "-F",
+            "/tmp/ssh_cfg",
+            "-l",
+            "deploy",
+            "-S",
+            "/tmp/mux",
+            "-c",
+            "aes256-gcm@openssh.com",
+            "-b",
+            "127.0.0.1",
+            "-B",
+            "eth0",
+            "-o",
+            "ControlMaster=auto",
+            "-o",
+            "ServerAliveInterval=30",
+            "--",
+            "prod.example",
+            "echo ok",
+        ]
+    );
+}
+
+#[test]
+fn rejects_dangerous_options_flag_injection_and_control_bytes() {
+    for dangerous_opt in [
+        "LocalCommand=id",
+        "PermitLocalCommand=yes",
+        "ProxyCommand=sh -c id",
+        "RemoteCommand=id",
+        "KnownHostsCommand=id",
+        "Match=all",
+        "UnknownOption=1",
+    ] {
+        let cmd = format!("ssh -o {dangerous_opt} user@host");
+        let err = parse_ssh_upload_target(&cmd).unwrap_err();
+        assert!(
+            err.to_string().contains("not allowed"),
+            "expected disallowed -o error for {dangerous_opt}, got: {err}"
+        );
+    }
+
+    assert!(parse_ssh_upload_target("ssh -- -oProxyCommand=id").is_err());
+    assert!(parse_ssh_upload_target("ssh -p 22 -").is_err());
+    assert!(parse_ssh_upload_target("ssh user@host\0evil").is_err());
+    assert!(parse_ssh_upload_target("ssh -i /tmp/key\x07 user@host").is_err());
+    assert!(parse_ssh_upload_target("prod-wrapper-alias").is_err());
+    assert!(parse_ssh_upload_target("mosh user@host").is_err());
+    assert!(parse_ssh_upload_target("").is_err());
+}
+
+#[test]
+fn generated_remote_filename_is_strictly_alphanumeric_dot_underscore_dash() {
+    let name = safe_remote_filename(Path::new("/tmp/my evil $(id) 'file' name.png"));
+    assert!(
+        name.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-'),
+        "unsafe remote filename: {name}"
+    );
+    assert!(!name.starts_with('-'));
+    assert!(!name.starts_with('.'));
+    assert!(name.ends_with(".png"));
+}
+
+#[test]
+fn streams_file_in_chunks_reports_progress_and_cleans_up_temp_files() {
+    if !support::unix_only("fake ssh shell script") {
+        return;
+    }
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let args_log = tmp.path().join("args.log");
+    let stdin_dump = tmp.path().join("stdin.bin");
+    let remote_drop_dir = tmp.path().join("remote_drops");
+    std::fs::create_dir_all(&remote_drop_dir).unwrap();
+
+    write_fake_ssh(
+        &bin_dir,
+        &format!(
+            r#"
+printf '%s\n' "$@" > "{args_log}"
+cat > "{stdin_dump}"
+remote_cmd=""
+for a in "$@"; do remote_cmd="$a"; done
+# Extract f="$d/<name>" from the remote command
+name=$(printf '%s' "$remote_cmd" | sed -n 's/.*f="\$d\/\([^"]*\)".*/\1/p')
+printf '%s/%s\n' "{remote_dir}" "$name"
+"#,
+            args_log = args_log.display(),
+            stdin_dump = stdin_dump.display(),
+            remote_dir = remote_drop_dir.display(),
+        ),
+    );
+    let _path_guard = prepend_path(&bin_dir);
+
+    let core = Core::open(tmp.path().join("core")).unwrap();
+    let payload: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
+    let temp_file = tmp.path().join("pasted-image.png");
+    let keep_file = tmp.path().join("user-doc.txt");
+    std::fs::write(&temp_file, &payload).unwrap();
+    std::fs::write(&keep_file, b"hello remote").unwrap();
+
+    let mut progress_events: Vec<SshUploadProgress> = Vec::new();
+    let cancel = SshUploadCancel::new();
+    let remote_paths = core
+        .upload_ssh_files(
+            "ssh -p 2222 -o ControlMaster=auto user@prod",
+            &[
+                SshUploadItem {
+                    path: temp_file.clone(),
+                    remove_after: true,
+                },
+                SshUploadItem {
+                    path: keep_file.clone(),
+                    remove_after: false,
+                },
+            ],
+            &cancel,
+            |p| progress_events.push(p),
+        )
+        .unwrap();
+
+    assert_eq!(remote_paths.len(), 2);
+    assert!(remote_paths[0].starts_with(&remote_drop_dir.to_string_lossy().to_string()));
+    assert!(!temp_file.exists(), "temp clipboard file must be deleted");
+    assert!(keep_file.exists(), "user dropped file must not be deleted");
+    assert_eq!(std::fs::read(&stdin_dump).unwrap(), b"hello remote");
+
+    let recorded_args = std::fs::read_to_string(&args_log).unwrap();
+    let lines: Vec<&str> = recorded_args.lines().collect();
+    assert_eq!(
+        &lines[..8],
+        &[
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-T",
+            "-p",
+            "2222",
+            "-o"
+        ]
+    );
+    assert!(lines.contains(&"--"));
+    assert!(lines.contains(&"user@prod"));
+
+    // First file (200 KB) must have produced multiple progress updates up to 200_000.
+    let first_file_updates: Vec<_> = progress_events
+        .iter()
+        .filter(|p| p.file_index == 0)
+        .collect();
+    assert!(first_file_updates.len() >= 3);
+    assert_eq!(first_file_updates.last().unwrap().bytes_sent, 200_000);
+    assert_eq!(first_file_updates.last().unwrap().total_bytes, 200_000);
+}
+
+#[test]
+fn cancellation_kills_child_process_and_cleans_up_temp_files() {
+    if !support::unix_only("fake ssh shell script") {
+        return;
+    }
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let pid_file = tmp.path().join("ssh.pid");
+
+    write_fake_ssh(
+        &bin_dir,
+        &format!(
+            r#"
+echo $$ > "{pid_file}"
+sleep 30
+"#,
+            pid_file = pid_file.display()
+        ),
+    );
+    let _path_guard = prepend_path(&bin_dir);
+
+    let core = Core::open(tmp.path().join("core")).unwrap();
+    let temp_file = tmp.path().join("large.bin");
+    std::fs::write(&temp_file, vec![42u8; 100_000]).unwrap();
+
+    let cancel = SshUploadCancel::new();
+    let cancel_clone = cancel.clone();
+    let err = core
+        .upload_ssh_files(
+            "ssh user@prod",
+            &[SshUploadItem {
+                path: temp_file.clone(),
+                remove_after: true,
+            }],
+            &cancel,
+            move |p| {
+                if p.bytes_sent > 0 {
+                    cancel_clone.cancel();
+                }
+            },
+        )
+        .unwrap_err();
+
+    assert!(err.to_string().contains("cancelled"), "got: {err}");
+    assert!(
+        !temp_file.exists(),
+        "cancelled upload must still delete temp file"
+    );
+
+    if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
+        let pid = pid_str.trim();
+        let status = oxide_platform::command::os_command("sh")
+            .args(["-c", &format!("kill -0 {pid} 2>/dev/null")])
+            .status()
+            .unwrap();
+        assert!(
+            !status.success(),
+            "cancelled ssh child {pid} is still alive"
+        );
+    }
+}
+
+#[test]
+fn enforces_settings_size_limit_and_rejects_non_regular_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let core = Core::open(tmp.path().join("core")).unwrap();
+    core.set_terminal_settings(TerminalSettings {
+        shell: ShellKind::Default,
+        load_user_config: true,
+        ssh_upload_max_mb: 1,
+    })
+    .unwrap();
+
+    let too_big = tmp.path().join("huge.bin");
+    std::fs::write(&too_big, vec![0u8; 2 * 1024 * 1024]).unwrap();
+    let cancel = SshUploadCancel::new();
+    let err = core
+        .upload_ssh_files(
+            "ssh user@prod",
+            &[SshUploadItem {
+                path: too_big,
+                remove_after: false,
+            }],
+            &cancel,
+            |_| {},
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("exceeds the 1 MiB"), "got: {err}");
+
+    let dir_path = tmp.path().join("a-dir");
+    std::fs::create_dir_all(&dir_path).unwrap();
+    let dir_err = core
+        .upload_ssh_files(
+            "ssh user@prod",
+            &[SshUploadItem {
+                path: dir_path,
+                remove_after: false,
+            }],
+            &cancel,
+            |_| {},
+        )
+        .unwrap_err();
+    assert!(
+        dir_err.to_string().contains("not a regular file"),
+        "got: {dir_err}"
+    );
+}
+
+#[test]
+fn bounds_stderr_and_redacts_url_credentials() {
+    if !support::unix_only("fake ssh shell script") {
+        return;
+    }
+    let _lock = ENV_LOCK.lock().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+
+    write_fake_ssh(
+        &bin_dir,
+        r#"
+printf 'Permission denied (publickey) via https://alice:super-secret-pass@proxy.internal:8443/path\n' >&2
+printf '%10000s' '' | tr ' ' 'x' >&2
+exit 255
+"#,
+    );
+    let _path_guard = prepend_path(&bin_dir);
+
+    let core = Core::open(tmp.path().join("core")).unwrap();
+    let f = tmp.path().join("note.txt");
+    std::fs::write(&f, b"hi").unwrap();
+    let err = core
+        .upload_ssh_files(
+            "ssh user@prod",
+            &[SshUploadItem {
+                path: f,
+                remove_after: false,
+            }],
+            &SshUploadCancel::new(),
+            |_| {},
+        )
+        .unwrap_err()
+        .to_string();
+
+    assert!(
+        !err.contains("super-secret-pass"),
+        "password leaked in error: {err}"
+    );
+    assert!(
+        err.contains("ControlMaster auto"),
+        "missing ControlMaster hint: {err}"
+    );
+    assert!(
+        err.len() <= 9000,
+        "stderr was not bounded: {} bytes",
+        err.len()
+    );
+}
+
+#[test]
+fn remote_command_enforces_private_dir_and_rejects_symlinks() {
+    if !support::unix_only("POSIX sh directory ownership and symlink checks") {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let xdg_dir = tmp.path().join("xdg");
+    std::fs::create_dir_all(&xdg_dir).unwrap();
+
+    let safe_name = safe_remote_filename(Path::new("shot.png"));
+    let remote_cmd = remote_upload_command(&safe_name).unwrap();
+
+    // 1. Valid directory creation: creates 0700 dir and 0600 file.
+    let out = oxide_platform::command::os_command("sh")
+        .args(["-c", &remote_cmd])
+        .env("XDG_RUNTIME_DIR", &xdg_dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child.stdin.take().unwrap().write_all(b"png-bytes").unwrap();
+            child.wait_with_output()
+        })
+        .unwrap();
+    assert!(out.status.success(), "remote cmd failed: {:?}", out);
+    let created_path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    assert!(created_path.is_file());
+    assert_eq!(support::mode(&created_path), 0o600);
+    assert_eq!(support::mode(created_path.parent().unwrap()), 0o700);
+
+    // 2. Symlink at drop dir path must be rejected by `[ ! -L "$d" ]`.
+    let drop_dir = created_path.parent().unwrap().to_path_buf();
+    std::fs::remove_dir_all(&drop_dir).unwrap();
+    let decoy = tmp.path().join("decoy");
+    std::fs::create_dir_all(&decoy).unwrap();
+    support::symlink(&decoy, &drop_dir);
+
+    let sym_out = oxide_platform::command::os_command("sh")
+        .args(["-c", &remote_cmd])
+        .env("XDG_RUNTIME_DIR", &xdg_dir)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(
+        !sym_out.status.success(),
+        "symlink drop dir must be rejected"
+    );
+}
+
+#[test]
+fn core_allows_injecting_custom_ssh_transfer_runner() {
+    struct StubRunner;
+    impl SshTransferRunner for StubRunner {
+        fn upload_files(
+            &self,
+            _ssh_command: &str,
+            items: &[SshUploadItem],
+            _max_bytes: u64,
+            _cancel: &SshUploadCancel,
+            on_progress: &mut dyn FnMut(SshUploadProgress),
+        ) -> oxide_core::Result<Vec<String>> {
+            on_progress(SshUploadProgress {
+                file_index: 0,
+                file_count: items.len(),
+                file_name: "stub.png".into(),
+                bytes_sent: 10,
+                total_bytes: 10,
+            });
+            Ok(vec!["/tmp/oxide-drops-1000/stub.png".into()])
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let core = Core::open(tmp.path().join("core")).unwrap();
+    core.set_ssh_transfer_runner(Arc::new(StubRunner));
+
+    let temp_file = tmp.path().join("temp.png");
+    std::fs::write(&temp_file, b"1234567890").unwrap();
+    let mut seen = Vec::new();
+    let paths = core
+        .upload_ssh_files(
+            "ssh user@host",
+            &[SshUploadItem {
+                path: temp_file.clone(),
+                remove_after: true,
+            }],
+            &SshUploadCancel::new(),
+            |p| seen.push(p),
+        )
+        .unwrap();
+    assert_eq!(paths, vec!["/tmp/oxide-drops-1000/stub.png"]);
+    assert_eq!(seen.len(), 1);
+    assert!(
+        !temp_file.exists(),
+        "Core must clean up temp files even with injected runner"
+    );
+}

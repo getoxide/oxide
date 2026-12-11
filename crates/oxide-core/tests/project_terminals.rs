@@ -209,10 +209,12 @@ fn terminal_settings_default_and_persist_across_restarts() {
         .set_terminal_settings(oxide_core::TerminalSettings {
             shell: os_shell,
             load_user_config: false,
+            ssh_upload_max_mb: 64,
         })
         .unwrap();
     assert_eq!(updated.shell, os_shell);
     assert!(!updated.load_user_config);
+    assert_eq!(updated.ssh_upload_max_mb, 64);
     drop(core);
 
     let reopened = Core::open(&home).unwrap();
@@ -237,6 +239,7 @@ fn set_terminal_settings_rejects_unsupported_shell_for_os() {
         let err = core.set_terminal_settings(oxide_core::TerminalSettings {
             shell,
             load_user_config: true,
+            ..Default::default()
         });
         assert!(err.is_err(), "expected {shell:?} to be rejected on this OS");
     }
@@ -284,6 +287,7 @@ fn updated_terminal_settings_apply_to_new_terminals_without_disrupting_running_o
     core.set_terminal_settings(oxide_core::TerminalSettings {
         shell: os_shell,
         load_user_config: false,
+        ..Default::default()
     })
     .unwrap();
     let second = core.start_block_terminal(Some(project)).unwrap();
@@ -305,6 +309,7 @@ fn interrupting_a_terminal_force_stops_the_foreground_command_and_keeps_the_shel
     core.set_terminal_settings(oxide_core::TerminalSettings {
         shell: oxide_core::ShellKind::Bash,
         load_user_config: false,
+        ..Default::default()
     })
     .unwrap();
     let terminal = core.start_block_terminal(Some(project)).unwrap();
@@ -403,6 +408,7 @@ fn bash_block_terminal_keeps_pty_echo_enabled_for_commands() {
     core.set_terminal_settings(oxide_core::TerminalSettings {
         shell: oxide_platform::ShellKind::Bash,
         load_user_config: false,
+        ..Default::default()
     })
     .unwrap();
     let terminal = core.start_block_terminal(None).unwrap();
@@ -435,4 +441,33 @@ fn bash_block_terminal_keeps_pty_echo_enabled_for_commands() {
         "bash block terminal left PTY echo disabled (-echo), which breaks ssh remote echo: {block_output:?}"
     );
     core.close_terminal(terminal.id).unwrap();
+}
+
+#[test]
+fn terminal_settings_validates_and_defaults_ssh_upload_max_mb() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let core = Core::open(&home).unwrap();
+
+    let defaults = core.terminal_settings().unwrap();
+    assert_eq!(defaults.ssh_upload_max_mb, 25);
+
+    for invalid in [0, 513, u32::MAX] {
+        let err = core.set_terminal_settings(oxide_core::TerminalSettings {
+            ssh_upload_max_mb: invalid,
+            ..defaults
+        });
+        assert!(err.is_err(), "expected {invalid} MiB to be rejected");
+    }
+    assert_eq!(core.terminal_settings().unwrap().ssh_upload_max_mb, 25);
+
+    for boundary in [1, 512] {
+        let saved = core
+            .set_terminal_settings(oxide_core::TerminalSettings {
+                ssh_upload_max_mb: boundary,
+                ..defaults
+            })
+            .unwrap();
+        assert_eq!(saved.ssh_upload_max_mb, boundary);
+    }
 }
