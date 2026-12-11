@@ -21,6 +21,7 @@ mod place;
 mod private;
 mod project_setup;
 mod redact;
+mod ssh_config;
 mod system;
 mod terminal;
 mod terminal_completion;
@@ -1577,7 +1578,7 @@ impl Core {
     ) -> Result<TerminalCompletion> {
         let session = self.terminal(terminal_id)?;
         let cwd = session.live_cwd();
-        terminal_completion::complete(&session, line, cursor, &cwd)
+        terminal_completion::complete(&session, line, cursor, &cwd, &self.user_home)
     }
 
     pub fn resize_terminal(&self, terminal_id: u32, rows: u16, cols: u16) -> Result<()> {
