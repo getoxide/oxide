@@ -1,7 +1,7 @@
 //! Custom low-level GPUI [`Element`] for GPU-accelerated `vt100::Screen` terminal rendering.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use gpui_kit::{
@@ -95,6 +95,7 @@ pub struct TerminalGridElement {
     on_scroll: Option<TerminalScrollCallback>,
     on_mouse: Option<TerminalMouseCallback>,
     on_open_url: Option<TerminalOpenUrlCallback>,
+    osc8_links: Option<Rc<Osc8Snapshot>>,
 }
 
 impl TerminalGridElement {
@@ -119,7 +120,13 @@ impl TerminalGridElement {
             on_scroll: None,
             on_mouse: None,
             on_open_url: None,
+            osc8_links: None,
         }
+    }
+
+    pub fn osc8_links(mut self, links: Rc<Osc8Snapshot>) -> Self {
+        self.osc8_links = Some(links);
+        self
     }
 
     pub fn line_cache(mut self, cache: LineShapeCache) -> Self {
@@ -1169,6 +1176,7 @@ impl Element for TerminalGridElement {
         if let Some(on_open_url) = &self.on_open_url {
             let hitbox = paint_state.hitbox.clone();
             let screen = Rc::clone(&self.screen);
+            let osc8_links = self.osc8_links.clone();
             let cell_w = layout.cell_width;
             let line_h = layout.line_height;
             let origin = bounds.origin;
@@ -1184,10 +1192,13 @@ impl Element for TerminalGridElement {
                     let visual_row =
                         ((event.position.y - origin.y) / line_h).floor().max(0.0) as u32;
                     let row = visual_row.saturating_add(start_row).min(max_logical_row);
-                    let url = {
-                        let mut guard = screen.borrow_mut();
-                        url_at_cell(&mut guard, row, col)
-                    };
+                    let url = osc8_links
+                        .as_ref()
+                        .and_then(|links| links.url_at_cell(row, col))
+                        .or_else(|| {
+                            let mut guard = screen.borrow_mut();
+                            url_at_cell(&mut guard, row, col)
+                        });
                     if let Some(url) = url {
                         on_open_url(url, window, cx);
                         cx.stop_propagation();
@@ -1417,6 +1428,15 @@ fn is_link_modifier(modifiers: Modifiers) -> bool {
     }
 }
 
+#[cfg(test)]
+pub(super) fn link_modifiers() -> Modifiers {
+    if cfg!(target_os = "macos") {
+        Modifiers::command()
+    } else {
+        Modifiers::control()
+    }
+}
+
 fn logical_row_grid_index(screen: &mut vt100::Screen, row: u32, scrollback_len: u32) -> u16 {
     if row < scrollback_len {
         let offset = usize::try_from(scrollback_len - row).unwrap_or(usize::MAX);
@@ -1557,6 +1577,187 @@ pub fn url_at_cell(screen: &mut vt100::Screen, row: u32, col: u16) -> Option<Str
         search_from = raw_end.max(start + 1);
     }
     None
+}
+
+/// Maximum byte length accepted for an OSC 8 hyperlink URL payload (ADR-0016).
+pub const MAX_OSC8_URL_BYTES: usize = 4096;
+const MAX_OSC8_SPANS: usize = 512;
+
+/// Validates an OSC 8 hyperlink URL payload: UTF-8, bounded length, and `http://` or `https://`
+/// with no whitespace, control characters, or embedded credentials.
+pub fn validate_osc8_url(raw: &[u8]) -> Option<String> {
+    if raw.is_empty() || raw.len() > MAX_OSC8_URL_BYTES {
+        return None;
+    }
+    let s = std::str::from_utf8(raw).ok()?;
+    oxide_core::validate_terminal_url(s)
+        .ok()
+        .map(str::to_string)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Osc8Span {
+    pub url: String,
+    pub alt_screen: bool,
+    pub start_abs_row: u64,
+    pub start_col: u16,
+    pub end_abs_row: u64,
+    pub end_col: u16,
+}
+
+impl Osc8Span {
+    pub fn contains(&self, alt_screen: bool, abs_row: u64, col: u16) -> bool {
+        if self.alt_screen != alt_screen
+            || abs_row < self.start_abs_row
+            || abs_row > self.end_abs_row
+        {
+            return false;
+        }
+        if self.start_abs_row == self.end_abs_row {
+            col >= self.start_col && col < self.end_col
+        } else if abs_row == self.start_abs_row {
+            col >= self.start_col
+        } else if abs_row == self.end_abs_row {
+            col < self.end_col
+        } else {
+            true
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct OpenOsc8 {
+    url: String,
+    alt_screen: bool,
+    start_abs_row: u64,
+    start_col: u16,
+}
+
+/// Snapshot of OSC 8 hyperlinks for a `vt100::Screen` at render/click time.
+#[derive(Debug, Clone, Default)]
+pub struct Osc8Snapshot {
+    alt_screen: bool,
+    scrolled_off: u64,
+    spans: Vec<Osc8Span>,
+}
+
+impl Osc8Snapshot {
+    /// Returns the validated `http://` or `https://` OSC 8 URL at logical `(row, col)`, if any.
+    pub fn url_at_cell(&self, row: u32, col: u16) -> Option<String> {
+        let abs_row = self.scrolled_off.saturating_add(u64::from(row));
+        self.spans
+            .iter()
+            .rev()
+            .find(|span| span.contains(self.alt_screen, abs_row, col))
+            .map(|span| span.url.clone())
+    }
+}
+
+/// Tracks OSC 8 hyperlink spans across primary/alternate screens and scrollback eviction.
+#[derive(Debug, Default)]
+pub struct Osc8Tracker {
+    scrolled_off_primary: u64,
+    scrolled_off_alt: u64,
+    open: Option<OpenOsc8>,
+    spans: VecDeque<Osc8Span>,
+}
+
+impl Osc8Tracker {
+    fn scrolled_off_for(&self, alt_screen: bool) -> u64 {
+        if alt_screen {
+            self.scrolled_off_alt
+        } else {
+            self.scrolled_off_primary
+        }
+    }
+
+    fn current_abs_row(&self, screen: &vt100::Screen) -> u64 {
+        let scrolled_off = self.scrolled_off_for(screen.alternate_screen());
+        let scrollback = u64::try_from(screen.scrollback_len()).unwrap_or(0);
+        let cursor_row = u64::from(screen.cursor_position().0);
+        scrolled_off
+            .saturating_add(scrollback)
+            .saturating_add(cursor_row)
+    }
+
+    /// Processes an OSC 8 sequence (`\x1b]8;params;url\x07` or `\x1b]8;;\x07`).
+    pub fn handle_osc8(&mut self, screen: &vt100::Screen, params: &[&[u8]]) {
+        let alt_screen = screen.alternate_screen();
+        let end_abs_row = self.current_abs_row(screen);
+        let end_col = screen.cursor_position().1;
+
+        if let Some(open) = self.open.take()
+            && open.alt_screen == alt_screen
+            && (end_abs_row, end_col) > (open.start_abs_row, open.start_col)
+        {
+            if self.spans.len() >= MAX_OSC8_SPANS {
+                self.spans.pop_front();
+            }
+            self.spans.push_back(Osc8Span {
+                url: open.url,
+                alt_screen: open.alt_screen,
+                start_abs_row: open.start_abs_row,
+                start_col: open.start_col,
+                end_abs_row,
+                end_col,
+            });
+        }
+
+        let [_tag, _link_params, url_parts @ ..] = params else {
+            return;
+        };
+        let raw_url = url_parts.join(&b';');
+        if let Some(url) = validate_osc8_url(&raw_url) {
+            self.open = Some(OpenOsc8 {
+                url,
+                alt_screen,
+                start_abs_row: end_abs_row,
+                start_col: end_col,
+            });
+        }
+    }
+
+    /// Records a row evicted from the top of scrollback so logical row coordinates stay exact.
+    pub fn on_scroll(&mut self, alternate_screen: bool) {
+        if alternate_screen {
+            self.scrolled_off_alt = self.scrolled_off_alt.saturating_add(1);
+        } else {
+            self.scrolled_off_primary = self.scrolled_off_primary.saturating_add(1);
+        }
+    }
+
+    /// Captures a lightweight snapshot for `TerminalGridElement` hit-testing.
+    pub fn snapshot(&self, screen: &vt100::Screen) -> Osc8Snapshot {
+        let alt_screen = screen.alternate_screen();
+        let scrolled_off = self.scrolled_off_for(alt_screen);
+        let mut spans: Vec<Osc8Span> = self
+            .spans
+            .iter()
+            .filter(|s| s.alt_screen == alt_screen)
+            .cloned()
+            .collect();
+        if let Some(open) = &self.open
+            && open.alt_screen == alt_screen
+        {
+            let end_abs_row = self.current_abs_row(screen);
+            let end_col = screen.cursor_position().1;
+            if (end_abs_row, end_col) > (open.start_abs_row, open.start_col) {
+                spans.push(Osc8Span {
+                    url: open.url.clone(),
+                    alt_screen,
+                    start_abs_row: open.start_abs_row,
+                    start_col: open.start_col,
+                    end_abs_row,
+                    end_col,
+                });
+            }
+        }
+        Osc8Snapshot {
+            alt_screen,
+            scrolled_off,
+            spans,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1799,5 +2000,77 @@ mod tests {
         let primary_baseline = row_h * 0.5 + (13.0 - 3.0) * 0.5;
         let shifted_fallback_baseline = f32::from(shift) + row_h * 0.5 + (10.0 - 4.0) * 0.5;
         assert!((shifted_fallback_baseline - primary_baseline).abs() < 1e-5);
+    }
+
+    #[test]
+    fn osc8_tracker_records_single_and_wrapped_http_links_and_scrollback() {
+        struct TrackerCallbacks(Osc8Tracker);
+        impl vt100::Callbacks for TrackerCallbacks {
+            fn unhandled_osc(&mut self, screen: &mut vt100::Screen, params: &[&[u8]]) {
+                if params.first().copied() == Some(b"8") {
+                    self.0.handle_osc8(screen, params);
+                }
+            }
+            fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+                self.0.on_scroll(alternate_screen);
+            }
+        }
+
+        let mut parser = vt100::Parser::new_with_callbacks(
+            nz(4),
+            nz(20),
+            2,
+            TrackerCallbacks(Osc8Tracker::default()),
+        );
+
+        // Link with ';' in URL and wrapped across row 0 -> row 1.
+        parser.process(
+            b"See \x1b]8;id=1;https://example.com/a;b\x07click here to open link\x1b]8;;\x07!\r\n",
+        );
+        let snap = parser.callbacks().0.snapshot(parser.screen());
+        assert_eq!(
+            snap.url_at_cell(0, 4).as_deref(),
+            Some("https://example.com/a;b")
+        );
+        assert_eq!(
+            snap.url_at_cell(1, 3).as_deref(),
+            Some("https://example.com/a;b")
+        );
+        assert_eq!(snap.url_at_cell(0, 2), None);
+        assert_eq!(snap.url_at_cell(1, 7), None);
+
+        // Scroll past scrollback capacity (2): logical row coordinates remain accurate.
+        for i in 0..6 {
+            parser.process(format!("line {i}\r\n").as_bytes());
+        }
+        // Row 0/1 have been evicted from the 2-row scrollback, so let's add a new link after scrolling.
+        parser.process(b"\x1b]8;;http://localhost:8080/ok\x07docs\x1b]8;;\x07\r\n");
+        let snap2 = parser.callbacks().0.snapshot(parser.screen());
+        // Scrollback has 2 rows, cursor is on row 3 (scrolled up by \r\n), so link is at logical row 2 + 2 = 4.
+        assert_eq!(
+            snap2.url_at_cell(4, 1).as_deref(),
+            Some("http://localhost:8080/ok")
+        );
+        assert_eq!(snap2.url_at_cell(4, 5), None);
+    }
+
+    #[test]
+    fn osc8_validate_rejects_non_http_schemes_and_oversized_or_malformed_payloads() {
+        assert_eq!(
+            validate_osc8_url(b"https://oxide.dev/docs?a=1;b=2").as_deref(),
+            Some("https://oxide.dev/docs?a=1;b=2")
+        );
+        assert_eq!(
+            validate_osc8_url(b"http://127.0.0.1:3000").as_deref(),
+            Some("http://127.0.0.1:3000")
+        );
+        assert_eq!(validate_osc8_url(b"file:///etc/passwd"), None);
+        assert_eq!(validate_osc8_url(b"ssh://user@host"), None);
+        assert_eq!(validate_osc8_url(b"javascript:alert(1)"), None);
+        assert_eq!(validate_osc8_url(b"https://user:pass@example.com"), None);
+        assert_eq!(validate_osc8_url(b"https://example.com/\n"), None);
+        assert_eq!(validate_osc8_url(b""), None);
+        assert_eq!(validate_osc8_url(&[b'a'; MAX_OSC8_URL_BYTES + 1]), None);
+        assert_eq!(validate_osc8_url(&[0xff, 0xfe]), None);
     }
 }

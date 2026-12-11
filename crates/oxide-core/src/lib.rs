@@ -75,6 +75,12 @@ pub use updates::{
     UpdatePlan, UpdateState, feed_endpoints, feed_for, is_newer, resolve_prerelease_feed_url,
 };
 
+/// Validates an `http` or `https` link clicked in a Terminal (no whitespace, control characters,
+/// or embedded credentials).
+pub fn validate_terminal_url(url: &str) -> Result<&str> {
+    github::terminal_url(url)
+}
+
 /// Persisted Terminal preferences (ADR-0016: shell is validated against the OS allowlist).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
