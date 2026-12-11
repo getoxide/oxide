@@ -4650,6 +4650,7 @@ mod tests {
     #[gpui_kit::test]
     fn clicking_list_branch_pill_does_not_copy_and_opens_detail(cx: &mut gpui_kit::TestAppContext) {
         let (_temp, handle, surface) = setup_surface(cx);
+        let detail = sample_pr_detail(1, "PR One", "Body one");
 
         cx.update_window(handle, |_, window, cx| {
             GithubProjectCache::try_entity(cx)
@@ -4663,6 +4664,7 @@ mod tests {
                         },
                     );
                     cache.put_prs_list(1, (false, String::new()), vec![sample_pr(1, "PR One")]);
+                    cache.put_pr_detail(1, 1, detail);
                 });
 
             surface.update(cx, |s, cx| {
@@ -4678,6 +4680,7 @@ mod tests {
             assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), None);
             surface.read_with(cx, |s, _| {
                 assert_eq!(s.copied_branch, None);
+                assert_eq!(s.mode, PrMode::Detail(1));
                 assert!(s.detail.is_some());
             });
         })
