@@ -453,6 +453,41 @@ pub struct TerminalStatusChanged(pub Option<TerminalStatus>);
 
 impl EventEmitter<TerminalStatusChanged> for TerminalSessionView {}
 
+/// A `gh pr` mutating command (such as `gh pr create` or `gh pr merge`) finished with exit code 0.
+pub struct GhPrCommandFinished {
+    pub project_id: Option<u32>,
+}
+
+impl EventEmitter<GhPrCommandFinished> for TerminalSessionView {}
+
+fn is_gh_pr_mutation(command: &str) -> bool {
+    const MUTATING_SUBCOMMANDS: &[&str] = &["create", "merge", "close", "reopen", "ready", "edit"];
+
+    command
+        .split(['\n', ';', '|', '&'])
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+        .any(|segment| {
+            let mut tokens = segment.split_whitespace().peekable();
+            while let Some(tok) = tokens.peek().copied() {
+                if tok == "env" || tok == "sudo" || tok.contains('=') {
+                    tokens.next();
+                } else {
+                    break;
+                }
+            }
+            let Some(bin) = tokens.next() else {
+                return false;
+            };
+            let bin_name = bin.rsplit('/').next().unwrap_or(bin);
+            if bin_name != "gh" {
+                return false;
+            }
+            matches!(tokens.next(), Some("pr"))
+                && matches!(tokens.next(), Some(sub) if MUTATING_SUBCOMMANDS.contains(&sub))
+        })
+}
+
 /// Retained terminal view for one sidebar Terminal tab.
 pub struct TerminalSessionView {
     tab_id: u32,
@@ -1390,6 +1425,7 @@ impl TerminalSessionView {
                 } => {
                     if self.active_token.as_deref() == Some(token.as_str()) {
                         force_notify = true;
+                        let mut finished_command: Option<String> = None;
                         if let Some(block) = self.blocks.iter_mut().find(|b| b.token == token) {
                             block.ended = true;
                             block.exit_code = Some(exit_code);
@@ -1398,6 +1434,7 @@ impl TerminalSessionView {
                             }
                             block.completed_at_ms = now_ms();
                             compact_finished_block(block, self.pty_rows, self.pty_cols);
+                            finished_command = Some(block.command.clone());
                         }
                         if !cwd.is_empty() {
                             self.shell_cwd = Some(cwd.clone());
@@ -1405,6 +1442,9 @@ impl TerminalSessionView {
                         }
                         if let Some(last) = self.history.last_mut() {
                             last.exit_code = Some(exit_code);
+                            if finished_command.is_none() {
+                                finished_command = Some(last.command.clone());
+                            }
                             let storage = &CoreGlobal::read(cx).storage;
                             update_shared_history_exit_code(
                                 storage,
@@ -1421,6 +1461,13 @@ impl TerminalSessionView {
                         self.outcome = TerminalStatus::of_exit(exit_code);
                         self.set_running(false, String::new(), cx);
                         self.persist_terminal_state(cx);
+                        if exit_code == 0
+                            && finished_command.as_deref().is_some_and(is_gh_pr_mutation)
+                        {
+                            cx.emit(GhPrCommandFinished {
+                                project_id: self.project_id,
+                            });
+                        }
                     }
                 }
             }
@@ -5043,5 +5090,18 @@ mod tests {
         assert_eq!(ended_agent_banner(agy, true, true, true), None);
         // While running, no ended banner.
         assert_eq!(ended_agent_banner(agy, false, true, false), None);
+    }
+
+    #[test]
+    fn detects_gh_pr_mutating_commands() {
+        assert!(is_gh_pr_mutation("gh pr create --fill"));
+        assert!(is_gh_pr_mutation("git push && gh pr create --base main"));
+        assert!(is_gh_pr_mutation(
+            "GH_HOST=github.com /opt/homebrew/bin/gh pr merge 42 --squash"
+        ));
+        assert!(is_gh_pr_mutation("gh pr close 10"));
+        assert!(!is_gh_pr_mutation("gh pr list"));
+        assert!(!is_gh_pr_mutation("gh pr view 42"));
+        assert!(!is_gh_pr_mutation("echo gh pr create"));
     }
 }
