@@ -11222,3 +11222,96 @@ fn right_dock_visibility_is_scoped_per_project(cx: &mut TestAppContext) {
     })
     .expect("update window");
 }
+
+#[gpui_kit::test]
+fn empty_terminal_centre_shows_projects_and_opens_on_click(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let p1_dir = temp.path().join("alpha");
+    let p2_dir = temp.path().join("beta");
+    std::fs::create_dir_all(&p1_dir).expect("create p1 dir");
+    std::fs::create_dir_all(&p2_dir).expect("create p2 dir");
+    let project1 = core
+        .add_project(p1_dir.to_str().expect("utf8 path"))
+        .expect("add project1");
+    let project2 = core
+        .add_project(p2_dir.to_str().expect("utf8 path"))
+        .expect("add project2");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let model = shell.read(cx).model().clone();
+        let initial_tabs: Vec<u32> = model.read(cx).tabs.iter().map(|t| t.id).collect();
+        for id in initial_tabs {
+            model.update(cx, |m, cx| m.request_close_terminal(id, window, cx));
+        }
+        window.render_frame(cx);
+        assert!(window.try_find("empty-terminal-centre").is_some());
+        assert!(
+            window
+                .try_find(("empty-state-project", project1.id))
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find(("empty-state-project", project2.id))
+                .is_some()
+        );
+
+        // Clicking a project opens a terminal for it and leaves the empty state.
+        window.click(("empty-state-project", project2.id), cx);
+        assert_eq!(
+            shell.read(cx).model().read(cx).tabs.len(),
+            1,
+            "clicking empty-state-project must open a tab"
+        );
+    })
+    .expect("update window");
+
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("empty-terminal-centre").is_none());
+        let tab_id = shell
+            .read(cx)
+            .model()
+            .read(cx)
+            .selected_tab_id
+            .expect("opened tab");
+
+        // Hovering the terminal row reveals its close button immediately.
+        window.hover(("sidebar-terminal", tab_id), cx);
+        assert!(
+            window
+                .try_find(("sidebar-close-terminal", tab_id))
+                .is_some()
+        );
+        window.click(("sidebar-close-terminal", tab_id), cx);
+    })
+    .expect("update window");
+
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("empty-terminal-centre").is_some());
+        assert!(
+            window
+                .try_find(("empty-state-project", project2.id))
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find(("empty-state-project", project1.id))
+                .is_none(),
+            "once a project has been opened, only recent projects are shown"
+        );
+    })
+    .expect("update window");
+}

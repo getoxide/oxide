@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::shared::resize_handle::{HandleEdge, resize_handle};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{AppMenuBar, ContextMenuExt as _};
 use gpui_kit::component::tag::Tag;
@@ -16,9 +16,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Axis, ClipboardItem, Context, Empty, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
-    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
-    TestSupportExt as _, Window, div, img, px, relative,
+    HoverListenerMode, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
+    Render, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
+    TestSupportExt as _, Window, div, img, px, relative, transparent_black,
 };
 
 use super::model::{RightTool, TerminalTab, WorkspaceModel};
@@ -32,6 +32,7 @@ use crate::editor::workbench::CodeWorkbenchView;
 use crate::issues::surface::IssuesSurface;
 use crate::platform_ui::{TitlebarProps, render_titlebar};
 use crate::projects::picker_dialog::{NewTerminalPicker, PickerCallbacks};
+use crate::projects::picker_search::empty_state_projects;
 use crate::pull_requests::surface::PullRequestsSurface;
 use crate::settings::view::{SettingsSectionId, SettingsView};
 use crate::shared::menu::context_menu_item;
@@ -970,6 +971,7 @@ impl WorkspaceShell {
         h_flex()
             .id(("sidebar-terminal", tab_id))
             .test_support()
+            .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 let next = if *hovered {
                     Some(tab_id)
@@ -1196,7 +1198,14 @@ impl WorkspaceShell {
                     .when(is_hovered, |el| {
                         el.child(
                             Button::new(("sidebar-close-terminal", tab_id))
-                                .ghost()
+                                .custom(
+                                    ButtonCustomVariant::new(cx)
+                                        .color(transparent_black())
+                                        .foreground(palette.text_muted)
+                                        .hover(palette.element_active)
+                                        .hover_foreground(palette.text_bright)
+                                        .active(palette.element_active),
+                                )
                                 .xsmall()
                                 .icon(IconName::Close)
                                 .tooltip("Close terminal")
@@ -1609,6 +1618,160 @@ impl WorkspaceShell {
         }
     }
 
+    fn render_empty_terminal_centre(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        const EMPTY_STATE_PROJECT_LIMIT: usize = 8;
+        let (has_recent, projects) =
+            empty_state_projects(&self.model.read(cx).projects, EMPTY_STATE_PROJECT_LIMIT);
+        let palette = OxideTheme::read(cx).palette;
+
+        if projects.is_empty() {
+            return v_flex()
+                .id("empty-terminal-centre")
+                .test_support()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .gap_3()
+                .child(
+                    Icon::new(IconName::SquareTerminal)
+                        .size(px(28.0))
+                        .text_color(palette.text_disabled),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(palette.text_bright)
+                        .child("No Terminal selected"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text_muted)
+                        .child("Open a new terminal to get started."),
+                )
+                .child(
+                    Button::new("empty-state-new-terminal")
+                        .outline()
+                        .small()
+                        .icon(IconName::Plus)
+                        .label("New terminal")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_new_terminal_picker(window, cx);
+                        })),
+                )
+                .into_any_element();
+        }
+
+        let heading = if has_recent {
+            "Recent projects"
+        } else {
+            "Projects"
+        };
+        let model = self.model.clone();
+
+        v_flex()
+            .id("empty-terminal-centre")
+            .test_support()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(440.0))
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .text_color(palette.text_muted)
+                                    .child(heading),
+                            )
+                            .child(
+                                Button::new("empty-state-new-terminal")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Plus)
+                                    .label("New terminal")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_new_terminal_picker(window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .id("empty-state-projects")
+                            .test_support()
+                            .w_full()
+                            .gap_1()
+                            .children(projects.into_iter().map(|project| {
+                                let pid = project.id;
+                                let model_click = model.clone();
+                                h_flex()
+                                    .id(("empty-state-project", pid))
+                                    .test_support()
+                                    .w_full()
+                                    .px_3()
+                                    .py_2()
+                                    .gap_3()
+                                    .items_center()
+                                    .justify_between()
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(palette.element_border)
+                                    .bg(palette.elevated.opacity(0.45))
+                                    .hover(|s| {
+                                        s.bg(palette.element_hover)
+                                            .border_color(palette.element_border)
+                                    })
+                                    .active(|s| s.bg(palette.element_active))
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, cx| {
+                                        model_click.update(cx, |m, cx| {
+                                            m.open_terminal_for_project(pid, cx);
+                                        });
+                                    })
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .min_w_0()
+                                            .child(
+                                                Icon::new(LucideIcon::FolderGit2)
+                                                    .size(px(16.0))
+                                                    .flex_shrink_0()
+                                                    .text_color(palette.text_muted),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_medium()
+                                                    .text_color(palette.text_bright)
+                                                    .truncate()
+                                                    .child(project.name),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.text_muted)
+                                            .truncate()
+                                            .child(readable_path(&project.path)),
+                                    )
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_centre(
         &self,
         centre_width: f32,
@@ -1734,17 +1897,7 @@ impl WorkspaceShell {
                             tv.cached(StyleRefinement::default().size_full())
                                 .into_any_element()
                         } else {
-                            v_flex()
-                                .size_full()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child("No Terminal selected"),
-                                )
-                                .into_any_element()
+                            self.render_empty_terminal_centre(cx)
                         };
                         if show_code {
                             row.child(

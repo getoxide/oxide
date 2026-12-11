@@ -110,6 +110,26 @@ pub fn picker_rows(projects: &[ProjectSummary], query: &str) -> Vec<PickerRow> {
     rows
 }
 
+/// Projects shown in the empty-terminal centre state: recently opened visible/present Projects
+/// if any have been used, otherwise all visible/present Projects sorted alphabetically, capped at
+/// `limit`. The boolean is `true` when showing recently opened Projects.
+pub fn empty_state_projects(
+    projects: &[ProjectSummary],
+    limit: usize,
+) -> (bool, Vec<ProjectSummary>) {
+    let mut visible: Vec<&ProjectSummary> = projects
+        .iter()
+        .filter(|p| !p.hidden && !p.missing)
+        .collect();
+    let has_recent = visible.iter().any(|p| p.last_used.is_some());
+    if has_recent {
+        visible.retain(|p| p.last_used.is_some());
+    }
+    visible.sort_by(|a, b| by_recency(a, b));
+    visible.truncate(limit);
+    (has_recent, visible.into_iter().cloned().collect())
+}
+
 /// The row highlighted when the picker opens: the Project of the selected Terminal, so a new
 /// Terminal there is one Enter away, else the first row (Home).
 pub fn initial_highlight(rows: &[PickerRow], current_project: Option<u32>) -> usize {
@@ -190,5 +210,38 @@ mod tests {
         let projects = vec![project(1, "other", None), project(2, "oxide", None)];
         let rows = picker_rows(&projects, "ox");
         assert_eq!(rows, vec![PickerRow::Project(projects[1].clone())]);
+    }
+
+    #[test]
+    fn empty_state_prefers_recent_projects_and_falls_back_to_all_visible() {
+        let mut hidden = project(10, "hidden", Some("2026-12-01T12:00:00Z"));
+        hidden.hidden = true;
+        let mut missing = project(11, "missing", Some("2026-12-01T12:00:00Z"));
+        missing.missing = true;
+
+        let mixed = vec![
+            project(1, "zeta", None),
+            project(2, "alpha", Some("2026-11-30T10:00:00Z")),
+            project(3, "beta", Some("2026-11-30T12:00:00Z")),
+            hidden.clone(),
+            missing.clone(),
+        ];
+        let (has_recent, list) = empty_state_projects(&mixed, 8);
+        assert!(has_recent);
+        assert_eq!(list, vec![mixed[2].clone(), mixed[1].clone()]);
+
+        let never_used = vec![
+            project(1, "zeta", None),
+            project(2, "alpha", None),
+            hidden,
+            missing,
+        ];
+        let (has_recent, list) = empty_state_projects(&never_used, 8);
+        assert!(!has_recent);
+        assert_eq!(list, vec![never_used[1].clone(), never_used[0].clone()]);
+
+        let (has_recent, list) = empty_state_projects(&[], 8);
+        assert!(!has_recent);
+        assert!(list.is_empty());
     }
 }
