@@ -10430,6 +10430,8 @@ fn titlebar_update_button_starts_install_on_first_click(cx: &mut TestAppContext)
                     sidebar_visible: true,
                     settings_open: false,
                     dock_visible: true,
+                    ssh_uploads: Vec::new(),
+                    ssh_upload_popover_open: false,
                     error_text: None,
                     update_available_version: Some("9.9.9"),
                     update_installing: false,
@@ -10439,6 +10441,8 @@ fn titlebar_update_button_starts_install_on_first_click(cx: &mut TestAppContext)
                     on_toggle_sidebar: Box::new(|_, _| {}),
                     on_toggle_settings: Box::new(|_, _| {}),
                     on_toggle_dock: Box::new(|_, _| {}),
+                    on_toggle_ssh_upload_popover: Box::new(|_, _, _| {}),
+                    on_cancel_ssh_upload: Box::new(|_, _, _| {}),
                     on_click_update: Box::new(move |_: &mut Window, _: &mut gpui_kit::App| {
                         install_clicks.set(install_clicks.get() + 1);
                     }) as TitlebarAction,

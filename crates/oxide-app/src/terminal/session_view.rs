@@ -26,7 +26,7 @@ use gpui_kit::{
     ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     ParentElement as _, Render, Rgba, ScrollEvent, ScrollHandle, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
-    div, img, point, prelude::FluentBuilder as _, px, relative,
+    div, img, point, prelude::FluentBuilder as _, px,
 };
 use oxide_core::{
     BranchChoice, LockExt as _, SshUploadCancel, SshUploadItem, SshUploadProgress, TerminalBranch,
@@ -659,6 +659,22 @@ pub struct GhPrCommandFinished {
 
 impl EventEmitter<GhPrCommandFinished> for TerminalSessionView {}
 
+/// An active SSH file upload started, progressed, finished, or was cancelled.
+pub struct SshUploadChanged;
+
+impl EventEmitter<SshUploadChanged> for TerminalSessionView {}
+
+/// Snapshot of an in-flight SSH file upload for titlebar status and popover rendering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshUploadStatusSnapshot {
+    pub tab_id: u32,
+    pub file_name: String,
+    pub file_index: usize,
+    pub file_count: usize,
+    pub bytes_sent: u64,
+    pub total_bytes: u64,
+}
+
 fn is_gh_pr_mutation(command: &str) -> bool {
     const MUTATING_SUBCOMMANDS: &[&str] = &["create", "merge", "close", "reopen", "ready", "edit"];
 
@@ -963,7 +979,7 @@ fn clipboard_text_only(item: &ClipboardItem) -> Option<String> {
     item.text().filter(|text| !text.is_empty())
 }
 
-fn format_ssh_upload_bytes(bytes: u64) -> String {
+pub(crate) fn format_ssh_upload_bytes(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
     } else if bytes < 1024 * 1024 {
@@ -2116,7 +2132,7 @@ impl TerminalSessionView {
                         let mut finished_command: Option<String> = None;
                         let ended_ssh = self.ssh_session.take();
                         self.ssh_peek_blocks = false;
-                        self.cancel_active_ssh_upload();
+                        self.cancel_active_ssh_upload(cx);
                         if let Some(block) = self.blocks.iter_mut().find(|b| b.token == token) {
                             block.ended = true;
                             block.exit_code = Some(exit_code);
@@ -2301,7 +2317,7 @@ impl TerminalSessionView {
         if !running {
             self.ssh_session = None;
             self.ssh_peek_blocks = false;
-            self.cancel_active_ssh_upload();
+            self.cancel_active_ssh_upload(cx);
             self.show_running = false;
             self.refocus_composer = true;
             (self.on_running_change)(None, cx);
@@ -2326,7 +2342,7 @@ impl TerminalSessionView {
         } else {
             self.ssh_session = None;
             self.ssh_peek_blocks = false;
-            self.cancel_active_ssh_upload();
+            self.cancel_active_ssh_upload(cx);
         }
         // A command line that names the agent or SSH needs no look at its processes.
         let probe = detect_cli_agent(Some(&self.running_command)).is_none()
@@ -2878,18 +2894,48 @@ impl TerminalSessionView {
         }
     }
 
-    fn cancel_active_ssh_upload(&mut self) {
+    fn cancel_active_ssh_upload(&mut self, cx: &mut Context<Self>) {
+        let had_upload = self.ssh_upload.is_some();
         if let Some(upload) = self.ssh_upload.take() {
             upload.cancel.cancel();
         }
         self.ssh_upload_error = None;
+        if had_upload {
+            cx.emit(SshUploadChanged);
+        }
     }
 
-    fn cancel_ssh_upload(&mut self, cx: &mut Context<Self>) {
+    pub fn cancel_ssh_upload(&mut self, cx: &mut Context<Self>) {
+        let had_upload = self.ssh_upload.is_some();
         if let Some(upload) = self.ssh_upload.take() {
             upload.cancel.cancel();
         }
+        if had_upload {
+            cx.emit(SshUploadChanged);
+        }
         cx.notify();
+    }
+
+    pub fn ssh_upload_snapshot(&self) -> Option<SshUploadStatusSnapshot> {
+        let upload = self.ssh_upload.as_ref()?;
+        let (file_name, file_index, file_count, bytes_sent, total_bytes) = match &upload.progress {
+            Some(p) => (
+                p.file_name.clone(),
+                p.file_index + 1,
+                p.file_count,
+                p.bytes_sent,
+                p.total_bytes,
+            ),
+            None => (upload.first_file_name.clone(), 1, upload.file_count, 0, 0),
+        };
+        Some(SshUploadStatusSnapshot {
+            tab_id: self.tab_id,
+            file_name,
+            file_index,
+            file_count,
+            bytes_sent,
+            total_bytes,
+        })
     }
 
     fn dismiss_ssh_upload_error(&mut self, cx: &mut Context<Self>) {
@@ -2960,6 +3006,7 @@ impl TerminalSessionView {
                     let _updated = this.update(cx, |this, cx| {
                         if let Some(upload) = &mut this.ssh_upload {
                             upload.progress = Some(progress);
+                            cx.emit(SshUploadChanged);
                             cx.notify();
                         }
                     });
@@ -2968,6 +3015,7 @@ impl TerminalSessionView {
             let res = bg_task.await;
             let _updated = this.update(cx, |this, cx| {
                 this.ssh_upload = None;
+                cx.emit(SshUploadChanged);
                 if cancel_ui.is_cancelled() || this.ssh_session.is_none() {
                     cx.notify();
                     return;
@@ -2995,6 +3043,7 @@ impl TerminalSessionView {
             first_file_name,
             _task: task,
         });
+        cx.emit(SshUploadChanged);
         self.focus_handle.focus(window, cx);
         cx.notify();
     }
@@ -4201,114 +4250,6 @@ impl Render for TerminalSessionView {
                         .text_xs()
                         .text_color(cx.theme().danger)
                         .child(err.clone()),
-                )
-            })
-            .when_some(self.ssh_upload.as_ref(), |col, upload| {
-                let (file_name, idx, count, sent, total) = match &upload.progress {
-                    Some(p) => (
-                        p.file_name.clone(),
-                        p.file_index + 1,
-                        p.file_count,
-                        p.bytes_sent,
-                        p.total_bytes,
-                    ),
-                    None => (
-                        upload.first_file_name.clone(),
-                        1,
-                        upload.file_count,
-                        0,
-                        0,
-                    ),
-                };
-                let pct = sent
-                    .saturating_mul(100)
-                    .checked_div(total)
-                    .unwrap_or(0)
-                    .min(100);
-                let fraction = if total > 0 {
-                    (sent as f32 / total as f32).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let title = if count > 1 {
-                    format!("Uploading {file_name} ({idx} of {count})")
-                } else {
-                    format!("Uploading {file_name}")
-                };
-                let stats = if total > 0 {
-                    format!(
-                        "{} / {} ({pct}%)",
-                        format_ssh_upload_bytes(sent),
-                        format_ssh_upload_bytes(total)
-                    )
-                } else {
-                    "Preparing…".to_string()
-                };
-                col.child(
-                    v_flex()
-                        .id(("ssh-upload-bar", self.tab_id))
-                        .flex_none()
-                        .w_full()
-                        .px(px(12.))
-                        .py(px(8.))
-                        .gap(px(6.))
-                        .border_b_1()
-                        .border_color(palette.border)
-                        .bg(palette.surface)
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .gap(px(8.))
-                                .items_center()
-                                .child(
-                                    Icon::new(LucideIcon::Upload)
-                                        .size(px(13.))
-                                        .text_color(palette.text_accent),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(palette.text_bright)
-                                        .truncate()
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_xs()
-                                        .text_color(palette.text_muted)
-                                        .child(stats),
-                                )
-                                .child(
-                                    Button::new(("ssh-upload-cancel", self.tab_id))
-                                        .outline()
-                                        .xsmall()
-                                        .h(px(20.))
-                                        .px(px(7.))
-                                        .label("Cancel")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.cancel_ssh_upload(cx);
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(4.))
-                                .rounded_full()
-                                .bg(palette.border)
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(fraction))
-                                        .rounded_full()
-                                        .bg(palette.text_accent),
-                                ),
-                        ),
                 )
             })
             .when_some(self.ssh_upload_error.as_ref(), |col, err| {

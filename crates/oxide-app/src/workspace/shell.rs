@@ -43,7 +43,8 @@ use crate::shortcuts::{
     WORKSPACE_CONTEXT,
 };
 use crate::terminal::session_view::{
-    GhPrCommandFinished, TerminalSessionView, TerminalStatusChanged,
+    GhPrCommandFinished, SshUploadChanged, SshUploadStatusSnapshot, TerminalSessionView,
+    TerminalStatusChanged,
 };
 use crate::terminal::sidebar_entries::{
     SidebarEntry, readable_path, sidebar_entries, sidebar_order, terminal_display_title,
@@ -121,6 +122,7 @@ pub struct WorkspaceShell {
     renaming_tab: Option<(u32, Entity<InputState>, Subscription)>,
     /// The Terminal whose sidebar row is under the pointer.
     hovered_terminal: Option<u32>,
+    ssh_upload_popover_open: bool,
     last_synced: Option<LastSyncedChildren>,
     auto_start_terminals: bool,
     focus_handle: FocusHandle,
@@ -288,6 +290,7 @@ impl WorkspaceShell {
             menu_bar,
             renaming_tab: None,
             hovered_terminal: None,
+            ssh_upload_popover_open: false,
             last_synced: None,
             auto_start_terminals,
             focus_handle,
@@ -323,6 +326,16 @@ impl WorkspaceShell {
 
     pub fn files_view(&self) -> &Entity<FilesView> {
         &self.files_view
+    }
+
+    fn active_ssh_uploads(&self, cx: &App) -> Vec<SshUploadStatusSnapshot> {
+        let mut uploads: Vec<SshUploadStatusSnapshot> = self
+            .terminal_views
+            .values()
+            .filter_map(|view| view.read(cx).ssh_upload_snapshot())
+            .collect();
+        uploads.sort_by_key(|u| u.tab_id);
+        uploads
     }
 
     pub fn restore_terminal_focus_if_unfocused(&self, window: &mut Window, cx: &mut App) {
@@ -527,6 +540,13 @@ impl WorkspaceShell {
             this.prs_view.update(cx, |pv, cx| {
                 pv.on_external_pr_mutation(event.project_id, cx)
             });
+        })
+        .detach();
+        cx.subscribe(&entity, move |this, _, _: &SshUploadChanged, cx| {
+            if this.active_ssh_uploads(cx).is_empty() {
+                this.ssh_upload_popover_open = false;
+            }
+            cx.notify();
         })
         .detach();
         self.terminal_views.insert(tab_id, entity.clone());
@@ -2003,6 +2023,10 @@ impl Render for WorkspaceShell {
         let settings_view_for_update = self.settings_view.clone();
         let model_for_update = self.model.clone();
 
+        let ssh_uploads = self.active_ssh_uploads(cx);
+        let ssh_upload_popover_open = self.ssh_upload_popover_open && !ssh_uploads.is_empty();
+        let shell_for_upload_popover = cx.entity().downgrade();
+        let shell_for_cancel_upload = cx.entity().downgrade();
         let model_sidebar = self.model.clone();
         let model_settings = self.model.clone();
         let model_dock = self.model.clone();
@@ -2044,6 +2068,8 @@ impl Render for WorkspaceShell {
                     sidebar_visible,
                     settings_open,
                     dock_visible,
+                    ssh_uploads,
+                    ssh_upload_popover_open,
                     error_text: error_text.as_deref(),
                     update_available_version: update_version.as_deref(),
                     update_installing,
@@ -2062,6 +2088,19 @@ impl Render for WorkspaceShell {
                     }),
                     on_toggle_dock: Box::new(move |_, cx| {
                         model_dock.update(cx, |m, cx| m.toggle_tools(cx));
+                    }),
+                    on_toggle_ssh_upload_popover: Box::new(move |open, _, cx| {
+                        let _updated = shell_for_upload_popover.update(cx, |shell, cx| {
+                            shell.ssh_upload_popover_open = open;
+                            cx.notify();
+                        });
+                    }),
+                    on_cancel_ssh_upload: Box::new(move |tab_id, _, cx| {
+                        let _updated = shell_for_cancel_upload.update(cx, |shell, cx| {
+                            if let Some(view) = shell.terminal_views.get(&tab_id).cloned() {
+                                view.update(cx, |v, cx| v.cancel_ssh_upload(cx));
+                            }
+                        });
                     }),
                     on_click_update: Box::new(move |window, cx| {
                         if update_restart_ready {
