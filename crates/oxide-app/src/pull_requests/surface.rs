@@ -2335,6 +2335,7 @@ impl PullRequestsSurface {
                         &format!("pr-row-{number}"),
                         &pr.head,
                         &pr.base,
+                        false,
                         cx,
                     )),
             )
@@ -2676,7 +2677,7 @@ impl PullRequestsSurface {
                     .flex_wrap()
                     .gap_2()
                     .items_center()
-                    .child(self.render_branch_pair("pr-detail", head, base, cx))
+                    .child(self.render_branch_pair("pr-detail", head, base, true, cx))
                     .when_some(diff_stats, |row, (additions, deletions, changed_files)| {
                         row.when(additions > 0 || deletions > 0, |row| {
                             row.child(
@@ -4110,6 +4111,7 @@ impl PullRequestsSurface {
         id_prefix: &str,
         head: &str,
         base: &str,
+        copyable: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = OxideTheme::read(cx).palette;
@@ -4120,6 +4122,7 @@ impl PullRequestsSurface {
             .child(self.render_branch_pill(
                 SharedString::from(format!("{id_prefix}-head")),
                 head,
+                copyable,
                 cx,
             ))
             .child(
@@ -4130,6 +4133,7 @@ impl PullRequestsSurface {
             .child(self.render_branch_pill(
                 SharedString::from(format!("{id_prefix}-base")),
                 base,
+                copyable,
                 cx,
             ))
             .into_any_element()
@@ -4139,11 +4143,12 @@ impl PullRequestsSurface {
         &self,
         pill_id: SharedString,
         branch: &str,
+        copyable: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
         let palette = OxideTheme::read(cx).palette;
-        let is_copied = self.copied_branch.as_ref() == Some(&pill_id);
+        let is_copied = copyable && self.copied_branch.as_ref() == Some(&pill_id);
         let branch_owned = branch.to_string();
         let tip = if is_copied {
             "Copied branch name"
@@ -4172,21 +4177,23 @@ impl PullRequestsSurface {
             } else {
                 palette.text_muted
             })
-            .cursor_pointer()
-            .when(!is_copied, |el| {
-                el.hover(|el| {
-                    el.border_color(palette.element_border)
-                        .text_color(palette.text_bright)
-                })
+            .when(copyable, |el| {
+                el.cursor_pointer()
+                    .when(!is_copied, |el| {
+                        el.hover(|el| {
+                            el.border_color(palette.element_border)
+                                .text_color(palette.text_bright)
+                        })
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.copy_branch(id_for_click.clone(), &branch_owned, cx);
+                    }))
+                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
             })
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.copy_branch(id_for_click.clone(), &branch_owned, cx);
-            }))
-            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
             .child(branch.to_string())
             .into_any_element()
     }
@@ -4641,9 +4648,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn clicking_branch_pill_copies_branch_without_opening_detail(
-        cx: &mut gpui_kit::TestAppContext,
-    ) {
+    fn clicking_list_branch_pill_does_not_copy_and_opens_detail(cx: &mut gpui_kit::TestAppContext) {
         let (_temp, handle, surface) = setup_surface(cx);
 
         cx.update_window(handle, |_, window, cx| {
@@ -4670,13 +4675,52 @@ mod tests {
             window.click("pr-row-1-head", cx);
             window.render_frame(cx);
 
+            assert_eq!(cx.read_from_clipboard().and_then(|item| item.text()), None);
+            surface.read_with(cx, |s, _| {
+                assert_eq!(s.copied_branch, None);
+                assert!(s.detail.is_some());
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn clicking_detail_branch_pill_copies_branch(cx: &mut gpui_kit::TestAppContext) {
+        let (_temp, handle, surface) = setup_surface(cx);
+        let detail = sample_pr_detail(1, "PR One", "Body one");
+
+        cx.update_window(handle, |_, window, cx| {
+            GithubProjectCache::try_entity(cx)
+                .expect("cache global")
+                .update(cx, |cache, _| {
+                    cache.put_state(
+                        1,
+                        IssuesState {
+                            availability: GithubAvailability::Ready,
+                            guidance: None,
+                        },
+                    );
+                    cache.put_prs_list(1, (false, String::new()), vec![sample_pr(1, "PR One")]);
+                    cache.put_pr_detail(1, 1, detail);
+                });
+
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+                s.open_detail(1, cx);
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("pr-detail-head").is_some());
+            assert!(window.try_find("pr-detail-base").is_some());
+
+            window.click("pr-detail-head", cx);
+            window.render_frame(cx);
+
             assert_eq!(
                 cx.read_from_clipboard().and_then(|item| item.text()),
                 Some("feat/1".to_string())
             );
             surface.read_with(cx, |s, _| {
-                assert_eq!(s.copied_branch, Some(SharedString::from("pr-row-1-head")));
-                assert!(s.detail.is_none());
+                assert_eq!(s.copied_branch, Some(SharedString::from("pr-detail-head")));
             });
         })
         .unwrap();
