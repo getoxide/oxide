@@ -7,6 +7,8 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use oxide_platform::diag;
 use oxide_platform::sync::LockExt as _;
 use serde::Serialize;
+use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -331,19 +333,56 @@ fn tracking(track: &str) -> (bool, u32, u32) {
     (track == "gone", ahead, behind)
 }
 
-/// The branches a checkout can switch to: its local branches, most recently committed first, then
-/// the branches only `origin` has, which `git switch` creates locally, tracking `origin`.
+struct BranchEntry {
+    choice: BranchChoice,
+    is_current: bool,
+    committer_date: i64,
+}
+
+/// Sort key for [`switchable`]:
+/// 0. Default branch (`main` / `master`)
+/// 1. Currently checked-out branch
+/// 2. Active switchable branches (local and remote-only), most recently committed first
+/// 3. Branches checked out in another folder (blocked from switching)
+/// 4. Branches whose upstream is gone (deleted on remote)
+fn branch_sort_key<'a>(
+    entry: &'a BranchEntry,
+    default: Option<&str>,
+) -> (u8, Reverse<i64>, bool, bool, &'a str) {
+    let tier = if default == Some(entry.choice.name.as_str()) {
+        0
+    } else if entry.is_current {
+        1
+    } else if entry.choice.upstream_gone {
+        4
+    } else if entry.choice.checked_out_at.is_some() {
+        3
+    } else {
+        2
+    };
+    (
+        tier,
+        Reverse(entry.committer_date),
+        entry.choice.remote_only,
+        entry.choice.upstream.is_none(),
+        entry.choice.name.as_str(),
+    )
+}
+
+/// The branches a checkout can switch to, ordered by importance and activity: the default
+/// branch first, then the current branch, then active branches (both local and remote-only on
+/// `origin`) by most recent commit, then branches open in another folder, then branches whose
+/// upstream is gone.
 pub(crate) fn switchable(root: &Path) -> crate::Result<Vec<BranchChoice>> {
     let local = run(
         root,
         &[
             "for-each-ref",
-            "--sort=-committerdate",
-            "--format=%(refname:lstrip=2)%09%(upstream:short)%09%(upstream:track,nobracket)%09%(worktreepath)",
+            "--format=%(refname:lstrip=2)%09%(upstream:short)%09%(upstream:track,nobracket)%09%(worktreepath)%09%(HEAD)%09%(committerdate:unix)",
             "refs/heads/",
         ],
     )?;
-    let mut names: Vec<BranchChoice> = local
+    let mut entries: Vec<BranchEntry> = local
         .lines()
         .filter_map(|line| {
             let mut fields = line.split('\t');
@@ -351,53 +390,70 @@ pub(crate) fn switchable(root: &Path) -> crate::Result<Vec<BranchChoice>> {
             let upstream = fields.next().unwrap_or_default();
             let (upstream_gone, ahead, behind) = tracking(fields.next().unwrap_or_default());
             let at = fields.next().unwrap_or_default();
+            let head = fields.next().unwrap_or_default();
+            let committer_date = fields
+                .next()
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(0);
             let checked_out_at =
                 (!at.is_empty() && !same_folder(Path::new(at), root)).then(|| at.to_string());
-            (!name.is_empty()).then(|| BranchChoice {
-                checked_out_at,
-                name: name.to_string(),
-                upstream: (!upstream.is_empty()).then(|| upstream.to_string()),
-                remote_only: false,
-                upstream_gone,
-                ahead,
-                behind,
+            (!name.is_empty()).then(|| BranchEntry {
+                choice: BranchChoice {
+                    checked_out_at,
+                    name: name.to_string(),
+                    upstream: (!upstream.is_empty()).then(|| upstream.to_string()),
+                    remote_only: false,
+                    upstream_gone,
+                    ahead,
+                    behind,
+                },
+                is_current: head == "*",
+                committer_date,
             })
         })
         .collect();
+    let seen: HashSet<String> = entries.iter().map(|e| e.choice.name.clone()).collect();
     let remote = run(
         root,
         &[
             "for-each-ref",
-            "--sort=-committerdate",
-            "--format=%(refname:lstrip=3)",
+            "--format=%(refname:lstrip=3)%09%(committerdate:unix)",
             "refs/remotes/origin/",
         ],
     )?;
-    for name in remote.lines() {
-        if !name.is_empty() && name != "HEAD" && !names.iter().any(|n| n.name == name) {
-            names.push(BranchChoice {
-                name: name.to_string(),
-                upstream: None,
-                remote_only: true,
-                upstream_gone: false,
-                ahead: 0,
-                behind: 0,
-                checked_out_at: None,
+    for line in remote.lines() {
+        let mut fields = line.split('\t');
+        let name = fields.next().unwrap_or_default();
+        let committer_date = fields
+            .next()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0);
+        if !name.is_empty() && name != "HEAD" && !seen.contains(name) {
+            entries.push(BranchEntry {
+                choice: BranchChoice {
+                    name: name.to_string(),
+                    upstream: None,
+                    remote_only: true,
+                    upstream_gone: false,
+                    ahead: 0,
+                    behind: 0,
+                    checked_out_at: None,
+                },
+                is_current: false,
+                committer_date,
             });
         }
     }
-    // The default branch leads, whatever was committed last.
     let default = default_branch(root).or_else(|| {
         ["main", "master"]
             .into_iter()
-            .find(|name| names.iter().any(|n| n.name == *name))
+            .find(|name| entries.iter().any(|e| e.choice.name == *name))
             .map(str::to_owned)
     });
-    if let Some(at) = default.and_then(|d| names.iter().position(|n| n.name == d)) {
-        let first = names.remove(at);
-        names.insert(0, first);
-    }
-    Ok(names)
+    entries.sort_by(|a, b| {
+        branch_sort_key(a, default.as_deref()).cmp(&branch_sort_key(b, default.as_deref()))
+    });
+    Ok(entries.into_iter().map(|e| e.choice).collect())
 }
 
 /// Whether two paths name the same folder, links resolved; equal paths when either is gone.
@@ -669,6 +725,85 @@ mod tests {
         assert!(
             explain_switch_error("x", "fatal: 'x' is already checked out at '/w/x'")
                 .starts_with("`x` is already checked out in another folder: /w/x.")
+        );
+    }
+
+    #[test]
+    fn switchable_sort_orders_by_importance_and_activity() {
+        fn entry(
+            name: &str,
+            committer_date: i64,
+            is_current: bool,
+            remote_only: bool,
+            upstream: Option<&str>,
+            upstream_gone: bool,
+            checked_out_at: Option<&str>,
+        ) -> BranchEntry {
+            BranchEntry {
+                choice: BranchChoice {
+                    name: name.to_string(),
+                    upstream: upstream.map(str::to_string),
+                    remote_only,
+                    upstream_gone,
+                    ahead: 0,
+                    behind: 0,
+                    checked_out_at: checked_out_at.map(str::to_string),
+                },
+                is_current,
+                committer_date,
+            }
+        }
+
+        let mut entries = [
+            entry(
+                "stale-gone",
+                500,
+                false,
+                false,
+                Some("origin/stale-gone"),
+                true,
+                None,
+            ),
+            entry("old-local", 100, false, false, None, false, None),
+            entry(
+                "elsewhere",
+                450,
+                false,
+                false,
+                Some("origin/elsewhere"),
+                false,
+                Some("/wt/a"),
+            ),
+            entry("active-remote", 400, false, true, None, false, None),
+            entry("current-wip", 200, true, false, None, false, None),
+            entry("main", 50, false, false, Some("origin/main"), false, None),
+            entry(
+                "active-tracked",
+                300,
+                false,
+                false,
+                Some("origin/active-tracked"),
+                false,
+                None,
+            ),
+        ];
+
+        entries.sort_by(|a, b| {
+            branch_sort_key(a, Some("main")).cmp(&branch_sort_key(b, Some("main")))
+        });
+
+        let ordered: Vec<&str> = entries.iter().map(|e| e.choice.name.as_str()).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                "main",
+                "current-wip",
+                "active-remote",
+                "active-tracked",
+                "old-local",
+                "elsewhere",
+                "stale-gone",
+            ]
         );
     }
 }
