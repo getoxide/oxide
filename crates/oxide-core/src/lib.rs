@@ -22,6 +22,7 @@ mod private;
 mod project_setup;
 mod redact;
 mod ssh_config;
+mod ssh_upload;
 mod system;
 mod terminal;
 mod terminal_completion;
@@ -67,6 +68,10 @@ pub use github::{
 pub use language_server::{LanguageServerConfig, LanguageServerSummary, LanguageTool};
 pub use oxide_platform::{AvailableShell, ShellKind};
 pub use place::TerminalPlace;
+pub use ssh_upload::{
+    SshTransferRunner, SshUploadCancel, SshUploadItem, SshUploadProgress, SshUploadTarget,
+    parse_ssh_upload_target, remote_upload_command, safe_remote_filename,
+};
 pub use system::{System, system_fonts};
 pub use terminal::TerminalSummary;
 pub use updates::{
@@ -75,12 +80,31 @@ pub use updates::{
     UpdatePlan, UpdateState, feed_endpoints, feed_for, is_newer, resolve_prerelease_feed_url,
 };
 
+/// Validates an `http` or `https` link clicked in a Terminal (no whitespace, control characters,
+/// or embedded credentials).
+pub fn validate_terminal_url(url: &str) -> Result<&str> {
+    github::terminal_url(url)
+}
+
+/// Default maximum size (in MiB) for SSH image paste and file drag-and-drop uploads.
+pub const DEFAULT_SSH_UPLOAD_MAX_MB: u32 = 25;
+/// Minimum allowed SSH upload size limit (in MiB).
+pub const MIN_SSH_UPLOAD_MAX_MB: u32 = 1;
+/// Maximum allowed SSH upload size limit (in MiB).
+pub const MAX_SSH_UPLOAD_MAX_MB: u32 = 512;
+
+fn default_ssh_upload_max_mb() -> u32 {
+    DEFAULT_SSH_UPLOAD_MAX_MB
+}
+
 /// Persisted Terminal preferences (ADR-0016: shell is validated against the OS allowlist).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalSettings {
     pub shell: ShellKind,
     pub load_user_config: bool,
+    #[serde(default = "default_ssh_upload_max_mb")]
+    pub ssh_upload_max_mb: u32,
 }
 
 impl Default for TerminalSettings {
@@ -88,6 +112,7 @@ impl Default for TerminalSettings {
         Self {
             shell: ShellKind::Default,
             load_user_config: true,
+            ssh_upload_max_mb: DEFAULT_SSH_UPLOAD_MAX_MB,
         }
     }
 }
@@ -168,6 +193,7 @@ pub struct Core {
     git: git::GitState,
     gh: Arc<github::Gh>,
     system: Mutex<Arc<dyn System>>,
+    ssh_transfer_runner: Mutex<Arc<dyn SshTransferRunner>>,
     updates: updates::UpdateTracker,
 }
 
@@ -240,6 +266,7 @@ impl Core {
             git: git::GitState::default(),
             gh: Arc::new(github::Gh::default()),
             system: Mutex::new(Arc::new(NoSystem)),
+            ssh_transfer_runner: Mutex::new(Arc::new(ssh_upload::RealSshTransferRunner)),
             updates: updates::UpdateTracker::new(),
         })
     }
@@ -289,6 +316,27 @@ impl Core {
     /// Installs the operating-system side of Core: opening links and revealing folders.
     pub fn set_system(&self, system: Arc<dyn System>) {
         *self.system.lock_recover() = system;
+    }
+
+    /// Replaces the SSH file transfer runner (used by tests to inject a deterministic runner).
+    pub fn set_ssh_transfer_runner(&self, runner: Arc<dyn SshTransferRunner>) {
+        *self.ssh_transfer_runner.lock_recover() = runner;
+    }
+
+    /// Streams local files over `ssh` stdin into a private per-user remote directory, enforcing
+    /// the configured `TerminalSettings::ssh_upload_max_mb` limit and cleaning up temp files.
+    pub fn upload_ssh_files(
+        &self,
+        ssh_command: &str,
+        items: &[SshUploadItem],
+        cancel: &SshUploadCancel,
+        mut on_progress: impl FnMut(SshUploadProgress),
+    ) -> Result<Vec<String>> {
+        let _cleanup = ssh_upload::TempFileCleanupGuard(items);
+        let max_mb = self.terminal_settings()?.ssh_upload_max_mb;
+        let max_bytes = u64::from(max_mb) * 1024 * 1024;
+        let runner = Arc::clone(&self.ssh_transfer_runner.lock_recover());
+        runner.upload_files(ssh_command, items, max_bytes, cancel, &mut on_progress)
     }
 
     /// Tells Core where the install sits; outside the Applications folders (macOS) no install may start.
@@ -419,8 +467,11 @@ impl Core {
         let Some(raw) = stored else {
             return Ok(TerminalSettings::default());
         };
-        let settings = serde_json::from_str::<TerminalSettings>(&raw)
+        let mut settings = serde_json::from_str::<TerminalSettings>(&raw)
             .unwrap_or_else(|_| TerminalSettings::default());
+        if !(MIN_SSH_UPLOAD_MAX_MB..=MAX_SSH_UPLOAD_MAX_MB).contains(&settings.ssh_upload_max_mb) {
+            settings.ssh_upload_max_mb = DEFAULT_SSH_UPLOAD_MAX_MB;
+        }
         if oxide_platform::terminal::is_shell_supported(settings.shell) {
             Ok(settings)
         } else {
@@ -434,6 +485,11 @@ impl Core {
             return Err(Error::Terminal(format!(
                 "Shell {:?} is not supported or not installed on this OS.",
                 settings.shell
+            )));
+        }
+        if !(MIN_SSH_UPLOAD_MAX_MB..=MAX_SSH_UPLOAD_MAX_MB).contains(&settings.ssh_upload_max_mb) {
+            return Err(Error::Terminal(format!(
+                "SSH upload limit must be between {MIN_SSH_UPLOAD_MAX_MB} and {MAX_SSH_UPLOAD_MAX_MB} MiB."
             )));
         }
         let encoded = serde_json::to_string(&settings)

@@ -24,6 +24,7 @@ fn a_terminal_reports_the_programs_running_besides_its_shell() {
     core.set_terminal_settings(TerminalSettings {
         shell: ShellKind::Bash,
         load_user_config: false,
+        ..Default::default()
     })
     .unwrap();
     let terminal = core.start_block_terminal(None).unwrap();

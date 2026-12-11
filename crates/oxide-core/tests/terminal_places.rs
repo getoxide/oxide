@@ -35,6 +35,7 @@ fn fixture() -> Fixture {
             ShellKind::Bash
         },
         load_user_config: false,
+        ..Default::default()
     })
     .unwrap();
     Fixture {

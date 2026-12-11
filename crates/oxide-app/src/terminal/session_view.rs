@@ -26,9 +26,12 @@ use gpui_kit::{
     ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     ParentElement as _, Render, Rgba, ScrollEvent, ScrollHandle, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
-    div, img, point, prelude::FluentBuilder as _, px,
+    div, img, point, prelude::FluentBuilder as _, px, relative,
 };
-use oxide_core::{BranchChoice, TerminalBranch, TerminalPlace, diag};
+use oxide_core::{
+    BranchChoice, LockExt as _, SshUploadCancel, SshUploadItem, SshUploadProgress, TerminalBranch,
+    TerminalPlace, diag,
+};
 
 use super::agent_icons::{
     CliAgent, detect_cli_agent, detect_cli_agent_in_output, detect_cli_agent_process, session_name,
@@ -42,9 +45,10 @@ use super::branch_chip::{
 };
 use super::completion_menu::CompletionMenu;
 use super::grid_element::{
-    LineShapeCache, MouseTrackState, TerminalGridElement, TerminalGridScroll, TerminalLineCache,
-    TerminalMouseKind, TerminalMouseTrack, encode_mouse_event, first_content_row,
-    has_visible_content, selected_text, terminal_cell_line_height, total_content_rows,
+    LineShapeCache, MouseTrackState, Osc8Tracker, TerminalGridElement, TerminalGridScroll,
+    TerminalLineCache, TerminalMouseKind, TerminalMouseTrack, encode_mouse_event,
+    first_content_row, has_visible_content, selected_text, terminal_cell_line_height,
+    total_content_rows,
 };
 use super::history_modal::{TerminalHistoryModal, deduplicate_history};
 use super::sidebar_entries::readable_path;
@@ -99,6 +103,14 @@ struct ActiveSshSession {
     started_at: Instant,
     user_interacted: bool,
     used_alt_screen: bool,
+}
+
+struct ActiveSshUpload {
+    cancel: SshUploadCancel,
+    progress: Option<SshUploadProgress>,
+    file_count: usize,
+    first_file_name: String,
+    _task: Task<()>,
 }
 
 #[derive(Clone)]
@@ -401,6 +413,7 @@ fn decode_osc52_clipboard(data: &[u8]) -> Option<String> {
 pub struct TerminalQueryHandler {
     replies: Vec<u8>,
     sync_output: bool,
+    pub(crate) focus_reporting: bool,
     fg_rgb: (u8, u8, u8),
     bg_rgb: (u8, u8, u8),
     window_title: Option<String>,
@@ -408,6 +421,7 @@ pub struct TerminalQueryHandler {
     reports: Vec<Report>,
     /// Decoded write-only OSC 52 clipboard payload not yet applied by the view.
     pending_clipboard: Option<String>,
+    osc8: Osc8Tracker,
 }
 
 impl vt100::Callbacks for TerminalQueryHandler {
@@ -461,10 +475,15 @@ impl vt100::Callbacks for TerminalQueryHandler {
                     self.replies.extend_from_slice(b"\x1b[>0;10;1c");
                 }
             }
-            (Some(b'?'), 'h') | (Some(b'?'), 'l')
-                if params.iter().any(|p| p.first().copied() == Some(2026)) =>
-            {
-                self.sync_output = c == 'h';
+            (Some(b'?'), 'h') | (Some(b'?'), 'l') => {
+                let enable = c == 'h';
+                for p in params {
+                    match p.first().copied() {
+                        Some(2026) => self.sync_output = enable,
+                        Some(1004) => self.focus_reporting = enable,
+                        _ => {}
+                    }
+                }
             }
             _ => {}
         }
@@ -502,8 +521,13 @@ impl vt100::Callbacks for TerminalQueryHandler {
             }
             [b"7501", b"?"] => self.replies.extend_from_slice(status::QUERY_REPLY),
             [b"7501", body] => self.reports.extend(Report::parse(body)),
+            [b"8", ..] => self.osc8.handle_osc8(screen, params),
             _ => {}
         }
+    }
+
+    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+        self.osc8.on_scroll(alternate_screen);
     }
 }
 
@@ -522,6 +546,8 @@ pub struct TerminalSessionView {
     pty_resize_sink: Option<PtyResizeSink>,
     ssh_session: Option<ActiveSshSession>,
     ssh_peek_blocks: bool,
+    ssh_upload: Option<ActiveSshUpload>,
+    ssh_upload_error: Option<String>,
     cwd: String,
     shell_cwd: Option<String>,
     restore_cwd: Option<String>,
@@ -696,9 +722,9 @@ fn materialize_clipboard_image(img: &Image) -> Option<PathBuf> {
     Some(path)
 }
 
-/// Extracts file or image paths from clipboard entries before falling back to plain text,
-/// since OS file/image copies often include the filename as a companion string entry.
-fn clipboard_paths_from_entries(entries: &[ClipboardEntry]) -> Vec<PathBuf> {
+/// Extracts file or image upload items from clipboard entries before falling back to plain text,
+/// marking materialized clipboard images for cleanup after transfer.
+fn clipboard_upload_items_from_entries(entries: &[ClipboardEntry]) -> Vec<SshUploadItem> {
     let mut external_paths = Vec::new();
     for entry in entries {
         if let ClipboardEntry::ExternalPaths(external) = entry {
@@ -706,18 +732,46 @@ fn clipboard_paths_from_entries(entries: &[ClipboardEntry]) -> Vec<PathBuf> {
         }
     }
     if !external_paths.is_empty() {
-        return external_paths;
+        return external_paths
+            .into_iter()
+            .map(|path| SshUploadItem {
+                path,
+                remove_after: false,
+            })
+            .collect();
     }
 
-    let mut image_paths = Vec::new();
+    let mut image_items = Vec::new();
     for entry in entries {
         if let ClipboardEntry::Image(img) = entry
             && let Some(path) = materialize_clipboard_image(img)
         {
-            image_paths.push(path);
+            image_items.push(SshUploadItem {
+                path,
+                remove_after: true,
+            });
         }
     }
-    image_paths
+    image_items
+}
+
+/// Extracts file or image paths from clipboard entries before falling back to plain text,
+/// since OS file/image copies often include the filename as a companion string entry.
+fn clipboard_paths_from_entries(entries: &[ClipboardEntry]) -> Vec<PathBuf> {
+    clipboard_upload_items_from_entries(entries)
+        .into_iter()
+        .map(|item| item.path)
+        .collect()
+}
+
+fn format_ssh_upload_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 fn ended_agent_banner(
@@ -775,8 +829,22 @@ impl TerminalSessionView {
         });
         let branch_filter =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter branches…"));
+        let focus_handle = cx.focus_handle();
 
         let _subscriptions = vec![
+            cx.on_focus(&focus_handle, window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.send_focus_report(true, cx);
+                }
+            }),
+            cx.on_blur(&focus_handle, window, |this, _, cx| {
+                this.send_focus_report(false, cx);
+            }),
+            cx.observe_window_activation(window, |this, window, cx| {
+                if this.focus_handle.is_focused(window) {
+                    this.send_focus_report(window.is_window_active(), cx);
+                }
+            }),
             cx.subscribe_in(
                 &composer,
                 window,
@@ -835,6 +903,8 @@ impl TerminalSessionView {
             pty_resize_sink: None,
             ssh_session: None,
             ssh_peek_blocks: false,
+            ssh_upload: None,
+            ssh_upload_error: None,
             cwd: readable_path(initial_cwd),
             shell_cwd: restored_cwd.clone(),
             restore_cwd: restored_cwd,
@@ -890,7 +960,7 @@ impl TerminalSessionView {
             alt_screen_filter: AltScreenFilter::default(),
             sync_output: false,
             composer,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             on_place_change,
             on_running_change,
             on_shell_start,
@@ -1094,11 +1164,13 @@ impl TerminalSessionView {
             || screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None
             || screen.bracketed_paste()
             || screen.application_cursor()
+            || self.fullscreen_parser.callbacks().focus_reporting
             || self.ssh_session.is_some();
         if needs_reset {
             self.fullscreen_parser.process(
                 b"\x1b[?1049l\x1b[?1047l\x1b[?47l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?1015l\x1b[?2004l\x1b[?1l\x1b[?25h",
             );
+            self.fullscreen_parser.callbacks_mut().focus_reporting = false;
             self.fullscreen_screen = None;
             self.fullscreen_selection = None;
             self.wheel_lines = 0.0;
@@ -1352,6 +1424,28 @@ impl TerminalSessionView {
             .map(|b| &b.parser)
     }
 
+    fn active_focus_reporting(&self) -> bool {
+        let screen = self.fullscreen_parser.screen();
+        if screen.alternate_screen() || self.ssh_session.is_some() {
+            return self.fullscreen_parser.callbacks().focus_reporting;
+        }
+        if self.fullscreen_parser.callbacks().focus_reporting {
+            return true;
+        }
+        self.active_block_parser().is_some_and(|p| {
+            oxide_core::LockExt::lock_recover(&**p)
+                .callbacks()
+                .focus_reporting
+        })
+    }
+
+    fn send_focus_report(&mut self, focused: bool, cx: &mut Context<Self>) {
+        if self.active_focus_reporting() {
+            let seq: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
+            self.write_bytes(seq.to_vec(), cx);
+        }
+    }
+
     fn active_bracketed_paste(&self) -> bool {
         let screen = self.fullscreen_parser.screen();
         if screen.alternate_screen() || self.ssh_session.is_some() {
@@ -1559,6 +1653,7 @@ impl TerminalSessionView {
                 used_alt_screen,
             });
             self.ssh_peek_blocks = false;
+            self.publish_status(cx);
             cx.notify();
         }
         self.report_running_change(before.as_ref(), cx);
@@ -1575,8 +1670,12 @@ impl TerminalSessionView {
             .and_then(|b| b.window_title.as_deref())
             .zip(agent)
             .and_then(|(title, agent)| session_name(agent.id, title));
-        self.running.then(|| RunningProgram {
-            command: self.running_command.clone(),
+        let command = self
+            .ssh_session
+            .as_ref()
+            .map_or_else(|| self.running_command.clone(), |ssh| ssh.target.clone());
+        self.running.then_some(RunningProgram {
+            command,
             agent,
             session,
         })
@@ -1607,12 +1706,8 @@ impl TerminalSessionView {
 
                     if self.ssh_session.is_some() {
                         self.feed_fullscreen_parser(text.as_bytes(), &palette, cx);
-                        let ssh_title = self
-                            .fullscreen_parser
-                            .callbacks_mut()
-                            .window_title
-                            .take()
-                            .and_then(|t| sanitize_ssh_title(&t));
+                        let raw_title = self.fullscreen_parser.callbacks_mut().window_title.take();
+                        let ssh_title = raw_title.as_deref().and_then(sanitize_ssh_title);
                         let used_alt = self.fullscreen_parser.screen().alternate_screen();
                         if let Some(ssh) = &mut self.ssh_session {
                             if let Some(title) = ssh_title {
@@ -1627,8 +1722,14 @@ impl TerminalSessionView {
                             && block.started
                             && !block.ended
                         {
+                            if let Some(title) = raw_title {
+                                block.window_title = Some(title);
+                            }
                             if used_alt {
                                 block.used_alt_screen = true;
+                            }
+                            if block.agent.is_none() {
+                                block.agent = detect_cli_agent_in_output(&text);
                             }
                             if text.len() >= OUTPUT_LIMIT {
                                 let start = text.ceil_char_boundary(text.len() - OUTPUT_LIMIT);
@@ -1749,6 +1850,7 @@ impl TerminalSessionView {
                         force_notify = true;
                         let ended_ssh = self.ssh_session.take();
                         self.ssh_peek_blocks = false;
+                        self.cancel_active_ssh_upload();
                         if let Some(block) = self.blocks.iter_mut().find(|b| b.token == token) {
                             block.ended = true;
                             block.exit_code = Some(exit_code);
@@ -1906,7 +2008,8 @@ impl TerminalSessionView {
             self.reports.status()
         } else {
             let agent = self.running_program().and_then(|program| program.agent);
-            (self.show_running && agent.is_none()).then_some(TerminalStatus::Working)
+            let quiet_ssh = self.ssh_session.is_some();
+            (self.show_running && agent.is_none() && !quiet_ssh).then_some(TerminalStatus::Working)
         };
         if status != self.status {
             self.status = status;
@@ -1921,6 +2024,7 @@ impl TerminalSessionView {
         if !running {
             self.ssh_session = None;
             self.ssh_peek_blocks = false;
+            self.cancel_active_ssh_upload();
             self.show_running = false;
             self.refocus_composer = true;
             (self.on_running_change)(None, cx);
@@ -1945,6 +2049,7 @@ impl TerminalSessionView {
         } else {
             self.ssh_session = None;
             self.ssh_peek_blocks = false;
+            self.cancel_active_ssh_upload();
         }
         // A command line that names the agent or SSH needs no look at its processes.
         let probe = detect_cli_agent(Some(&self.running_command)).is_none()
@@ -2367,10 +2472,18 @@ impl TerminalSessionView {
         let Some(item) = cx.read_from_clipboard() else {
             return false;
         };
-        let paths = clipboard_paths_from_entries(item.entries());
-        if !paths.is_empty() {
-            self.insert_dropped_paths(&paths, window, cx);
-            return true;
+        if self.ssh_session.is_some() {
+            let items = clipboard_upload_items_from_entries(item.entries());
+            if !items.is_empty() {
+                self.start_ssh_upload(items, window, cx);
+                return true;
+            }
+        } else {
+            let paths = clipboard_paths_from_entries(item.entries());
+            if !paths.is_empty() {
+                self.insert_dropped_paths(&paths, window, cx);
+                return true;
+            }
         }
         let pty_active = self.running || self.fullscreen_parser_active();
         if let Some(text) = item.text() {
@@ -2395,6 +2508,18 @@ impl TerminalSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.ssh_session.is_some() {
+            let items: Vec<SshUploadItem> = paths
+                .iter()
+                .cloned()
+                .map(|path| SshUploadItem {
+                    path,
+                    remove_after: false,
+                })
+                .collect();
+            self.start_ssh_upload(items, window, cx);
+            return;
+        }
         let Some(text) = format_dropped_paths_text(paths, cfg!(windows)) else {
             return;
         };
@@ -2437,6 +2562,127 @@ impl TerminalSessionView {
         for chunk in bytes.chunks(PTY_PASTE_CHUNK_BYTES) {
             self.write_bytes(chunk.to_vec(), cx);
         }
+    }
+
+    fn cancel_active_ssh_upload(&mut self) {
+        if let Some(upload) = self.ssh_upload.take() {
+            upload.cancel.cancel();
+        }
+        self.ssh_upload_error = None;
+    }
+
+    fn cancel_ssh_upload(&mut self, cx: &mut Context<Self>) {
+        if let Some(upload) = self.ssh_upload.take() {
+            upload.cancel.cancel();
+        }
+        cx.notify();
+    }
+
+    fn dismiss_ssh_upload_error(&mut self, cx: &mut Context<Self>) {
+        self.ssh_upload_error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn start_ssh_upload(
+        &mut self,
+        items: Vec<SshUploadItem>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        if self.ssh_upload.is_some() {
+            for item in items {
+                if item.remove_after && item.path.exists() {
+                    diag::best_effort(
+                        "terminal.ssh_upload: remove temp file",
+                        std::fs::remove_file(&item.path),
+                    );
+                }
+            }
+            self.ssh_upload_error =
+                Some("Wait for the current SSH upload to finish or cancel it first.".into());
+            cx.notify();
+            return;
+        }
+        self.ssh_upload_error = None;
+        let ssh_command = self.running_command.clone();
+        let core = CoreGlobal::read(cx).core.clone();
+        let cancel = SshUploadCancel::new();
+        let cancel_bg = cancel.clone();
+        let cancel_ui = cancel.clone();
+        let file_count = items.len();
+        let first_file_name = items[0]
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+
+        let latest_progress: Arc<std::sync::Mutex<Option<SshUploadProgress>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let progress_bg = Arc::clone(&latest_progress);
+        let progress_ui = Arc::clone(&latest_progress);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let done_ui = Arc::clone(&done);
+
+        let bg_task = cx.background_executor().spawn(async move {
+            let res = core.upload_ssh_files(&ssh_command, &items, &cancel_bg, |progress| {
+                *progress_bg.lock_recover() = Some(progress);
+            });
+            done_bg.store(true, std::sync::atomic::Ordering::Release);
+            res
+        });
+
+        let task = cx.spawn(async move |this, cx: &mut AsyncApp| {
+            while !done_ui.load(std::sync::atomic::Ordering::Acquire) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+                let snapshot = progress_ui.lock_recover().clone();
+                if let Some(progress) = snapshot {
+                    let _updated = this.update(cx, |this, cx| {
+                        if let Some(upload) = &mut this.ssh_upload {
+                            upload.progress = Some(progress);
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+            let res = bg_task.await;
+            let _updated = this.update(cx, |this, cx| {
+                this.ssh_upload = None;
+                if cancel_ui.is_cancelled() || this.ssh_session.is_none() {
+                    cx.notify();
+                    return;
+                }
+                match res {
+                    Ok(remote_paths) => {
+                        let pathbufs: Vec<PathBuf> =
+                            remote_paths.into_iter().map(PathBuf::from).collect();
+                        if let Some(text) = format_dropped_paths_text(&pathbufs, false) {
+                            this.paste_to_pty(&text, cx);
+                        }
+                    }
+                    Err(err) => {
+                        this.ssh_upload_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        });
+
+        self.ssh_upload = Some(ActiveSshUpload {
+            cancel,
+            progress: None,
+            file_count,
+            first_file_name,
+            _task: task,
+        });
+        self.focus_handle.focus(window, cx);
+        cx.notify();
     }
 
     fn set_composer_from_history(
@@ -3656,6 +3902,153 @@ impl Render for TerminalSessionView {
                         ),
                 )
             })
+            .when_some(self.ssh_upload.as_ref(), |col, upload| {
+                let (file_name, idx, count, sent, total) = match &upload.progress {
+                    Some(p) => (
+                        p.file_name.clone(),
+                        p.file_index + 1,
+                        p.file_count,
+                        p.bytes_sent,
+                        p.total_bytes,
+                    ),
+                    None => (
+                        upload.first_file_name.clone(),
+                        1,
+                        upload.file_count,
+                        0,
+                        0,
+                    ),
+                };
+                let pct = if total > 0 {
+                    ((sent.saturating_mul(100)) / total).min(100)
+                } else {
+                    0
+                };
+                let fraction = if total > 0 {
+                    (sent as f32 / total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let title = if count > 1 {
+                    format!("Uploading {file_name} ({idx} of {count})")
+                } else {
+                    format!("Uploading {file_name}")
+                };
+                let stats = if total > 0 {
+                    format!(
+                        "{} / {} ({pct}%)",
+                        format_ssh_upload_bytes(sent),
+                        format_ssh_upload_bytes(total)
+                    )
+                } else {
+                    "Preparing…".to_string()
+                };
+                col.child(
+                    v_flex()
+                        .id(("ssh-upload-bar", self.tab_id))
+                        .flex_none()
+                        .w_full()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .gap(px(6.))
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap(px(8.))
+                                .items_center()
+                                .child(
+                                    Icon::new(LucideIcon::Upload)
+                                        .size(px(13.))
+                                        .text_color(palette.text_accent),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(palette.text_bright)
+                                        .truncate()
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .child(stats),
+                                )
+                                .child(
+                                    Button::new(("ssh-upload-cancel", self.tab_id))
+                                        .outline()
+                                        .xsmall()
+                                        .h(px(20.))
+                                        .px(px(7.))
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_ssh_upload(cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(palette.border)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(fraction))
+                                        .rounded_full()
+                                        .bg(palette.text_accent),
+                                ),
+                        ),
+                )
+            })
+            .when_some(self.ssh_upload_error.as_ref(), |col, err| {
+                col.child(
+                    h_flex()
+                        .id(("ssh-upload-error", self.tab_id))
+                        .flex_none()
+                        .w_full()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .gap(px(8.))
+                        .items_center()
+                        .border_b_1()
+                        .border_color(cx.theme().danger)
+                        .bg(palette.surface)
+                        .child(
+                            Icon::new(LucideIcon::TriangleAlert)
+                                .size(px(13.))
+                                .text_color(cx.theme().danger),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .child(err.clone()),
+                        )
+                        .child(
+                            Button::new(("ssh-upload-error-dismiss", self.tab_id))
+                                .outline()
+                                .xsmall()
+                                .h(px(20.))
+                                .px(px(7.))
+                                .label("Dismiss")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dismiss_ssh_upload_error(cx);
+                                })),
+                        ),
+                )
+            })
             .child(if fullscreen {
                 let screen = self
                     .fullscreen_screen
@@ -3672,7 +4065,15 @@ impl Render for TerminalSessionView {
                 let sel = self.fullscreen_selection;
                 let anchor = self.drag_anchor.clone();
                 let mouse_track = self.mouse_track.clone();
+                let osc8_links = Rc::new(
+                    self.fullscreen_parser
+                        .callbacks()
+                        .osc8
+                        .snapshot(self.fullscreen_parser.screen()),
+                );
                 div()
+                    .id(("terminal-alt-container", self.tab_id))
+                    .test_support()
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -3736,6 +4137,7 @@ impl Render for TerminalSessionView {
                             .selection(sel)
                             .drag_anchor(anchor)
                             .mouse_track(mouse_track)
+                            .osc8_links(osc8_links)
                             .on_resize(move |rows, cols, cx| {
                                 view_resize.update(cx, |this, cx| this.resize_pty(rows, cols, cx));
                             })
@@ -4155,8 +4557,19 @@ impl Render for TerminalSessionView {
                                                         );
                                                     });
                                                     if is_running {
+                                                        let osc8_links = Rc::new({
+                                                            let guard =
+                                                                oxide_core::LockExt::lock_recover(
+                                                                    &*block.parser,
+                                                                );
+                                                            guard
+                                                                .callbacks()
+                                                                .osc8
+                                                                .snapshot(guard.screen())
+                                                        });
                                                         let view_mouse = view_entity.clone();
                                                         grid = grid
+                                                            .osc8_links(osc8_links)
                                                             .mouse_track(self.mouse_track.clone())
                                                             .on_mouse(
                                                                 move |kind, row, col, mods, window, cx| {
@@ -4491,7 +4904,6 @@ fn encode_pty_paste(text: &str, bracketed: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oxide_core::LockExt as _;
 
     /// A view whose sidebar callback records the last running program it was told about.
     fn view_reporting_running(
@@ -6199,6 +6611,459 @@ mod tests {
             assert!(last.ssh_ended_target.is_none());
             assert!(last.has_visible_output);
             assert!(last.output.contains("Connection refused"));
+        });
+    }
+
+    #[test]
+    fn dec_1004_toggles_focus_reporting_in_query_handler() {
+        let mut parser =
+            vt100::Parser::new_with_callbacks(nz(24), nz(80), 0, TerminalQueryHandler::default());
+        assert!(!parser.callbacks().focus_reporting);
+        parser.process(b"\x1b[?1004h");
+        assert!(parser.callbacks().focus_reporting);
+        parser.process(b"\x1b[?1004l");
+        assert!(!parser.callbacks().focus_reporting);
+        parser.process(b"\x1b[?2026;1004h");
+        assert!(parser.callbacks().focus_reporting);
+        assert!(parser.callbacks().sync_output);
+        parser.process(b"\x1b[?1004;2026l");
+        assert!(!parser.callbacks().focus_reporting);
+        assert!(!parser.callbacks().sync_output);
+    }
+
+    #[gpui_kit::test]
+    async fn dec_1004_focus_reporting_writes_focus_events_until_disabled_or_command_ends(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+
+        // Start an interactive SSH command and enable DEC 1004 focus reporting.
+        view.update(window, |v, cx| start_block(v, "ssh prod", cx));
+        feed(&view, window, "\x1b[?1004h");
+        writes.lock_recover().clear();
+
+        // Focusing the terminal writes \x1b[I; blurring to composer writes \x1b[O.
+        view.update_in(window, |v, window, cx| v.focus_handle.focus(window, cx));
+        window.run_until_parked();
+        view.update_in(window, |v, window, cx| v.focus_composer(window, cx));
+        window.run_until_parked();
+        view.update_in(window, |v, window, cx| v.focus_handle.focus(window, cx));
+        window.run_until_parked();
+
+        assert_eq!(
+            *writes.lock_recover(),
+            vec![b"\x1b[I".to_vec(), b"\x1b[O".to_vec(), b"\x1b[I".to_vec()]
+        );
+
+        // Disabling DEC 1004 stops focus reporting.
+        writes.lock_recover().clear();
+        feed(&view, window, "\x1b[?1004l");
+        view.update_in(window, |v, window, cx| v.focus_composer(window, cx));
+        window.run_until_parked();
+        view.update_in(window, |v, window, cx| v.focus_handle.focus(window, cx));
+        window.run_until_parked();
+        assert!(writes.lock_recover().is_empty());
+
+        // Re-enabling DEC 1004 and ending the command resets focus reporting.
+        feed(&view, window, "\x1b[?1004h");
+        end_block(&view, window, "ssh prod", 0);
+        window.run_until_parked();
+        writes.lock_recover().clear();
+
+        view.update_in(window, |v, window, cx| v.focus_handle.focus(window, cx));
+        window.run_until_parked();
+        view.update_in(window, |v, window, cx| v.focus_composer(window, cx));
+        window.run_until_parked();
+        assert!(writes.lock_recover().is_empty());
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_fullscreen_cmd_click_opens_osc8_and_wrapped_http_links_and_rejects_unsafe_schemes(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        struct RecordingSystem(Arc<std::sync::Mutex<Vec<String>>>);
+        impl oxide_core::System for RecordingSystem {
+            fn open_url(&self, url: &str) {
+                self.0.lock_recover().push(url.to_string());
+            }
+        }
+
+        let (view, window, _) = view_reporting_running(cx);
+        let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let system = Arc::new(RecordingSystem(Arc::clone(&opened)));
+        window.update(|_, cx| {
+            CoreGlobal::read(cx).core.set_system(system);
+        });
+
+        view.update(window, |v, cx| start_block(v, "ssh user@prod", cx));
+        window.run_until_parked();
+
+        // Feed an OSC 8 link, several disallowed OSC 8 links, and a soft-wrapped plain HTTPS URL.
+        let cols = view.read_with(window, |v, _| v.fullscreen_parser.screen().size().1.get());
+        let pad = "a".repeat(usize::from(cols).saturating_add(4));
+        let wrapped_url = format!("https://example.com/{pad}");
+        feed(
+            &view,
+            window,
+            &format!(
+                "\x1b]8;;https://oxide.dev/osc8\x07click here\x1b]8;;\x07\r\n\
+                 \x1b]8;;javascript:alert(1)\x07bad js\x1b]8;;\x07 \
+                 \x1b]8;;file:///etc/passwd\x07bad file\x1b]8;;\x07 \
+                 \x1b]8;;ssh://user@host\x07bad ssh\x1b]8;;\x07\r\n\
+                 {wrapped_url}\r\n"
+            ),
+        );
+        window.run_until_parked();
+
+        let origin = window.update(|window, cx| {
+            use gpui_kit::test::TestWindowExt as _;
+            window.render_frame(cx);
+            window
+                .find(("terminal-alt-container", 104u32))
+                .bounds()
+                .origin
+        });
+        let line_h = px(20.0);
+        let cell_w = px(8.0);
+        let mods = crate::terminal::grid_element::link_modifiers();
+
+        let click_cell = |window: &mut gpui_kit::VisualTestContext, row: u32, col: u16| {
+            let pt = point(
+                origin.x + cell_w * f32::from(col) + px(2.0),
+                origin.y + line_h * (row as f32) + px(6.0),
+            );
+            window.simulate_mouse_down(pt, MouseButton::Left, mods);
+            window.simulate_mouse_up(pt, MouseButton::Left, mods);
+            window.run_until_parked();
+        };
+
+        // Row 0, col 2: OSC 8 https:// link.
+        click_cell(&mut *window, 0, 2);
+        // Row 1: disallowed schemes (javascript:, file://, ssh://) are ignored.
+        click_cell(&mut *window, 1, 2);
+        click_cell(&mut *window, 1, 9);
+        click_cell(&mut *window, 1, 18);
+        // Row 3, col 2: continuation row of the soft-wrapped plain https:// URL.
+        click_cell(&mut *window, 3, 2);
+
+        assert_eq!(
+            *opened.lock_recover(),
+            vec!["https://oxide.dev/osc8".to_string(), wrapped_url,]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn idle_ssh_session_shows_sanitized_target_with_no_working_status(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, running_seen) = view_reporting_running(cx);
+        let statuses = recorded_statuses(&view, window);
+
+        start_and_wait(
+            &view,
+            window,
+            "ssh -i ~/.ssh/id_ed25519 -p 2222 user@prod.example",
+        );
+        feed(&view, window, "user@prod:~$ ");
+
+        let running = running_seen
+            .lock_recover()
+            .clone()
+            .expect("running program for SSH");
+        assert_eq!(running.command, "user@prod.example");
+        assert!(running.agent.is_none());
+        assert!(
+            statuses.lock_recover().is_empty(),
+            "idle SSH without OSC 7501 must not show Working"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn remote_agent_inside_ssh_updates_row_name_and_osc_7501_statuses(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, running_seen) = view_reporting_running(cx);
+        let statuses = recorded_statuses(&view, window);
+
+        start_and_wait(&view, window, "ssh user@prod");
+        // Remote Claude Code sets window title and emits OSC 7501 reports.
+        feed(&view, window, "\x1b]0;✳ Fix SSH links\x07");
+
+        let running = running_seen
+            .lock_recover()
+            .clone()
+            .expect("running program");
+        assert_eq!(running.agent.map(|a| a.id), Some("claude"));
+        assert_eq!(running.session.as_deref(), Some("Fix SSH links"));
+
+        feed(&view, window, &report("working"));
+        feed(&view, window, &report("blocked"));
+        feed(&view, window, &report("done"));
+        feed(&view, window, &report("working"));
+        feed(&view, window, &report("error"));
+
+        assert_eq!(
+            *statuses.lock_recover(),
+            [
+                Some(TerminalStatus::Working),
+                Some(TerminalStatus::NeedsInput),
+                Some(TerminalStatus::Done),
+                Some(TerminalStatus::Working),
+                Some(TerminalStatus::Failed),
+            ]
+        );
+    }
+
+    struct FakeSshRunner {
+        mode: FakeSshMode,
+        seen_commands: Arc<std::sync::Mutex<Vec<String>>>,
+        seen_max_bytes: Arc<std::sync::Mutex<Vec<u64>>>,
+    }
+
+    enum FakeSshMode {
+        Complete(Vec<String>),
+        Fail(String),
+        WaitForCancel,
+    }
+
+    impl oxide_core::SshTransferRunner for FakeSshRunner {
+        fn upload_files(
+            &self,
+            ssh_command: &str,
+            items: &[SshUploadItem],
+            max_bytes: u64,
+            cancel: &SshUploadCancel,
+            on_progress: &mut dyn FnMut(SshUploadProgress),
+        ) -> oxide_core::Result<Vec<String>> {
+            self.seen_commands
+                .lock_recover()
+                .push(ssh_command.to_string());
+            self.seen_max_bytes.lock_recover().push(max_bytes);
+            if oxide_core::parse_ssh_upload_target(ssh_command).is_err() {
+                return Err(oxide_core::Error::Terminal(
+                    "Cannot infer SSH target from this command.".into(),
+                ));
+            }
+            on_progress(SshUploadProgress {
+                file_index: 0,
+                file_count: items.len(),
+                file_name: items[0]
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_string(),
+                bytes_sent: 512,
+                total_bytes: 1024,
+            });
+            match &self.mode {
+                FakeSshMode::Complete(paths) => {
+                    on_progress(SshUploadProgress {
+                        file_index: items.len().saturating_sub(1),
+                        file_count: items.len(),
+                        file_name: items
+                            .last()
+                            .and_then(|i| i.path.file_name())
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file")
+                            .to_string(),
+                        bytes_sent: 1024,
+                        total_bytes: 1024,
+                    });
+                    Ok(paths.clone())
+                }
+                FakeSshMode::Fail(msg) => Err(oxide_core::Error::Terminal(msg.clone())),
+                FakeSshMode::WaitForCancel => {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !cancel.is_cancelled() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(oxide_core::Error::Terminal("SSH upload cancelled.".into()))
+                }
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_clipboard_image_paste_streams_and_inserts_bracketed_remote_path(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+        let seen_cmds = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_limits = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runner = Arc::new(FakeSshRunner {
+            mode: FakeSshMode::Complete(vec![
+                "/run/user/1000/oxide-drops-1000/oxide-1-shot.png".into(),
+            ]),
+            seen_commands: Arc::clone(&seen_cmds),
+            seen_max_bytes: Arc::clone(&seen_limits),
+        });
+        window.update(|_, cx| {
+            let core = &CoreGlobal::read(cx).core;
+            core.set_ssh_transfer_runner(runner);
+            core.set_terminal_settings(oxide_core::TerminalSettings {
+                shell: oxide_core::ShellKind::Default,
+                load_user_config: true,
+                ssh_upload_max_mb: 12,
+            })
+            .unwrap();
+        });
+
+        view.update_in(window, |v, window, cx| {
+            start_block(v, "ssh user@prod", cx);
+            v.focus_handle.focus(window, cx);
+        });
+        feed(&view, window, "\x1b[?2004h");
+
+        let img = Image::from_bytes(ImageFormat::Png, vec![1, 2, 3, 4]);
+        window.write_to_clipboard(ClipboardItem::new_image(&img));
+        view.update_in(window, |v, window, cx| {
+            assert!(v.paste_from_clipboard(window, cx, false));
+        });
+        window.run_until_parked();
+
+        assert_eq!(seen_cmds.lock_recover().as_slice(), &["ssh user@prod"]);
+        assert_eq!(seen_limits.lock_recover().as_slice(), &[12 * 1024 * 1024]);
+        let all_writes: Vec<u8> = writes.lock_recover().concat();
+        assert_eq!(
+            String::from_utf8_lossy(&all_writes),
+            "\x1b[200~/run/user/1000/oxide-drops-1000/oxide-1-shot.png \x1b[201~"
+        );
+        view.read_with(window, |v, _| {
+            assert!(v.ssh_upload.is_none());
+            assert!(v.ssh_upload_error.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_multifile_drop_quotes_remote_paths_and_leaves_local_terminals_unchanged(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+        let runner = Arc::new(FakeSshRunner {
+            mode: FakeSshMode::Complete(vec![
+                "/tmp/oxide-drops-1000/a.png".into(),
+                "/tmp/oxide-drops-1000/b name.txt".into(),
+            ]),
+            seen_commands: Arc::new(std::sync::Mutex::new(Vec::new())),
+            seen_max_bytes: Arc::new(std::sync::Mutex::new(Vec::new())),
+        });
+        window.update(|_, cx| {
+            CoreGlobal::read(cx).core.set_ssh_transfer_runner(runner);
+        });
+
+        // 1. Local terminal: dropped paths insert local paths unchanged.
+        view.update_in(window, |v, window, cx| {
+            start_block(v, "cat", cx);
+            v.insert_dropped_paths(&[PathBuf::from("/local/file.txt")], window, cx);
+        });
+        window.run_until_parked();
+        let local_writes = String::from_utf8_lossy(&writes.lock_recover().concat()).to_string();
+        assert!(local_writes.contains("/local/file.txt"));
+        writes.lock_recover().clear();
+        end_block(&view, window, "cat", 0);
+
+        // 2. Active SSH terminal: dropped paths upload and insert POSIX-quoted remote paths.
+        view.update_in(window, |v, window, cx| {
+            start_block(v, "ssh prod", cx);
+            v.insert_dropped_paths(
+                &[PathBuf::from("/local/a.png"), PathBuf::from("/local/b.txt")],
+                window,
+                cx,
+            );
+        });
+        window.run_until_parked();
+
+        let ssh_writes = String::from_utf8_lossy(&writes.lock_recover().concat()).to_string();
+        assert_eq!(
+            ssh_writes,
+            "/tmp/oxide-drops-1000/a.png '/tmp/oxide-drops-1000/b name.txt' "
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_upload_cancel_aborts_with_zero_pty_bytes(cx: &mut gpui_kit::TestAppContext) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+        let runner = Arc::new(FakeSshRunner {
+            mode: FakeSshMode::WaitForCancel,
+            seen_commands: Arc::new(std::sync::Mutex::new(Vec::new())),
+            seen_max_bytes: Arc::new(std::sync::Mutex::new(Vec::new())),
+        });
+        window.update(|_, cx| {
+            CoreGlobal::read(cx).core.set_ssh_transfer_runner(runner);
+        });
+
+        view.update_in(window, |v, window, cx| {
+            start_block(v, "ssh user@prod", cx);
+            v.insert_dropped_paths(&[PathBuf::from("/local/big.bin")], window, cx);
+            assert!(v.ssh_upload.is_some());
+            v.cancel_ssh_upload(cx);
+            assert!(v.ssh_upload.is_none());
+        });
+        window.run_until_parked();
+
+        assert!(
+            writes.lock_recover().is_empty(),
+            "cancelled upload must write zero bytes to PTY"
+        );
+        view.read_with(window, |v, _| {
+            assert!(v.ssh_upload.is_none());
+            assert!(v.ssh_upload_error.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_upload_error_and_uninferable_target_show_dismissible_card_with_zero_pty_bytes(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+        let runner = Arc::new(FakeSshRunner {
+            mode: FakeSshMode::Fail("Permission denied (publickey)".into()),
+            seen_commands: Arc::new(std::sync::Mutex::new(Vec::new())),
+            seen_max_bytes: Arc::new(std::sync::Mutex::new(Vec::new())),
+        });
+        window.update(|_, cx| {
+            CoreGlobal::read(cx).core.set_ssh_transfer_runner(runner);
+        });
+
+        // 1. Runner failure shows dismissible error card and writes zero bytes.
+        view.update_in(window, |v, window, cx| {
+            start_block(v, "ssh user@prod", cx);
+            v.insert_dropped_paths(&[PathBuf::from("/local/shot.png")], window, cx);
+        });
+        window.run_until_parked();
+        assert!(writes.lock_recover().is_empty());
+        view.update(window, |v, cx| {
+            assert!(
+                v.ssh_upload_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Permission denied"))
+            );
+            v.dismiss_ssh_upload_error(cx);
+            assert!(v.ssh_upload_error.is_none());
+        });
+        end_block(&view, window, "ssh user@prod", 0);
+
+        // 2. Opaque wrapper promoted via process probe fails honestly with zero PTY bytes.
+        view.update_in(window, |v, window, cx| {
+            start_block(v, "prod-box", cx);
+            v.learn_foreground_programs("blk-prod-box", &["ssh".to_string()], cx);
+            assert!(v.ssh_session.is_some());
+            v.insert_dropped_paths(&[PathBuf::from("/local/shot.png")], window, cx);
+        });
+        window.run_until_parked();
+        assert!(writes.lock_recover().is_empty());
+        view.read_with(window, |v, _| {
+            assert!(
+                v.ssh_upload_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Cannot infer SSH target"))
+            );
         });
     }
 
