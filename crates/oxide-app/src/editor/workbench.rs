@@ -1,8 +1,9 @@
-//! Multi-tab Code workbench with `gpui-kit` `Editor`, optimistic saves, Quick Open,
-//! Problems drawer, Language popover, and native LSP integration.
+//! Multi-tab Code workbench with `gpui-kit` `Editor`, Markdown/delimited/SVG/Mermaid
+//! Code/Preview/Split modes, preview-only raster inspection, optimistic saves, Quick Open,
+//! Problems, and native LSP integration.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
@@ -19,22 +20,27 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::status_bar::StatusBar;
+use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, Size,
-    StyledExt as _, WindowExt as _, h_flex, scroll::ScrollableElement as _, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, InteractiveElementExt as _,
+    Selectable as _, Sizable as _, Size, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, ClipboardItem, Context, Entity, EntityInputHandler as _, FocusHandle,
-    Focusable as _, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, TestSupportExt as _, Window, deferred, div, px, relative,
+    AnyElement, App, AppContext as _, Axis, Bounds, ClipboardItem, Context, DragMoveEvent,
+    ElementId, Empty, Entity, EntityInputHandler as _, FocusHandle, Focusable as _, FontWeight,
+    HighlightStyle, Hsla, ImageFormat, ImageSource, InteractiveElement as _, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _,
+    Pixels, Point, Render, RenderImage, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Subscription, SvgRenderer, Task, TestSupportExt as _, WeakEntity, Window,
+    canvas, deferred, div, img, point, px, relative, rems,
 };
 use lsp_types::{
     DiagnosticSeverity as LspSeverity, Documentation, SignatureHelp, SignatureHelpTriggerKind,
 };
-use oxide_core::{FolderWatcher, ProjectTrustState, diag};
+use oxide_core::{BinaryFileRead, FolderWatcher, ProjectTrustState, diag};
 
 use super::completions::{
     OxideCompositeCompletionProvider, SnippetRegistry, highlight_completion_match,
@@ -64,9 +70,22 @@ use super::lsp::{
     SignatureHelpRequest, WorkspaceEditApplier, active_parameter_byte_range,
     server_binary_display_name, server_language_display_name, should_trigger_signature_help,
 };
+use super::mermaid::{MermaidCacheKey, cache_key, render_cached};
 use super::navigation::{
     DocumentSymbolItem, clamp_line_col, enclosing_symbol_chain, filter_document_symbols,
     parse_line_col_input, path_segments, symbol_kind_label,
+};
+use super::preview::{
+    FileViewMode, MarkdownLink, PreviewCapability, extract_frontmatter, find_markdown_heading,
+    markdown_image_format, normalize_markdown_image, normalize_markdown_link, preview_capability,
+    svg_dimensions,
+};
+use super::preview_render::human_readable_size;
+use super::preview_state::{
+    LocalMarkdownImage, LocalMermaidDiagram, MiddleScrollState, PreviewState, RasterLoad,
+    RasterPreviewError, cancel_smooth_scroll, middle_scroll_velocity,
+    render_middle_scroll_indicator, smooth_scroll_anchor_y, start_smooth_scroll,
+    step_middle_scroll,
 };
 use super::scroll_filter::{CodeScrollFilterElement, CodeScrollFilterState};
 use super::settings::{
@@ -80,23 +99,46 @@ use super::visuals::{
 use super::workspace_edit;
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core, run_core_in};
+use crate::shared::image_inspection::ImageInspectionState;
+use crate::shared::images::{
+    DecodedRasterImage, decode_raster_image, is_github_image_url, open_local_image_lightbox,
+    open_local_rendered_image_lightbox,
+};
 use crate::shared::loading::ButtonLoadingExt as _;
+use crate::shared::markdown::{
+    MarkdownImageContext, MarkdownImageHints, MarkdownSegment, MarkdownSegmentId,
+    MarkdownViewCache, cached_local_markdown_items, markdown_segment_ids,
+    obsidian_blockquote_style, obsidian_inline_code_style, obsidian_list_style,
+    obsidian_markdown_extensions, obsidian_markdown_text_view_style, parse_shields_badge,
+    render_markdown_image, render_shields_badge,
+};
 use crate::shared::menu::context_menu_item;
+use crate::shared::resize_handle::resize_handle;
 use crate::shortcuts::{
     CODE_CONTEXT, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine, DuplicateLineDown,
     DuplicateLineUp, FindAndReplace, FindInFile, Fold, FoldAll, FormatDocument, GoToDefinition,
     GoToLine, GoToSymbol, InsertLineBelow, JumpToMatchingBracket, MoveLineDown, MoveLineUp,
     NavigateBack, NavigateForward, NextProblem, PreviousProblem, QuickFix, QuickOpen, RenameSymbol,
     SaveAllFiles, SaveFile, SelectAllOccurrences, SelectNextOccurrence, ShowHover,
-    ToggleBlockComment, ToggleLineComment, TriggerCompletions, TriggerSignatureHelp, Unfold,
-    UnfoldAll,
+    ToggleBlockComment, ToggleLineComment, TogglePreview, ToggleSplitPreview, TriggerCompletions,
+    TriggerSignatureHelp, Unfold, UnfoldAll,
 };
 use crate::storage::keys;
 use crate::theme::OxideTheme;
 
+struct MermaidDiagramRequest {
+    markdown_path: String,
+    segment_id: MarkdownSegmentId,
+    source: String,
+    palette: crate::theme::OxidePalette,
+    key: MermaidCacheKey,
+    generation: u64,
+    renderer: SvgRenderer,
+}
+
 struct EditorTab {
     path: String,
-    preview: bool,
+    unpinned: bool,
     loading: bool,
     saved_content: String,
     dirty: bool,
@@ -106,6 +148,12 @@ struct EditorTab {
     size: u64,
     line_ending: LineEnding,
     language_override: Option<String>,
+    preview_capability: PreviewCapability,
+    view_mode: FileViewMode,
+    split_requested: bool,
+    preview_state: PreviewState,
+    code_middle_scroll: Option<MiddleScrollState>,
+    code_middle_scroll_tick: bool,
     editor_state: Entity<EditorState>,
     gutter_decorations: GutterDecorationCollection,
     overview_decorations: OverviewRulerDecorationCollection,
@@ -165,10 +213,23 @@ fn documentation_text(doc: &Documentation) -> &str {
 }
 
 impl EditorTab {
+    fn has_text_buffer(&self) -> bool {
+        !self.binary && !self.preview_capability.is_preview_only()
+    }
+
+    fn editor_text(&self, cx: &App) -> String {
+        self.editor_state.read(cx).value().to_string()
+    }
+
     fn effective_language(&self) -> String {
         self.language_override
             .clone()
             .unwrap_or_else(|| editor_language(&self.path).to_string())
+    }
+
+    fn refresh_delimited_table(&mut self) {
+        self.preview_state
+            .refresh_delimited_table(self.preview_capability.delimited_kind());
     }
 }
 
@@ -180,6 +241,36 @@ const QUICK_OPEN_INDEX_LIMIT: usize = 50_000;
 const QUICK_OPEN_MAX_RESULTS: usize = 40;
 const QUICK_OPEN_DEBOUNCE_MS: u64 = 50;
 const SYNTAX_DIAG_DEBOUNCE_MS: u64 = 400;
+const PREVIEW_DEBOUNCE_MS: u64 = 200;
+
+fn decode_local_markdown_image(
+    format: ImageFormat,
+    bytes: Vec<u8>,
+) -> Result<DecodedRasterImage, String> {
+    if format != ImageFormat::Svg {
+        return decode_raster_image(format, bytes);
+    }
+    let source = std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
+    let natural_size = svg_dimensions(source)?;
+    Ok((
+        std::sync::Arc::new(gpui_kit::Image::from_bytes(ImageFormat::Svg, bytes)),
+        natural_size,
+    ))
+}
+
+type RenderedMermaidFrame = (std::sync::Arc<RenderImage>, Option<(u32, u32)>);
+
+fn render_mermaid_frame(
+    source: &str,
+    palette: crate::theme::OxidePalette,
+    renderer: &SvgRenderer,
+) -> Result<RenderedMermaidFrame, String> {
+    let rendered = render_cached(source, palette)?;
+    let image = renderer
+        .render_single_frame(rendered.svg.as_bytes(), 1.0)
+        .map_err(|error| error.to_string())?;
+    Ok((image, rendered.natural_size))
+}
 
 fn filter_cached_files(files: &[(String, String)], query: &str, limit: usize) -> Vec<String> {
     let needle = query.to_lowercase();
@@ -848,6 +939,7 @@ impl Render for GoToSymbolModal {
 }
 
 type MaximizeCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+type ExternalLinkCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 pub type BreadcrumbParts = (Vec<String>, Vec<(String, &'static str)>);
 
 const NAV_HISTORY_CAP: usize = 64;
@@ -873,6 +965,15 @@ struct RenamePrompt {
 }
 
 /// Retained per-Project multi-tab Code workbench.
+#[derive(Clone)]
+struct DragPreviewSplit;
+
+impl Render for DragPreviewSplit {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
+
 pub struct CodeWorkbenchView {
     project_id: Option<u32>,
     root_path: String,
@@ -897,8 +998,10 @@ pub struct CodeWorkbenchView {
     settings: CodeEditorSettings,
     custom_server_languages: Vec<String>,
     maximized_code: bool,
+    markdown_views: Rc<RefCell<MarkdownViewCache>>,
     focus_handle: FocusHandle,
     on_toggle_maximize: MaximizeCallback,
+    on_open_external_link: ExternalLinkCallback,
     _theme_sub: Subscription,
     signature_help: Option<SignatureHelpState>,
     _signature_help_task: Task<()>,
@@ -909,6 +1012,9 @@ pub struct CodeWorkbenchView {
     _watch_poll: Task<()>,
     disk_check_generation: u64,
     trackpad_scroll_filter: Rc<RefCell<CodeScrollFilterState>>,
+    preview_split_ratio: Option<f32>,
+    preview_split_bounds: Rc<Cell<Bounds<Pixels>>>,
+    code_editor_bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
 impl CodeWorkbenchView {
@@ -965,6 +1071,11 @@ impl CodeWorkbenchView {
 
         let theme_sub = cx.observe_global::<OxideTheme>(|this, cx| {
             this.sync_all_tabs_visuals(true, cx);
+            let paths: Vec<String> = this.tabs.iter().map(|tab| tab.path.clone()).collect();
+            for path in paths {
+                this.reconcile_mermaid_diagrams(&path, cx);
+                this.refresh_vector_preview(&path, cx);
+            }
             cx.notify();
         });
 
@@ -992,8 +1103,10 @@ impl CodeWorkbenchView {
             settings,
             custom_server_languages,
             maximized_code: false,
+            markdown_views: Rc::new(RefCell::new(MarkdownViewCache::new())),
             focus_handle: cx.focus_handle(),
             on_toggle_maximize,
+            on_open_external_link: Rc::new(|_, _, _| {}),
             _theme_sub: theme_sub,
             signature_help: None,
             _signature_help_task: Task::ready(()),
@@ -1021,7 +1134,15 @@ impl CodeWorkbenchView {
             }),
             disk_check_generation: 0,
             trackpad_scroll_filter: Rc::new(RefCell::new(CodeScrollFilterState::default())),
+            preview_split_ratio: None,
+            preview_split_bounds: Rc::new(Cell::new(Bounds::default())),
+            code_editor_bounds: Rc::new(Cell::new(Bounds::default())),
         }
+    }
+
+    pub fn with_external_link_handler(mut self, handler: ExternalLinkCallback) -> Self {
+        self.on_open_external_link = handler;
+        self
     }
 
     pub fn signature_help(&self) -> Option<&SignatureHelpState> {
@@ -1042,6 +1163,81 @@ impl CodeWorkbenchView {
 
     pub fn active_editor_state(&self) -> Option<&Entity<EditorState>> {
         self.active_tab().map(|t| &t.editor_state)
+    }
+
+    pub fn active_view_mode(&self) -> Option<FileViewMode> {
+        self.active_tab().map(|tab| tab.view_mode)
+    }
+
+    pub fn active_preview_source(&self) -> Option<&str> {
+        self.active_tab()
+            .filter(|tab| tab.preview_capability.is_dual_mode())
+            .map(|tab| tab.preview_state.content.as_str())
+    }
+
+    pub fn active_tab_is_pinned(&self) -> bool {
+        self.active_tab().is_some_and(|tab| !tab.unpinned)
+    }
+
+    pub fn set_active_view_mode(
+        &mut self,
+        mode: FileViewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus_handle = self.focus_handle.clone();
+        let maximized_code = self.maximized_code;
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        if !tab.preview_capability.is_dual_mode()
+            || (mode == FileViewMode::Split && !maximized_code)
+        {
+            return;
+        }
+        tab.split_requested = mode == FileViewMode::Split;
+        if matches!(mode, FileViewMode::Preview | FileViewMode::Split) {
+            tab.preview_state.content = tab.editor_text(cx);
+            tab.refresh_delimited_table();
+        }
+        if mode == FileViewMode::Preview {
+            focus_handle.focus(window, cx);
+        } else {
+            let editor = tab.editor_state.clone();
+            editor.update(cx, |state, cx| state.focus(window, cx));
+        }
+        tab.view_mode = mode;
+        let is_svg = tab.preview_capability.is_svg();
+        let is_mermaid = tab.preview_capability.is_mermaid();
+        let rel_path = tab.path.clone();
+        if matches!(mode, FileViewMode::Preview | FileViewMode::Split) {
+            self.reconcile_markdown_images(&rel_path, cx);
+            self.reconcile_mermaid_diagrams(&rel_path, cx);
+            if is_svg {
+                self.refresh_vector_preview(&rel_path, cx);
+            }
+            if is_mermaid {
+                self.refresh_vector_preview(&rel_path, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn reveal_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(tab) = self.active_tab_mut() else {
+            return false;
+        };
+        if !tab.has_text_buffer() {
+            return false;
+        }
+        if tab.view_mode == FileViewMode::Preview {
+            tab.view_mode = FileViewMode::Code;
+            tab.split_requested = false;
+        }
+        let editor = tab.editor_state.clone();
+        editor.update(cx, |state, cx| state.focus(window, cx));
+        cx.notify();
+        true
     }
 
     pub fn active_bracket_match_ranges(&self, cx: &App) -> Vec<Range<usize>> {
@@ -1170,6 +1366,13 @@ impl CodeWorkbenchView {
     pub fn set_maximized_code(&mut self, maximized: bool, cx: &mut Context<Self>) {
         if self.maximized_code != maximized {
             self.maximized_code = maximized;
+            for tab in &mut self.tabs {
+                if !maximized && tab.view_mode == FileViewMode::Split {
+                    tab.view_mode = FileViewMode::Preview;
+                } else if maximized && tab.split_requested {
+                    tab.view_mode = FileViewMode::Split;
+                }
+            }
             cx.notify();
         }
     }
@@ -1229,6 +1432,11 @@ impl CodeWorkbenchView {
     fn active_tab(&self) -> Option<&EditorTab> {
         let active = self.active_path.as_deref()?;
         self.tabs.iter().find(|t| t.path == active)
+    }
+
+    fn active_tab_mut(&mut self) -> Option<&mut EditorTab> {
+        let active = self.active_path.as_deref()?;
+        self.tabs.iter_mut().find(|t| t.path == active)
     }
 
     fn dirty_key(&self, rel_path: &str) -> String {
@@ -1311,12 +1519,200 @@ impl CodeWorkbenchView {
     }
 
     /// Returns whether the code workbench or any of its editor tabs has focus.
+    pub(crate) fn focus_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+    }
+
+    fn handle_preview_scroll_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mods = &ev.keystroke.modifiers;
+        if mods.alt || mods.shift {
+            return false;
+        }
+        let key = ev.keystroke.key.as_str();
+        if matches!(key, "pageup" | "pagedown") && (mods.control || mods.platform) {
+            return false;
+        }
+        if !matches!(key, "pageup" | "pagedown" | "home" | "end") {
+            return false;
+        }
+        let Some(tab) = self.active_tab() else {
+            return false;
+        };
+        let is_focused = match tab.view_mode {
+            FileViewMode::Preview => self.focus_handle.contains_focused(window, cx),
+            FileViewMode::Split => {
+                self.focus_handle.contains_focused(window, cx)
+                    && !tab
+                        .editor_state
+                        .read(cx)
+                        .focus_handle(cx)
+                        .contains_focused(window, cx)
+                    && self.rename_prompt.as_ref().is_none_or(|p| {
+                        !p.input
+                            .read(cx)
+                            .focus_handle(cx)
+                            .contains_focused(window, cx)
+                    })
+            }
+            FileViewMode::Code => return false,
+        };
+        if !is_focused {
+            return false;
+        }
+        let (scroll_handle, animator, is_markdown) = if tab.preview_capability.is_markdown() {
+            (
+                tab.preview_state.markdown_scroll_handle.clone(),
+                tab.preview_state.markdown_smooth_scroll.clone(),
+                true,
+            )
+        } else if tab.preview_capability.delimited_kind().is_some() {
+            (
+                tab.preview_state.delimited_scroll_handle.clone(),
+                tab.preview_state.delimited_smooth_scroll.clone(),
+                false,
+            )
+        } else {
+            return false;
+        };
+        let max_y = f32::from(scroll_handle.max_offset().y.max(px(0.0)));
+        let viewport_h = f32::from(scroll_handle.bounds().size.height);
+        let page_step = if viewport_h > 40.0 {
+            (viewport_h * 0.85).max(40.0)
+        } else {
+            320.0
+        };
+        let base_y = smooth_scroll_anchor_y(&animator, &scroll_handle);
+        let (target_y, duration_secs) = match key {
+            "pageup" => ((base_y + page_step).clamp(-max_y, 0.0), 0.22),
+            "pagedown" => ((base_y - page_step).clamp(-max_y, 0.0), 0.22),
+            "home" => (
+                0.0,
+                (0.22 + (base_y.abs() / 4000.0) * 0.12).clamp(0.22, 0.34),
+            ),
+            "end" => (
+                -max_y,
+                (0.22 + ((-max_y - base_y).abs() / 4000.0) * 0.12).clamp(0.22, 0.34),
+            ),
+            _ => return false,
+        };
+        if let Some(tab) = self.active_tab_mut() {
+            if is_markdown {
+                tab.preview_state.markdown_middle_scroll = None;
+            } else {
+                tab.preview_state.delimited_middle_scroll = None;
+            }
+        }
+        start_smooth_scroll(
+            &animator,
+            &scroll_handle,
+            target_y,
+            duration_secs,
+            window,
+            cx,
+        );
+        cx.notify();
+        true
+    }
+
     pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus_handle.is_focused(window)
             || self
                 .tabs
                 .iter()
                 .any(|t| t.editor_state.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    pub fn open_markdown_link(&mut self, href: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(markdown_path) = self.active_path.clone() else {
+            return;
+        };
+        match normalize_markdown_link(&markdown_path, href) {
+            Some(MarkdownLink::External(url)) => {
+                let callback = Rc::clone(&self.on_open_external_link);
+                callback(url, window, cx);
+            }
+            Some(MarkdownLink::File(path)) => {
+                let project_id = self.project_id;
+                let root_path = self.root_path.clone();
+                let path_for_read = path.clone();
+                run_core_in(
+                    window,
+                    cx,
+                    move |core| match project_id {
+                        Some(pid) => core.read_file(pid, &path_for_read),
+                        None => core.read_folder_file(&root_path, &path_for_read),
+                    },
+                    move |this, result, window, cx| match result {
+                        Ok(_) => this.open_file(path, true, window, cx),
+                        Err(err) => {
+                            this.save_error =
+                                Some(format!("Couldn’t open the Markdown link safely: {err}"));
+                            cx.notify();
+                        }
+                    },
+                )
+                .detach();
+            }
+            Some(MarkdownLink::Anchor(slug)) => {
+                if let Some(tab) = self.tabs.iter().find(|t| t.path == markdown_path) {
+                    if slug.is_empty() {
+                        start_smooth_scroll(
+                            &tab.preview_state.markdown_smooth_scroll,
+                            &tab.preview_state.markdown_scroll_handle,
+                            0.0,
+                            0.26,
+                            window,
+                            cx,
+                        );
+                        cx.notify();
+                        return;
+                    }
+                    cancel_smooth_scroll(&tab.preview_state.markdown_smooth_scroll);
+                    let document = extract_frontmatter(&tab.preview_state.content);
+                    let items = cached_local_markdown_items(&document.markdown);
+                    let segments: Vec<MarkdownSegment> =
+                        items.iter().map(|item| item.segment.clone()).collect();
+                    let segment_ids = markdown_segment_ids(&segments);
+                    if let Some((segment_id, source_range, _plain_title)) =
+                        find_markdown_heading(&items, &segment_ids, &slug)
+                    {
+                        let key = SharedString::from(format!(
+                            "code-markdown-preview:{}:{}",
+                            tab.path,
+                            segment_id.key()
+                        ));
+                        if let Some(state) = self.markdown_views.borrow().get(&key) {
+                            let target_offset = state
+                                .read(cx)
+                                .rendered_text()
+                                .range_for_source(source_range)
+                                .map(|r| r.start);
+                            if let Some(offset) = target_offset {
+                                state.update(
+                                    cx,
+                                    |s, cx| {
+                                        if s.reveal_range(offset..offset, cx).is_err() {}
+                                    },
+                                );
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
+            }
+            None => {
+                self.save_error = Some(
+                    "This Markdown link leaves the current folder or uses an unsupported scheme."
+                        .to_string(),
+                );
+                cx.notify();
+            }
+        }
     }
 
     pub fn open_file(
@@ -1328,11 +1724,15 @@ impl CodeWorkbenchView {
     ) {
         if let Some(existing) = self.tabs.iter_mut().find(|t| t.path == rel_path) {
             if pin {
-                existing.preview = false;
+                existing.unpinned = false;
             }
+            let is_preview = existing.view_mode == FileViewMode::Preview;
             let needs_symbols = existing.symbols_dirty || existing.symbols.is_empty();
             self.active_path = Some(rel_path.clone());
             self.save_error = None;
+            if is_preview {
+                self.focus_handle.focus(window, cx);
+            }
             if needs_symbols {
                 self.refresh_tab_symbols(&rel_path, cx);
             }
@@ -1341,6 +1741,12 @@ impl CodeWorkbenchView {
         }
 
         let lang = editor_language(&rel_path).to_string();
+        let capability = preview_capability(&rel_path, None);
+        let view_mode = if capability.is_dual_mode() || capability.is_preview_only() {
+            FileViewMode::Preview
+        } else {
+            FileViewMode::Code
+        };
         let editor_state = self.create_editor_state(&lang, window, cx);
         let (
             bracket_match_decorations,
@@ -1401,7 +1807,7 @@ impl CodeWorkbenchView {
 
         let new_tab = EditorTab {
             path: rel_path.clone(),
-            preview: !pin,
+            unpinned: !pin,
             loading: true,
             saved_content: String::new(),
             dirty: false,
@@ -1411,6 +1817,12 @@ impl CodeWorkbenchView {
             size: 0,
             line_ending: LineEnding::Lf,
             language_override: None,
+            preview_capability: capability,
+            view_mode,
+            split_requested: false,
+            preview_state: PreviewState::default(),
+            code_middle_scroll: None,
+            code_middle_scroll_tick: false,
             editor_state,
             gutter_decorations,
             overview_decorations,
@@ -1434,20 +1846,28 @@ impl CodeWorkbenchView {
             _edits_sub: edits_sub,
         };
 
-        if !pin && let Some(preview_idx) = self.tabs.iter().position(|t| t.preview && !t.dirty) {
-            let removed = self.tabs.remove(preview_idx);
+        if !pin && let Some(unpinned_ix) = self.tabs.iter().position(|t| t.unpinned && !t.dirty) {
+            let removed = self.tabs.remove(unpinned_ix);
             let srv = self.server_language_for(&removed.effective_language());
             self.lsp.did_close(&removed.path, srv.as_deref(), cx);
-            self.tabs.insert(preview_idx, new_tab);
+            self.tabs.insert(unpinned_ix, new_tab);
         } else {
             self.tabs.push(new_tab);
         }
 
         self.active_path = Some(rel_path.clone());
         self.save_error = None;
+        if view_mode == FileViewMode::Preview {
+            self.focus_handle.focus(window, cx);
+        }
         self.persist_open_tabs(cx);
         self.rewatch_open_tabs(cx);
         cx.notify();
+
+        if let Some(format) = capability.image_format() {
+            self.load_raster_file(rel_path, format, cx);
+            return;
+        }
 
         let project_id = self.project_id;
         let root_path = self.root_path.clone();
@@ -1472,6 +1892,8 @@ impl CodeWorkbenchView {
                         tab.line_ending = LineEnding::detect(&fc.content);
                         tab.saved_content = fc.content.clone();
                         tab.last_text = fc.content.clone();
+                        tab.preview_state.content = fc.content.clone();
+                        tab.refresh_delimited_table();
                         tab.dirty = false;
                         tab.externally_modified = false;
                         let editor_state = tab.editor_state.clone();
@@ -1538,6 +1960,338 @@ impl CodeWorkbenchView {
                         this.save_error = Some(err.to_string());
                     }
                 }
+                this.reconcile_markdown_images(&rel_path, cx);
+                this.reconcile_mermaid_diagrams(&rel_path, cx);
+                this.refresh_vector_preview(&rel_path, cx);
+                cx.notify();
+            },
+        )
+        .detach();
+    }
+
+    fn load_raster_file(&mut self, rel_path: String, format: ImageFormat, cx: &mut Context<Self>) {
+        let project_id = self.project_id;
+        let root_path = self.root_path.clone();
+        let path_for_work = rel_path.clone();
+        run_core(
+            cx,
+            move |core| {
+                let read = match project_id {
+                    Some(pid) => core.read_binary_file(pid, &path_for_work),
+                    None => core.read_folder_binary_file(&root_path, &path_for_work),
+                };
+                match read {
+                    Ok(BinaryFileRead::Loaded(content)) => {
+                        let size = content.size();
+                        decode_raster_image(format, content.into_bytes())
+                            .map(|(image, natural_size)| RasterLoad::Loaded {
+                                image,
+                                natural_size,
+                                size,
+                            })
+                            .map_err(RasterPreviewError::Decode)
+                    }
+                    Ok(BinaryFileRead::TooLarge { size, limit }) => {
+                        Ok(RasterLoad::TooLarge { size, limit })
+                    }
+                    Err(error) => Err(RasterPreviewError::Read(error.to_string())),
+                }
+            },
+            move |this, result, cx| {
+                let Some(tab) = this.tabs.iter_mut().find(|tab| tab.path == rel_path) else {
+                    return;
+                };
+                tab.loading = false;
+                tab.binary = true;
+                tab.preview_state.raster_error = None;
+                tab.preview_state.image_inspection = None;
+                match result {
+                    Ok(RasterLoad::Loaded {
+                        image,
+                        natural_size,
+                        size,
+                    }) => {
+                        tab.size = size;
+                        tab.preview_state.image_inspection =
+                            Some(cx.new(|cx| {
+                                ImageInspectionState::new("image", image, natural_size, cx)
+                            }));
+                    }
+                    Ok(RasterLoad::TooLarge { size, limit }) => {
+                        tab.size = size;
+                        tab.preview_state.raster_error =
+                            Some(RasterPreviewError::TooLarge { size, limit });
+                    }
+                    Err(error) => {
+                        tab.preview_state.raster_error = Some(error);
+                    }
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+    }
+
+    fn refresh_vector_preview(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) else {
+            return;
+        };
+        let kind = match tab.preview_capability {
+            PreviewCapability::DualMode(
+                kind @ (super::preview::PreviewKind::Svg | super::preview::PreviewKind::Mermaid),
+            ) => kind,
+            _ => return,
+        };
+        tab.preview_state.vector_generation = tab.preview_state.vector_generation.wrapping_add(1);
+        let generation = tab.preview_state.vector_generation;
+        let source = tab.preview_state.content.clone();
+        let palette = OxideTheme::read(cx).palette;
+        let renderer = cx.svg_renderer();
+        let path = rel_path.to_string();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    if kind == super::preview::PreviewKind::Svg {
+                        let natural_size = svg_dimensions(&source)?;
+                        let image = renderer
+                            .render_single_frame(source.as_bytes(), 1.0)
+                            .map_err(|error| error.to_string())?;
+                        Ok::<_, String>((image, natural_size))
+                    } else {
+                        render_mermaid_frame(&source, palette, &renderer)
+                    }
+                })
+                .await;
+            let _updated = this.update(cx, |this, cx| {
+                let Some(tab) = this.tabs.iter_mut().find(|tab| tab.path == path) else {
+                    return;
+                };
+                if tab.preview_state.vector_generation != generation {
+                    return;
+                }
+                tab.preview_state.vector_task = None;
+                match result {
+                    Ok((image, natural_size)) => {
+                        tab.preview_state.vector_error = None;
+                        if let Some(inspection) = &tab.preview_state.image_inspection {
+                            inspection.update(cx, |inspection, cx| {
+                                inspection.set_rendered_image(image, natural_size, cx);
+                            });
+                        } else {
+                            tab.preview_state.image_inspection = Some(cx.new(|cx| {
+                                ImageInspectionState::new_rendered("image", image, natural_size, cx)
+                            }));
+                        }
+                    }
+                    Err(error) => tab.preview_state.vector_error = Some(error),
+                }
+                cx.notify();
+            });
+        });
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) {
+            tab.preview_state.vector_task = Some(task);
+        }
+    }
+
+    fn reconcile_mermaid_diagrams(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        let palette = OxideTheme::read(cx).palette;
+        let mut loads = Vec::new();
+        {
+            let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) else {
+                return;
+            };
+            if !tab.preview_capability.is_markdown() {
+                tab.preview_state.mermaid_diagrams.clear();
+                return;
+            }
+            let document = extract_frontmatter(&tab.preview_state.content);
+            let items = cached_local_markdown_items(&document.markdown);
+            let segments: Vec<MarkdownSegment> =
+                items.iter().map(|item| item.segment.clone()).collect();
+            let requested: HashMap<MarkdownSegmentId, (String, MermaidCacheKey)> = segments
+                .iter()
+                .zip(markdown_segment_ids(&segments))
+                .filter_map(|(segment, segment_id)| match segment {
+                    MarkdownSegment::Mermaid { source } => {
+                        Some((segment_id, (source.clone(), cache_key(source, palette))))
+                    }
+                    _ => None,
+                })
+                .collect();
+            tab.preview_state
+                .mermaid_diagrams
+                .retain(|segment_id, diagram| {
+                    requested
+                        .get(segment_id)
+                        .is_some_and(|(_, key)| *key == diagram.key())
+                });
+            for (segment_id, (source, key)) in requested {
+                if tab.preview_state.mermaid_diagrams.contains_key(&segment_id) {
+                    continue;
+                }
+                tab.preview_state.mermaid_generation =
+                    tab.preview_state.mermaid_generation.wrapping_add(1);
+                let generation = tab.preview_state.mermaid_generation;
+                tab.preview_state
+                    .mermaid_diagrams
+                    .insert(segment_id, LocalMermaidDiagram::Loading { key, generation });
+                loads.push((segment_id, source, key, generation));
+            }
+        }
+
+        let renderer = cx.svg_renderer();
+        for (segment_id, source, key, generation) in loads {
+            self.load_mermaid_diagram(
+                MermaidDiagramRequest {
+                    markdown_path: rel_path.to_string(),
+                    segment_id,
+                    source,
+                    palette,
+                    key,
+                    generation,
+                    renderer: renderer.clone(),
+                },
+                cx,
+            );
+        }
+    }
+
+    fn load_mermaid_diagram(&mut self, request: MermaidDiagramRequest, cx: &mut Context<Self>) {
+        let MermaidDiagramRequest {
+            markdown_path,
+            segment_id,
+            source,
+            palette,
+            key,
+            generation,
+            renderer,
+        } = request;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { render_mermaid_frame(&source, palette, &renderer) })
+                .await;
+            let _updated = this.update(cx, |this, cx| {
+                let Some(tab) = this.tabs.iter_mut().find(|tab| tab.path == markdown_path) else {
+                    return;
+                };
+                if !matches!(
+                    tab.preview_state.mermaid_diagrams.get(&segment_id),
+                    Some(LocalMermaidDiagram::Loading {
+                        key: current_key,
+                        generation: current_generation,
+                    }) if *current_key == key && *current_generation == generation
+                ) {
+                    return;
+                }
+                let state = match result {
+                    Ok((image, natural_size)) => LocalMermaidDiagram::Loaded {
+                        key,
+                        image,
+                        natural_size,
+                    },
+                    Err(error) => LocalMermaidDiagram::Failed { key, error },
+                };
+                tab.preview_state.mermaid_diagrams.insert(segment_id, state);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn reconcile_markdown_images(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        let mut loads = Vec::new();
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) else {
+            return;
+        };
+        if !tab.preview_capability.is_markdown() {
+            tab.preview_state.markdown_images.clear();
+            return;
+        }
+        let document = extract_frontmatter(&tab.preview_state.content);
+        let items = cached_local_markdown_items(&document.markdown);
+        let mut referenced = BTreeSet::new();
+        for item in items.iter() {
+            let MarkdownSegment::Image { url, .. } = &item.segment else {
+                continue;
+            };
+            let Some(path) = normalize_markdown_image(rel_path, url) else {
+                continue;
+            };
+            if markdown_image_format(&path).is_some() {
+                referenced.insert(path);
+            }
+        }
+        tab.preview_state
+            .markdown_images
+            .retain(|path, _| referenced.contains(path));
+        for path in referenced {
+            if tab.preview_state.markdown_images.contains_key(&path) {
+                continue;
+            }
+            tab.preview_state.markdown_image_generation =
+                tab.preview_state.markdown_image_generation.wrapping_add(1);
+            let generation = tab.preview_state.markdown_image_generation;
+            let format = markdown_image_format(&path);
+            tab.preview_state
+                .markdown_images
+                .insert(path.clone(), LocalMarkdownImage::Loading(generation));
+            if let Some(format) = format {
+                loads.push((path, format, generation));
+            }
+        }
+        for (path, format, generation) in loads {
+            self.load_markdown_image(rel_path, path, format, generation, cx);
+        }
+    }
+
+    fn load_markdown_image(
+        &mut self,
+        markdown_path: &str,
+        path: String,
+        format: ImageFormat,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let markdown_path = markdown_path.to_string();
+        let project_id = self.project_id;
+        let root_path = self.root_path.clone();
+        let path_for_work = path.clone();
+        run_core(
+            cx,
+            move |core| {
+                let read = match project_id {
+                    Some(pid) => core.read_binary_file(pid, &path_for_work),
+                    None => core.read_folder_binary_file(&root_path, &path_for_work),
+                };
+                match read {
+                    Ok(BinaryFileRead::Loaded(content)) => {
+                        decode_local_markdown_image(format, content.into_bytes())
+                            .map_err(RasterPreviewError::Decode)
+                    }
+                    Ok(BinaryFileRead::TooLarge { size, limit }) => {
+                        Err(RasterPreviewError::TooLarge { size, limit })
+                    }
+                    Err(error) => Err(RasterPreviewError::Read(error.to_string())),
+                }
+            },
+            move |this, result, cx| {
+                let Some(tab) = this.tabs.iter_mut().find(|tab| tab.path == markdown_path) else {
+                    return;
+                };
+                if !matches!(
+                    tab.preview_state.markdown_images.get(&path),
+                    Some(LocalMarkdownImage::Loading(current)) if *current == generation
+                ) {
+                    return;
+                }
+                let state = match result {
+                    Ok((image, natural_size)) => LocalMarkdownImage::Loaded {
+                        image,
+                        natural_size,
+                    },
+                    Err(error) => LocalMarkdownImage::Failed(error),
+                };
+                tab.preview_state.markdown_images.insert(path, state);
                 cx.notify();
             },
         )
@@ -1557,7 +2311,7 @@ impl CodeWorkbenchView {
                 }
                 let effective_lang = tab.effective_language();
                 let srv = self.server_language_for(&effective_lang)?;
-                let content = tab.editor_state.read(cx).value().to_string();
+                let content = tab.editor_text(cx);
                 Some((tab.path.clone(), effective_lang, srv, content))
             })
             .collect();
@@ -1669,6 +2423,9 @@ impl CodeWorkbenchView {
 
     fn current_nav_location(&self, cx: &App) -> Option<NavLocation> {
         let tab = self.active_tab()?;
+        if !tab.has_text_buffer() {
+            return None;
+        }
         let pos = tab.editor_state.read(cx).cursor_position();
         Some(NavLocation {
             path: tab.path.clone(),
@@ -1758,6 +2515,20 @@ impl CodeWorkbenchView {
         cx: &mut Context<Self>,
     ) {
         self.open_file(rel_path.to_string(), true, window, cx);
+        if self
+            .tabs
+            .iter()
+            .find(|tab| tab.path == rel_path)
+            .is_none_or(|tab| !tab.has_text_buffer())
+        {
+            return;
+        }
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path)
+            && tab.view_mode == FileViewMode::Preview
+        {
+            tab.view_mode = FileViewMode::Code;
+            tab.split_requested = false;
+        }
         if let Some(tab) = self.tabs.iter().find(|t| t.path == rel_path) {
             if tab.loading {
                 self.pending_jump = Some(PendingJump {
@@ -1774,6 +2545,43 @@ impl CodeWorkbenchView {
                 });
             }
             cx.notify();
+        }
+    }
+
+    fn schedule_dual_mode_preview(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) else {
+            return;
+        };
+        if tab.view_mode != FileViewMode::Split {
+            return;
+        }
+        tab.preview_state.update_generation = tab.preview_state.update_generation.wrapping_add(1);
+        let generation = tab.preview_state.update_generation;
+        let content = tab.editor_text(cx);
+        tab.preview_state.update_task = None;
+        let path = rel_path.to_string();
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(PREVIEW_DEBOUNCE_MS))
+                .await;
+            let _updated = this.update(cx, |this, cx| {
+                let Some(tab) = this.tabs.iter_mut().find(|tab| tab.path == path) else {
+                    return;
+                };
+                if tab.preview_state.update_generation == generation
+                    && tab.view_mode == FileViewMode::Split
+                {
+                    tab.preview_state.content = content;
+                    tab.refresh_delimited_table();
+                    this.reconcile_markdown_images(&path, cx);
+                    this.reconcile_mermaid_diagrams(&path, cx);
+                    this.refresh_vector_preview(&path, cx);
+                    cx.notify();
+                }
+            });
+        });
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.path == rel_path) {
+            tab.preview_state.update_task = Some(task);
         }
     }
 
@@ -1808,9 +2616,9 @@ impl CodeWorkbenchView {
         }
 
         let dirty = current != tab.saved_content;
-        let was_preview = tab.preview;
-        if dirty && tab.preview {
-            tab.preview = false;
+        let was_unpinned = tab.unpinned;
+        if dirty && tab.unpinned {
+            tab.unpinned = false;
         }
         let dirty_changed = tab.dirty != dirty;
         tab.dirty = dirty;
@@ -1825,7 +2633,8 @@ impl CodeWorkbenchView {
         self.sync_tab_visuals(rel_path, true, false, cx);
         self.refresh_tab_symbols_debounced(rel_path, cx);
         self.schedule_syntax_diagnostics(rel_path, cx);
-        if dirty_changed || (dirty && was_preview) {
+        self.schedule_dual_mode_preview(rel_path, cx);
+        if dirty_changed || (dirty && was_unpinned) {
             cx.notify();
         }
     }
@@ -2010,7 +2819,7 @@ impl CodeWorkbenchView {
         }
 
         let lang = self.tabs[idx].effective_language();
-        let text = self.tabs[idx].editor_state.read(cx).value().to_string();
+        let text = self.tabs[idx].editor_text(cx);
         let path_owned = rel_path.to_string();
 
         let task = cx.spawn(async move |view, cx| {
@@ -2149,7 +2958,7 @@ impl CodeWorkbenchView {
         if !self.lsp.supports_document_symbols(&srv) {
             return;
         }
-        let current_text = self.tabs[tab_idx].editor_state.read(cx).value().to_string();
+        let current_text = self.tabs[tab_idx].editor_text(cx);
         let req = self
             .lsp
             .request_document_symbols(&srv, rel_path, Some(&current_text), cx);
@@ -2271,7 +3080,7 @@ impl CodeWorkbenchView {
 
                 for (rel_path, edits) in validated {
                     if let Some(tab) = this.tabs.iter().find(|t| t.path == rel_path) {
-                        let current_text = tab.editor_state.read(cx).value().to_string();
+                        let current_text = tab.editor_text(cx);
                         let single_edit =
                             workspace_edit::coalesce_edits_for_editor(&current_text, &edits)?;
                         open_plans.push(OpenTabPlan {
@@ -2347,6 +3156,9 @@ impl CodeWorkbenchView {
     }
 
     pub fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_tab().is_none_or(|tab| !tab.has_text_buffer()) {
+            return;
+        }
         let Some(active) = self.active_path.clone() else {
             return;
         };
@@ -2382,7 +3194,7 @@ impl CodeWorkbenchView {
             return;
         }
         let expected = tab.saved_content.clone();
-        let current = tab.editor_state.read(cx).value().to_string();
+        let current = tab.editor_text(cx);
         let editor_state = tab.editor_state.clone();
         let srv = self.server_language_for(&tab.effective_language());
 
@@ -2453,7 +3265,7 @@ impl CodeWorkbenchView {
                     CoreGlobal::read(cx).core.set_editor_dirty(key, false);
                     if let Some(tab) = this.tabs.iter_mut().find(|t| t.path == path_owned) {
                         tab.saved_content = current.clone();
-                        let now_value = tab.editor_state.read(cx).value().to_string();
+                        let now_value = tab.editor_text(cx);
                         tab.dirty = now_value != tab.saved_content;
                         tab.externally_modified = false;
                         let effective_lang = tab.effective_language();
@@ -2780,6 +3592,1271 @@ impl CodeWorkbenchView {
         Some((segments, symbol_chain))
     }
 
+    fn render_editor(&self, tab: &EditorTab, view: &WeakEntity<Self>, cx: &App) -> AnyElement {
+        let settings = &self.settings;
+        let trackpad_scroll_filter = &self.trackpad_scroll_filter;
+        let palette = OxideTheme::read(cx).palette;
+        let paste_state = tab.editor_state.clone();
+        let format_on_paste = settings.format_on_paste;
+        let tab_truncated = tab.truncated;
+        let line_height = settings.line_height;
+        let bounds_cell = Rc::clone(&self.code_editor_bounds);
+        let viewport_bounds = bounds_cell.get();
+        let middle_scroll = tab.code_middle_scroll;
+        let view_down = view.clone();
+        let view_move = view.clone();
+        let view_up = view.clone();
+
+        div()
+            .id("code-editor-view")
+            .test_support()
+            .relative()
+            .flex_1()
+            .h_full()
+            .min_h_0()
+            .w_full()
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        bounds_cell.set(bounds);
+                        bounds
+                    },
+                    move |bounds, _, window, _cx| {
+                        let view_down = view_down.clone();
+                        window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                            if phase != gpui_kit::DispatchPhase::Capture {
+                                return;
+                            }
+                            match ev.button {
+                                MouseButton::Middle if bounds.contains(&ev.position) => {
+                                    let _res = view_down.update(cx, |this, cx| {
+                                        this.toggle_code_middle_scroll(ev.position, window, cx);
+                                    });
+                                    cx.stop_propagation();
+                                }
+                                MouseButton::Left | MouseButton::Right => {
+                                    let _res = view_down.update(cx, |this, cx| {
+                                        this.clear_code_middle_scroll(cx);
+                                    });
+                                }
+                                _ => {}
+                            }
+                        });
+
+                        let view_move = view_move.clone();
+                        window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                            if phase != gpui_kit::DispatchPhase::Capture {
+                                return;
+                            }
+                            let _res = view_move.update(cx, |this, cx| {
+                                this.update_code_middle_scroll(
+                                    ev.position,
+                                    ev.pressed_button == Some(MouseButton::Middle),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+
+                        window.on_mouse_event(
+                            move |ev: &gpui_kit::MouseUpEvent, phase, _window, cx| {
+                                if phase != gpui_kit::DispatchPhase::Capture
+                                    || ev.button != MouseButton::Middle
+                                {
+                                    return;
+                                }
+                                let _res = view_up.update(cx, |this, cx| {
+                                    this.finish_code_middle_scroll(cx);
+                                });
+                            },
+                        );
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .child(CodeScrollFilterElement::new(
+                trackpad_scroll_filter,
+                Editor::new(&tab.editor_state)
+                    .bordered(false)
+                    .appearance(false)
+                    .readonly(tab.truncated)
+                    .gutter_style(
+                        GutterStyle::default()
+                            .with_gap(px(2.))
+                            .with_line_number_color(palette.editor_line_number)
+                            .with_active_line_number_color(palette.editor_active_line_number),
+                    )
+                    .when(line_height > 0.0, |this| {
+                        this.line_height(relative(line_height))
+                    })
+                    .on_paste(move |clipboard, window, cx| {
+                        if !format_on_paste || tab_truncated {
+                            return false;
+                        }
+                        let Some(pasted) = clipboard.text() else {
+                            return false;
+                        };
+                        if !pasted.contains('\n') {
+                            return false;
+                        }
+                        paste_state.update(cx, |state, cx| {
+                            let text = state.value().to_string();
+                            let sel = state.selected_range();
+                            let Some(formatted) = reindent_pasted_text(&text, sel.clone(), &pasted)
+                            else {
+                                return false;
+                            };
+                            state.set_selected_range(sel.clone(), cx);
+                            let utf16 = byte_range_to_utf16(&text, sel);
+                            state.replace_text_in_range(Some(utf16), &formatted, window, cx);
+                            true
+                        })
+                    })
+                    .h_full()
+                    .w_full(),
+            ))
+            .when_some(
+                middle_scroll.filter(|_| f32::from(viewport_bounds.size.width) > 1.0),
+                |el, ms| {
+                    el.child(render_middle_scroll_indicator(
+                        ms,
+                        viewport_bounds,
+                        true,
+                        true,
+                        cx,
+                    ))
+                },
+            )
+            .into_any_element()
+    }
+
+    fn schedule_code_middle_scroll_tick(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        if tab.code_middle_scroll.is_none() || tab.code_middle_scroll_tick {
+            return;
+        }
+        tab.code_middle_scroll_tick = true;
+        let view = cx.entity().downgrade();
+        let path = tab.path.clone();
+        window.on_next_frame(move |window, cx| {
+            let _updated = view.update(cx, |this, cx| {
+                let Some(tab) = this.tabs.iter_mut().find(|t| t.path == path) else {
+                    return;
+                };
+                tab.code_middle_scroll_tick = false;
+                let Some(ms) = tab.code_middle_scroll else {
+                    return;
+                };
+                let (vx, vy) = middle_scroll_velocity(ms, true, true);
+                if vx != 0.0 || vy != 0.0 {
+                    let offset = tab.editor_state.read(cx).scroll_offset();
+                    tab.editor_state.update(cx, |state, cx| {
+                        state.set_scroll_offset(point(offset.x - px(vx), offset.y - px(vy)), cx);
+                    });
+                }
+                if tab.code_middle_scroll.is_some() {
+                    this.schedule_code_middle_scroll_tick(window, cx);
+                }
+            });
+        });
+    }
+
+    fn toggle_code_middle_scroll(
+        &mut self,
+        position: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.active_tab_mut() {
+            Self::toggle_middle_scroll_slot(&mut tab.code_middle_scroll, position);
+            if tab.code_middle_scroll.is_some() {
+                self.schedule_code_middle_scroll_tick(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn clear_code_middle_scroll(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab_mut()
+            && tab.code_middle_scroll.take().is_some()
+        {
+            cx.notify();
+        }
+    }
+
+    fn update_code_middle_scroll(
+        &mut self,
+        position: Point<Pixels>,
+        middle_held: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.active_tab_mut()
+            && Self::update_middle_scroll_slot(&mut tab.code_middle_scroll, position, middle_held)
+        {
+            self.schedule_code_middle_scroll_tick(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn finish_code_middle_scroll(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab_mut()
+            && Self::finish_middle_scroll_slot(&mut tab.code_middle_scroll)
+        {
+            cx.notify();
+        }
+    }
+
+    fn toggle_middle_scroll_slot(slot: &mut Option<MiddleScrollState>, position: Point<Pixels>) {
+        if slot.is_some() {
+            *slot = None;
+        } else {
+            *slot = Some(MiddleScrollState {
+                origin: position,
+                cursor: position,
+                moved_while_held: false,
+                locked: false,
+            });
+        }
+    }
+
+    fn update_middle_scroll_slot(
+        slot: &mut Option<MiddleScrollState>,
+        position: Point<Pixels>,
+        middle_held: bool,
+    ) -> bool {
+        let Some(state) = slot.as_mut() else {
+            return false;
+        };
+        state.cursor = position;
+        if middle_held && !state.locked {
+            let dx = f32::from(position.x - state.origin.x);
+            let dy = f32::from(position.y - state.origin.y);
+            if dx * dx + dy * dy > 36.0 {
+                state.moved_while_held = true;
+            }
+        }
+        true
+    }
+
+    fn finish_middle_scroll_slot(slot: &mut Option<MiddleScrollState>) -> bool {
+        let Some(state) = slot.as_mut() else {
+            return false;
+        };
+        if state.moved_while_held {
+            *slot = None;
+        } else {
+            state.locked = true;
+        }
+        true
+    }
+
+    pub(crate) fn toggle_delimited_middle_scroll(
+        &mut self,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.active_tab_mut() {
+            cancel_smooth_scroll(&tab.preview_state.delimited_smooth_scroll);
+            Self::toggle_middle_scroll_slot(
+                &mut tab.preview_state.delimited_middle_scroll,
+                position,
+            );
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_delimited_middle_scroll(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab_mut()
+            && tab.preview_state.delimited_middle_scroll.take().is_some()
+        {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn update_delimited_middle_scroll(
+        &mut self,
+        position: Point<Pixels>,
+        middle_held: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.active_tab_mut()
+            && Self::update_middle_scroll_slot(
+                &mut tab.preview_state.delimited_middle_scroll,
+                position,
+                middle_held,
+            )
+        {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn finish_delimited_middle_scroll(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab_mut()
+            && Self::finish_middle_scroll_slot(&mut tab.preview_state.delimited_middle_scroll)
+        {
+            cx.notify();
+        }
+    }
+
+    fn render_active_dual_mode_split(
+        &self,
+        view: &WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let tab = self.active_tab()?;
+        let min_pane_width = rems(15.).to_pixels(window.rem_size());
+        let PreviewCapability::DualMode(kind) = tab.preview_capability else {
+            return None;
+        };
+        let preview = self.render_active_dual_mode_preview(view, window, cx)?;
+        let editor = self.render_editor(tab, view, cx);
+        let palette = OxideTheme::read(cx).palette;
+        let prefix = kind.element_prefix();
+        let split_id = format!("{prefix}-split");
+        let code_pane_id = format!("{prefix}-code-pane");
+        let preview_pane_id = format!("{prefix}-preview-pane");
+        let handle_id = format!("{prefix}-split-handle");
+        let bounds_cell = Rc::clone(&self.preview_split_bounds);
+        let stored_bounds = bounds_cell.get();
+        let total_w = f32::from(stored_bounds.size.width);
+        let min_w = f32::from(min_pane_width).min((total_w * 0.45).max(1.0));
+        let custom_code_w = self.preview_split_ratio.and_then(|ratio| {
+            (total_w > 1.0)
+                .then(|| px((total_w * ratio).clamp(min_w, (total_w - min_w).max(min_w))))
+        });
+        let view_reset = view.clone();
+        let make_apply_split = |view: WeakEntity<Self>, bounds_cell: Rc<Cell<Bounds<Pixels>>>| {
+            move |position: Point<Pixels>, window: &mut Window, cx: &mut App| {
+                let bounds = bounds_cell.get();
+                let width = f32::from(bounds.size.width);
+                if width <= 1.0 {
+                    return;
+                }
+                let min_pane = f32::from(rems(15.0).to_pixels(window.rem_size())).min(width * 0.45);
+                let local_x = f32::from(position.x - bounds.origin.x);
+                let clamped_x = local_x.clamp(min_pane, (width - min_pane).max(min_pane));
+                let _updated = view.update(cx, |this, cx| {
+                    this.preview_split_ratio = Some((clamped_x / width).clamp(0.1, 0.9));
+                    cx.notify();
+                });
+            }
+        };
+        let apply_drag = make_apply_split(view.clone(), Rc::clone(&self.preview_split_bounds));
+        let apply_start = make_apply_split(view.clone(), Rc::clone(&self.preview_split_bounds));
+        Some(
+            h_flex()
+                .id(split_id)
+                .test_support()
+                .relative()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .on_drag_move::<DragPreviewSplit>(
+                    move |ev: &DragMoveEvent<DragPreviewSplit>, window, cx| {
+                        apply_drag(ev.event.position, window, cx);
+                    },
+                )
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            bounds_cell.set(bounds);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+                .child(
+                    v_flex()
+                        .id(code_pane_id)
+                        .test_support()
+                        .h_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .when_some(custom_code_w, |el, w| el.w(w).flex_shrink_0())
+                        .when(custom_code_w.is_none(), |el| el.flex_1())
+                        .when(tab.truncated, |pane| {
+                            pane.child(
+                                h_flex()
+                                    .w_full()
+                                    .flex_none()
+                                    .px_3()
+                                    .py_1()
+                                    .gap_2()
+                                    .items_center()
+                                    .border_b_1()
+                                    .border_color(palette.tint(palette.warning, 0.30))
+                                    .bg(palette.tint(palette.warning, 0.12))
+                                    .text_xs()
+                                    .text_color(palette.text)
+                                    .child(
+                                        Icon::new(IconName::TriangleAlert)
+                                            .xsmall()
+                                            .text_color(palette.warning),
+                                    )
+                                    .child("File truncated at 1 MiB (read-only)."),
+                            )
+                        })
+                        .child(editor),
+                )
+                .child(
+                    v_flex()
+                        .id(preview_pane_id)
+                        .test_support()
+                        .relative()
+                        .flex_1()
+                        .h_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .child(preview)
+                        .child(
+                            resize_handle(SharedString::from(handle_id), Axis::Horizontal)
+                                .on_drag(DragPreviewSplit, move |drag, _, window, cx| {
+                                    apply_start(window.mouse_position(), window, cx);
+                                    cx.new(|_| drag.clone())
+                                })
+                                .on_double_click(move |_, _, cx| {
+                                    let _updated = view_reset.update(cx, |this, cx| {
+                                        this.preview_split_ratio = None;
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_active_dual_mode_preview(
+        &self,
+        view: &WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let tab = self.active_tab()?;
+        if tab.preview_capability.delimited_kind().is_some() {
+            super::preview_render::render_delimited_preview(&tab.preview_state, view, window, cx)
+        } else if tab.preview_capability.is_svg() {
+            Some(super::preview_render::render_svg_preview(
+                &tab.preview_state,
+                cx,
+            ))
+        } else if tab.preview_capability.is_mermaid() {
+            Some(super::preview_render::render_mermaid_preview(
+                &tab.preview_state,
+                cx,
+            ))
+        } else {
+            self.render_active_markdown_preview(view, window, cx)
+        }
+    }
+
+    fn render_active_markdown_preview(
+        &self,
+        view: &WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        let tab = self.active_tab()?;
+        if !tab.preview_capability.is_markdown() {
+            return None;
+        }
+        let palette = OxideTheme::read(cx).palette;
+        let scroll_handle = tab.preview_state.markdown_scroll_handle.clone();
+        let middle_scroll = tab.preview_state.markdown_middle_scroll;
+        if let Some(ms) = middle_scroll
+            && step_middle_scroll(ms, &scroll_handle, false, true)
+        {
+            window.request_animation_frame();
+        }
+        let document = extract_frontmatter(&tab.preview_state.content);
+        let items = cached_local_markdown_items(&document.markdown);
+        let segments: Vec<MarkdownSegment> =
+            items.iter().map(|item| item.segment.clone()).collect();
+        let segment_ids = markdown_segment_ids(&segments);
+
+        let is_inline_remote_item = |url: &str| {
+            parse_shields_badge(url).is_some()
+                || (url::Url::parse(url)
+                    .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
+                    && !(self.project_id.is_some() && is_github_image_url(url)))
+        };
+
+        let md_style = obsidian_markdown_text_view_style(cx);
+        let inline_code_style = obsidian_inline_code_style(cx);
+        let blockquote_style = obsidian_blockquote_style(cx);
+        let list_style = obsidian_list_style(cx);
+        let extensions = obsidian_markdown_extensions();
+
+        let mut rendered_blocks: Vec<AnyElement> = Vec::with_capacity(items.len());
+        let mut idx = 0usize;
+        while idx < items.len() {
+            let item = &items[idx];
+            let segment_id = segment_ids[idx];
+            if let Some((links, separator)) = &item.centered_links {
+                let mut row_children: Vec<AnyElement> = Vec::with_capacity(links.len() * 2);
+                for (link_ix, link) in links.iter().enumerate() {
+                    if link_ix > 0 {
+                        row_children.push(
+                            div()
+                                .text_size(px(14.0))
+                                .text_color(palette.text_muted)
+                                .child(separator.clone())
+                                .into_any_element(),
+                        );
+                    }
+                    let view = view.clone();
+                    let href = link.href.clone();
+                    row_children.push(
+                        div()
+                            .id(SharedString::from(format!(
+                                "markdown-nav-link:{}:{link_ix}",
+                                segment_id.key()
+                            )))
+                            .test_support()
+                            .aria_label(link.label.clone())
+                            .cursor_pointer()
+                            .text_size(px(14.0))
+                            .text_color(palette.text_accent)
+                            .underline()
+                            .hover(|s| s.text_color(palette.accent_hover))
+                            .on_click(move |_, window, cx| {
+                                let _updated = view.update(cx, |this, cx| {
+                                    this.open_markdown_link(&href, window, cx);
+                                });
+                            })
+                            .child(link.label.clone())
+                            .into_any_element(),
+                    );
+                }
+                rendered_blocks.push(
+                    h_flex()
+                        .w_full()
+                        .flex_wrap()
+                        .justify_center()
+                        .items_center()
+                        .gap_1p5()
+                        .py_1()
+                        .children(row_children)
+                        .into_any_element(),
+                );
+                idx += 1;
+                continue;
+            }
+            match &item.segment {
+                MarkdownSegment::Text(markdown) => {
+                    let key = SharedString::from(format!(
+                        "code-markdown-preview:{}:{}",
+                        tab.path,
+                        segment_id.key()
+                    ));
+                    let state = self
+                        .markdown_views
+                        .borrow_mut()
+                        .get_or_create(key, markdown, cx);
+                    let view = view.clone();
+                    let reveal_scroll = scroll_handle.clone();
+                    let tv = TextView::new(&state)
+                        .style(md_style.clone())
+                        .inline_code_style(inline_code_style.clone())
+                        .blockquote_style(blockquote_style.clone())
+                        .list_style(list_style.clone())
+                        .markdown_extensions(extensions.clone())
+                        .code_block_actions(move |block, _, cx| {
+                            use std::hash::{Hash as _, Hasher as _};
+                            let palette = OxideTheme::read(cx).palette;
+                            let code = block.code();
+                            let lang = block.lang();
+                            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                            code.hash(&mut hasher);
+                            let code_hash = hasher.finish();
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .when_some(lang, |row, lang| {
+                                    row.child(
+                                        div().text_xs().text_color(palette.text_muted).child(lang),
+                                    )
+                                })
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "md-copy-code-{code_hash:016x}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Copy)
+                                    .tooltip("Copy code")
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                code.to_string(),
+                                            ));
+                                        },
+                                    ),
+                                )
+                        })
+                        .selectable(true)
+                        .w_full()
+                        .on_reveal(move |line, window, _| {
+                            let viewport = reveal_scroll.bounds();
+                            let max_y = reveal_scroll.max_offset().y;
+                            let target_top = viewport.top() + px(24.0);
+                            let mut offset = reveal_scroll.offset();
+                            offset.y =
+                                (offset.y + (target_top - line.top())).clamp(-max_y, px(0.0));
+                            reveal_scroll.set_offset(offset);
+                            window.refresh();
+                        })
+                        .on_link_click(move |url, _, window, cx| {
+                            let _updated = view.update(cx, |this, cx| {
+                                this.open_markdown_link(url.as_ref(), window, cx);
+                            });
+                        });
+                    rendered_blocks.push(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(15.0))
+                            .line_height(relative(1.65))
+                            .text_color(palette.text)
+                            .child(tv)
+                            .into_any_element(),
+                    );
+                    idx += 1;
+                }
+                MarkdownSegment::Image { url, .. } if is_inline_remote_item(url) => {
+                    let mut chips = Vec::new();
+                    let mut any_centered = false;
+                    while idx < items.len() {
+                        if let MarkdownSegment::Image { alt, url } = &items[idx].segment
+                            && is_inline_remote_item(url)
+                        {
+                            any_centered |= items[idx].image_hints.centered;
+                            chips.push(self.render_local_markdown_image(
+                                tab,
+                                segment_ids[idx],
+                                (alt, url),
+                                &items[idx].image_hints,
+                                view,
+                                cx,
+                            ));
+                            idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    rendered_blocks.push(
+                        h_flex()
+                            .w_full()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5()
+                            .when(any_centered, |row| row.justify_center())
+                            .children(chips)
+                            .into_any_element(),
+                    );
+                }
+                MarkdownSegment::Image { alt, url } => {
+                    rendered_blocks.push(self.render_local_markdown_image(
+                        tab,
+                        segment_id,
+                        (alt, url),
+                        &item.image_hints,
+                        view,
+                        cx,
+                    ));
+                    idx += 1;
+                }
+                MarkdownSegment::Mermaid { source } => {
+                    rendered_blocks.push(Self::render_local_mermaid_diagram(
+                        tab, segment_id, source, cx,
+                    ));
+                    idx += 1;
+                }
+            }
+        }
+
+        let theme = cx.theme();
+        let metadata = (!document.metadata.is_empty()).then(|| {
+            let label = document
+                .metadata
+                .iter()
+                .map(|(key, value)| format!("{key}: {value}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let entry_count = document.metadata.len();
+            v_flex()
+                .id("markdown-frontmatter")
+                .test_support()
+                .aria_label(label)
+                .w_full()
+                .rounded(theme.radius_lg)
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.surface)
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py_1p5()
+                        .gap_1p5()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .text_xs()
+                        .font_medium()
+                        .text_color(palette.text_muted)
+                        .child(
+                            Icon::new(LucideIcon::Tag)
+                                .xsmall()
+                                .text_color(palette.text_muted),
+                        )
+                        .child("Properties"),
+                )
+                .children(document.metadata.into_iter().enumerate().map(
+                    |(row_ix, (key, value))| {
+                        h_flex()
+                            .w_full()
+                            .px_3()
+                            .py_1p5()
+                            .gap_3()
+                            .items_start()
+                            .text_xs()
+                            .when(row_ix + 1 < entry_count, |row| {
+                                row.border_b_1()
+                                    .border_color(palette.tint(palette.border, 0.55))
+                            })
+                            .child(
+                                div()
+                                    .w(rems(9.5))
+                                    .flex_shrink_0()
+                                    .truncate()
+                                    .font_medium()
+                                    .text_color(palette.text_muted)
+                                    .child(key),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(palette.text)
+                                    .child(value),
+                            )
+                    },
+                ))
+                .into_any_element()
+        });
+
+        let reading_column = v_flex().w_full().items_center().px_6().py_7().child(
+            v_flex()
+                .w_full()
+                .max_w(rems(48.0))
+                .min_w_0()
+                .gap_3()
+                .when_some(metadata, |col, card| col.child(card))
+                .children(rendered_blocks),
+        );
+
+        let view_down = view.clone();
+        let view_left = view.clone();
+        let view_right = view.clone();
+        let view_move = view.clone();
+        let view_up = view.clone();
+        let view_up_out = view.clone();
+        let scroll_anim = tab.preview_state.markdown_smooth_scroll.clone();
+        let viewport_bounds = scroll_handle.bounds();
+
+        Some(
+            v_flex()
+                .id("markdown-preview")
+                .test_support()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .bg(palette.background)
+                .text_color(palette.text)
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .child(
+                            div()
+                                .id("markdown-scroll-area")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&scroll_handle)
+                                .on_scroll(move |_, _, _| {
+                                    cancel_smooth_scroll(&scroll_anim);
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Middle,
+                                    move |ev: &MouseDownEvent, window, cx| {
+                                        let _res = view_down.update(cx, |this, cx| {
+                                            this.focus_handle.focus(window, cx);
+                                            if let Some(tab) = this.active_tab_mut() {
+                                                cancel_smooth_scroll(
+                                                    &tab.preview_state.markdown_smooth_scroll,
+                                                );
+                                                Self::toggle_middle_scroll_slot(
+                                                    &mut tab.preview_state.markdown_middle_scroll,
+                                                    ev.position,
+                                                );
+                                                cx.notify();
+                                            }
+                                        });
+                                        cx.stop_propagation();
+                                    },
+                                )
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    let _res = view_left.update(cx, |this, cx| {
+                                        this.focus_handle.focus(window, cx);
+                                        if let Some(tab) = this.active_tab_mut()
+                                            && tab
+                                                .preview_state
+                                                .markdown_middle_scroll
+                                                .take()
+                                                .is_some()
+                                        {
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                                    let _res = view_right.update(cx, |this, cx| {
+                                        this.focus_handle.focus(window, cx);
+                                        if let Some(tab) = this.active_tab_mut()
+                                            && tab
+                                                .preview_state
+                                                .markdown_middle_scroll
+                                                .take()
+                                                .is_some()
+                                        {
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .on_mouse_move(move |ev: &MouseMoveEvent, _, cx| {
+                                    let _res = view_move.update(cx, |this, cx| {
+                                        if let Some(tab) = this.active_tab_mut()
+                                            && Self::update_middle_scroll_slot(
+                                                &mut tab.preview_state.markdown_middle_scroll,
+                                                ev.position,
+                                                ev.pressed_button == Some(MouseButton::Middle),
+                                            )
+                                        {
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .on_mouse_up(MouseButton::Middle, move |_, _, cx| {
+                                    let _res = view_up.update(cx, |this, cx| {
+                                        if let Some(tab) = this.active_tab_mut()
+                                            && Self::finish_middle_scroll_slot(
+                                                &mut tab.preview_state.markdown_middle_scroll,
+                                            )
+                                        {
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .on_mouse_up_out(MouseButton::Middle, move |_, _, cx| {
+                                    let _res = view_up_out.update(cx, |this, cx| {
+                                        if let Some(tab) = this.active_tab_mut()
+                                            && Self::finish_middle_scroll_slot(
+                                                &mut tab.preview_state.markdown_middle_scroll,
+                                            )
+                                        {
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .child(reading_column),
+                        )
+                        .child(Scrollbar::vertical(&scroll_handle))
+                        .when_some(
+                            middle_scroll.filter(|_| f32::from(viewport_bounds.size.width) > 1.0),
+                            |el, ms| {
+                                el.child(render_middle_scroll_indicator(
+                                    ms,
+                                    viewport_bounds,
+                                    false,
+                                    true,
+                                    cx,
+                                ))
+                            },
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_local_mermaid_diagram(
+        tab: &EditorTab,
+        segment_id: MarkdownSegmentId,
+        source: &str,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let palette = OxideTheme::read(cx).palette;
+        let segment_key = segment_id.key();
+        match tab.preview_state.mermaid_diagrams.get(&segment_id) {
+            Some(LocalMermaidDiagram::Loaded {
+                image,
+                natural_size,
+                ..
+            }) => {
+                let image_for_click = std::sync::Arc::clone(image);
+                let natural_size = *natural_size;
+                let lightbox_path = format!("{} · diagram {segment_key}", tab.path);
+                Button::new(format!("markdown-mermaid:{segment_key}"))
+                    .ghost()
+                    .accessibility_label(if palette.is_dark {
+                        "Mermaid diagram · Dark theme"
+                    } else {
+                        "Mermaid diagram · Light theme"
+                    })
+                    .tooltip("View full size")
+                    .p_3()
+                    .h_auto()
+                    .relative()
+                    .w_full()
+                    .rounded(theme.radius_lg)
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.background)
+                    .overflow_hidden()
+                    .on_click(move |_, window, cx| {
+                        open_local_rendered_image_lightbox(
+                            std::sync::Arc::clone(&image_for_click),
+                            natural_size,
+                            "Mermaid diagram".to_string(),
+                            lightbox_path.clone(),
+                            window,
+                            cx,
+                        );
+                    })
+                    .child(
+                        img(ImageSource::Render(std::sync::Arc::clone(image)))
+                            .w_full()
+                            .max_h(rems(22.5))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .right_2()
+                            .bottom_2()
+                            .px_1()
+                            .py_0p5()
+                            .rounded(theme.radius)
+                            .bg(palette.tint(palette.background, 0.85))
+                            .border_1()
+                            .border_color(palette.border)
+                            .child(
+                                Icon::new(LucideIcon::Maximize2)
+                                    .xsmall()
+                                    .text_color(palette.text_muted),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            Some(LocalMermaidDiagram::Failed { error, .. }) => v_flex()
+                .w_full()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .id(format!("markdown-mermaid-error:{segment_key}"))
+                        .test_support()
+                        .aria_label(format!("Mermaid preview unavailable. {error}"))
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .rounded_r(theme.radius)
+                        .border_l(px(3.0))
+                        .border_color(palette.warning)
+                        .bg(palette.tint(palette.warning, 0.10))
+                        .text_xs()
+                        .text_color(palette.text)
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .xsmall()
+                                .text_color(palette.warning),
+                        )
+                        .child(format!("Couldn’t render the Mermaid diagram. {error}")),
+                )
+                .child(
+                    div()
+                        .font_family(theme.mono_font_family.clone())
+                        .id(format!("markdown-mermaid-source:{segment_key}"))
+                        .test_support()
+                        .aria_label(format!("Mermaid source\n{source}"))
+                        .w_full()
+                        .px_3()
+                        .py_2p5()
+                        .rounded(theme.radius_lg)
+                        .border_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface)
+                        .text_xs()
+                        .text_color(palette.text)
+                        .child(source.to_string()),
+                )
+                .into_any_element(),
+            _ => div()
+                .id(format!("markdown-mermaid-loading:{segment_key}"))
+                .test_support()
+                .aria_label("Rendering Mermaid diagram…")
+                .w_full()
+                .px_3()
+                .py_2p5()
+                .rounded(theme.radius_lg)
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.surface)
+                .text_xs()
+                .text_color(palette.text_muted)
+                .child("Rendering Mermaid diagram…")
+                .into_any_element(),
+        }
+    }
+
+    fn render_markdown_image_status(
+        id: String,
+        label: String,
+        status: String,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let palette = OxideTheme::read(cx).palette;
+        h_flex()
+            .id(SharedString::from(id))
+            .test_support()
+            .aria_label(format!("{label}. {status}"))
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(palette.border)
+            .bg(palette.surface)
+            .child(
+                Icon::new(LucideIcon::EyeOff)
+                    .xsmall()
+                    .text_color(palette.text_muted),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(palette.text)
+                    .child(label),
+            )
+            .child(div().text_xs().text_color(palette.text_muted).child(status))
+            .into_any_element()
+    }
+
+    fn render_local_markdown_image(
+        &self,
+        tab: &EditorTab,
+        segment_id: MarkdownSegmentId,
+        (alt, url): (&str, &str),
+        hints: &MarkdownImageHints,
+        view: &WeakEntity<Self>,
+        cx: &mut App,
+    ) -> AnyElement {
+        let occurrence = segment_id.occurrence();
+        let label = if alt.trim().is_empty() {
+            url.to_string()
+        } else {
+            alt.to_string()
+        };
+        if let Some(badge) = parse_shields_badge(url) {
+            let on_click = hints.link_href.clone().map(|href| {
+                let view = view.clone();
+                Box::new(
+                    move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut App| {
+                        let _updated = view.update(cx, |this, cx| {
+                            this.open_markdown_link(&href, window, cx);
+                        });
+                    },
+                )
+                    as Box<dyn Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static>
+            });
+            return render_shields_badge(
+                SharedString::from(format!("markdown-shields-badge:{url}:{occurrence}")),
+                alt,
+                &badge,
+                on_click,
+                cx,
+            );
+        }
+        if url::Url::parse(url).is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https")) {
+            let base_id = ElementId::from(format!("markdown-remote-image:{url}"));
+            return render_markdown_image(
+                &base_id,
+                occurrence,
+                alt,
+                url,
+                &MarkdownImageContext::local(
+                    self.project_id,
+                    Rc::clone(&self.on_open_external_link),
+                ),
+                cx,
+            );
+        }
+
+        let path = normalize_markdown_image(&tab.path, url);
+        let entry = path
+            .as_ref()
+            .and_then(|path| tab.preview_state.markdown_images.get(path));
+        match entry {
+            Some(LocalMarkdownImage::Loaded {
+                image,
+                natural_size,
+            }) => {
+                let image = std::sync::Arc::clone(image);
+                let natural_size = *natural_size;
+                let image_for_click = std::sync::Arc::clone(&image);
+                let title = label.clone();
+                let source = path.clone().unwrap_or_else(|| url.to_string());
+                let theme = cx.theme();
+                let palette = OxideTheme::read(cx).palette;
+
+                let is_compact = hints.width.is_some_and(|w| w <= 192)
+                    || hints.height.is_some_and(|h| h <= 192)
+                    || (hints.width.is_none()
+                        && natural_size.is_some_and(|(w, h)| w <= 192 && h <= 192));
+
+                let img_el = img(ImageSource::Image(image))
+                    .id(format!("markdown-local-image-content:{url}:{occurrence}"))
+                    .max_w_full()
+                    .object_fit(ObjectFit::Contain)
+                    .map(|el| match (hints.width, hints.height) {
+                        (Some(w), Some(h)) => el.w(px(w as f32)).h(px(h as f32)),
+                        (Some(w), None) => el.w(px(w as f32)).max_h(rems(28.0)),
+                        (None, Some(h)) => el.h(px(h as f32)),
+                        (None, None) => {
+                            if let Some((nat_w, _)) = natural_size
+                                && nat_w <= 720
+                            {
+                                el.w(px(nat_w as f32)).max_h(rems(28.0))
+                            } else {
+                                el.w_full().max_h(rems(28.0))
+                            }
+                        }
+                    });
+
+                let button = Button::new(SharedString::from(format!(
+                    "markdown-local-image:{url}:{occurrence}"
+                )))
+                .ghost()
+                .accessibility_label(format!("View {label} full size"))
+                .tooltip("View full size")
+                .p_0()
+                .h_auto()
+                .relative()
+                .max_w_full()
+                .rounded(theme.radius_lg)
+                .overflow_hidden()
+                .when(!is_compact, |btn| {
+                    btn.border_1()
+                        .border_color(palette.border)
+                        .bg(palette.background)
+                })
+                .on_click(move |_, window, cx| {
+                    open_local_image_lightbox(
+                        std::sync::Arc::clone(&image_for_click),
+                        natural_size,
+                        title.clone(),
+                        source.clone(),
+                        window,
+                        cx,
+                    );
+                })
+                .child(img_el)
+                .when(!is_compact, |btn| {
+                    btn.child(
+                        div()
+                            .absolute()
+                            .right_2()
+                            .bottom_2()
+                            .px_1()
+                            .py_0p5()
+                            .rounded(theme.radius)
+                            .bg(palette.tint(palette.background, 0.85))
+                            .border_1()
+                            .border_color(palette.border)
+                            .child(
+                                Icon::new(LucideIcon::Maximize2)
+                                    .xsmall()
+                                    .text_color(palette.text_muted),
+                            ),
+                    )
+                });
+
+                h_flex()
+                    .w_full()
+                    .when(hints.centered, |row| row.justify_center())
+                    .child(button)
+                    .into_any_element()
+            }
+            Some(LocalMarkdownImage::Loading(_)) => Self::render_markdown_image_status(
+                format!("markdown-local-image-loading:{url}:{occurrence}"),
+                label,
+                "Loading image…".to_string(),
+                cx,
+            ),
+            Some(LocalMarkdownImage::Failed(error)) => {
+                let status = match error {
+                    RasterPreviewError::TooLarge { size, limit } => format!(
+                        "Image is too large to preview ({}; limit {}).",
+                        human_readable_size(*size),
+                        human_readable_size(*limit)
+                    ),
+                    RasterPreviewError::Decode(_) => {
+                        "The image is corrupted or cannot be decoded.".to_string()
+                    }
+                    RasterPreviewError::Read(_) => {
+                        "The image is missing or cannot be read safely.".to_string()
+                    }
+                };
+                Self::render_markdown_image_status(
+                    format!("markdown-local-image-fallback:{url}:{occurrence}"),
+                    label,
+                    status,
+                    cx,
+                )
+            }
+            None => {
+                let status = if path.is_none() {
+                    "This image path is outside the current folder or uses an unsupported scheme."
+                        .to_string()
+                } else {
+                    "This image format is not supported.".to_string()
+                };
+                Self::render_markdown_image_status(
+                    format!("markdown-local-image-fallback:{url}:{occurrence}"),
+                    label,
+                    status,
+                    cx,
+                )
+            }
+        }
+    }
+
     fn take_or_toggle_modal(
         &mut self,
         kind: EditorModalKind,
@@ -2858,13 +4935,16 @@ impl CodeWorkbenchView {
             return;
         }
         let path = tab.path.clone();
-        let text = tab.editor_state.read(cx).value().to_string();
+        let text = tab.editor_text(cx);
         let (line, col) = clamp_line_col(&text, line_1based, col_1based);
         self.jump_to(&path, line, col, window, cx);
     }
 
     pub fn toggle_go_to_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.take_or_toggle_modal(EditorModalKind::GoToLine, window, cx) {
+            return;
+        }
+        if !self.reveal_active_editor(window, cx) {
             return;
         }
         let Some(tab) = self.active_tab() else {
@@ -2921,6 +5001,9 @@ impl CodeWorkbenchView {
         if self.take_or_toggle_modal(EditorModalKind::GoToSymbol, window, cx) {
             return;
         }
+        if !self.reveal_active_editor(window, cx) {
+            return;
+        }
         let Some(tab) = self.active_tab() else {
             return;
         };
@@ -2929,7 +5012,7 @@ impl CodeWorkbenchView {
         }
         let path = tab.path.clone();
         let effective_lang = tab.effective_language();
-        let current_text = tab.editor_state.read(cx).value().to_string();
+        let current_text = tab.editor_text(cx);
         let fetch = match self.server_language_for(&effective_lang) {
             Some(srv) => self
                 .lsp
@@ -3012,11 +5095,53 @@ impl CodeWorkbenchView {
         self.save_all(window, cx);
     }
 
+    fn on_toggle_preview_action(
+        &mut self,
+        _: &TogglePreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mode) = self.active_view_mode() else {
+            return;
+        };
+        let next = if mode == FileViewMode::Code {
+            FileViewMode::Preview
+        } else {
+            FileViewMode::Code
+        };
+        self.set_active_view_mode(next, window, cx);
+    }
+
+    fn on_toggle_split_preview_action(
+        &mut self,
+        _: &ToggleSplitPreview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.maximized_code {
+            return;
+        }
+        let next = if self.active_view_mode() == Some(FileViewMode::Split) {
+            FileViewMode::Preview
+        } else {
+            FileViewMode::Split
+        };
+        self.set_active_view_mode(next, window, cx);
+    }
+
     fn on_quick_open_action(&mut self, _: &QuickOpen, window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_quick_open(window, cx);
     }
 
-    fn on_find_in_file_action(&mut self, _: &FindInFile, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_find_in_file_action(
+        &mut self,
+        _: &FindInFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.reveal_active_editor(window, cx) {
+            return;
+        }
         if let Some(tab) = self.active_tab() {
             tab.editor_state
                 .update(cx, |s, cx| s.open_search(false, cx));
@@ -3026,9 +5151,12 @@ impl CodeWorkbenchView {
     fn on_find_and_replace_action(
         &mut self,
         _: &FindAndReplace,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.reveal_active_editor(window, cx) {
+            return;
+        }
         if let Some(tab) = self.active_tab() {
             tab.editor_state.update(cx, |s, cx| s.open_search(true, cx));
         }
@@ -3040,13 +5168,17 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(tab) = self.active_tab() {
-            tab.editor_state
-                .update(cx, |s, cx| s.show_completions(window, cx));
-        }
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        editor_state.update(cx, |state, cx| state.show_completions(window, cx));
     }
 
     fn navigate_problem(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.reveal_active_editor(window, cx) {
+            return;
+        }
         let Some(tab) = self.active_tab() else {
             return;
         };
@@ -3081,10 +5213,12 @@ impl CodeWorkbenchView {
     }
 
     fn on_quick_fix_action(&mut self, _: &QuickFix, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.active_tab() {
-            tab.editor_state.update(cx, |s, cx| s.focus(window, cx));
-            window.dispatch_action(Box::new(ToggleCodeActions), cx);
-        }
+        let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
+            cx.propagate();
+            return;
+        };
+        editor_state.update(cx, |state, cx| state.focus(window, cx));
+        window.dispatch_action(Box::new(ToggleCodeActions), cx);
     }
 
     fn on_jump_to_matching_bracket_action(
@@ -3112,6 +5246,9 @@ impl CodeWorkbenchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.reveal_active_editor(window, cx) {
+            return;
+        }
         let Some((editor_state, _)) = self.active_focused_editor(window, cx) else {
             cx.propagate();
             return;
@@ -3143,6 +5280,10 @@ impl CodeWorkbenchView {
             cx.propagate();
             return;
         }
+        if self.active_tab().is_none_or(|tab| !tab.has_text_buffer()) {
+            cx.propagate();
+            return;
+        }
         let Some(target) = self.nav_back.pop_back() else {
             return;
         };
@@ -3160,6 +5301,10 @@ impl CodeWorkbenchView {
     ) {
         if self.active_focused_editor(window, cx).is_none() && !self.focus_handle.is_focused(window)
         {
+            cx.propagate();
+            return;
+        }
+        if self.active_tab().is_none_or(|tab| !tab.has_text_buffer()) {
             cx.propagate();
             return;
         }
@@ -3330,7 +5475,7 @@ impl CodeWorkbenchView {
             cx.notify();
             return;
         };
-        let current_text = tab.editor_state.read(cx).value().to_string();
+        let current_text = tab.editor_text(cx);
         let Some(task) = self.lsp.rename(
             &srv,
             &prompt.rel_path,
@@ -3790,6 +5935,9 @@ impl CodeWorkbenchView {
         cx: &App,
     ) -> Option<(Entity<EditorState>, bool)> {
         let tab = self.active_tab()?;
+        if !tab.has_text_buffer() || tab.view_mode == FileViewMode::Preview {
+            return None;
+        }
         if !tab
             .editor_state
             .read(cx)
@@ -4385,21 +6533,102 @@ impl Drop for CodeWorkbenchView {
     }
 }
 
+fn image_preview_status(tab: &EditorTab, cx: &App) -> Option<(&'static str, String)> {
+    let (status_id, label, byte_size) = match tab.preview_capability {
+        PreviewCapability::PreviewOnly(format) => (
+            "raster-image-status",
+            PreviewState::image_format_label(format),
+            tab.size,
+        ),
+        PreviewCapability::DualMode(super::preview::PreviewKind::Svg)
+            if tab.view_mode != FileViewMode::Code =>
+        {
+            (
+                "svg-image-status",
+                "SVG",
+                tab.preview_state.content.len() as u64,
+            )
+        }
+        PreviewCapability::DualMode(super::preview::PreviewKind::Mermaid)
+            if tab.view_mode != FileViewMode::Code =>
+        {
+            (
+                "mermaid-image-status",
+                "Mermaid",
+                tab.preview_state.content.len() as u64,
+            )
+        }
+        _ => return None,
+    };
+    let mut status = format!("{label} · ");
+    if let Some((width, height)) = tab
+        .preview_state
+        .image_inspection
+        .as_ref()
+        .and_then(|inspection| inspection.read(cx).natural_size())
+    {
+        status.push_str(&format!("{width} × {height} px · "));
+    }
+    status.push_str(&human_readable_size(byte_size));
+    if let Some(inspection) = &tab.preview_state.image_inspection {
+        status.push_str(&format!(" · {}%", inspection.read(cx).zoom_percentage()));
+    }
+    Some((status_id, status))
+}
+
 impl Render for CodeWorkbenchView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        let (dual_mode_preview, dual_mode_split) = match self.active_view_mode() {
+            Some(FileViewMode::Split) => {
+                (None, self.render_active_dual_mode_split(&view, window, cx))
+            }
+            Some(FileViewMode::Preview) => (
+                self.render_active_dual_mode_preview(&view, window, cx),
+                None,
+            ),
+            _ => (None, None),
+        };
         let theme = cx.theme();
         let palette = OxideTheme::read(cx).palette;
         let active_tab = self.active_tab();
         let active_externally_modified = active_tab
-            .filter(|t| t.externally_modified && !t.loading)
-            .map(|t| (t.path.clone(), t.dirty));
-        let active_line_ending = active_tab.map(|t| t.line_ending);
+            .filter(|tab| tab.externally_modified && !tab.loading)
+            .map(|tab| (tab.path.clone(), tab.dirty));
+        let active_is_raster =
+            active_tab.is_some_and(|tab| tab.preview_capability.is_preview_only());
+        let active_shows_editor = active_tab.is_some_and(|tab| {
+            !tab.preview_capability.is_preview_only() && tab.view_mode != FileViewMode::Preview
+        });
+        let active_line_ending = active_tab
+            .filter(|_| active_shows_editor)
+            .map(|tab| tab.line_ending);
+        let active_preview_capability = active_tab.map(|tab| tab.preview_capability);
+        let active_view_mode = active_tab.map(|tab| tab.view_mode);
+        let active_image_status = active_tab.and_then(|tab| image_preview_status(tab, cx));
+        let active_delimited_status = active_tab.and_then(|tab| {
+            if tab.view_mode == FileViewMode::Code {
+                return None;
+            }
+            let table = tab.preview_state.delimited_table.as_ref()?;
+            Some(format!(
+                "{} rows · {} columns",
+                table.total_rows(),
+                table.total_columns()
+            ))
+        });
         let active_lang = active_tab.map(EditorTab::effective_language);
-        let active_server_lang = active_lang
-            .as_deref()
-            .and_then(|lang| self.server_language_for(lang));
+        let active_server_lang = if active_is_raster {
+            None
+        } else {
+            active_lang
+                .as_deref()
+                .and_then(|lang| self.server_language_for(lang))
+        };
         let server_state = active_server_lang.as_deref().map(|s| self.lsp.state_for(s));
-        let cursor_pos = active_tab.map(|t| t.editor_state.read(cx).cursor_position());
+        let cursor_pos = active_tab
+            .filter(|_| active_shows_editor)
+            .map(|tab| tab.editor_state.read(cx).cursor_position());
         let all_diags = self.all_problems_diagnostics();
         let error_count = all_diags
             .iter()
@@ -4441,6 +6670,8 @@ impl Render for CodeWorkbenchView {
             .capture_key_down(cx.listener(Self::on_editor_capture_key_down))
             .on_action(cx.listener(Self::on_save_file_action))
             .on_action(cx.listener(Self::on_save_all_action))
+            .on_action(cx.listener(Self::on_toggle_preview_action))
+            .on_action(cx.listener(Self::on_toggle_split_preview_action))
             .on_action(cx.listener(Self::on_quick_open_action))
             .on_action(cx.listener(Self::on_find_in_file_action))
             .on_action(cx.listener(Self::on_find_and_replace_action))
@@ -4472,9 +6703,30 @@ impl Render for CodeWorkbenchView {
             .on_action(cx.listener(Self::on_rename_symbol_action))
             .on_action(cx.listener(Self::on_format_document_action))
             .on_action(cx.listener(Self::on_trigger_signature_help_action))
-            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" && this.signature_help.take().is_some() {
-                    cx.notify();
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.handle_preview_scroll_key(ev, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if ev.keystroke.key == "escape" {
+                    let mut handled = this.signature_help.take().is_some();
+                    if let Some(tab) = this.active_tab_mut() {
+                        if tab.preview_state.markdown_middle_scroll.take().is_some() {
+                            handled = true;
+                            cx.stop_propagation();
+                        }
+                        if tab.preview_state.delimited_middle_scroll.take().is_some() {
+                            handled = true;
+                            cx.stop_propagation();
+                        }
+                        if tab.code_middle_scroll.take().is_some() {
+                            handled = true;
+                            cx.stop_propagation();
+                        }
+                    }
+                    if handled {
+                        cx.notify();
+                    }
                 }
             }))
             .capture_action(cx.listener(Self::on_capture_enter))
@@ -4511,7 +6763,7 @@ impl Render for CodeWorkbenchView {
                                     tab.path.rsplit('/').next().unwrap_or(&tab.path).to_string();
                                 let is_active = self.active_path.as_deref() == Some(path.as_str());
                                 let is_dirty = tab.dirty;
-                                let is_preview = tab.preview;
+                                let is_unpinned = tab.unpinned;
                                 let p_select = path.clone();
                                 let p_close = path.clone();
                                 let p_ctx = path;
@@ -4609,7 +6861,7 @@ impl Render for CodeWorkbenchView {
                                             .text_xs()
                                             .max_w(px(180.))
                                             .truncate()
-                                            .when(is_preview, |el| el.italic())
+                                            .when(is_unpinned, |el| el.italic())
                                             .text_color(if is_active {
                                                 theme.tab_active_foreground
                                             } else {
@@ -4645,6 +6897,74 @@ impl Render for CodeWorkbenchView {
                             .px_1p5()
                             .gap_1()
                             .items_center()
+                            .when(
+                                active_preview_capability.is_some_and(PreviewCapability::is_dual_mode),
+                                |el| {
+                                    el.child(
+                                        h_flex()
+                                            .id("file-view-mode-toggle")
+                                            .test_support()
+                                            .items_center()
+                                            .p(px(2.0))
+                                            .gap(px(2.0))
+                                            .rounded(theme.radius)
+                                            .bg(palette.background)
+                                            .border_1()
+                                            .border_color(palette.border)
+                                            .child(
+                                                div().id("code-view-mode").test_support().child(
+                                                    Button::new("code-view-mode-inner")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .selected(active_view_mode == Some(FileViewMode::Code))
+                                                        .label("Code")
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.set_active_view_mode(
+                                                                FileViewMode::Code,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        })),
+                                                ),
+                                            )
+                                            .child(
+                                                div().id("preview-view-mode").test_support().child(
+                                                    Button::new("preview-view-mode-inner")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .selected(active_view_mode == Some(FileViewMode::Preview))
+                                                        .label("Preview")
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.set_active_view_mode(
+                                                                FileViewMode::Preview,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        })),
+                                                ),
+                                            )
+                                            .when(self.maximized_code, |modes| {
+                                                modes.child(
+                                                    div().id("split-view-mode").test_support().child(
+                                                        Button::new("split-view-mode-inner")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .selected(active_view_mode == Some(FileViewMode::Split))
+                                                            .label("Split")
+                                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                                this.set_active_view_mode(
+                                                                    FileViewMode::Split,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            })),
+                                                    ),
+                                                )
+                                            }),
+                                    )
+                                    .child(div().w(px(1.0)).h_3p5().bg(palette.border).mx_0p5())
+                                },
+                            )
                             .when(self.is_active_dirty(), |el| {
                                 el.child(
                                     div().id("code-save-btn").test_support().child(
@@ -4680,7 +7000,13 @@ impl Render for CodeWorkbenchView {
                     ),
             )
             // Breadcrumb bar
-            .when_some(self.active_breadcrumb_parts(cx), |this, (segments, symbol_chain)| {
+            .when_some(
+                self.active_breadcrumb_parts(cx)
+                    .filter(|(segments, symbol_chain)| {
+                        active_view_mode == Some(FileViewMode::Code)
+                            && (segments.len() > 1 || !symbol_chain.is_empty())
+                    }),
+                |this, (segments, symbol_chain)| {
                 let seg_count = segments.len();
 
                 this.child(
@@ -4955,8 +7281,17 @@ impl Render for CodeWorkbenchView {
                         )
                     })
                     .child(if let Some(tab) = self.active_tab() {
-                        if tab.binary {
+                        if tab.preview_capability.is_preview_only() {
+                            super::preview_render::render_raster_preview(
+                                &tab.preview_state,
+                                tab.loading,
+                                cx,
+                            )
+                        } else if tab.binary {
                             v_flex()
+                                .id("binary-file-card")
+                                .test_support()
+                                .aria_label(format!("Binary file ({} bytes)", tab.size))
                                 .size_full()
                                 .items_center()
                                 .justify_center()
@@ -4980,6 +7315,22 @@ impl Render for CodeWorkbenchView {
                                         .child("Loading file…"),
                                 )
                                 .into_any_element()
+                        } else if tab.view_mode == FileViewMode::Preview {
+                            dual_mode_preview.unwrap_or_else(|| {
+                                v_flex()
+                                    .size_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .child("Preview unavailable")
+                                    .into_any_element()
+                            })
+                        } else if tab.view_mode == FileViewMode::Split {
+                            dual_mode_split.unwrap_or_else(|| {
+                                div()
+                                    .size_full()
+                                    .child("Split preview unavailable")
+                                    .into_any_element()
+                            })
                         } else {
                             v_flex()
                                 .size_full()
@@ -4995,66 +7346,7 @@ impl Render for CodeWorkbenchView {
                                             .child("File truncated at 1 MiB (read-only)."),
                                     )
                                 })
-                                .child(
-                                    div().flex_1().min_h_0().w_full().child({
-                                        let paste_state = tab.editor_state.clone();
-                                        let format_on_paste = self.settings.format_on_paste;
-                                        let tab_truncated = tab.truncated;
-                                        let line_height = self.settings.line_height;
-                                        let editor = Editor::new(&tab.editor_state)
-                                            .bordered(false)
-                                            .appearance(false)
-                                            .readonly(tab.truncated)
-                                            .gutter_style(
-                                                GutterStyle::default()
-                                                    .with_gap(px(2.))
-                                                    .with_line_number_color(palette.editor_line_number)
-                                                    .with_active_line_number_color(
-                                                        palette.editor_active_line_number,
-                                                    ),
-                                            )
-                                            .when(line_height > 0.0, |this| {
-                                                this.line_height(relative(line_height))
-                                            })
-                                            .on_paste(move |clipboard, window, cx| {
-                                                if !format_on_paste || tab_truncated {
-                                                    return false;
-                                                }
-                                                let Some(pasted) = clipboard.text() else {
-                                                    return false;
-                                                };
-                                                if !pasted.contains('\n') {
-                                                    return false;
-                                                }
-                                                paste_state.update(cx, |state, cx| {
-                                                    let text = state.value().to_string();
-                                                    let sel = state.selected_range();
-                                                    let Some(formatted) = reindent_pasted_text(
-                                                        &text,
-                                                        sel.clone(),
-                                                        &pasted,
-                                                    ) else {
-                                                        return false;
-                                                    };
-                                                    state.set_selected_range(sel.clone(), cx);
-                                                    let utf16 = byte_range_to_utf16(&text, sel);
-                                                    state.replace_text_in_range(
-                                                        Some(utf16),
-                                                        &formatted,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                    true
-                                                })
-                                            })
-                                            .h_full()
-                                            .w_full();
-                                        CodeScrollFilterElement::new(
-                                            &self.trackpad_scroll_filter,
-                                            editor,
-                                        )
-                                    }),
-                                )
+                                .child(self.render_editor(tab, &view, cx))
                                 .into_any_element()
                         }
                     } else {
@@ -5425,6 +7717,30 @@ impl Render for CodeWorkbenchView {
                                         .child(msg),
                                 )
                             })
+                            .when_some(active_delimited_status, |el, status| {
+                                el.child(
+                                    div()
+                                        .id("delimited-table-status")
+                                        .test_support()
+                                        .aria_label(status.clone())
+                                        .whitespace_nowrap()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(status),
+                                )
+                            })
+                            .when_some(active_image_status, |el, (id, status)| {
+                                el.child(
+                                    div()
+                                        .id(id)
+                                        .test_support()
+                                        .aria_label(status.clone())
+                                        .whitespace_nowrap()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(status),
+                                )
+                            })
                             .when_some(cursor_pos, |el, pos| {
                                 el.child(
                                     div()
@@ -5434,7 +7750,8 @@ impl Render for CodeWorkbenchView {
                                         .child(format!("Ln {}, Col {}", pos.line + 1, pos.character + 1)),
                                 )
                             })
-                            .child(
+                            .when(active_shows_editor, |el| {
+                                el.child(
                                 div().flex_none().child(
                                     Popover::new("code-indentation-popover")
                                         .open(self.indentation_popover_open)
@@ -5535,7 +7852,8 @@ impl Render for CodeWorkbenchView {
                                                 )
                                         }),
                                 ),
-                            )
+                                )
+                            })
                             .when_some(active_line_ending, |el, ending| {
                                 el.child(
                                     div()
@@ -5558,7 +7876,7 @@ impl Render for CodeWorkbenchView {
                             }),
                     )
                     .right(
-                        h_flex().flex_none().items_center().child({
+                        h_flex().flex_none().items_center().when(!active_is_raster, |row| row.child({
                             let installing = self.installing_language.is_some();
                             Popover::new("code-language-popover")
                                     .open(self.language_popover_open)
@@ -5660,6 +7978,20 @@ impl Render for CodeWorkbenchView {
                                                                                 {
                                                                                     tab.language_override =
                                                                                         Some(lang.to_string());
+                                                                                    tab.preview_capability =
+                                                                                        preview_capability(
+                                                                                            &tab.path,
+                                                                                            Some(lang),
+                                                                                        );
+                                                                                    tab.refresh_delimited_table();
+                                                                                    if !tab
+                                                                                        .preview_capability
+                                                                                        .is_dual_mode()
+                                                                                    {
+                                                                                        tab.view_mode =
+                                                                                            FileViewMode::Code;
+                                                                                        tab.split_requested = false;
+                                                                                    }
                                                                                     tab.editor_state.update(
                                                                                         cx,
                                                                                         |s, cx| {
@@ -5973,7 +8305,7 @@ impl Render for CodeWorkbenchView {
                                             )
                                             .into_any_element()
                                     })
-                        }),
+                        })),
                     )
             })
             .when_some(
@@ -6241,12 +8573,10 @@ mod tests {
             let task = cx.update(|cx| {
                 gpui_kit::open_window(
                     gpui_kit::WindowOptions {
-                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(
-                            gpui_kit::Bounds::new(
-                                Default::default(),
-                                gpui_kit::size(px(1000.0), px(700.0)),
-                            ),
-                        )),
+                        window_bounds: Some(gpui_kit::WindowBounds::Windowed(Bounds::new(
+                            Default::default(),
+                            gpui_kit::size(px(1000.0), px(700.0)),
+                        ))),
                         ..Default::default()
                     },
                     cx,

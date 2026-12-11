@@ -33,6 +33,8 @@ actions!(
         ToggleMaximizeHalf,
         SaveFile,
         SaveAllFiles,
+        TogglePreview,
+        ToggleSplitPreview,
         QuickOpen,
         FindInFile,
         FindAndReplace,
@@ -97,6 +99,8 @@ pub enum ShortcutActionId {
     ToggleMaximizeHalf,
     SaveFile,
     SaveAllFiles,
+    TogglePreview,
+    ToggleSplitPreview,
     FindInFile,
     FindAndReplace,
     ToggleLineComment,
@@ -292,6 +296,20 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         category: ShortcutCategory::Code,
         label: "Save all files",
         default_binding: "Mod+Shift+S",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::TogglePreview,
+        category: ShortcutCategory::Code,
+        label: "Toggle preview",
+        default_binding: "Mod+Shift+V",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::ToggleSplitPreview,
+        category: ShortcutCategory::Code,
+        label: "Toggle split preview",
+        default_binding: "Mod+Alt+V",
         scope: ShortcutScope::Code,
     },
     ShortcutSpec {
@@ -894,6 +912,8 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
         ShortcutActionId::ToggleMaximizeHalf => Box::new(ToggleMaximizeHalf),
         ShortcutActionId::SaveFile => Box::new(SaveFile),
         ShortcutActionId::SaveAllFiles => Box::new(SaveAllFiles),
+        ShortcutActionId::TogglePreview => Box::new(TogglePreview),
+        ShortcutActionId::ToggleSplitPreview => Box::new(ToggleSplitPreview),
         ShortcutActionId::FindInFile => Box::new(FindInFile),
         ShortcutActionId::FindAndReplace => Box::new(FindAndReplace),
         ShortcutActionId::ToggleLineComment => Box::new(ToggleLineComment),
@@ -1376,6 +1396,20 @@ mod tests {
         assert_eq!(zoom_reset.to_gpui_keystroke(), "secondary-0");
         assert_eq!(format_shortcut("Mod+0", true), "⌘0");
         assert_eq!(format_shortcut("Mod+0", false), "Ctrl+0");
+    }
+
+    #[test]
+    fn preview_shortcut_labels_use_sentence_case() {
+        for (id, expected) in [
+            (ShortcutActionId::TogglePreview, "Toggle preview"),
+            (ShortcutActionId::ToggleSplitPreview, "Toggle split preview"),
+        ] {
+            let spec = SHORTCUT_SPECS
+                .iter()
+                .find(|spec| spec.id == id)
+                .expect("preview shortcut spec");
+            assert_eq!(spec.label, expected);
+        }
     }
 
     #[test]

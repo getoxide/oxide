@@ -414,6 +414,7 @@ impl WorkspaceShell {
             return existing.clone();
         }
         let model = self.model.clone();
+        let external_link_model = self.model.clone();
         let entity = cx.new(|cx| {
             CodeWorkbenchView::new(
                 project_id,
@@ -423,6 +424,11 @@ impl WorkspaceShell {
                 }),
                 cx,
             )
+            .with_external_link_handler(Rc::new(move |url, window, cx| {
+                external_link_model.update(cx, |model, cx| {
+                    model.open_external_link(&url, window, cx);
+                });
+            }))
         });
         self._subscriptions
             .push(cx.observe(&entity, |_, _, cx| cx.notify()));
@@ -440,6 +446,7 @@ impl WorkspaceShell {
             return existing.clone();
         }
         let model = self.model.clone();
+        let external_link_model = self.model.clone();
         let entity = cx.new(|cx| {
             CodeWorkbenchView::new_folder(
                 root_path,
@@ -448,6 +455,11 @@ impl WorkspaceShell {
                 }),
                 cx,
             )
+            .with_external_link_handler(Rc::new(move |url, window, cx| {
+                external_link_model.update(cx, |model, cx| {
+                    model.open_external_link(&url, window, cx);
+                });
+            }))
         });
         self._subscriptions
             .push(cx.observe(&entity, |_, _, cx| cx.notify()));
@@ -1728,6 +1740,8 @@ impl WorkspaceShell {
                         if show_code {
                             row.child(
                                 div()
+                                    .id("workspace-terminal-half")
+                                    .test_support()
                                     .w(px(split_bounds.value))
                                     .min_w(px(split_bounds.min))
                                     .h_full()
@@ -1736,7 +1750,16 @@ impl WorkspaceShell {
                                     .child(term_el),
                             )
                         } else {
-                            row.child(div().flex_1().min_w_0().h_full().min_h_0().child(term_el))
+                            row.child(
+                                div()
+                                    .id("workspace-terminal-half")
+                                    .test_support()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .min_h_0()
+                                    .child(term_el),
+                            )
                         }
                     })
                     .when(show_code, |row| {
@@ -1744,6 +1767,8 @@ impl WorkspaceShell {
                             let m_reset_split = self.model.clone();
                             row.child(
                                 div()
+                                    .id("workspace-code-half")
+                                    .test_support()
                                     .relative()
                                     .flex_1()
                                     .min_w_0()

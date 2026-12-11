@@ -16,6 +16,15 @@ x11 = ["gpui-kit/x11"]
 base64 = { workspace = true }
 crossbeam-channel = { workspace = true }
 flate2 = "1"
+image = { version = "0.25.10", default-features = false, features = [
+    "png",
+    "jpeg",
+    "gif",
+    "webp",
+    "bmp",
+    "ico",
+    "tiff",
+] }
 gpui-kit = { version = "0.13.0", default-features = false, features = [
     "gpui-pre",
     "component",
@@ -46,11 +55,14 @@ gpui-kit = { version = "0.13.0", default-features = false, features = [
     "tree-sitter-cmake",
 ] }
 lsp-types = { version = "0.97.0", features = ["proposed"] }
+mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 minisign-verify = "0.3.0"
 oxide-core = { path = "../oxide-core" }
 oxide-platform = { path = "../oxide-platform" }
+percent-encoding = "2"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
+roxmltree = "0.21"
 semver = "1.0.28"
 serde = { workspace = true }
 serde_json = { workspace = true }

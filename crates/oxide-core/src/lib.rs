@@ -39,7 +39,10 @@ pub use branch::{BranchChoice, GitOperation, TerminalBranch};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use db::MIGRATIONS;
 pub use error::{Error, Result};
-pub use files::{FileContent, FileEntry, FolderListing, FolderWatcher};
+pub use files::{
+    BinaryFileContent, BinaryFileRead, FileContent, FileEntry, FolderListing, FolderWatcher,
+    MAX_MEDIA_BYTES,
+};
 
 /// Where a file selected in a Terminal's Files view should open in Code.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1132,6 +1135,17 @@ impl Core {
     pub fn read_folder_file(&self, folder: &str, path: &str) -> Result<FileContent> {
         let root = resolve_folder_root(folder)?;
         files::read_file(&root, path)
+    }
+
+    /// A complete binary file of the Project's folder, capped at 16 MiB before allocation.
+    pub fn read_binary_file(&self, project_id: u32, path: &str) -> Result<BinaryFileRead> {
+        files::read_binary_file(Path::new(&self.checkout_path(project_id)?), path)
+    }
+
+    /// A complete binary file inside a Terminal folder, capped at 16 MiB before allocation.
+    pub fn read_folder_binary_file(&self, folder: &str, path: &str) -> Result<BinaryFileRead> {
+        let root = resolve_folder_root(folder)?;
+        files::read_binary_file(&root, path)
     }
 
     pub fn write_file(

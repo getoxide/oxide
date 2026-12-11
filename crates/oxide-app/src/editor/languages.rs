@@ -23,7 +23,7 @@ pub fn editor_language(path: &str) -> &'static str {
         "css" => "css",
         "scss" => "scss",
         "html" => "html",
-        "md" => "markdown",
+        "md" | "markdown" | "mdown" | "mkd" => "markdown",
         "yaml" | "yml" => "yaml",
         "toml" => "toml",
         "sh" => "bash",

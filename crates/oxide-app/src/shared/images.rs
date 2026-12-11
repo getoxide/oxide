@@ -10,20 +10,20 @@ use base64::Engine as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogEntrance, DialogId};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, StyledExt as _,
-    WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Bounds, Context, Entity, FocusHandle, Global, Image, ImageFormat,
-    ImageSource, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, ObjectFit, ParentElement as _, Pixels, Point, Render, ScrollEvent,
-    SharedString, Styled as _, StyledImage as _, Task, Window, canvas, div, img, point, px,
+    App, AppContext as _, Context, Entity, Global, Image, ImageFormat, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, RenderImage, SharedString, Styled as _, Task,
+    TestSupportExt as _, Window, div, px, rems,
 };
 use oxide_core::SignedImage;
 
 use crate::assets::LucideIcon;
 use crate::bridge::CoreGlobal;
+use crate::shared::image_inspection::ImageInspectionState;
+pub use crate::shared::image_inspection::zoom_around_cursor;
 use crate::theme::OxideTheme;
 use crate::workspace::model::WorkspaceModel;
 
@@ -32,8 +32,6 @@ pub const MAX_IMAGE_FETCHES: usize = 4;
 const MAX_CACHE_BYTES: usize = 48 * 1024 * 1024;
 pub const MAX_FAILED_ENTRIES: usize = 512;
 const NOTIFY_COALESCE_WINDOW: Duration = Duration::from_millis(40);
-const MIN_ZOOM: f32 = 0.1;
-const MAX_ZOOM: f32 = 8.0;
 
 const IMAGE_HOSTS: &[&str] = &[
     "user-images.githubusercontent.com",
@@ -430,7 +428,127 @@ pub fn resolve_signed_url<'a>(url: &'a str, signed: &'a [SignedImage]) -> &'a st
         .unwrap_or(url)
 }
 
-/// Parses natural pixel dimensions `(width, height)` from PNG, GIF, JPEG, or WebP headers.
+fn read_u16(bytes: &[u8], offset: usize, little_endian: bool) -> Option<u16> {
+    let raw: [u8; 2] = bytes.get(offset..offset.checked_add(2)?)?.try_into().ok()?;
+    Some(if little_endian {
+        u16::from_le_bytes(raw)
+    } else {
+        u16::from_be_bytes(raw)
+    })
+}
+
+fn read_u32(bytes: &[u8], offset: usize, little_endian: bool) -> Option<u32> {
+    let raw: [u8; 4] = bytes.get(offset..offset.checked_add(4)?)?.try_into().ok()?;
+    Some(if little_endian {
+        u32::from_le_bytes(raw)
+    } else {
+        u32::from_be_bytes(raw)
+    })
+}
+
+fn parse_bmp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.get(0..2)? != b"BM" {
+        return None;
+    }
+    let dib_size = read_u32(bytes, 14, true)?;
+    let (width, height) = if dib_size == 12 {
+        (
+            u32::from(read_u16(bytes, 18, true)?),
+            u32::from(read_u16(bytes, 20, true)?),
+        )
+    } else if dib_size >= 40 {
+        let raw: [u8; 4] = bytes.get(18..22)?.try_into().ok()?;
+        let width = i32::from_le_bytes(raw).unsigned_abs();
+        let raw: [u8; 4] = bytes.get(22..26)?.try_into().ok()?;
+        let height = i32::from_le_bytes(raw).unsigned_abs();
+        (width, height)
+    } else {
+        return None;
+    };
+    (width > 0 && height > 0).then_some((width, height))
+}
+
+fn parse_ico_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if read_u16(bytes, 0, true)? != 0 || read_u16(bytes, 2, true)? != 1 {
+        return None;
+    }
+    let count = usize::from(read_u16(bytes, 4, true)?);
+    let directory_end = 6usize.checked_add(count.checked_mul(16)?)?;
+    if count == 0 || directory_end > bytes.len() {
+        return None;
+    }
+    let mut best: Option<((u16, u32), (u32, u32))> = None;
+    for index in 0..count {
+        let offset = 6 + index * 16;
+        let width = u32::from(match bytes.get(offset).copied()? {
+            0 => 256,
+            width => u16::from(width),
+        });
+        let height = u32::from(match bytes.get(offset + 1).copied()? {
+            0 => 256,
+            height => u16::from(height),
+        });
+        if width == 0 || height == 0 {
+            continue;
+        }
+        let bits_per_pixel = read_u16(bytes, offset + 10, true)?;
+        let score = (bits_per_pixel, width.saturating_mul(height));
+        if best.is_none_or(|(best_score, _)| score > best_score) {
+            best = Some((score, (width, height)));
+        }
+    }
+    best.map(|(_, dimensions)| dimensions)
+}
+
+fn parse_tiff_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let little_endian = match bytes.get(0..2)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    if read_u16(bytes, 2, little_endian)? != 42 {
+        return None;
+    }
+    let ifd_offset = usize::try_from(read_u32(bytes, 4, little_endian)?).ok()?;
+    let entry_count = usize::from(read_u16(bytes, ifd_offset, little_endian)?);
+    let entries_start = ifd_offset.checked_add(2)?;
+    let entries_end = entries_start.checked_add(entry_count.checked_mul(12)?)?;
+    if entries_end > bytes.len() {
+        return None;
+    }
+
+    let mut width = None;
+    let mut height = None;
+    for index in 0..entry_count {
+        let entry = entries_start + index * 12;
+        let tag = read_u16(bytes, entry, little_endian)?;
+        if tag != 256 && tag != 257 {
+            continue;
+        }
+        let field_type = read_u16(bytes, entry + 2, little_endian)?;
+        if read_u32(bytes, entry + 4, little_endian)? != 1 {
+            continue;
+        }
+        if field_type != 3 && field_type != 4 {
+            continue;
+        }
+        let value_offset = entry + 8;
+        let value = if field_type == 3 {
+            u32::from(read_u16(bytes, value_offset, little_endian)?)
+        } else {
+            read_u32(bytes, value_offset, little_endian)?
+        };
+        if tag == 256 {
+            width = Some(value);
+        } else {
+            height = Some(value);
+        }
+    }
+    let dimensions = (width?, height?);
+    (dimensions.0 > 0 && dimensions.1 > 0).then_some(dimensions)
+}
+
+/// Parses natural pixel dimensions `(width, height)` from every GPUI-supported raster format.
 pub fn parse_image_dimensions(format: ImageFormat, bytes: &[u8]) -> Option<(u32, u32)> {
     match format {
         ImageFormat::Png => {
@@ -451,11 +569,14 @@ pub fn parse_image_dimensions(format: ImageFormat, bytes: &[u8]) -> Option<(u32,
             (w > 0 && h > 0).then_some((w, h))
         }
         ImageFormat::Webp => {
-            if bytes.len() < 30 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+            if bytes.len() < 16 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
                 return None;
             }
             match &bytes[12..16] {
                 b"VP8X" => {
+                    if bytes.len() < 30 {
+                        return None;
+                    }
                     let w = 1 + u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]);
                     let h = 1 + u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]);
                     (w > 0 && h > 0).then_some((w, h))
@@ -511,7 +632,9 @@ pub fn parse_image_dimensions(format: ImageFormat, bytes: &[u8]) -> Option<(u32,
                 if seg_len < 2 || i + seg_len > bytes.len() {
                     break;
                 }
-                if matches!(marker, 0xC0..=0xC2) && seg_len >= 7 {
+                let is_start_of_frame =
+                    matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF);
+                if is_start_of_frame && seg_len >= 7 {
                     let h = u32::from(u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]));
                     let w = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
                     return (w > 0 && h > 0).then_some((w, h));
@@ -520,6 +643,9 @@ pub fn parse_image_dimensions(format: ImageFormat, bytes: &[u8]) -> Option<(u32,
             }
             None
         }
+        ImageFormat::Bmp => parse_bmp_dimensions(bytes),
+        ImageFormat::Ico => parse_ico_dimensions(bytes),
+        ImageFormat::Tiff => parse_tiff_dimensions(bytes),
         _ => None,
     }
 }
@@ -530,6 +656,31 @@ pub fn decode_data_url_image(data_url: &str) -> Option<Arc<Image>> {
 }
 
 type DecodedImageMeta = (Arc<Image>, usize, Option<(u32, u32)>);
+
+pub type DecodedRasterImage = (Arc<Image>, Option<(u32, u32)>);
+
+/// Validates raster bytes off the UI thread, then preserves the original encoded bytes for GPUI.
+/// Keeping the encoded source intact lets GPUI retain animated GIF and WebP playback.
+pub fn decode_raster_image(
+    format: ImageFormat,
+    bytes: Vec<u8>,
+) -> Result<DecodedRasterImage, String> {
+    let codec_format = match format {
+        ImageFormat::Png => ::image::ImageFormat::Png,
+        ImageFormat::Jpeg => ::image::ImageFormat::Jpeg,
+        ImageFormat::Gif => ::image::ImageFormat::Gif,
+        ImageFormat::Webp => ::image::ImageFormat::WebP,
+        ImageFormat::Bmp => ::image::ImageFormat::Bmp,
+        ImageFormat::Ico => ::image::ImageFormat::Ico,
+        ImageFormat::Tiff => ::image::ImageFormat::Tiff,
+        _ => return Err("This image format is not a supported raster preview.".to_string()),
+    };
+    ::image::ImageReader::with_format(std::io::Cursor::new(&bytes), codec_format)
+        .decode()
+        .map_err(|error| error.to_string())?;
+    let natural_size = parse_image_dimensions(format, &bytes);
+    Ok((Arc::new(Image::from_bytes(format, bytes)), natural_size))
+}
 
 fn decode_data_url_image_with_meta(data_url: &str) -> Option<DecodedImageMeta> {
     let rest = data_url.strip_prefix("data:")?;
@@ -551,183 +702,38 @@ fn decode_data_url_image_with_meta(data_url: &str) -> Option<DecodedImageMeta> {
     ))
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum ZoomMode {
-    Fit,
-    Custom(f32),
-}
-
-#[derive(Clone, Copy)]
-struct PanDrag {
-    button: MouseButton,
-    start_pos: Point<Pixels>,
-    start_pan: Point<Pixels>,
-}
-
-/// Computes the new pan offset when zooming from `old_scale` to `new_scale` around `cursor_rel`
-/// (cursor position relative to canvas center), keeping the pixel under the cursor stationary.
-pub fn zoom_around_cursor(
-    old_scale: f32,
-    new_scale: f32,
-    old_pan: Point<Pixels>,
-    cursor_rel: Point<Pixels>,
-) -> Point<Pixels> {
-    if old_scale <= f32::EPSILON {
-        return old_pan;
-    }
-    let ratio = new_scale / old_scale;
-    let cx = f32::from(cursor_rel.x);
-    let cy = f32::from(cursor_rel.y);
-    let px_x = f32::from(old_pan.x);
-    let px_y = f32::from(old_pan.y);
-    point(px(cx - (cx - px_x) * ratio), px(cy - (cy - px_y) * ratio))
-}
-
-/// Retained view for the full-size Image Lightbox dialog with scroll-wheel zoom and middle-mouse pan.
+/// Retained Lightbox chrome around the shared native image inspection surface.
 struct ImageLightboxView {
-    image: Arc<Image>,
-    natural_size: Option<(u32, u32)>,
+    inspection: Entity<ImageInspectionState>,
     title: SharedString,
     url: String,
-    workspace_model: Entity<WorkspaceModel>,
-    zoom_mode: ZoomMode,
-    pan: Point<Pixels>,
-    panning: Option<PanDrag>,
-    canvas_bounds: Rc<Cell<Bounds<Pixels>>>,
-    focus_handle: FocusHandle,
-    needs_initial_focus: Cell<bool>,
+    workspace_model: Option<Entity<WorkspaceModel>>,
     dialog_id: Rc<Cell<Option<DialogId>>>,
-}
-
-impl ImageLightboxView {
-    fn compute_fit_scale(&self, canvas_w: f32, canvas_h: f32) -> f32 {
-        let usable_w = (canvas_w - 24.0).max(120.0);
-        let usable_h = (canvas_h - 24.0).max(120.0);
-        match self.natural_size {
-            Some((nw, nh)) if nw > 0 && nh > 0 => {
-                (usable_w / nw as f32).min(usable_h / nh as f32).min(1.0)
-            }
-            _ => 1.0,
-        }
-    }
-
-    fn effective_scale(&self, canvas_w: f32, canvas_h: f32) -> f32 {
-        match self.zoom_mode {
-            ZoomMode::Fit => self.compute_fit_scale(canvas_w, canvas_h),
-            ZoomMode::Custom(z) => z,
-        }
-    }
-
-    fn reset_to_fit(&mut self, cx: &mut Context<Self>) {
-        self.zoom_mode = ZoomMode::Fit;
-        self.pan = point(px(0.0), px(0.0));
-        self.panning = None;
-        cx.notify();
-    }
-
-    fn set_custom_zoom(&mut self, next: f32, cx: &mut Context<Self>) {
-        self.zoom_mode = ZoomMode::Custom(next.clamp(MIN_ZOOM, MAX_ZOOM));
-        cx.notify();
-    }
-
-    fn step_zoom(&mut self, factor: f32, cx: &mut Context<Self>) {
-        let bounds = self.canvas_bounds.get();
-        let old_scale = self.effective_scale(
-            f32::from(bounds.size.width).max(320.0),
-            f32::from(bounds.size.height).max(240.0),
-        );
-        let new_scale = (old_scale * factor).clamp(MIN_ZOOM, MAX_ZOOM);
-        self.pan = zoom_around_cursor(old_scale, new_scale, self.pan, point(px(0.0), px(0.0)));
-        self.zoom_mode = ZoomMode::Custom(new_scale);
-        cx.notify();
-    }
 }
 
 impl Render for ImageLightboxView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.needs_initial_focus.replace(false) {
-            self.focus_handle.focus(window, cx);
-        }
-
         let theme = cx.theme();
         let palette = OxideTheme::read(cx).palette;
-        let vp = window.viewport_size();
-        let canvas_h = (f32::from(vp.height) * 0.72).max(280.0);
-        let fallback_w = (f32::from(vp.width) * 0.88).clamp(480.0, 1200.0);
-
-        let stored_bounds = self.canvas_bounds.get();
-        let canvas_w = if f32::from(stored_bounds.size.width) > 1.0 {
-            f32::from(stored_bounds.size.width)
-        } else {
-            fallback_w
-        };
-        let actual_canvas_h = if f32::from(stored_bounds.size.height) > 1.0 {
-            f32::from(stored_bounds.size.height)
-        } else {
-            canvas_h
-        };
-
-        let fit_scale = self.compute_fit_scale(canvas_w, actual_canvas_h);
-        let effective_scale = self.effective_scale(canvas_w, actual_canvas_h);
-        let is_fit = matches!(self.zoom_mode, ZoomMode::Fit);
-        let is_100 = matches!(self.zoom_mode, ZoomMode::Custom(z) if (z - 1.0).abs() < 0.01);
-        let is_zoomed_beyond_fit = effective_scale > fit_scale + 0.01;
-        let zoom_pct = (effective_scale * 100.0).round() as u32;
-        let zoom_readout = if is_fit {
-            format!("Fit ({zoom_pct}%)")
-        } else {
-            format!("{zoom_pct}%")
-        };
-
-        let (base_w, base_h) = match self.natural_size {
-            Some((nw, nh)) if nw > 0 && nh > 0 => (nw as f32, nh as f32),
-            _ => (
-                (canvas_w - 24.0).max(120.0),
-                (actual_canvas_h - 24.0).max(120.0),
-            ),
-        };
-        let display_w = (base_w * effective_scale).max(16.0);
-        let display_h = (base_h * effective_scale).max(16.0);
-        let img_left = canvas_w * 0.5 + f32::from(self.pan.x) - display_w * 0.5;
-        let img_top = actual_canvas_h * 0.5 + f32::from(self.pan.y) - display_h * 0.5;
-
+        let viewport = window.viewport_size();
+        // Viewport-derived dialog geometry is physical; fixed chrome remains on the rem scale.
+        let canvas_h = (f32::from(viewport.height) * 0.72).max(280.0);
+        let inspection_chrome = f32::from(rems(3.75).to_pixels(window.rem_size()));
+        let natural_size = self.inspection.read(cx).natural_size();
         let url = self.url.clone();
-        let wm = self.workspace_model.clone();
-        let bounds_cell = Rc::clone(&self.canvas_bounds);
+        let workspace_model = self.workspace_model.clone();
         let dialog_id = Rc::clone(&self.dialog_id);
 
         v_flex()
             .id("github-image-lightbox")
-            .track_focus(&self.focus_handle)
+            .test_support()
             .w_full()
             .overflow_hidden()
             .rounded(theme.radius_lg)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                match ev.keystroke.key.as_str() {
-                    "+" | "=" => {
-                        this.step_zoom(1.25, cx);
-                        cx.stop_propagation();
-                    }
-                    "-" => {
-                        this.step_zoom(0.8, cx);
-                        cx.stop_propagation();
-                    }
-                    "0" => {
-                        this.reset_to_fit(cx);
-                        cx.stop_propagation();
-                    }
-                    "1" => {
-                        this.pan = point(px(0.0), px(0.0));
-                        this.set_custom_zoom(1.0, cx);
-                        cx.stop_propagation();
-                    }
-                    _ => {}
-                }
-            }))
             .child(
                 h_flex()
                     .w_full()
-                    .h(px(44.0))
+                    .h_11()
                     .flex_shrink_0()
                     .px_3()
                     .gap_2()
@@ -757,7 +763,7 @@ impl Render for ImageLightboxView {
                                     .text_color(palette.text_bright)
                                     .child(self.title.clone()),
                             )
-                            .when_some(self.natural_size, |row, (nw, nh)| {
+                            .when_some(natural_size, |row, (width, height)| {
                                 row.child(
                                     div()
                                         .px_1p5()
@@ -768,97 +774,34 @@ impl Render for ImageLightboxView {
                                         .border_color(palette.border)
                                         .text_xs()
                                         .text_color(palette.text_muted)
-                                        .child(format!("{nw} × {nh}")),
+                                        .child(format!("{width} × {height}")),
                                 )
                             }),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .flex_shrink_0()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .px_0p5()
-                                    .py_0p5()
-                                    .rounded(theme.radius)
-                                    .bg(palette.background)
-                                    .border_1()
-                                    .border_color(palette.border)
-                                    .child(
-                                        Button::new("lightbox-zoom-out")
-                                            .xsmall()
-                                            .ghost()
-                                            .icon(IconName::Minus)
-                                            .tooltip("Zoom out (-)")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.step_zoom(0.8, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("lightbox-zoom-readout")
-                                            .xsmall()
-                                            .ghost()
-                                            .label(format!("{zoom_pct}%"))
-                                            .tooltip("Reset to fit (0)")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.reset_to_fit(cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("lightbox-zoom-in")
-                                            .xsmall()
-                                            .ghost()
-                                            .icon(IconName::Plus)
-                                            .tooltip("Zoom in (+)")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.step_zoom(1.25, cx);
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                Button::new("lightbox-fit")
-                                    .xsmall()
-                                    .outline()
-                                    .selected(is_fit)
-                                    .label("Fit")
-                                    .tooltip("Fit image to viewport (0)")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.reset_to_fit(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("lightbox-zoom-100")
-                                    .xsmall()
-                                    .outline()
-                                    .selected(is_100)
-                                    .label("100%")
-                                    .tooltip("Actual size (1)")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.pan = point(px(0.0), px(0.0));
-                                        this.set_custom_zoom(1.0, cx);
-                                    })),
-                            ),
                     )
                     .child(
                         h_flex()
                             .gap_1p5()
                             .items_center()
                             .flex_shrink_0()
+                            .when_some(workspace_model, |row, workspace_model| {
+                                let url = url.clone();
+                                row.child(
+                                    Button::new("lightbox-open-browser")
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(IconName::ExternalLink)
+                                        .label("Open in browser")
+                                        .on_click(move |_, window, cx| {
+                                            workspace_model.update(cx, |model, cx| {
+                                                model.open_external_link(&url, window, cx)
+                                            });
+                                        }),
+                                )
+                            })
                             .child(
-                                Button::new("lightbox-open-browser")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(IconName::ExternalLink)
-                                    .label("Open in browser")
-                                    .on_click(move |_, window, cx| {
-                                        wm.update(cx, |m, cx| {
-                                            m.open_external_link(&url, window, cx)
-                                        });
-                                    }),
+                                // One physical pixel is intentional for the toolbar hairline.
+                                div().w(px(1.0)).h_4().bg(palette.border),
                             )
-                            .child(div().w(px(1.0)).h(px(16.0)).bg(palette.border))
                             .child(
                                 Button::new("lightbox-close")
                                     .xsmall()
@@ -877,166 +820,16 @@ impl Render for ImageLightboxView {
             )
             .child(
                 div()
-                    .id("lightbox-image-viewport")
-                    .relative()
                     .w_full()
-                    .h(px(canvas_h))
-                    .overflow_hidden()
-                    .bg(palette.background)
-                    .when(self.panning.is_some(), |el| el.cursor_grabbing())
-                    .when(self.panning.is_none() && is_zoomed_beyond_fit, |el| {
-                        el.cursor_grab()
-                    })
-                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                        let dy = f32::from(ev.delta.pixel_delta(px(32.0)).y);
-                        if dy.abs() <= f32::EPSILON {
-                            return;
-                        }
-                        let bounds = this.canvas_bounds.get();
-                        let cw = f32::from(bounds.size.width).max(320.0);
-                        let ch = f32::from(bounds.size.height).max(240.0);
-                        let old_scale = this.effective_scale(cw, ch);
-                        let new_scale = (old_scale * (dy * 0.0025).exp()).clamp(MIN_ZOOM, MAX_ZOOM);
-                        let center = bounds.center();
-                        let cursor_rel = point(ev.position.x - center.x, ev.position.y - center.y);
-                        this.pan = zoom_around_cursor(old_scale, new_scale, this.pan, cursor_rel);
-                        this.zoom_mode = ZoomMode::Custom(new_scale);
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Middle,
-                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                            this.panning = Some(PanDrag {
-                                button: MouseButton::Middle,
-                                start_pos: ev.position,
-                                start_pan: this.pan,
-                            });
-                            cx.stop_propagation();
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                            if ev.click_count >= 2 {
-                                let bounds = this.canvas_bounds.get();
-                                let cw = f32::from(bounds.size.width).max(320.0);
-                                let ch = f32::from(bounds.size.height).max(240.0);
-                                let fit = this.compute_fit_scale(cw, ch);
-                                if matches!(this.zoom_mode, ZoomMode::Fit) {
-                                    let target = if fit >= 0.99 { 2.0 } else { 1.0 };
-                                    this.pan = point(px(0.0), px(0.0));
-                                    this.set_custom_zoom(target, cx);
-                                } else {
-                                    this.reset_to_fit(cx);
-                                }
-                                cx.stop_propagation();
-                                return;
-                            }
-                            let bounds = this.canvas_bounds.get();
-                            let cw = f32::from(bounds.size.width).max(320.0);
-                            let ch = f32::from(bounds.size.height).max(240.0);
-                            let fit = this.compute_fit_scale(cw, ch);
-                            if this.effective_scale(cw, ch) > fit + 0.01 {
-                                this.panning = Some(PanDrag {
-                                    button: MouseButton::Left,
-                                    start_pos: ev.position,
-                                    start_pan: this.pan,
-                                });
-                                cx.stop_propagation();
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                        let Some(drag) = this.panning else {
-                            return;
-                        };
-                        if ev.pressed_button == Some(drag.button) {
-                            this.pan = point(
-                                drag.start_pan.x + (ev.position.x - drag.start_pos.x),
-                                drag.start_pan.y + (ev.position.y - drag.start_pos.y),
-                            );
-                        } else {
-                            this.panning = None;
-                        }
-                        cx.notify();
-                    }))
-                    .on_mouse_up(
-                        MouseButton::Middle,
-                        cx.listener(|this, _, _, cx| {
-                            if this.panning.take().is_some() {
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .on_mouse_up_out(
-                        MouseButton::Middle,
-                        cx.listener(|this, _, _, cx| {
-                            if this.panning.take().is_some() {
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            if this.panning.take().is_some() {
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .on_mouse_up_out(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            if this.panning.take().is_some() {
-                                cx.notify();
-                            }
-                        }),
-                    )
-                    .child(
-                        canvas(
-                            move |bounds, _, _| {
-                                bounds_cell.set(bounds);
-                            },
-                            |_, _, _, _| {},
-                        )
-                        .absolute()
-                        .inset_0(),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .left(px(img_left))
-                            .top(px(img_top))
-                            .w(px(display_w))
-                            .h(px(display_h))
-                            .child(
-                                img(ImageSource::Image(self.image.clone()))
-                                    .w_full()
-                                    .h_full()
-                                    .object_fit(ObjectFit::Contain),
-                            ),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .w_full()
-                    .h(px(28.0))
-                    .flex_shrink_0()
-                    .px_3()
-                    .justify_between()
-                    .items_center()
-                    .bg(palette.surface)
-                    .border_t_1()
-                    .border_color(palette.border)
-                    .text_xs()
-                    .text_color(palette.text_muted)
-                    .child("Scroll to zoom · Middle-click drag to pan · Double-click to reset")
-                    .child(zoom_readout),
+                    .h(px(canvas_h + inspection_chrome))
+                    .child(self.inspection.clone()),
             )
     }
+}
+
+enum LightboxImage {
+    Image(Arc<Image>),
+    Rendered(Arc<RenderImage>),
 }
 
 /// Opens a large centered Image Lightbox dialog for an issue/PR/comment image.
@@ -1049,7 +842,68 @@ pub fn open_image_lightbox(
     window: &mut Window,
     cx: &mut App,
 ) {
+    open_image_lightbox_inner(
+        LightboxImage::Image(image),
+        natural_size,
+        alt,
+        url,
+        Some(workspace_model),
+        window,
+        cx,
+    );
+}
+
+/// Opens the same Image Lightbox for a local file, without a browser action.
+pub fn open_local_image_lightbox(
+    image: Arc<Image>,
+    natural_size: Option<(u32, u32)>,
+    alt: String,
+    path: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    open_image_lightbox_inner(
+        LightboxImage::Image(image),
+        natural_size,
+        alt,
+        path,
+        None,
+        window,
+        cx,
+    );
+}
+
+/// Opens the Image Lightbox for an SVG already rasterized off the UI thread.
+pub fn open_local_rendered_image_lightbox(
+    image: Arc<RenderImage>,
+    natural_size: Option<(u32, u32)>,
+    alt: String,
+    path: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    open_image_lightbox_inner(
+        LightboxImage::Rendered(image),
+        natural_size,
+        alt,
+        path,
+        None,
+        window,
+        cx,
+    );
+}
+
+fn open_image_lightbox_inner(
+    image: LightboxImage,
+    natural_size: Option<(u32, u32)>,
+    alt: String,
+    url: String,
+    workspace_model: Option<Entity<WorkspaceModel>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let vp = window.viewport_size();
+    // Physical exception: the dialog is clamped against the measured native window, not rem zoom.
     let dialog_w = (f32::from(vp.width) * 0.88).clamp(480.0, 1200.0);
     let title: SharedString = if alt.trim().is_empty() {
         "Image preview".into()
@@ -1057,18 +911,21 @@ pub fn open_image_lightbox(
         alt.into()
     };
     let dialog_id = Rc::new(Cell::new(None));
-    let view = cx.new(|cx| ImageLightboxView {
-        image,
-        natural_size,
+    let inspection = cx.new(|cx| match image {
+        LightboxImage::Image(image) => {
+            ImageInspectionState::new("lightbox", image, natural_size, cx).with_footer(true)
+        }
+        LightboxImage::Rendered(image) => {
+            ImageInspectionState::new_rendered("lightbox", image, natural_size, cx)
+                .with_footer(true)
+        }
+    });
+    inspection.update(cx, |state, _| state.focus_on_next_render());
+    let view = cx.new(|_| ImageLightboxView {
+        inspection,
         title,
         url,
         workspace_model,
-        zoom_mode: ZoomMode::Fit,
-        pan: point(px(0.0), px(0.0)),
-        panning: None,
-        canvas_bounds: Rc::new(Cell::new(Bounds::default())),
-        focus_handle: cx.focus_handle(),
-        needs_initial_focus: Cell::new(true),
         dialog_id: Rc::clone(&dialog_id),
     });
 
@@ -1188,15 +1045,66 @@ mod tests {
     }
 
     #[test]
-    fn zoom_around_cursor_keeps_cursor_anchor_stationary() {
-        let old_pan = point(px(10.0), px(-20.0));
-        let cursor = point(px(50.0), px(40.0));
-        let new_pan = zoom_around_cursor(1.0, 2.0, old_pan, cursor);
-        // With 2x zoom around cursor=(50, 40), (cursor - pan) halves? No, image doubles so
-        // offset from cursor doubles: new_pan = cursor - 2 * (cursor - old_pan)
-        // = (50 - 2*40, 40 - 2*60) = (-30, -80).
-        assert!((f32::from(new_pan.x) - (-30.0)).abs() < 0.01);
-        assert!((f32::from(new_pan.y) - (-80.0)).abs() < 0.01);
+    fn parses_lossy_and_lossless_webp_dimensions() {
+        let mut lossy = Vec::from(&b"RIFF\0\0\0\0WEBPVP8 \0\0\0\0\0\0\0\x9d\x01\x2a"[..]);
+        lossy.extend_from_slice(&2u16.to_le_bytes());
+        lossy.extend_from_slice(&3u16.to_le_bytes());
+        assert_eq!(
+            parse_image_dimensions(ImageFormat::Webp, &lossy),
+            Some((2, 3))
+        );
+
+        let mut lossless = Vec::from(&b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0\x2f"[..]);
+        let dimensions = 1u32 | (2u32 << 14);
+        lossless.extend_from_slice(&dimensions.to_le_bytes());
+        assert_eq!(lossless.len(), 25);
+        assert_eq!(
+            parse_image_dimensions(ImageFormat::Webp, &lossless),
+            Some((2, 3))
+        );
+    }
+
+    #[test]
+    fn parses_natural_dimensions_for_bmp_ico_and_tiff() {
+        let mut bmp = Vec::from(&b"BM"[..]);
+        bmp.extend_from_slice(&[0; 12]);
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&640i32.to_le_bytes());
+        bmp.extend_from_slice(&(-480i32).to_le_bytes());
+        assert_eq!(
+            parse_image_dimensions(ImageFormat::Bmp, &bmp),
+            Some((640, 480))
+        );
+
+        let mut ico = Vec::from(&[0, 0, 1, 0, 2, 0]);
+        for (width, height, bits) in [(16u8, 16u8, 8u16), (0, 0, 32)] {
+            ico.extend_from_slice(&[width, height, 0, 0]);
+            ico.extend_from_slice(&1u16.to_le_bytes());
+            ico.extend_from_slice(&bits.to_le_bytes());
+            ico.extend_from_slice(&[0; 8]);
+        }
+        assert_eq!(
+            parse_image_dimensions(ImageFormat::Ico, &ico),
+            Some((256, 256))
+        );
+
+        let mut tiff = Vec::from(&b"II"[..]);
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&256u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&640u32.to_le_bytes());
+        tiff.extend_from_slice(&257u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&480u16.to_le_bytes());
+        tiff.extend_from_slice(&[0; 6]);
+        assert_eq!(
+            parse_image_dimensions(ImageFormat::Tiff, &tiff),
+            Some((640, 480))
+        );
     }
 
     #[test]
