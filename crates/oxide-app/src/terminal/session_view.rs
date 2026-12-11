@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::storage::UiStorage;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{
     Copy as InputCopy, Enter as InputEnter, Escape as InputEscape, IndentInline, Input, InputEvent,
     InputState, MoveDown, MoveRight, MoveUp, OutdentInline, Paste as InputPaste, Position,
@@ -1326,6 +1326,7 @@ impl TerminalSessionView {
             || (self.ssh_session.is_some() && !self.ssh_peek_blocks)
     }
 
+    #[cfg(test)]
     fn toggle_ssh_peek_blocks(&mut self, cx: &mut Context<Self>) {
         if self.ssh_session.is_some() {
             self.ssh_peek_blocks = !self.ssh_peek_blocks;
@@ -1405,6 +1406,7 @@ impl TerminalSessionView {
         (self.fullscreen_parser.screen().scrollback_len() as f32) * line_height
     }
 
+    #[cfg(test)]
     fn is_fullscreen_scrolled_up(&self) -> bool {
         self.ssh_session.is_some()
             && !self.ssh_peek_blocks
@@ -4018,15 +4020,6 @@ fn format_block_duration(ms: i64) -> String {
 impl Render for TerminalSessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fullscreen = self.is_fullscreen_viewport();
-        let ssh_scrolled_up = self.is_fullscreen_scrolled_up();
-        let ssh_bar = self.ssh_session.as_ref().map(|ssh| {
-            (
-                ssh.target.clone(),
-                ssh.title.as_ref().filter(|t| *t != &ssh.target).cloned(),
-                self.ssh_peek_blocks,
-                ssh_scrolled_up,
-            )
-        });
         let view_entity = cx.entity();
         let palette = OxideTheme::read(cx).palette;
         let terminal_bg = palette.terminal_bg;
@@ -4208,89 +4201,6 @@ impl Render for TerminalSessionView {
                         .text_xs()
                         .text_color(cx.theme().danger)
                         .child(err.clone()),
-                )
-            })
-            .when_some(ssh_bar, |col, (target, title, peeking, scrolled_up)| {
-                col.child(
-                    h_flex()
-                        .id(("ssh-session-bar", self.tab_id))
-                        .flex_none()
-                        .w_full()
-                        .h(px(28.))
-                        .px(px(12.))
-                        .gap(px(8.))
-                        .items_center()
-                        .border_b_1()
-                        .border_color(palette.border)
-                        .bg(palette.surface)
-                        .child(
-                            Icon::new(LucideIcon::Terminal)
-                                .size(px(12.))
-                                .text_color(palette.text_accent),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(palette.text_accent)
-                                .child("SSH"),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .max_w(px(260.))
-                                .text_xs()
-                                .font_medium()
-                                .text_color(palette.text_bright)
-                                .truncate()
-                                .child(target),
-                        )
-                        .when_some(title, |row, title| {
-                            row.child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .truncate()
-                                    .child(format!("— {title}")),
-                            )
-                        })
-                        .when(
-                            self.ssh_session
-                                .as_ref()
-                                .is_none_or(|s| s.title.as_ref().is_none_or(|t| t == &s.target)),
-                            |row| row.child(div().flex_1()),
-                        )
-                        .when(scrolled_up, |row| {
-                            row.child(
-                                Button::new(("ssh-jump-bottom", self.tab_id))
-                                    .ghost()
-                                    .xsmall()
-                                    .h(px(20.))
-                                    .px(px(7.))
-                                    .label("Jump to bottom")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.snap_fullscreen_to_bottom(cx);
-                                    })),
-                            )
-                        })
-                        .child(
-                            Button::new(("ssh-peek-toggle", self.tab_id))
-                                .outline()
-                                .xsmall()
-                                .h(px(20.))
-                                .px(px(7.))
-                                .label(if peeking {
-                                    "Return to SSH"
-                                } else {
-                                    "Command blocks"
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_ssh_peek_blocks(cx);
-                                })),
-                        ),
                 )
             })
             .when_some(self.ssh_upload.as_ref(), |col, upload| {

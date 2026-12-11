@@ -254,6 +254,7 @@ impl Core {
         };
         let known_projects = Arc::new(Mutex::new(Arc::new(known_projects(rows))));
         let real_ssh_transfer_runner = Arc::new(ssh_upload::RealSshTransferRunner::default());
+        real_ssh_transfer_runner.set_control_dir(Some(home.join("ssh")));
         let ssh_transfer_runner: Arc<dyn SshTransferRunner> = real_ssh_transfer_runner.clone();
         Ok(Self {
             home,
