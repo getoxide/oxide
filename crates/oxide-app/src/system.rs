@@ -11,6 +11,10 @@ impl System for HostSystem {
         os::open_url(url);
     }
 
+    fn open_path(&self, path: &std::path::Path) {
+        os::open_url(&path.to_string_lossy());
+    }
+
     fn reveal_in_finder(&self, path: &std::path::Path) {
         os::reveal_in_file_manager(path);
     }

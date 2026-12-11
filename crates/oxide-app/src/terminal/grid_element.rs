@@ -81,6 +81,17 @@ pub type LineShapeCache = Rc<RefCell<TerminalLineCache>>;
 
 pub type TerminalOpenUrlCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalLinkTarget {
+    Url(String),
+    File(String),
+}
+
+pub type TerminalLinkHintCallback =
+    Rc<dyn Fn(TerminalLinkTarget, gpui_kit::Point<Pixels>, &mut Window, &mut App)>;
+
+pub type TerminalLinkHoverCallback = Rc<dyn Fn(bool, &mut Window, &mut App)>;
+
 pub type TerminalMiddleClickCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
 type DragAnchorState = Rc<Cell<Option<(u32, u16)>>>;
@@ -99,6 +110,8 @@ pub struct TerminalGridElement {
     scroll_offset_px: f32,
     selection: Option<((u32, u16), (u32, u16))>,
     drag_anchor: Option<DragAnchorState>,
+    link_hint_anchor: Option<DragAnchorState>,
+    link_hover_state: Option<Rc<Cell<bool>>>,
     mouse_track: Option<MouseTrackState>,
     line_cache: Option<LineShapeCache>,
     on_resize: Option<TerminalResizeCallback>,
@@ -107,6 +120,8 @@ pub struct TerminalGridElement {
     on_mouse: Option<TerminalMouseCallback>,
     on_open_url: Option<TerminalOpenUrlCallback>,
     on_open_file: Option<TerminalOpenUrlCallback>,
+    on_hint_link: Option<TerminalLinkHintCallback>,
+    on_link_hover: Option<TerminalLinkHoverCallback>,
     on_middle_click: Option<TerminalMiddleClickCallback>,
     osc8_links: Option<Rc<Osc8Snapshot>>,
 }
@@ -127,6 +142,8 @@ impl TerminalGridElement {
             scroll_offset_px: 0.0,
             selection: None,
             drag_anchor: None,
+            link_hint_anchor: None,
+            link_hover_state: None,
             mouse_track: None,
             line_cache: None,
             on_resize: None,
@@ -135,6 +152,8 @@ impl TerminalGridElement {
             on_mouse: None,
             on_open_url: None,
             on_open_file: None,
+            on_hint_link: None,
+            on_link_hover: None,
             on_middle_click: None,
             osc8_links: None,
         }
@@ -182,6 +201,19 @@ impl TerminalGridElement {
         self
     }
 
+    pub fn on_hint_link(
+        mut self,
+        cb: impl Fn(TerminalLinkTarget, gpui_kit::Point<Pixels>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_hint_link = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_link_hover(mut self, cb: impl Fn(bool, &mut Window, &mut App) + 'static) -> Self {
+        self.on_link_hover = Some(Rc::new(cb));
+        self
+    }
+
     pub fn mouse_track(mut self, track: MouseTrackState) -> Self {
         self.mouse_track = Some(track);
         self
@@ -189,6 +221,16 @@ impl TerminalGridElement {
 
     pub fn drag_anchor(mut self, anchor: Rc<Cell<Option<(u32, u16)>>>) -> Self {
         self.drag_anchor = Some(anchor);
+        self
+    }
+
+    pub fn link_hint_anchor(mut self, anchor: Rc<Cell<Option<(u32, u16)>>>) -> Self {
+        self.link_hint_anchor = Some(anchor);
+        self
+    }
+
+    pub fn link_hover_state(mut self, state: Rc<Cell<bool>>) -> Self {
+        self.link_hover_state = Some(state);
         self
     }
 
@@ -1215,29 +1257,35 @@ impl Element for TerminalGridElement {
 
         let mouse_reporting =
             mouse_mode != vt100::MouseProtocolMode::None && self.on_mouse.is_some();
-        let link_hovered = is_link_modifier(window.modifiers())
-            && bounds.contains(&window.mouse_position())
-            && (self.on_open_url.is_some() || self.on_open_file.is_some())
+        let has_link_handlers = self.on_open_url.is_some() || self.on_open_file.is_some();
+        let check_url = self.on_open_url.is_some();
+        let check_file = self.on_open_file.is_some();
+        let cell_at = |pos: gpui_kit::Point<Pixels>| -> (u32, u16) {
+            let col = (((pos.x - bounds.origin.x) / layout.cell_width)
+                .floor()
+                .max(0.0) as u16)
+                .min(max_col);
+            let visual_row = ((pos.y - row_origin_y) / layout.line_height)
+                .floor()
+                .max(0.0) as u32;
+            let row = visual_row.saturating_add(start_row).min(max_logical_row);
+            (row, col)
+        };
+        let link_hovered = has_link_handlers
+            && bounds
+                .intersect(&visible)
+                .contains(&window.mouse_position())
             && {
-                let pos = window.mouse_position();
-                let col = (((pos.x - bounds.origin.x) / layout.cell_width)
-                    .floor()
-                    .max(0.0) as u16)
-                    .min(max_col);
-                let visual_row = ((pos.y - row_origin_y) / layout.line_height)
-                    .floor()
-                    .max(0.0) as u32;
-                let row = visual_row.saturating_add(start_row).min(max_logical_row);
-                let has_url = self.on_open_url.is_some()
-                    && (self
-                        .osc8_links
-                        .as_ref()
-                        .and_then(|links| links.url_at_cell(row, col))
-                        .is_some()
-                        || url_at_cell(&mut self.screen.borrow_mut(), row, col).is_some());
-                has_url
-                    || (self.on_open_file.is_some()
-                        && file_path_at_cell(&mut self.screen.borrow_mut(), row, col).is_some())
+                let (row, col) = cell_at(window.mouse_position());
+                link_target_at_cell(
+                    &self.screen,
+                    self.osc8_links.as_deref(),
+                    row,
+                    col,
+                    check_url,
+                    check_file,
+                )
+                .is_some()
             };
         window.set_cursor_style(
             if link_hovered {
@@ -1284,54 +1332,10 @@ impl Element for TerminalGridElement {
             });
         }
 
-        if self.on_open_url.is_some() || self.on_open_file.is_some() {
-            let hitbox = paint_state.hitbox.clone();
-            let screen = Rc::clone(&self.screen);
-            let osc8_links = self.osc8_links.clone();
-            let cell_w = layout.cell_width;
-            let line_h = layout.line_height;
-            let origin_x = bounds.origin.x;
-            let on_open_url = self.on_open_url.clone();
-            let on_open_file = self.on_open_file.clone();
-            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                if event.button == MouseButton::Left
-                    && is_link_modifier(event.modifiers)
-                    && hitbox.is_hovered(window)
-                    && phase.bubble()
-                {
-                    let col = (((event.position.x - origin_x) / cell_w).floor().max(0.0) as u16)
-                        .min(max_col);
-                    let visual_row = ((event.position.y - row_origin_y) / line_h)
-                        .floor()
-                        .max(0.0) as u32;
-                    let row = visual_row.saturating_add(start_row).min(max_logical_row);
-                    if let Some(on_open_url) = &on_open_url {
-                        let url = osc8_links
-                            .as_ref()
-                            .and_then(|links| links.url_at_cell(row, col))
-                            .or_else(|| {
-                                let mut guard = screen.borrow_mut();
-                                url_at_cell(&mut guard, row, col)
-                            });
-                        if let Some(url) = url {
-                            on_open_url(url, window, cx);
-                            cx.stop_propagation();
-                            return;
-                        }
-                    }
-                    if let Some(on_open_file) = &on_open_file {
-                        let path = {
-                            let mut guard = screen.borrow_mut();
-                            file_path_at_cell(&mut guard, row, col)
-                        };
-                        if let Some(path) = path {
-                            on_open_file(path, window, cx);
-                            cx.stop_propagation();
-                        }
-                    }
-                }
-            });
-        }
+        let pending_hint = self
+            .link_hint_anchor
+            .clone()
+            .unwrap_or_else(|| Rc::new(Cell::new(None)));
 
         if let Some(on_mouse) = &self.on_mouse
             && mouse_reporting
@@ -1357,10 +1361,12 @@ impl Element for TerminalGridElement {
             let on_down = Rc::clone(on_mouse);
             let hitbox_down = hitbox.clone();
             let track_down = Rc::clone(&track);
+            let pending_mouse_down = Rc::clone(&pending_hint);
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                 if phase.bubble()
                     && !event.modifiers.shift
                     && !is_link_modifier(event.modifiers)
+                    && pending_mouse_down.get().is_none()
                     && matches!(
                         event.button,
                         MouseButton::Left | MouseButton::Middle | MouseButton::Right
@@ -1385,9 +1391,39 @@ impl Element for TerminalGridElement {
                 }
             });
 
+            let on_up = Rc::clone(on_mouse);
+            let track_up = Rc::clone(&track);
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                if !phase.bubble() {
+                    return;
+                }
+                let was_pressed = {
+                    let mut guard = track_up.borrow_mut();
+                    if guard.pressed == Some(event.button) {
+                        guard.pressed = None;
+                        guard.last_cell = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if was_pressed {
+                    let (row, col) = cell_at(event.position);
+                    on_up(
+                        TerminalMouseKind::Up(event.button),
+                        row,
+                        col,
+                        event.modifiers,
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }
+            });
+
             let on_move = Rc::clone(on_mouse);
             let hitbox_move = hitbox;
-            let track_move = Rc::clone(&track);
+            let track_move = track;
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                 if !phase.bubble() || event.modifiers.shift {
                     return;
@@ -1424,36 +1460,156 @@ impl Element for TerminalGridElement {
                     );
                 }
             });
+        }
 
-            let on_up = Rc::clone(on_mouse);
-            let track_up = track;
-            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+        if has_link_handlers {
+            let hitbox = paint_state.hitbox.clone();
+            let screen = Rc::clone(&self.screen);
+            let osc8_links = self.osc8_links.clone();
+            let cell_w = layout.cell_width;
+            let line_h = layout.line_height;
+            let origin_x = bounds.origin.x;
+            let on_open_url = self.on_open_url.clone();
+            let on_open_file = self.on_open_file.clone();
+            let on_hint_link = self.on_hint_link.clone();
+            let on_link_hover = self.on_link_hover.clone();
+            let hover_state = self
+                .link_hover_state
+                .clone()
+                .unwrap_or_else(|| Rc::new(Cell::new(link_hovered)));
+            let pending_hint = Rc::clone(&pending_hint);
+
+            let cell_at_event = move |pos: gpui_kit::Point<Pixels>| -> (u32, u16) {
+                let col = (((pos.x - origin_x) / cell_w).floor().max(0.0) as u16).min(max_col);
+                let visual_row = ((pos.y - row_origin_y) / line_h).floor().max(0.0) as u32;
+                let row = visual_row.saturating_add(start_row).min(max_logical_row);
+                (row, col)
+            };
+
+            let hitbox_down = hitbox.clone();
+            let screen_down = Rc::clone(&screen);
+            let osc8_down = osc8_links.clone();
+            let pending_down = Rc::clone(&pending_hint);
+            let has_hint = on_hint_link.is_some();
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if event.button != MouseButton::Left || !phase.bubble() {
+                    return;
+                }
+                if !hitbox_down.is_hovered(window) {
+                    pending_down.set(None);
+                    return;
+                }
+                let (row, col) = cell_at_event(event.position);
+                if is_link_modifier(event.modifiers) {
+                    pending_down.set(None);
+                    if let Some(target) = link_target_at_cell(
+                        &screen_down,
+                        osc8_down.as_deref(),
+                        row,
+                        col,
+                        on_open_url.is_some(),
+                        on_open_file.is_some(),
+                    ) {
+                        match target {
+                            TerminalLinkTarget::Url(url) => {
+                                if let Some(cb) = &on_open_url {
+                                    cb(url, window, cx);
+                                    cx.stop_propagation();
+                                }
+                            }
+                            TerminalLinkTarget::File(path) => {
+                                if let Some(cb) = &on_open_file {
+                                    cb(path, window, cx);
+                                    cx.stop_propagation();
+                                }
+                            }
+                        }
+                    }
+                } else if has_hint
+                    && !event.modifiers.shift
+                    && !event.modifiers.alt
+                    && event.click_count == 1
+                    && link_target_at_cell(
+                        &screen_down,
+                        osc8_down.as_deref(),
+                        row,
+                        col,
+                        check_url,
+                        check_file,
+                    )
+                    .is_some()
+                {
+                    pending_down.set(Some((row, col)));
+                } else {
+                    pending_down.set(None);
+                }
+            });
+
+            let hitbox_move = hitbox.clone();
+            let screen_move = Rc::clone(&screen);
+            let osc8_move = osc8_links.clone();
+            let pending_move = Rc::clone(&pending_hint);
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                 if !phase.bubble() {
                     return;
                 }
-                let was_pressed = {
-                    let mut guard = track_up.borrow_mut();
-                    if guard.pressed == Some(event.button) {
-                        guard.pressed = None;
-                        guard.last_cell = None;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if was_pressed {
-                    let (row, col) = cell_at(event.position);
-                    on_up(
-                        TerminalMouseKind::Up(event.button),
+                let hovered = hitbox_move.is_hovered(window);
+                let (row, col) = cell_at_event(event.position);
+                if let Some(down_cell) = pending_move.get()
+                    && (!hovered || (row, col) != down_cell)
+                {
+                    pending_move.set(None);
+                }
+                let now_hovered = hovered
+                    && link_target_at_cell(
+                        &screen_move,
+                        osc8_move.as_deref(),
                         row,
                         col,
-                        event.modifiers,
-                        window,
-                        cx,
-                    );
-                    cx.stop_propagation();
+                        check_url,
+                        check_file,
+                    )
+                    .is_some();
+                if now_hovered != hover_state.get() {
+                    hover_state.set(now_hovered);
+                    if let Some(on_link_hover) = &on_link_hover {
+                        on_link_hover(now_hovered, window, cx);
+                    }
+                    window.refresh();
                 }
             });
+
+            if let Some(on_hint_link) = on_hint_link {
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if event.button != MouseButton::Left || !phase.bubble() {
+                        return;
+                    }
+                    let Some(down_cell) = pending_hint.take() else {
+                        return;
+                    };
+                    if !hitbox.is_hovered(window)
+                        || is_link_modifier(event.modifiers)
+                        || event.modifiers.shift
+                        || event.modifiers.alt
+                    {
+                        return;
+                    }
+                    let (row, col) = cell_at_event(event.position);
+                    if (row, col) != down_cell {
+                        return;
+                    }
+                    if let Some(target) = link_target_at_cell(
+                        &screen,
+                        osc8_links.as_deref(),
+                        row,
+                        col,
+                        check_url,
+                        check_file,
+                    ) {
+                        on_hint_link(target, event.position, window, cx);
+                    }
+                });
+            }
         }
 
         if let Some(on_middle_click) = &self.on_middle_click
@@ -1826,6 +1982,35 @@ fn joined_logical_line_at(
     }
     screen.set_scrollback(0);
     target_offset.map(|offset| (joined, offset))
+}
+
+/// Resolves an OSC 8 / plain HTTP(S) URL or local file path under `(row, col)`.
+fn link_target_at_cell(
+    screen: &RefCell<vt100::Screen>,
+    osc8_links: Option<&Osc8Snapshot>,
+    row: u32,
+    col: u16,
+    check_url: bool,
+    check_file: bool,
+) -> Option<TerminalLinkTarget> {
+    if check_url {
+        let url = osc8_links
+            .and_then(|links| links.url_at_cell(row, col))
+            .or_else(|| {
+                let mut guard = screen.borrow_mut();
+                url_at_cell(&mut guard, row, col)
+            });
+        if let Some(url) = url {
+            return Some(TerminalLinkTarget::Url(url));
+        }
+    }
+    if check_file {
+        let mut guard = screen.borrow_mut();
+        if let Some(path) = file_path_at_cell(&mut guard, row, col) {
+            return Some(TerminalLinkTarget::File(path));
+        }
+    }
+    None
 }
 
 /// Returns the `http://` or `https://` URL under `(row, col)`, joining soft-wrapped terminal rows.

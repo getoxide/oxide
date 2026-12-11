@@ -877,6 +877,35 @@ impl WorkspaceModel {
         cx.notify();
     }
 
+    /// Ensures the Code half is visible (clearing Terminal maximization if active) and focused
+    /// as the most recently used half.
+    pub fn reveal_code_half(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.active_code_target() else {
+            return;
+        };
+        match target {
+            CodeTarget::Project(pid) => {
+                if let Some(entry) = self.layouts.get_mut(&pid)
+                    && entry.maximized == Some(Half::Terminal)
+                {
+                    entry.maximized = None;
+                    self.persist_layouts(cx);
+                }
+                self.last_half.insert(pid, Half::Code);
+                self.persist_session(&CoreGlobal::read(cx).storage);
+            }
+            CodeTarget::Folder(folder) => {
+                if let Some(entry) = self.folder_layouts.get_mut(&folder)
+                    && entry.maximized == Some(Half::Terminal)
+                {
+                    entry.maximized = None;
+                }
+                self.folder_last_half.insert(folder, Half::Code);
+            }
+        }
+        cx.notify();
+    }
+
     fn persist_layouts(&self, cx: &App) {
         CoreGlobal::read(cx)
             .storage
