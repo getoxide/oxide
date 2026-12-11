@@ -666,6 +666,34 @@ fn load_shared_history(storage: &UiStorage) -> Vec<CommandHistory> {
     merged
 }
 
+fn load_terminal_history(
+    storage: &UiStorage,
+    tab_key: &str,
+    restored: Option<&PersistedTerminalSession>,
+) -> Vec<CommandHistory> {
+    if let Some(mut entries) = storage.read::<Vec<CommandHistory>>(&keys::terminal_history(tab_key))
+    {
+        if entries.len() > MAX_COMMAND_HISTORY {
+            let excess = entries.len() - MAX_COMMAND_HISTORY;
+            entries.drain(..excess);
+        }
+        return entries;
+    }
+    restored
+        .map(|session| {
+            session
+                .blocks
+                .iter()
+                .map(|block| CommandHistory {
+                    command: block.command.clone(),
+                    at: block.at,
+                    exit_code: block.exit_code,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn record_shared_history_entry(storage: &UiStorage, entry: CommandHistory) {
     let mut shared = load_shared_history(storage);
     shared.push(entry);
@@ -810,7 +838,11 @@ impl TerminalSessionView {
         } else {
             None
         };
-        let history = load_shared_history(&storage);
+        let history = if restore_session_enabled(&storage) {
+            load_terminal_history(&storage, &tab_key, restored.as_ref())
+        } else {
+            Vec::new()
+        };
 
         let pty_rows = 24;
         let pty_cols = 80;
@@ -2478,13 +2510,16 @@ impl TerminalSessionView {
                     blocks,
                 },
             );
+            storage.write(&keys::terminal_history(&key), &self.history);
         }
     }
 
-    fn sync_shared_history(&mut self, cx: &App) {
+    fn shared_history(&self, cx: &App) -> Vec<CommandHistory> {
         let shared = load_shared_history(&CoreGlobal::read(cx).storage);
-        if !shared.is_empty() {
-            self.history = merge_command_history(&shared, &self.history);
+        if shared.is_empty() {
+            self.history.clone()
+        } else {
+            merge_command_history(&self.history, &shared)
         }
     }
 
@@ -2724,7 +2759,6 @@ impl TerminalSessionView {
     }
 
     fn step_history_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_shared_history(cx);
         let entries = deduplicate_history(&self.history);
         if entries.is_empty() {
             return;
@@ -2774,11 +2808,10 @@ impl TerminalSessionView {
         if self.history_modal.is_some() {
             return;
         }
-        self.sync_shared_history(cx);
         self.completion = None;
         let view_pick = cx.entity();
         let view_dismiss = cx.entity();
-        let history = self.history.clone();
+        let history = self.shared_history(cx);
         let tab_id = self.tab_id;
         let modal = cx.new(|cx| {
             TerminalHistoryModal::new(
@@ -5862,11 +5895,15 @@ mod tests {
         // Re-toggling restore_session off must preserve command history.
         crate::workspace::session::set_restore_session(&storage, false);
 
-        // An already-open second tab syncs shared history when opening the modal.
+        // An already-open second tab sees shared history via the modal without polluting its own Up/Down history.
         tab1.update(window1, |v, cx| {
-            v.sync_shared_history(cx);
             assert!(
-                v.history
+                v.shared_history(cx)
+                    .iter()
+                    .any(|entry| entry.command == "cargo test --workspace")
+            );
+            assert!(
+                !v.history
                     .iter()
                     .any(|entry| entry.command == "cargo test --workspace")
             );
@@ -5881,6 +5918,249 @@ mod tests {
                 .iter()
                 .any(|entry| entry.command == "cargo test --workspace")
         );
+    }
+
+    #[gpui_kit::test]
+    async fn up_arrow_history_is_isolated_per_terminal_and_survives_shared_modal(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        struct TwoTerminals {
+            active: Entity<TerminalSessionView>,
+            tab1: Entity<TerminalSessionView>,
+            tab2: Entity<TerminalSessionView>,
+        }
+        impl Render for TwoTerminals {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.active.clone())
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let storage = UiStorage::open(temp.path());
+        cx.update(|cx| {
+            crate::init_app(&core, storage.clone(), cx);
+        });
+
+        let (tabs, window) = cx.add_window_view(|window, cx| {
+            let tab1 = cx.new(|cx| {
+                let mut v = TerminalSessionView::new(
+                    301,
+                    None,
+                    None,
+                    None,
+                    false,
+                    Arc::new(|_, _| {}),
+                    Arc::new(|_, _| {}),
+                    Arc::new(|_, _| {}),
+                    window,
+                    cx,
+                );
+                v.shell_id = Some(901);
+                v
+            });
+            let tab2 = cx.new(|cx| {
+                let mut v = TerminalSessionView::new(
+                    302,
+                    None,
+                    None,
+                    None,
+                    false,
+                    Arc::new(|_, _| {}),
+                    Arc::new(|_, _| {}),
+                    Arc::new(|_, _| {}),
+                    window,
+                    cx,
+                );
+                v.shell_id = Some(902);
+                v
+            });
+            TwoTerminals {
+                active: tab1.clone(),
+                tab1,
+                tab2,
+            }
+        });
+        window.run_until_parked();
+
+        let (tab1, tab2) = tabs.read_with(window, |t, _| (t.tab1.clone(), t.tab2.clone()));
+
+        tab1.update_in(window, |v, window, cx| {
+            v.submit_command("echo from-first", window, cx);
+        });
+        window.run_until_parked();
+
+        tabs.update_in(window, |t, window, cx| {
+            t.active = t.tab2.clone();
+            t.tab2.update(cx, |v, cx| {
+                v.submit_command("echo from-second", window, cx);
+                v.focus_composer(window, cx);
+            });
+            cx.notify();
+        });
+        window.run_until_parked();
+
+        window.simulate_keystrokes("up");
+        window.run_until_parked();
+        tab2.read_with(window, |v, cx| {
+            assert_eq!(v.composer.read(cx).value(), "echo from-second");
+        });
+
+        // Switch back to the first terminal and press Up: must recall its own command.
+        tabs.update_in(window, |t, window, cx| {
+            t.active = t.tab1.clone();
+            t.tab1.update(cx, |v, cx| {
+                v.focus_composer(window, cx);
+            });
+            cx.notify();
+        });
+        window.run_until_parked();
+        window.simulate_keystrokes("up");
+        window.run_until_parked();
+        tab1.read_with(window, |v, cx| {
+            assert_eq!(v.composer.read(cx).value(), "echo from-first");
+        });
+        window.simulate_keystrokes("up");
+        window.run_until_parked();
+        tab1.read_with(window, |v, cx| {
+            assert_eq!(v.composer.read(cx).value(), "echo from-first");
+        });
+
+        // Opening the shared history modal in tab1 exposes both commands without mutating tab1's Up/Down history.
+        let history_key = if cfg!(target_os = "macos") {
+            "cmd-r"
+        } else {
+            "ctrl-r"
+        };
+        window.simulate_keystrokes(history_key);
+        window.run_until_parked();
+        tab1.read_with(window, |v, cx| {
+            assert!(v.history_modal.is_some());
+            let shared = v.shared_history(cx);
+            assert!(shared.iter().any(|e| e.command == "echo from-first"));
+            assert!(shared.iter().any(|e| e.command == "echo from-second"));
+        });
+        window.simulate_keystrokes("escape");
+        window.run_until_parked();
+        tab1.update_in(window, |v, window, cx| {
+            v.composer.update(cx, |input, cx| {
+                set_command_line(input, "", window, cx);
+            });
+            v.focus_composer(window, cx);
+        });
+        window.run_until_parked();
+        window.simulate_keystrokes("up");
+        window.run_until_parked();
+        tab1.read_with(window, |v, cx| {
+            assert_eq!(v.composer.read(cx).value(), "echo from-first");
+        });
+
+        // A brand-new tab starts with empty per-terminal history while its modal still sees shared history.
+        let tab3 = window.update(|window, cx| {
+            cx.new(|cx| {
+                TerminalSessionView::new(
+                    303,
+                    None,
+                    None,
+                    None,
+                    false,
+                    Arc::new(|_, _| {}),
+                    Arc::new(|_, _| {}),
+                    Arc::new(|_, _| {}),
+                    window,
+                    cx,
+                )
+            })
+        });
+        tab3.read_with(window, |v, cx| {
+            assert!(v.history.is_empty());
+            let shared = v.shared_history(cx);
+            assert!(shared.iter().any(|e| e.command == "echo from-first"));
+            assert!(shared.iter().any(|e| e.command == "echo from-second"));
+        });
+
+        // Reopening from disk restores each terminal's own history.
+        storage.flush_sync();
+        let reopened = UiStorage::open(temp.path());
+        cx.update(|cx| {
+            crate::init_app(&core, reopened, cx);
+        });
+        let (tab1_restored, window1_restored) = cx.add_window_view(|window, cx| {
+            let v = TerminalSessionView::new(
+                301,
+                None,
+                None,
+                None,
+                false,
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                window,
+                cx,
+            );
+            v.focus_composer(window, cx);
+            v
+        });
+        window1_restored.run_until_parked();
+        window1_restored.simulate_keystrokes("up");
+        window1_restored.run_until_parked();
+        tab1_restored.read_with(window1_restored, |v, cx| {
+            assert_eq!(v.composer.read(cx).value(), "echo from-first");
+        });
+
+        let (tab2_restored, window2_restored) = cx.add_window_view(|window, cx| {
+            let v = TerminalSessionView::new(
+                302,
+                None,
+                None,
+                None,
+                false,
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                Arc::new(|_, _| {}),
+                window,
+                cx,
+            );
+            v.focus_composer(window, cx);
+            v
+        });
+        window2_restored.run_until_parked();
+        window2_restored.simulate_keystrokes("up");
+        window2_restored.run_until_parked();
+        tab2_restored.read_with(window2_restored, |v, cx| {
+            assert_eq!(v.composer.read(cx).value(), "echo from-second");
+        });
+    }
+
+    #[test]
+    fn load_terminal_history_prefers_per_tab_key_and_falls_back_to_restored_blocks() {
+        let storage = UiStorage::in_memory();
+        let restored = PersistedTerminalSession {
+            cwd: None,
+            blocks: vec![TerminalSessionBlock {
+                command: "echo block".into(),
+                output: String::new(),
+                exit_code: Some(0),
+                at: 100,
+                completed_at: 110,
+            }],
+        };
+
+        let from_blocks = load_terminal_history(&storage, "401", Some(&restored));
+        assert_eq!(from_blocks.len(), 1);
+        assert_eq!(from_blocks[0].command, "echo block");
+
+        storage.write(
+            &keys::terminal_history("401"),
+            &vec![CommandHistory {
+                command: "echo dedicated".into(),
+                at: 200,
+                exit_code: Some(0),
+            }],
+        );
+        let from_key = load_terminal_history(&storage, "401", Some(&restored));
+        assert_eq!(from_key.len(), 1);
+        assert_eq!(from_key[0].command, "echo dedicated");
     }
 
     #[gpui_kit::test]
