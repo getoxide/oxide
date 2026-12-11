@@ -374,6 +374,29 @@ fn hsla_to_rgb8(color: Hsla) -> (u8, u8, u8) {
     (to_u8(rgb.r), to_u8(rgb.g), to_u8(rgb.b))
 }
 
+const OSC52_MAX_DECODED_BYTES: usize = 1024 * 1024;
+const OSC52_MAX_BASE64_BYTES: usize = (OSC52_MAX_DECODED_BYTES / 3 + 1) * 4;
+const PTY_PASTE_CHUNK_BYTES: usize = 4096;
+
+/// Decodes a write-only OSC 52 base64 payload, enforcing UTF-8 and a 1 MiB decoded size cap.
+fn decode_osc52_clipboard(data: &[u8]) -> Option<String> {
+    use base64::Engine as _;
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+
+    if data.len() > OSC52_MAX_BASE64_BYTES {
+        return None;
+    }
+    const ENGINE: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+    );
+    let decoded = ENGINE.decode(data).ok()?;
+    if decoded.len() > OSC52_MAX_DECODED_BYTES {
+        return None;
+    }
+    String::from_utf8(decoded).ok()
+}
+
 #[derive(Default)]
 pub struct TerminalQueryHandler {
     replies: Vec<u8>,
@@ -383,12 +406,20 @@ pub struct TerminalQueryHandler {
     window_title: Option<String>,
     /// OSC 7501 reports not yet taken by the view.
     reports: Vec<Report>,
+    /// Decoded write-only OSC 52 clipboard payload not yet applied by the view.
+    pending_clipboard: Option<String>,
 }
 
 impl vt100::Callbacks for TerminalQueryHandler {
     fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
         let title = &title[..title.len().min(WINDOW_TITLE_LIMIT)];
         self.window_title = Some(String::from_utf8_lossy(title).into_owned());
+    }
+
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
+        if let Some(text) = decode_osc52_clipboard(data) {
+            self.pending_clipboard = Some(text);
+        }
     }
 
     fn unhandled_csi(
@@ -1110,6 +1141,15 @@ impl TerminalSessionView {
         }
     }
 
+    fn clear_fullscreen_scrollback(&mut self, cx: &mut Context<Self>) {
+        self.fullscreen_scroll_ease.cancel();
+        self.fullscreen_scroll_offset_px = 0.0;
+        self.fullscreen_selection = None;
+        self.fullscreen_parser.screen_mut().clear_scrollback();
+        self.fullscreen_screen = None;
+        cx.notify();
+    }
+
     fn schedule_fullscreen_scroll_tick(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.fullscreen_scroll_tick_scheduled || self.fullscreen_scroll_ease.is_idle() {
             return;
@@ -1377,6 +1417,7 @@ impl TerminalSessionView {
             palette,
             self.sync_output,
         );
+        self.apply_clipboard_writes(cx);
         self.fullscreen_screen = None;
         let next_sb = self.fullscreen_parser.screen().scrollback_len();
         let is_alt = self.fullscreen_parser.screen().alternate_screen();
@@ -1687,6 +1728,7 @@ impl TerminalSessionView {
                         self.write_bytes(pending_replies, cx);
                     }
                     self.apply_reports(cx);
+                    self.apply_clipboard_writes(cx);
                 }
                 BlockEvent::Start { token } => {
                     self.alt_screen_filter.reset();
@@ -1819,6 +1861,24 @@ impl TerminalSessionView {
                             cx.notify();
                         });
                     }));
+            }
+        }
+    }
+
+    /// Takes any validated write-only OSC 52 clipboard payloads and updates the OS clipboard.
+    fn apply_clipboard_writes(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self
+            .fullscreen_parser
+            .callbacks_mut()
+            .pending_clipboard
+            .take()
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        if let Some(parser) = self.active_block_parser() {
+            let mut parser = oxide_core::LockExt::lock_recover(&**parser);
+            if let Some(text) = parser.callbacks_mut().pending_clipboard.take() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
         }
     }
@@ -2374,7 +2434,9 @@ impl TerminalSessionView {
         self.snap_fullscreen_to_bottom(cx);
         self.mark_ssh_user_interacted();
         let bytes = encode_pty_paste(text, self.active_bracketed_paste());
-        self.write_bytes(bytes, cx);
+        for chunk in bytes.chunks(PTY_PASTE_CHUNK_BYTES) {
+            self.write_bytes(chunk.to_vec(), cx);
+        }
     }
 
     fn set_composer_from_history(
@@ -2567,9 +2629,12 @@ impl TerminalSessionView {
             return;
         }
 
-        if (m.platform || (m.control && m.shift)) && !m.alt && key.eq_ignore_ascii_case("v") {
+        let is_paste_shortcut =
+            ((m.platform || (m.control && m.shift)) && !m.alt && key.eq_ignore_ascii_case("v"))
+                || (m.shift && !m.control && !m.alt && !m.platform && key == "insert");
+        if is_paste_shortcut {
             let pty_active = self.running || parser_active;
-            let allow_composer_text = m.control && m.shift;
+            let allow_composer_text = (m.control && m.shift) || (m.shift && key == "insert");
             if self.paste_from_clipboard(window, cx, allow_composer_text) || pty_active {
                 cx.stop_propagation();
                 return;
@@ -2759,7 +2824,7 @@ impl TerminalSessionView {
     }
 
     fn copy_selection(&self, cx: &mut App) -> bool {
-        if self.fullscreen_parser.screen().alternate_screen() {
+        if self.is_fullscreen_viewport() {
             if let Some(sel) = self.fullscreen_selection {
                 let mut screen = self.fullscreen_parser.screen().clone();
                 let text = selected_text(&mut screen, sel);
@@ -3601,7 +3666,9 @@ impl Render for TerminalSessionView {
                 let view_resize = view_entity.clone();
                 let view_scroll = view_entity.clone();
                 let view_mouse = view_entity.clone();
-                let view_sel = view_entity;
+                let view_sel = view_entity.clone();
+                let view_middle = view_entity.clone();
+                let view_ctx_fs = view_entity;
                 let sel = self.fullscreen_selection;
                 let anchor = self.drag_anchor.clone();
                 let mouse_track = self.mouse_track.clone();
@@ -3609,6 +3676,58 @@ impl Render for TerminalSessionView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .context_menu(move |menu, _, _| {
+                        let v_copy = view_ctx_fs.clone();
+                        let v_paste = view_ctx_fs.clone();
+                        let v_bottom = view_ctx_fs.clone();
+                        let v_clear = view_ctx_fs.clone();
+                        menu.item(context_menu_item(
+                            "ctx-term-fs-copy",
+                            "Copy",
+                            None,
+                            false,
+                            move |_, _, cx| {
+                                v_copy.update(cx, |this, cx| {
+                                    let _ = this.copy_selection(cx);
+                                });
+                            },
+                        ))
+                        .item(context_menu_item(
+                            "ctx-term-fs-paste",
+                            "Paste",
+                            None,
+                            false,
+                            move |_, window, cx| {
+                                v_paste.update(cx, |this, cx| {
+                                    let _ = this.paste_from_clipboard(window, cx, false);
+                                });
+                            },
+                        ))
+                        .separator()
+                        .item(context_menu_item(
+                            "ctx-term-fs-bottom",
+                            "Jump to bottom",
+                            None,
+                            false,
+                            move |_, _, cx| {
+                                v_bottom.update(cx, |this, cx| {
+                                    this.cancel_scroll_animations();
+                                    this.snap_fullscreen_to_bottom(cx);
+                                });
+                            },
+                        ))
+                        .item(context_menu_item(
+                            "ctx-term-fs-clear",
+                            "Clear scrollback",
+                            None,
+                            false,
+                            move |_, _, cx| {
+                                v_clear.update(cx, |this, cx| {
+                                    this.clear_fullscreen_scrollback(cx);
+                                });
+                            },
+                        ))
+                    })
                     .child(
                         TerminalGridElement::new(("terminal-alt-grid", self.tab_id), screen)
                             .fill_height(true)
@@ -3628,6 +3747,11 @@ impl Render for TerminalSessionView {
                             .on_mouse(move |kind, row, col, mods, window, cx| {
                                 view_mouse.update(cx, |this, cx| {
                                     this.handle_mouse_event(kind, row, col, mods, window, cx);
+                                });
+                            })
+                            .on_middle_click(move |window, cx| {
+                                view_middle.update(cx, |this, cx| {
+                                    let _ = this.paste_from_clipboard(window, cx, false);
                                 });
                             })
                             .on_selection(move |next_sel, cx| {
@@ -4331,16 +4455,31 @@ fn merge_composer_dropped_text(current: &str, dropped_text: &str) -> String {
     }
 }
 
-/// Encodes text for PTY input, wrapping with bracketed paste markers when `bracketed` is true
-/// and stripping `ESC` (`0x1b`) and C1 CSI (`U+009B`) so pasted text cannot escape bracketed mode.
+/// Encodes text for PTY input, normalizing line endings (`\r\n` / `\n` -> `\r`), wrapping
+/// with bracketed paste markers when `bracketed` is true, and stripping `ESC` (`0x1b`) and C1
+/// control characters (`U+0080..=U+009F`) so pasted text cannot break out of bracketed mode.
 fn encode_pty_paste(text: &str, bracketed: bool) -> Vec<u8> {
-    if !bracketed {
-        return text.as_bytes().to_vec();
+    let mut normalized = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            normalized.push('\r');
+        } else if ch == '\n' {
+            normalized.push('\r');
+        } else {
+            normalized.push(ch);
+        }
     }
-    let mut buf = Vec::with_capacity(text.len() + 12);
+    if !bracketed {
+        return normalized.into_bytes();
+    }
+    let mut buf = Vec::with_capacity(normalized.len() + 12);
     buf.extend_from_slice(b"\x1b[200~");
-    for ch in text.chars() {
-        if ch != '\x1b' && ch != '\u{009b}' {
+    for ch in normalized.chars() {
+        if ch != '\x1b' && !('\u{0080}'..='\u{009f}').contains(&ch) {
             let mut utf8 = [0u8; 4];
             buf.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
         }
@@ -6349,5 +6488,336 @@ mod tests {
         view.read_with(window, |v, _| {
             assert!(v.inline_scroll_ease.is_idle());
         });
+    }
+
+    #[gpui_kit::test]
+    async fn fullscreen_ssh_scrollback_drag_selection_and_copy_at_fractional_offset(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+
+        view.update_in(window, |v, window, cx| {
+            v.focus_handle.focus(window, cx);
+            start_block(v, "ssh prod.example.com", cx);
+        });
+        let mut out = String::new();
+        for i in 0..80 {
+            out.push_str(&format!("ssh-row-{i:02} payload\r\n"));
+        }
+        feed(&view, window, &out);
+
+        let (line_h, sb_len) = view.read_with(window, |v, cx| {
+            assert!(v.is_fullscreen_viewport());
+            assert!(!v.fullscreen_parser.screen().alternate_screen());
+            (
+                v.current_terminal_line_height(cx),
+                v.fullscreen_parser.screen().scrollback_len(),
+            )
+        });
+        assert!(sb_len > 10);
+
+        // Scroll up to a fractional sub-pixel offset (3.5 lines above bottom).
+        view.update(window, |v, cx| {
+            v.fullscreen_scroll_offset_px = line_h * 3.5;
+            cx.notify();
+        });
+        window.run_until_parked();
+
+        // Drag-select across the visible top scrollback row (below the 28px SSH strip).
+        let start_pt = point(px(12.), px(34.));
+        let end_pt = point(px(160.), px(34.));
+        window.simulate_mouse_down(start_pt, MouseButton::Left, gpui_kit::Modifiers::none());
+        window.simulate_mouse_move(end_pt, Some(MouseButton::Left), gpui_kit::Modifiers::none());
+        window.simulate_mouse_up(end_pt, MouseButton::Left, gpui_kit::Modifiers::none());
+        window.run_until_parked();
+
+        let sel = view.read_with(window, |v, _| v.fullscreen_selection);
+        assert!(
+            sel.is_some(),
+            "drag in scrolled SSH viewport should set selection"
+        );
+        let (start_cell, _) = sel.unwrap();
+        assert!(
+            (start_cell.0 as usize) < sb_len,
+            "selection row {} should be in scrollback (< {})",
+            start_cell.0,
+            sb_len
+        );
+
+        // Copy with Ctrl+Shift+C.
+        window.simulate_keystrokes("ctrl-shift-c");
+        window.run_until_parked();
+
+        let copied = cx
+            .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .unwrap_or_default();
+        assert!(
+            copied.contains("ssh-row-"),
+            "copied text from scrolled-back SSH viewport should contain row text, got {copied:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn double_and_triple_click_select_word_and_line_in_fullscreen_and_block_grids(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+
+        // 1. Full-screen SSH grid: double-click selects word, triple-click selects full line.
+        view.update_in(window, |v, window, cx| {
+            v.focus_handle.focus(window, cx);
+            start_block(v, "ssh prod.example.com", cx);
+        });
+        feed(
+            &view,
+            window,
+            "commit a1b2c3d /var/log/syslog 192.168.1.10\r\n",
+        );
+
+        // Double-click inside `a1b2c3d` on row 0 (below 28px SSH strip).
+        let sha_pt = point(px(72.), px(36.));
+        window.simulate_event(MouseDownEvent {
+            position: sha_pt,
+            modifiers: gpui_kit::Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        window.simulate_mouse_up(sha_pt, MouseButton::Left, gpui_kit::Modifiers::none());
+        window.run_until_parked();
+
+        window.simulate_keystrokes("ctrl-shift-c");
+        window.run_until_parked();
+        let word = window
+            .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .unwrap_or_default();
+        assert_eq!(word, "a1b2c3d");
+
+        // Triple-click on row 0 selects the full logical line.
+        window.simulate_event(MouseDownEvent {
+            position: sha_pt,
+            modifiers: gpui_kit::Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 3,
+            first_mouse: false,
+        });
+        window.simulate_mouse_up(sha_pt, MouseButton::Left, gpui_kit::Modifiers::none());
+        window.run_until_parked();
+
+        window.simulate_keystrokes("ctrl-shift-c");
+        window.run_until_parked();
+        let line = window
+            .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .unwrap_or_default();
+        assert_eq!(line, "commit a1b2c3d /var/log/syslog 192.168.1.10");
+
+        // 2. Inline Command block grid: double-click and triple-click also work.
+        end_block(&view, window, "ssh prod.example.com", 0);
+        view.update(window, |v, cx| start_block(v, "echo test", cx));
+        feed(&view, window, "hello_world 10.0.0.1\r\n");
+        end_block(&view, window, "echo test", 0);
+        window.run_until_parked();
+
+        let block_sel = view.update(window, |v, _| {
+            use crate::terminal::grid_element::{logical_line_selection_at, word_selection_at};
+            let block = v.blocks.last_mut().expect("block");
+            let mut screen = oxide_core::LockExt::lock_recover(&*block.parser)
+                .screen()
+                .clone();
+            let word_sel = word_selection_at(&mut screen, 0, 14).expect("block word");
+            let word_txt = selected_text(&mut screen, word_sel);
+            let line_sel = logical_line_selection_at(&mut screen, 0).expect("block line");
+            let line_txt = selected_text(&mut screen, line_sel);
+            (word_txt, line_txt)
+        });
+        assert_eq!(block_sel.0, "10.0.0.1");
+        assert_eq!(block_sel.1, "hello_world 10.0.0.1");
+    }
+
+    #[gpui_kit::test]
+    async fn shift_bypass_mouse_reporting_and_fullscreen_context_menu_actions(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+
+        view.update_in(window, |v, window, cx| {
+            v.focus_handle.focus(window, cx);
+            start_block(v, "ssh prod.example.com", cx);
+        });
+        let mut out = String::new();
+        for i in 0..40 {
+            out.push_str(&format!("mouse-row-{i:02} content\r\n"));
+        }
+        // Enable SGR mouse reporting (1003 + 1006).
+        out.push_str("\x1b[?1003h\x1b[?1006h");
+        feed(&view, window, &out);
+
+        // Shift+Click & Shift+Drag bypasses remote mouse reporting and selects locally.
+        let p1 = point(px(12.), px(34.));
+        let p2 = point(px(120.), px(34.));
+        window.simulate_mouse_down(p1, MouseButton::Left, gpui_kit::Modifiers::shift());
+        window.simulate_mouse_move(p2, Some(MouseButton::Left), gpui_kit::Modifiers::shift());
+        window.simulate_mouse_up(p2, MouseButton::Left, gpui_kit::Modifiers::shift());
+        window.run_until_parked();
+
+        assert!(
+            oxide_core::LockExt::lock_recover(&*writes).is_empty(),
+            "Shift+Click/Drag must not forward mouse events to PTY"
+        );
+        assert!(
+            view.read_with(window, |v, _| v.fullscreen_selection.is_some()),
+            "Shift+Drag should set local fullscreen_selection"
+        );
+
+        // Shift+Right-Click does not forward to PTY (opens Oxide's context menu instead).
+        window.simulate_mouse_down(p1, MouseButton::Right, gpui_kit::Modifiers::shift());
+        window.simulate_mouse_up(p1, MouseButton::Right, gpui_kit::Modifiers::shift());
+        window.run_until_parked();
+        assert!(
+            oxide_core::LockExt::lock_recover(&*writes).is_empty(),
+            "Shift+Right-Click must not forward mouse events to PTY"
+        );
+
+        // Context menu actions: Jump to bottom & Clear scrollback.
+        view.update(window, |v, cx| {
+            v.fullscreen_scroll_offset_px = 40.0;
+            v.snap_fullscreen_to_bottom(cx);
+            assert_eq!(v.fullscreen_scroll_offset_px, 0.0);
+
+            v.fullscreen_scroll_offset_px = 40.0;
+            v.clear_fullscreen_scrollback(cx);
+            assert_eq!(v.fullscreen_scroll_offset_px, 0.0);
+            assert_eq!(v.fullscreen_parser.screen().scrollback_len(), 0);
+            assert!(v.fullscreen_selection.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn paste_shortcuts_middle_click_bracketed_normalization_and_chunking(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        // Unit check: line ending normalization & ESC/C1 stripping.
+        assert_eq!(encode_pty_paste("a\r\nb\nc", false), b"a\rb\rc");
+        assert_eq!(
+            encode_pty_paste("a\x1b[201~\u{0085}\u{009b}b\r\nc", true),
+            b"\x1b[200~a[201~b\rc\x1b[201~"
+        );
+
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+
+        view.update_in(window, |v, window, cx| {
+            v.focus_handle.focus(window, cx);
+            start_block(v, "ssh prod.example.com", cx);
+        });
+        // Enable bracketed paste on primary-screen SSH parser.
+        feed(&view, window, "\x1b[?2004hready\r\n");
+
+        // 1. Shift+Insert pastes with bracketed markers & normalized line endings.
+        window.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("line1\r\nline2".into()));
+        });
+        window.simulate_keystrokes("shift-insert");
+        window.run_until_parked();
+        {
+            let guard = oxide_core::LockExt::lock_recover(&*writes);
+            assert_eq!(
+                guard.concat(),
+                b"\x1b[200~line1\rline2\x1b[201~",
+                "Shift+Insert should paste with bracketed markers"
+            );
+        }
+
+        // 2. Middle-click pastes when mouse reporting is off.
+        oxide_core::LockExt::lock_recover(&*writes).clear();
+        window.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("mid".into()));
+        });
+        let pt = point(px(40.), px(40.));
+        window.simulate_mouse_down(pt, MouseButton::Middle, gpui_kit::Modifiers::none());
+        window.simulate_mouse_up(pt, MouseButton::Middle, gpui_kit::Modifiers::none());
+        window.run_until_parked();
+        {
+            let guard = oxide_core::LockExt::lock_recover(&*writes);
+            assert_eq!(guard.concat(), b"\x1b[200~mid\x1b[201~");
+        }
+
+        // 3. Large paste (> 4 KiB) is chunked into bounded <= 4096-byte chunks in FIFO order.
+        oxide_core::LockExt::lock_recover(&*writes).clear();
+        let large = "X".repeat(10_000);
+        window.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(large.clone()));
+        });
+        window.simulate_keystrokes("ctrl-shift-v");
+        window.run_until_parked();
+        {
+            let guard = oxide_core::LockExt::lock_recover(&*writes);
+            assert!(
+                guard.len() >= 3,
+                "10 KiB paste should be split into >= 3 chunks, got {}",
+                guard.len()
+            );
+            assert!(
+                guard.iter().all(|c| c.len() <= PTY_PASTE_CHUNK_BYTES),
+                "every chunk must be <= {PTY_PASTE_CHUNK_BYTES} bytes"
+            );
+            let expected = encode_pty_paste(&large, true);
+            assert_eq!(guard.concat(), expected);
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn osc52_write_only_updates_clipboard_and_rejects_reads_and_oversized(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use base64::Engine as _;
+
+        // Unit checks on decode_osc52_clipboard:
+        assert_eq!(
+            decode_osc52_clipboard(b"SGVsbG8=").as_deref(),
+            Some("Hello")
+        );
+        assert_eq!(decode_osc52_clipboard(b"SGVsbG8").as_deref(), Some("Hello"));
+        assert_eq!(decode_osc52_clipboard(b"!!!invalid!!!"), None);
+        // Invalid UTF-8 (`0xff, 0xfe`) -> `/+4=`
+        assert_eq!(decode_osc52_clipboard(b"/+4="), None);
+        // Oversized (> 1 MiB decoded) is rejected.
+        let over = vec![b'A'; OSC52_MAX_DECODED_BYTES + 1];
+        let over_b64 = base64::engine::general_purpose::STANDARD.encode(&over);
+        assert_eq!(decode_osc52_clipboard(over_b64.as_bytes()), None);
+
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+
+        view.update(window, |v, cx| start_block(v, "ssh prod.example.com", cx));
+
+        // 1. BEL-terminated OSC 52 write updates local OS clipboard.
+        feed(&view, window, "\x1b]52;c;dG11eC1jb3B5\x07");
+        let clip_bel = window
+            .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .unwrap_or_default();
+        assert_eq!(clip_bel, "tmux-copy");
+
+        // 2. ST-terminated OSC 52 write updates local OS clipboard.
+        feed(&view, window, "\x1b]52;p;bmVvdmltLXN0\x1b\\");
+        let clip_st = window
+            .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .unwrap_or_default();
+        assert_eq!(clip_st, "neovim-st");
+
+        // 3. OSC 52 read queries (`?`) are unconditionally rejected with 0 bytes written to PTY.
+        feed(&view, window, "\x1b]52;c;?\x07\x1b]52;;?\x1b\\");
+        assert!(
+            oxide_core::LockExt::lock_recover(&*writes).is_empty(),
+            "OSC 52 read queries must write zero bytes back to PTY"
+        );
+        // Clipboard remains unchanged after read queries or oversized payloads.
+        let over_seq = format!("\x1b]52;c;{over_b64}\x07");
+        feed(&view, window, &over_seq);
+        let clip_after = cx
+            .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .unwrap_or_default();
+        assert_eq!(clip_after, "neovim-st");
     }
 }

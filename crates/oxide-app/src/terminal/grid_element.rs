@@ -81,6 +81,8 @@ pub type LineShapeCache = Rc<RefCell<TerminalLineCache>>;
 
 pub type TerminalOpenUrlCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
+pub type TerminalMiddleClickCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
 type DragAnchorState = Rc<Cell<Option<(u32, u16)>>>;
 
 /// Renders a `vt100::Screen` snapshot directly via GPUI quads and shaped text runs.
@@ -104,6 +106,7 @@ pub struct TerminalGridElement {
     on_scroll: Option<TerminalScrollCallback>,
     on_mouse: Option<TerminalMouseCallback>,
     on_open_url: Option<TerminalOpenUrlCallback>,
+    on_middle_click: Option<TerminalMiddleClickCallback>,
 }
 
 impl TerminalGridElement {
@@ -129,6 +132,7 @@ impl TerminalGridElement {
             on_scroll: None,
             on_mouse: None,
             on_open_url: None,
+            on_middle_click: None,
         }
     }
 
@@ -227,6 +231,11 @@ impl TerminalGridElement {
         cb: impl Fn(Option<((u32, u16), (u32, u16))>, &mut App) + 'static,
     ) -> Self {
         self.on_selection = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_middle_click(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_middle_click = Some(Rc::new(cb));
         self
     }
 }
@@ -1389,8 +1398,25 @@ impl Element for TerminalGridElement {
             });
         }
 
+        if let Some(on_middle_click) = &self.on_middle_click
+            && !mouse_reporting
+        {
+            let hitbox = paint_state.hitbox.clone();
+            let on_middle = Rc::clone(on_middle_click);
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if phase.bubble()
+                    && event.button == MouseButton::Middle
+                    && hitbox.is_hovered(window)
+                {
+                    on_middle(window, cx);
+                    cx.stop_propagation();
+                }
+            });
+        }
+
         if let Some(on_selection) = &self.on_selection {
             let hitbox = paint_state.hitbox.clone();
+            let screen_sel = Rc::clone(&self.screen);
             let cell_w = layout.cell_width;
             let line_h = layout.line_height;
             let origin_x = bounds.origin.x;
@@ -1413,8 +1439,24 @@ impl Element for TerminalGridElement {
                         .floor()
                         .max(0.0) as u32;
                     let row = visual_row.saturating_add(start_row).min(max_logical_row);
-                    anchor_down.set(Some((row, col)));
-                    on_sel_down(None, cx);
+                    if event.click_count >= 3 {
+                        anchor_down.set(None);
+                        let sel = {
+                            let mut guard = screen_sel.borrow_mut();
+                            logical_line_selection_at(&mut guard, row)
+                        };
+                        on_sel_down(sel, cx);
+                    } else if event.click_count == 2 {
+                        anchor_down.set(None);
+                        let sel = {
+                            let mut guard = screen_sel.borrow_mut();
+                            word_selection_at(&mut guard, row, col)
+                        };
+                        on_sel_down(sel, cx);
+                    } else {
+                        anchor_down.set(Some((row, col)));
+                        on_sel_down(None, cx);
+                    }
                 }
             });
 
@@ -1561,6 +1603,114 @@ fn url_end_offset(s: &str) -> usize {
         end = idx + ch.len_utf8();
     }
     end
+}
+
+fn is_terminal_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/' | '~' | ':' | '@' | '+')
+}
+
+fn logical_line_row_range(
+    screen: &mut vt100::Screen,
+    row: u32,
+    scrollback_len: u32,
+    total_rows: u32,
+    cols: u16,
+) -> (u32, u32) {
+    let mut first_row = row;
+    while first_row > 0 {
+        let (_, _, wrapped) = read_terminal_row(screen, first_row - 1, scrollback_len, cols);
+        if !wrapped {
+            break;
+        }
+        first_row -= 1;
+    }
+
+    let mut last_row = row;
+    while last_row + 1 < total_rows {
+        let (_, _, wrapped) = read_terminal_row(screen, last_row, scrollback_len, cols);
+        if !wrapped {
+            break;
+        }
+        last_row += 1;
+    }
+
+    (first_row, last_row)
+}
+
+/// Selects the full logical line (joining soft-wrapped rows) at `row`.
+pub fn logical_line_selection_at(
+    screen: &mut vt100::Screen,
+    row: u32,
+) -> Option<((u32, u16), (u32, u16))> {
+    let (screen_rows, screen_cols) = screen.size();
+    let cols = screen_cols.get();
+    let scrollback_len = u32::try_from(screen.scrollback_len()).unwrap_or(u32::MAX);
+    let total_rows = scrollback_len.saturating_add(u32::from(screen_rows.get()));
+    if row >= total_rows || cols == 0 {
+        return None;
+    }
+    let (first_row, last_row) =
+        logical_line_row_range(screen, row, scrollback_len, total_rows, cols);
+    screen.set_scrollback(0);
+    Some(((first_row, 0), (last_row, cols.saturating_sub(1))))
+}
+
+/// Selects the word (identifier, commit SHA, path, IP) under `(row, col)`.
+pub fn word_selection_at(
+    screen: &mut vt100::Screen,
+    row: u32,
+    col: u16,
+) -> Option<((u32, u16), (u32, u16))> {
+    let (screen_rows, screen_cols) = screen.size();
+    let cols = screen_cols.get();
+    let scrollback_len = u32::try_from(screen.scrollback_len()).unwrap_or(u32::MAX);
+    let total_rows = scrollback_len.saturating_add(u32::from(screen_rows.get()));
+    if row >= total_rows || col >= cols {
+        return None;
+    }
+    let (first_row, last_row) =
+        logical_line_row_range(screen, row, scrollback_len, total_rows, cols);
+
+    let mut cells: Vec<(u32, u16, char)> = Vec::new();
+    let mut target_idx = None;
+    for r in first_row..=last_row {
+        let grid_row = logical_row_grid_index(screen, r, scrollback_len);
+        for c in 0..cols {
+            let ch = screen
+                .cell(grid_row, c)
+                .and_then(|cell| {
+                    if cell.has_contents() {
+                        cell.contents().chars().next()
+                    } else {
+                        Some(' ')
+                    }
+                })
+                .unwrap_or(' ');
+            if r == row && c == col {
+                target_idx = Some(cells.len());
+            }
+            cells.push((r, c, ch));
+        }
+    }
+    screen.set_scrollback(0);
+
+    let idx = target_idx?;
+    let target_ch = cells[idx].2;
+    if !is_terminal_word_char(target_ch) {
+        return Some(((row, col), (row, col)));
+    }
+    let mut start_idx = idx;
+    while start_idx > 0 && is_terminal_word_char(cells[start_idx - 1].2) {
+        start_idx -= 1;
+    }
+    let mut end_idx = idx;
+    while end_idx + 1 < cells.len() && is_terminal_word_char(cells[end_idx + 1].2) {
+        end_idx += 1;
+    }
+    Some((
+        (cells[start_idx].0, cells[start_idx].1),
+        (cells[end_idx].0, cells[end_idx].1),
+    ))
 }
 
 /// Returns the `http://` or `https://` URL under `(row, col)`, joining soft-wrapped terminal rows.
@@ -1964,5 +2114,38 @@ mod tests {
             line_cache.borrow().rows.keys().all(|&row| row < 4),
             "expected only alternate-screen rows when alt screen is active"
         );
+    }
+
+    #[test]
+    fn word_and_logical_line_selection_handle_identifiers_shas_paths_ips_and_wrapping() {
+        let mut parser = vt100::Parser::new(nz(6), nz(24), 50);
+        // Line 0: identifier + commit SHA
+        parser.process(b"git show my_var a1b2c3d\r\n");
+        // Line 1: path + IP
+        parser.process(b"cat /var/log/syslog 192.168.1.10\r\n");
+        // Line 2-3: soft-wrapped logical line (>24 cols)
+        parser.process(b"prefix /usr/local/bin/oxide-cli suffix\r\n");
+
+        let mut screen = parser.screen().clone();
+
+        // Double-click identifier `my_var`
+        let sel_ident = word_selection_at(&mut screen, 0, 10).expect("ident sel");
+        assert_eq!(selected_text(&mut screen, sel_ident), "my_var");
+
+        // Double-click commit SHA `a1b2c3d`
+        let sel_sha = word_selection_at(&mut screen, 0, 18).expect("sha sel");
+        assert_eq!(selected_text(&mut screen, sel_sha), "a1b2c3d");
+
+        // Double-click path `/var/log/syslog`
+        let sel_path = word_selection_at(&mut screen, 1, 8).expect("path sel");
+        assert_eq!(selected_text(&mut screen, sel_path), "/var/log/syslog");
+
+        // Double-click IP `192.168.1.10`
+        let sel_ip = word_selection_at(&mut screen, 1, 22).expect("ip sel");
+        assert_eq!(selected_text(&mut screen, sel_ip), "192.168.1.10");
+
+        // Triple-click soft-wrapped logical line spans rows 2..=3
+        let sel_line = logical_line_selection_at(&mut screen, 2).expect("line sel");
+        assert_eq!(sel_line, ((2, 0), (3, 23)));
     }
 }
