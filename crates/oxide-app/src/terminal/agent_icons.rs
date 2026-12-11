@@ -8,13 +8,13 @@ pub struct CliAgent {
     pub asset_path: &'static str,
 }
 
-const WRAPPERS: &[&str] = &[
+pub(crate) const WRAPPERS: &[&str] = &[
     "sudo", "doas", "env", "command", "builtin", "exec", "nohup", "time", "nice",
 ];
 const RUNNERS: &[&str] = &["npx", "pnpx", "bunx", "uvx", "dlx"];
 const RUNNER_VALUE_FLAGS: &[&str] = &["-p", "--package", "--from", "-c", "--call"];
 
-fn wrapper_value_flags(wrapper: &str) -> &'static [&'static str] {
+pub(crate) fn wrapper_value_flags(wrapper: &str) -> &'static [&'static str] {
     match wrapper {
         "sudo" => &["-u", "-g", "-C", "-D", "-h", "-p", "-U", "-r", "-t"],
         "doas" => &["-u", "-C"],
@@ -140,7 +140,7 @@ fn agent_for_token(token: &str) -> Option<CliAgent> {
     }
 }
 
-fn normalize_token(raw: &str) -> String {
+pub(crate) fn normalize_token(raw: &str) -> String {
     let unquoted = raw.trim_matches(|c| c == '"' || c == '\'');
     if unquoted.starts_with('@')
         && let Some(slash) = unquoted.find('/')
@@ -165,7 +165,7 @@ fn normalize_token(raw: &str) -> String {
     lower
 }
 
-fn is_env_assignment(word: &str) -> bool {
+pub(crate) fn is_env_assignment(word: &str) -> bool {
     let Some((name, _)) = word.split_once('=') else {
         return false;
     };
@@ -313,7 +313,7 @@ pub fn session_name(agent: &str, window_title: &str) -> Option<String> {
 }
 
 /// Control, zero-width and bidirectional characters, which could blank or disguise a row name.
-fn is_invisible(c: char) -> bool {
+pub(crate) fn is_invisible(c: char) -> bool {
     c.is_control()
         || matches!(
             c,

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::storage::UiStorage;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Copy as InputCopy, Enter as InputEnter, Escape as InputEscape, IndentInline, Input, InputEvent,
     InputState, MoveDown, MoveRight, MoveUp, OutdentInline, Paste as InputPaste, Position,
@@ -24,11 +24,14 @@ use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp, ClipboardEntry, ClipboardItem,
     Context, Div, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable as _, Hsla, Image,
     ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement as _, Render, Rgba, ScrollHandle, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, TestSupportExt as _, Window, div, img,
-    prelude::FluentBuilder as _, px,
+    ParentElement as _, Render, Rgba, ScrollEvent, ScrollHandle, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    div, img, point, prelude::FluentBuilder as _, px, relative,
 };
-use oxide_core::{BranchChoice, TerminalBranch, TerminalPlace, diag};
+use oxide_core::{
+    BranchChoice, LockExt as _, SshUploadCancel, SshUploadItem, SshUploadProgress, TerminalBranch,
+    TerminalPlace, diag,
+};
 
 use super::agent_icons::{
     CliAgent, detect_cli_agent, detect_cli_agent_in_output, detect_cli_agent_process, session_name,
@@ -40,19 +43,31 @@ use super::block_parser::{
 use super::branch_chip::{
     BranchBadgeKind, BranchTone, branch_chip_view, checks_remote, choice_state,
 };
+
+#[derive(Clone, Copy)]
+enum ScrollTarget {
+    Fullscreen,
+    Inline,
+}
 use super::completion_menu::CompletionMenu;
 use super::grid_element::{
-    LineShapeCache, MouseTrackState, TerminalGridElement, TerminalLineCache, TerminalMouseKind,
-    TerminalMouseTrack, encode_mouse_event, first_content_row, has_visible_content, selected_text,
+    LineShapeCache, MouseTrackState, Osc8Tracker, TerminalGridElement, TerminalGridScroll,
+    TerminalLineCache, TerminalMouseKind, TerminalMouseTrack, encode_mouse_event,
+    first_content_row, has_visible_content, selected_text, terminal_cell_line_height,
     total_content_rows,
 };
 use super::history_modal::{TerminalHistoryModal, deduplicate_history};
 use super::sidebar_entries::readable_path;
+use super::ssh::{
+    SSH_TARGET_LIMIT, SshClassification, classify_ssh_command, is_ssh_process, sanitize_ssh_label,
+    sanitize_ssh_title,
+};
 use super::status::{self, Report, Reports, TerminalStatus};
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, bridge_byte_channel_until_end, bridge_channel, run_core};
 use crate::editor::files_view::DraggedFilePath;
 use crate::shared::menu::context_menu_item;
+use crate::shared::smooth_scroll::SmoothPixelEase;
 use crate::shortcuts::{
     ParsedShortcut, ShortcutActionId, ShortcutsGlobal, TERMINAL_CONTEXT, TerminalTab,
     TerminalTabPrev,
@@ -84,6 +99,25 @@ type PlaceChangeCallback = Arc<dyn Fn(TerminalPlace, &mut App)>;
 type RunningChangeCallback = Arc<dyn Fn(Option<RunningProgram>, &mut App)>;
 
 type ShellStartCallback = Arc<dyn Fn(u32, &mut App)>;
+type PtyWriteSink = Arc<dyn Fn(&[u8]) + Send + Sync>;
+type PtyResizeSink = Arc<dyn Fn(u16, u16) + Send + Sync>;
+
+#[derive(Debug, Clone)]
+struct ActiveSshSession {
+    target: String,
+    title: Option<String>,
+    started_at: Instant,
+    user_interacted: bool,
+    used_alt_screen: bool,
+}
+
+struct ActiveSshUpload {
+    cancel: SshUploadCancel,
+    progress: Option<SshUploadProgress>,
+    file_count: usize,
+    first_file_name: String,
+    _task: Task<()>,
+}
 
 #[derive(Clone)]
 pub struct CommandBlock {
@@ -102,6 +136,8 @@ pub struct CommandBlock {
     pub restored: bool,
     pub used_alt_screen: bool,
     pub has_visible_output: bool,
+    /// Set when an interactive SSH session exited normally so local history shows a compact summary.
+    pub ssh_ended_target: Option<String>,
     pub at_ms: i64,
     pub completed_at_ms: i64,
     pub selection: Option<((u32, u16), (u32, u16))>,
@@ -144,6 +180,7 @@ impl CommandBlock {
             restored: false,
             used_alt_screen: false,
             has_visible_output: false,
+            ssh_ended_target: None,
             at_ms: now_ms(),
             completed_at_ms: 0,
             selection: None,
@@ -165,6 +202,14 @@ impl CommandBlock {
             let parser = vt100::Parser::new(nz(rows.max(24)), nz(cols), 0);
             (parser.screen().clone(), false, 0, 1)
         };
+        let ssh_ended_target = if !has_visible_output {
+            match classify_ssh_command(&block.command) {
+                SshClassification::Interactive { target } => Some(target),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let empty_parser =
             vt100::Parser::new_with_callbacks(nz(1), nz(1), 0, TerminalQueryHandler::default());
         Self {
@@ -182,6 +227,7 @@ impl CommandBlock {
             restored: true,
             used_alt_screen: split.used_alt,
             has_visible_output,
+            ssh_ended_target,
             at_ms: block.at,
             completed_at_ms: block.completed_at,
             selection: None,
@@ -346,21 +392,54 @@ fn hsla_to_rgb8(color: Hsla) -> (u8, u8, u8) {
     (to_u8(rgb.r), to_u8(rgb.g), to_u8(rgb.b))
 }
 
+const OSC52_MAX_DECODED_BYTES: usize = 1024 * 1024;
+const OSC52_MAX_BASE64_BYTES: usize = (OSC52_MAX_DECODED_BYTES / 3 + 1) * 4;
+const PTY_PASTE_CHUNK_BYTES: usize = 4096;
+
+/// Decodes a write-only OSC 52 base64 payload, enforcing UTF-8 and a 1 MiB decoded size cap.
+fn decode_osc52_clipboard(data: &[u8]) -> Option<String> {
+    use base64::Engine as _;
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+
+    if data.len() > OSC52_MAX_BASE64_BYTES {
+        return None;
+    }
+    const ENGINE: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+    );
+    let decoded = ENGINE.decode(data).ok()?;
+    if decoded.len() > OSC52_MAX_DECODED_BYTES {
+        return None;
+    }
+    String::from_utf8(decoded).ok()
+}
+
 #[derive(Default)]
 pub struct TerminalQueryHandler {
     replies: Vec<u8>,
     sync_output: bool,
+    pub(crate) focus_reporting: bool,
     fg_rgb: (u8, u8, u8),
     bg_rgb: (u8, u8, u8),
     window_title: Option<String>,
     /// OSC 7501 reports not yet taken by the view.
     reports: Vec<Report>,
+    /// Decoded write-only OSC 52 clipboard payload not yet applied by the view.
+    pending_clipboard: Option<String>,
+    osc8: Osc8Tracker,
 }
 
 impl vt100::Callbacks for TerminalQueryHandler {
     fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
         let title = &title[..title.len().min(WINDOW_TITLE_LIMIT)];
         self.window_title = Some(String::from_utf8_lossy(title).into_owned());
+    }
+
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
+        if let Some(text) = decode_osc52_clipboard(data) {
+            self.pending_clipboard = Some(text);
+        }
     }
 
     fn unhandled_csi(
@@ -402,10 +481,15 @@ impl vt100::Callbacks for TerminalQueryHandler {
                     self.replies.extend_from_slice(b"\x1b[>0;10;1c");
                 }
             }
-            (Some(b'?'), 'h') | (Some(b'?'), 'l')
-                if params.iter().any(|p| p.first().copied() == Some(2026)) =>
-            {
-                self.sync_output = c == 'h';
+            (Some(b'?'), 'h') | (Some(b'?'), 'l') => {
+                let enable = c == 'h';
+                for p in params {
+                    match p.first().copied() {
+                        Some(2026) => self.sync_output = enable,
+                        Some(1004) => self.focus_reporting = enable,
+                        _ => {}
+                    }
+                }
             }
             _ => {}
         }
@@ -443,8 +527,13 @@ impl vt100::Callbacks for TerminalQueryHandler {
             }
             [b"7501", b"?"] => self.replies.extend_from_slice(status::QUERY_REPLY),
             [b"7501", body] => self.reports.extend(Report::parse(body)),
+            [b"8", ..] => self.osc8.handle_osc8(screen, params),
             _ => {}
         }
+    }
+
+    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+        self.osc8.on_scroll(alternate_screen);
     }
 }
 
@@ -494,6 +583,12 @@ pub struct TerminalSessionView {
     project_id: Option<u32>,
     shell_id: Option<u32>,
     pty_write_queue: Option<Arc<PtyWriteQueue>>,
+    pty_write_sink: Option<PtyWriteSink>,
+    pty_resize_sink: Option<PtyResizeSink>,
+    ssh_session: Option<ActiveSshSession>,
+    ssh_peek_blocks: bool,
+    ssh_upload: Option<ActiveSshUpload>,
+    ssh_upload_error: Option<String>,
     cwd: String,
     shell_cwd: Option<String>,
     restore_cwd: Option<String>,
@@ -530,6 +625,12 @@ pub struct TerminalSessionView {
     pty_screen: Rc<RefCell<vt100::Screen>>,
     /// Wheel lines not yet sent to a full-screen program (trackpads scroll in fractions).
     wheel_lines: f32,
+    /// Pixels scrolled above live bottom in full-screen SSH primary-screen scrollback.
+    fullscreen_scroll_offset_px: f32,
+    fullscreen_scroll_ease: SmoothPixelEase,
+    fullscreen_scroll_tick_scheduled: bool,
+    inline_scroll_ease: SmoothPixelEase,
+    inline_scroll_tick_scheduled: bool,
     fullscreen_selection: Option<((u32, u16), (u32, u16))>,
     drag_anchor: Rc<Cell<Option<(u32, u16)>>>,
     mouse_track: MouseTrackState,
@@ -560,6 +661,7 @@ pub struct TerminalSessionView {
 }
 
 const MAX_COMMAND_HISTORY: usize = 300;
+const FULLSCREEN_SCROLLBACK_LINES: usize = 10_000;
 const LEGACY_TERMINAL_HISTORY_PREFIX: &str = "oxide:terminal-history:";
 static NEXT_CLIPBOARD_DROP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -661,9 +763,9 @@ fn materialize_clipboard_image(img: &Image) -> Option<PathBuf> {
     Some(path)
 }
 
-/// Extracts file or image paths from clipboard entries before falling back to plain text,
-/// since OS file/image copies often include the filename as a companion string entry.
-fn clipboard_paths_from_entries(entries: &[ClipboardEntry]) -> Vec<PathBuf> {
+/// Extracts file or image upload items from clipboard entries before falling back to plain text,
+/// marking materialized clipboard images for cleanup after transfer.
+fn clipboard_upload_items_from_entries(entries: &[ClipboardEntry]) -> Vec<SshUploadItem> {
     let mut external_paths = Vec::new();
     for entry in entries {
         if let ClipboardEntry::ExternalPaths(external) = entry {
@@ -671,18 +773,46 @@ fn clipboard_paths_from_entries(entries: &[ClipboardEntry]) -> Vec<PathBuf> {
         }
     }
     if !external_paths.is_empty() {
-        return external_paths;
+        return external_paths
+            .into_iter()
+            .map(|path| SshUploadItem {
+                path,
+                remove_after: false,
+            })
+            .collect();
     }
 
-    let mut image_paths = Vec::new();
+    let mut image_items = Vec::new();
     for entry in entries {
         if let ClipboardEntry::Image(img) = entry
             && let Some(path) = materialize_clipboard_image(img)
         {
-            image_paths.push(path);
+            image_items.push(SshUploadItem {
+                path,
+                remove_after: true,
+            });
         }
     }
-    image_paths
+    image_items
+}
+
+/// Extracts file or image paths from clipboard entries before falling back to plain text,
+/// since OS file/image copies often include the filename as a companion string entry.
+fn clipboard_paths_from_entries(entries: &[ClipboardEntry]) -> Vec<PathBuf> {
+    clipboard_upload_items_from_entries(entries)
+        .into_iter()
+        .map(|item| item.path)
+        .collect()
+}
+
+fn format_ssh_upload_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 fn ended_agent_banner(
@@ -740,8 +870,22 @@ impl TerminalSessionView {
         });
         let branch_filter =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter branches…"));
+        let focus_handle = cx.focus_handle();
 
         let _subscriptions = vec![
+            cx.on_focus(&focus_handle, window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.send_focus_report(true, cx);
+                }
+            }),
+            cx.on_blur(&focus_handle, window, |this, _, cx| {
+                this.send_focus_report(false, cx);
+            }),
+            cx.observe_window_activation(window, |this, window, cx| {
+                if this.focus_handle.is_focused(window) {
+                    this.send_focus_report(window.is_window_active(), cx);
+                }
+            }),
             cx.subscribe_in(
                 &composer,
                 window,
@@ -796,6 +940,12 @@ impl TerminalSessionView {
             project_id,
             shell_id: None,
             pty_write_queue: None,
+            pty_write_sink: None,
+            pty_resize_sink: None,
+            ssh_session: None,
+            ssh_peek_blocks: false,
+            ssh_upload: None,
+            ssh_upload_error: None,
             cwd: readable_path(initial_cwd),
             shell_cwd: restored_cwd.clone(),
             restore_cwd: restored_cwd,
@@ -824,7 +974,7 @@ impl TerminalSessionView {
             fullscreen_parser: vt100::Parser::new_with_callbacks(
                 nz(pty_rows),
                 nz(pty_cols),
-                1000,
+                FULLSCREEN_SCROLLBACK_LINES,
                 TerminalQueryHandler::default(),
             ),
             fullscreen_screen: None,
@@ -834,6 +984,11 @@ impl TerminalSessionView {
                     .clone(),
             )),
             wheel_lines: 0.0,
+            fullscreen_scroll_offset_px: 0.0,
+            fullscreen_scroll_ease: SmoothPixelEase::default(),
+            fullscreen_scroll_tick_scheduled: false,
+            inline_scroll_ease: SmoothPixelEase::default(),
+            inline_scroll_tick_scheduled: false,
             fullscreen_selection: None,
             drag_anchor: Rc::new(Cell::new(None)),
             mouse_track: Rc::new(RefCell::new(TerminalMouseTrack::default())),
@@ -846,7 +1001,7 @@ impl TerminalSessionView {
             alt_screen_filter: AltScreenFilter::default(),
             sync_output: false,
             composer,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             on_place_change,
             on_running_change,
             on_shell_start,
@@ -874,7 +1029,7 @@ impl TerminalSessionView {
     /// Focuses the active input target for this terminal: the PTY view while a command or
     /// alternate screen is active, or the command line when idle.
     pub fn focus_for_input(&self, window: &mut Window, cx: &mut App) {
-        if self.running || self.fullscreen_parser.screen().alternate_screen() {
+        if self.running || self.fullscreen_parser_active() {
             self.focus_handle.focus(window, cx);
         } else {
             self.focus_composer(window, cx);
@@ -990,7 +1145,45 @@ impl TerminalSessionView {
             .map(|cwd| change_directory_line(&cwd, cfg!(windows)))
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_pty_write_sink(&mut self, sink: impl Fn(&[u8]) + Send + Sync + 'static) {
+        self.pty_write_sink = Some(Arc::new(sink));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pty_resize_sink(&mut self, sink: impl Fn(u16, u16) + Send + Sync + 'static) {
+        self.pty_resize_sink = Some(Arc::new(sink));
+    }
+
+    fn fullscreen_parser_active(&self) -> bool {
+        self.fullscreen_parser.screen().alternate_screen() || self.ssh_session.is_some()
+    }
+
+    fn is_fullscreen_viewport(&self) -> bool {
+        self.fullscreen_parser.screen().alternate_screen()
+            || (self.ssh_session.is_some() && !self.ssh_peek_blocks)
+    }
+
+    fn toggle_ssh_peek_blocks(&mut self, cx: &mut Context<Self>) {
+        if self.ssh_session.is_some() {
+            self.ssh_peek_blocks = !self.ssh_peek_blocks;
+            cx.notify();
+        }
+    }
+
+    fn mark_ssh_user_interacted(&mut self) {
+        if let Some(ssh) = &mut self.ssh_session {
+            ssh.user_interacted = true;
+        }
+    }
+
     fn write_bytes(&self, bytes: Vec<u8>, cx: &App) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some(sink) = &self.pty_write_sink {
+            sink(&bytes);
+        }
         let Some(queue) = self.pty_write_queue.as_ref().map(Arc::clone) else {
             return;
         };
@@ -1007,20 +1200,173 @@ impl TerminalSessionView {
     /// has its own terminal. A program killed before it restored the screen would otherwise keep
     /// the Terminal full-screen with its last frame.
     fn leave_fullscreen(&mut self) {
-        if self.fullscreen_parser.screen().alternate_screen()
-            || self.fullscreen_parser.screen().mouse_protocol_mode()
-                != vt100::MouseProtocolMode::None
-        {
-            self.fullscreen_parser
-                .process(b"\x1b[?1049l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h");
+        let screen = self.fullscreen_parser.screen();
+        let needs_reset = screen.alternate_screen()
+            || screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None
+            || screen.bracketed_paste()
+            || screen.application_cursor()
+            || self.fullscreen_parser.callbacks().focus_reporting
+            || self.ssh_session.is_some();
+        if needs_reset {
+            self.fullscreen_parser.process(
+                b"\x1b[?1049l\x1b[?1047l\x1b[?47l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?1015l\x1b[?2004l\x1b[?1l\x1b[?25h",
+            );
+            self.fullscreen_parser.callbacks_mut().focus_reporting = false;
             self.fullscreen_screen = None;
             self.fullscreen_selection = None;
+            self.wheel_lines = 0.0;
+            self.fullscreen_scroll_offset_px = 0.0;
+            self.fullscreen_scroll_ease.cancel();
         }
     }
 
+    fn current_terminal_line_height(&self, cx: &App) -> f32 {
+        let size = f32::from(
+            OxideTheme::read(cx)
+                .appearance
+                .font_style(crate::theme::FontRole::Terminal)
+                .size,
+        );
+        terminal_cell_line_height(size)
+    }
+
+    fn max_fullscreen_scroll_px(&self, line_height: f32) -> f32 {
+        (self.fullscreen_parser.screen().scrollback_len() as f32) * line_height
+    }
+
+    fn is_fullscreen_scrolled_up(&self) -> bool {
+        self.ssh_session.is_some()
+            && !self.ssh_peek_blocks
+            && !self.fullscreen_parser.screen().alternate_screen()
+            && self.fullscreen_scroll_offset_px > 0.5
+    }
+
+    fn cancel_scroll_animations(&mut self) {
+        self.fullscreen_scroll_ease.cancel();
+        self.inline_scroll_ease.cancel();
+    }
+
+    fn snap_fullscreen_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.fullscreen_scroll_ease.cancel();
+        if self.fullscreen_scroll_offset_px != 0.0 {
+            self.fullscreen_scroll_offset_px = 0.0;
+            cx.notify();
+        }
+    }
+
+    fn clear_fullscreen_scrollback(&mut self, cx: &mut Context<Self>) {
+        self.fullscreen_scroll_ease.cancel();
+        self.fullscreen_scroll_offset_px = 0.0;
+        self.fullscreen_selection = None;
+        self.fullscreen_parser.screen_mut().clear_scrollback();
+        self.fullscreen_screen = None;
+        cx.notify();
+    }
+
+    fn schedule_scroll_tick(
+        &mut self,
+        target: ScrollTarget,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (scheduled, ease) = match target {
+            ScrollTarget::Fullscreen => (
+                &mut self.fullscreen_scroll_tick_scheduled,
+                &mut self.fullscreen_scroll_ease,
+            ),
+            ScrollTarget::Inline => (
+                &mut self.inline_scroll_tick_scheduled,
+                &mut self.inline_scroll_ease,
+            ),
+        };
+        if *scheduled || ease.is_idle() {
+            return;
+        }
+        *scheduled = true;
+        let entity = cx.entity();
+        window.on_next_frame(move |window, cx| {
+            entity.update(cx, |this, cx| {
+                let now = cx.background_executor().now();
+                let reduce_motion = cx.reduce_motion();
+                let (scheduled, ease) = match target {
+                    ScrollTarget::Fullscreen => (
+                        &mut this.fullscreen_scroll_tick_scheduled,
+                        &mut this.fullscreen_scroll_ease,
+                    ),
+                    ScrollTarget::Inline => (
+                        &mut this.inline_scroll_tick_scheduled,
+                        &mut this.inline_scroll_ease,
+                    ),
+                };
+                *scheduled = false;
+                let step = if reduce_motion {
+                    ease.drain_all()
+                } else {
+                    ease.advance(now)
+                };
+                let mut hit_bound = false;
+                if let Some(delta) = step {
+                    hit_bound = match target {
+                        ScrollTarget::Fullscreen => {
+                            let line_h = this.current_terminal_line_height(cx);
+                            let max_px = this.max_fullscreen_scroll_px(line_h);
+                            let next =
+                                (this.fullscreen_scroll_offset_px + delta).clamp(0.0, max_px);
+                            if (next - this.fullscreen_scroll_offset_px).abs() > 1e-4 {
+                                this.fullscreen_scroll_offset_px = next;
+                                cx.notify();
+                            }
+                            (next <= 0.0 && delta < 0.0) || (next >= max_px && delta > 0.0)
+                        }
+                        ScrollTarget::Inline => {
+                            let cur = this.scroll_handle.offset();
+                            let max_y = f32::from(this.scroll_handle.max_offset().y).max(0.0);
+                            let next_y = (f32::from(cur.y) + delta).clamp(-max_y, 0.0);
+                            this.scroll_handle.set_offset(point(cur.x, px(next_y)));
+                            cx.notify();
+                            (next_y >= 0.0 && delta > 0.0) || (next_y <= -max_y && delta < 0.0)
+                        }
+                    };
+                }
+                let ease = match target {
+                    ScrollTarget::Fullscreen => &mut this.fullscreen_scroll_ease,
+                    ScrollTarget::Inline => &mut this.inline_scroll_ease,
+                };
+                if hit_bound {
+                    ease.cancel();
+                }
+                if !ease.is_idle() {
+                    this.schedule_scroll_tick(target, window, cx);
+                }
+            });
+        });
+    }
+
     /// Sends a wheel turn to the full-screen program: as mouse wheel events when it asked for the
-    /// mouse, as arrow keys otherwise (the alternate scroll mode of other terminals).
-    fn scroll_fullscreen(&mut self, lines: f32, row: u16, col: u16, cx: &mut Context<Self>) {
+    /// mouse, as arrow keys in alternate screen, or as 1:1 sub-pixel primary-screen scrollback in SSH.
+    fn scroll_fullscreen(&mut self, scroll: TerminalGridScroll, cx: &mut Context<Self>) {
+        let (mouse_mode, mouse_encoding) = self.active_mouse_protocol();
+        let screen = self.fullscreen_parser.screen();
+        if mouse_mode == vt100::MouseProtocolMode::None && !screen.alternate_screen() {
+            if self.ssh_session.is_some() && scroll.line_height > 0.0 {
+                if scroll.is_pixels {
+                    self.fullscreen_scroll_ease.cancel();
+                }
+                let max_px = self.max_fullscreen_scroll_px(scroll.line_height);
+                let next = (self.fullscreen_scroll_offset_px + scroll.delta_px).clamp(0.0, max_px);
+                if (next - self.fullscreen_scroll_offset_px).abs() > 1e-4 {
+                    self.fullscreen_scroll_offset_px = next;
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
+        let lines = if scroll.line_height > 0.0 {
+            scroll.delta_px / scroll.line_height
+        } else {
+            return;
+        };
         self.wheel_lines += lines;
         let steps = self.wheel_lines.trunc();
         if steps == 0.0 {
@@ -1029,12 +1375,10 @@ impl TerminalSessionView {
         self.wheel_lines -= steps;
         let up = steps > 0.0;
         let count = steps.abs().min(50.0) as usize;
-        let screen = self.fullscreen_parser.screen();
-        let (mouse_mode, mouse_encoding) = self.active_mouse_protocol();
         let mut bytes = Vec::new();
         if mouse_mode != vt100::MouseProtocolMode::None {
             let button: u16 = if up { 64 } else { 65 };
-            let (x, y) = (col.saturating_add(1), row.saturating_add(1));
+            let (x, y) = (scroll.col.saturating_add(1), scroll.row.saturating_add(1));
             for _ in 0..count {
                 match mouse_encoding {
                     vt100::MouseProtocolEncoding::Sgr => {
@@ -1088,6 +1432,7 @@ impl TerminalSessionView {
         if let Some(bytes) =
             encode_mouse_event(mouse_mode, mouse_encoding, kind, row, col, modifiers)
         {
+            self.mark_ssh_user_interacted();
             self.write_bytes(bytes, cx);
         }
     }
@@ -1096,11 +1441,13 @@ impl TerminalSessionView {
         self.fullscreen_parser = vt100::Parser::new_with_callbacks(
             nz(self.pty_rows),
             nz(self.pty_cols),
-            1000,
+            FULLSCREEN_SCROLLBACK_LINES,
             TerminalQueryHandler::default(),
         );
         self.fullscreen_screen = None;
         self.fullscreen_selection = None;
+        self.fullscreen_scroll_offset_px = 0.0;
+        self.fullscreen_scroll_ease.cancel();
     }
 
     fn feed_parser_with_callbacks(
@@ -1131,9 +1478,31 @@ impl TerminalSessionView {
             .map(|b| &b.parser)
     }
 
+    fn active_focus_reporting(&self) -> bool {
+        let screen = self.fullscreen_parser.screen();
+        if screen.alternate_screen() || self.ssh_session.is_some() {
+            return self.fullscreen_parser.callbacks().focus_reporting;
+        }
+        if self.fullscreen_parser.callbacks().focus_reporting {
+            return true;
+        }
+        self.active_block_parser().is_some_and(|p| {
+            oxide_core::LockExt::lock_recover(&**p)
+                .callbacks()
+                .focus_reporting
+        })
+    }
+
+    fn send_focus_report(&mut self, focused: bool, cx: &mut Context<Self>) {
+        if self.active_focus_reporting() {
+            let seq: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
+            self.write_bytes(seq.to_vec(), cx);
+        }
+    }
+
     fn active_bracketed_paste(&self) -> bool {
         let screen = self.fullscreen_parser.screen();
-        if screen.alternate_screen() {
+        if screen.alternate_screen() || self.ssh_session.is_some() {
             return screen.bracketed_paste();
         }
         if screen.bracketed_paste() {
@@ -1148,7 +1517,7 @@ impl TerminalSessionView {
 
     fn active_application_cursor(&self) -> bool {
         let screen = self.fullscreen_parser.screen();
-        if screen.alternate_screen() {
+        if screen.alternate_screen() || self.ssh_session.is_some() {
             return screen.application_cursor();
         }
         if screen.application_cursor() {
@@ -1164,7 +1533,10 @@ impl TerminalSessionView {
     fn active_mouse_protocol(&self) -> (vt100::MouseProtocolMode, vt100::MouseProtocolEncoding) {
         let screen = self.fullscreen_parser.screen();
         let mode = screen.mouse_protocol_mode();
-        if screen.alternate_screen() || mode != vt100::MouseProtocolMode::None {
+        if screen.alternate_screen()
+            || self.ssh_session.is_some()
+            || mode != vt100::MouseProtocolMode::None
+        {
             return (mode, screen.mouse_protocol_encoding());
         }
         if let Some(parser) = self.active_block_parser() {
@@ -1184,6 +1556,8 @@ impl TerminalSessionView {
         palette: &OxidePalette,
         cx: &mut Context<Self>,
     ) {
+        let prev_sb = self.fullscreen_parser.screen().scrollback_len();
+        let was_alt = self.fullscreen_parser.screen().alternate_screen();
         let normalized = normalize_vt_sequences(bytes);
         let (replies, sync_output) = Self::feed_parser_with_callbacks(
             &mut self.fullscreen_parser,
@@ -1191,7 +1565,17 @@ impl TerminalSessionView {
             palette,
             self.sync_output,
         );
+        self.apply_clipboard_writes(cx);
         self.fullscreen_screen = None;
+        let next_sb = self.fullscreen_parser.screen().scrollback_len();
+        let is_alt = self.fullscreen_parser.screen().alternate_screen();
+        if !was_alt && !is_alt && self.fullscreen_scroll_offset_px > 0.0 && next_sb > prev_sb {
+            let line_h = self.current_terminal_line_height(cx);
+            let max_px = self.max_fullscreen_scroll_px(line_h);
+            let delta = (next_sb - prev_sb) as f32 * line_h;
+            self.fullscreen_scroll_offset_px =
+                (self.fullscreen_scroll_offset_px + delta).clamp(0.0, max_px);
+        }
         if !replies.is_empty() {
             self.write_bytes(replies, cx);
         }
@@ -1284,6 +1668,48 @@ impl TerminalSessionView {
         {
             block.agent = Some(first);
         }
+        if self.ssh_session.is_none()
+            && matches!(
+                classify_ssh_command(&self.running_command),
+                SshClassification::NotSsh
+            )
+            && programs.iter().any(|program| is_ssh_process(program))
+        {
+            let target = sanitize_ssh_label(&self.running_command, SSH_TARGET_LIMIT);
+            let target = if target.is_empty() {
+                "ssh".to_string()
+            } else {
+                target
+            };
+            let early_output = self
+                .blocks
+                .iter()
+                .find(|b| b.token == token)
+                .map(|b| b.output.clone())
+                .unwrap_or_default();
+            let started_at = Instant::now();
+            let palette = OxideTheme::read(cx).palette;
+            if !early_output.is_empty() && !self.fullscreen_parser.screen().alternate_screen() {
+                self.feed_fullscreen_parser(early_output.as_bytes(), &palette, cx);
+            }
+            let title = self
+                .fullscreen_parser
+                .callbacks_mut()
+                .window_title
+                .take()
+                .and_then(|t| sanitize_ssh_title(&t));
+            let used_alt_screen = self.fullscreen_parser.screen().alternate_screen();
+            self.ssh_session = Some(ActiveSshSession {
+                target,
+                title,
+                started_at,
+                user_interacted: false,
+                used_alt_screen,
+            });
+            self.ssh_peek_blocks = false;
+            self.publish_status(cx);
+            cx.notify();
+        }
         self.report_running_change(before.as_ref(), cx);
     }
 
@@ -1298,8 +1724,12 @@ impl TerminalSessionView {
             .and_then(|b| b.window_title.as_deref())
             .zip(agent)
             .and_then(|(title, agent)| session_name(agent.id, title));
-        self.running.then(|| RunningProgram {
-            command: self.running_command.clone(),
+        let command = self
+            .ssh_session
+            .as_ref()
+            .map_or_else(|| self.running_command.clone(), |ssh| ssh.target.clone());
+        self.running.then_some(RunningProgram {
+            command,
             agent,
             session,
         })
@@ -1325,6 +1755,58 @@ impl TerminalSessionView {
                         self.feed_fullscreen_parser(text.as_bytes(), &palette, cx);
                         // No command is running to report for: don't let reports pile up.
                         self.fullscreen_parser.callbacks_mut().reports.clear();
+                        continue;
+                    }
+
+                    if self.ssh_session.is_some() {
+                        self.feed_fullscreen_parser(text.as_bytes(), &palette, cx);
+                        let raw_title = self.fullscreen_parser.callbacks_mut().window_title.take();
+                        let ssh_title = raw_title.as_deref().and_then(sanitize_ssh_title);
+                        let used_alt = self.fullscreen_parser.screen().alternate_screen();
+                        if let Some(ssh) = &mut self.ssh_session {
+                            if let Some(title) = ssh_title {
+                                ssh.title = Some(title);
+                            }
+                            if used_alt {
+                                ssh.used_alt_screen = true;
+                            }
+                        }
+                        let mut running_changed = false;
+                        if let Some(token) = &self.active_token
+                            && let Some(block) = self.blocks.iter_mut().find(|b| &b.token == token)
+                            && block.started
+                            && !block.ended
+                        {
+                            if let Some(title) = raw_title {
+                                running_changed |= block.window_title.as_ref() != Some(&title);
+                                block.window_title = Some(title);
+                            }
+                            if used_alt {
+                                block.used_alt_screen = true;
+                            }
+                            if block.agent.is_none() {
+                                block.agent = detect_cli_agent_in_output(&text);
+                                running_changed |= block.agent.is_some();
+                            }
+                            if text.len() >= OUTPUT_LIMIT {
+                                let start = text.ceil_char_boundary(text.len() - OUTPUT_LIMIT);
+                                block.output.clear();
+                                block.output.push_str(&text[start..]);
+                                block.truncated = true;
+                            } else {
+                                block.output.push_str(&text);
+                                if block.output.len() > OUTPUT_LIMIT * 2 {
+                                    let cut = block.output.len() - OUTPUT_LIMIT;
+                                    let safe = block.output.ceil_char_boundary(cut);
+                                    block.output.drain(..safe);
+                                    block.truncated = true;
+                                }
+                            }
+                        }
+                        self.apply_reports(cx);
+                        if running_changed && self.running {
+                            (self.on_running_change)(self.running_program(), cx);
+                        }
                         continue;
                     }
 
@@ -1407,6 +1889,7 @@ impl TerminalSessionView {
                         self.write_bytes(pending_replies, cx);
                     }
                     self.apply_reports(cx);
+                    self.apply_clipboard_writes(cx);
                 }
                 BlockEvent::Start { token } => {
                     self.alt_screen_filter.reset();
@@ -1426,6 +1909,9 @@ impl TerminalSessionView {
                     if self.active_token.as_deref() == Some(token.as_str()) {
                         force_notify = true;
                         let mut finished_command: Option<String> = None;
+                        let ended_ssh = self.ssh_session.take();
+                        self.ssh_peek_blocks = false;
+                        self.cancel_active_ssh_upload();
                         if let Some(block) = self.blocks.iter_mut().find(|b| b.token == token) {
                             block.ended = true;
                             block.exit_code = Some(exit_code);
@@ -1433,7 +1919,48 @@ impl TerminalSessionView {
                                 block.agent = detect_cli_agent_in_output(&block.output);
                             }
                             block.completed_at_ms = now_ms();
-                            compact_finished_block(block, self.pty_rows, self.pty_cols);
+                            if let Some(ssh) = ended_ssh {
+                                const WINDOWS_CTRL_C_EXIT: i32 = -1073741510;
+                                let ctrl_c_exit = matches!(exit_code, 130 | WINDOWS_CTRL_C_EXIT);
+                                let sustained = ssh.used_alt_screen
+                                    || ssh.user_interacted
+                                    || ssh.started_at.elapsed() >= Duration::from_secs(3);
+                                let quick_failure = exit_code != 0 && !ctrl_c_exit && !sustained;
+                                if quick_failure {
+                                    let mut filter = AltScreenFilter::default();
+                                    let split = filter.push(&block.output);
+                                    let (screen, has_visible, start_row, content_rows) =
+                                        if !split.main.is_empty() {
+                                            build_finished_block_screen(
+                                                &split.main,
+                                                self.pty_rows,
+                                                self.pty_cols,
+                                            )
+                                        } else {
+                                            let parser = vt100::Parser::new(
+                                                nz(self.pty_rows.max(24)),
+                                                nz(self.pty_cols),
+                                                0,
+                                            );
+                                            (parser.screen().clone(), false, 0, 1)
+                                        };
+                                    block.output = split.main;
+                                    block.screen_cache = Some(Rc::new(RefCell::new(screen)));
+                                    block.has_visible_output = has_visible;
+                                    block.start_row = start_row;
+                                    block.content_rows = content_rows;
+                                    block.wrapped_cols = self.pty_cols;
+                                } else {
+                                    block.output.clear();
+                                    block.has_visible_output = false;
+                                    block.ssh_ended_target = Some(ssh.target);
+                                    block.screen_cache = Some(Rc::new(RefCell::new(
+                                        vt100::Parser::new(nz(1), nz(1), 0).screen().clone(),
+                                    )));
+                                }
+                            } else {
+                                compact_finished_block(block, self.pty_rows, self.pty_cols);
+                            }
                             finished_command = Some(block.command.clone());
                         }
                         if !cwd.is_empty() {
@@ -1512,6 +2039,24 @@ impl TerminalSessionView {
         }
     }
 
+    /// Takes any validated write-only OSC 52 clipboard payloads and updates the OS clipboard.
+    fn apply_clipboard_writes(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self
+            .fullscreen_parser
+            .callbacks_mut()
+            .pending_clipboard
+            .take()
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+        if let Some(parser) = self.active_block_parser() {
+            let mut parser = oxide_core::LockExt::lock_recover(&**parser);
+            if let Some(text) = parser.callbacks_mut().pending_clipboard.take() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+        }
+    }
+
     /// Takes the status reports the running block's output carried, in either screen.
     fn apply_reports(&mut self, cx: &mut Context<Self>) {
         let mut reports = std::mem::take(&mut self.fullscreen_parser.callbacks_mut().reports);
@@ -1535,7 +2080,8 @@ impl TerminalSessionView {
             self.reports.status()
         } else {
             let agent = self.running_program().and_then(|program| program.agent);
-            (self.show_running && agent.is_none()).then_some(TerminalStatus::Working)
+            let quiet_ssh = self.ssh_session.is_some();
+            (self.show_running && agent.is_none() && !quiet_ssh).then_some(TerminalStatus::Working)
         };
         if status != self.status {
             self.status = status;
@@ -1548,6 +2094,9 @@ impl TerminalSessionView {
         self.running_command = command;
         self._indicator_task = None;
         if !running {
+            self.ssh_session = None;
+            self.ssh_peek_blocks = false;
+            self.cancel_active_ssh_upload();
             self.show_running = false;
             self.refocus_composer = true;
             (self.on_running_change)(None, cx);
@@ -1558,8 +2107,28 @@ impl TerminalSessionView {
         self.outcome = None;
         self.publish_status(cx);
         self.history_modal = None;
-        // A command line that names the agent needs no look at its processes.
-        let probe = detect_cli_agent(Some(&self.running_command)).is_none();
+        let ssh_kind = classify_ssh_command(&self.running_command);
+        if let SshClassification::Interactive { target } = ssh_kind {
+            self.reset_fullscreen_parser();
+            self.ssh_session = Some(ActiveSshSession {
+                target,
+                title: None,
+                started_at: Instant::now(),
+                user_interacted: false,
+                used_alt_screen: false,
+            });
+            self.ssh_peek_blocks = false;
+        } else {
+            self.ssh_session = None;
+            self.ssh_peek_blocks = false;
+            self.cancel_active_ssh_upload();
+        }
+        // A command line that names the agent or SSH needs no look at its processes.
+        let probe = detect_cli_agent(Some(&self.running_command)).is_none()
+            && matches!(
+                classify_ssh_command(&self.running_command),
+                SshClassification::NotSsh
+            );
         self._indicator_task = Some(cx.spawn(async move |this, cx: &mut AsyncApp| {
             cx.background_executor()
                 .timer(RUNNING_INDICATOR_DELAY)
@@ -1761,6 +2330,9 @@ impl TerminalSessionView {
         } else {
             self.rewrap_generation = self.rewrap_generation.wrapping_add(1);
             self._rewrap_task = None;
+        }
+        if let Some(sink) = &self.pty_resize_sink {
+            sink(rows, cols);
         }
         let Some(id) = self.shell_id else {
             return;
@@ -1972,12 +2544,20 @@ impl TerminalSessionView {
         let Some(item) = cx.read_from_clipboard() else {
             return false;
         };
-        let paths = clipboard_paths_from_entries(item.entries());
-        if !paths.is_empty() {
-            self.insert_dropped_paths(&paths, window, cx);
-            return true;
+        if self.ssh_session.is_some() {
+            let items = clipboard_upload_items_from_entries(item.entries());
+            if !items.is_empty() {
+                self.start_ssh_upload(items, window, cx);
+                return true;
+            }
+        } else {
+            let paths = clipboard_paths_from_entries(item.entries());
+            if !paths.is_empty() {
+                self.insert_dropped_paths(&paths, window, cx);
+                return true;
+            }
         }
-        let pty_active = self.running || self.fullscreen_parser.screen().alternate_screen();
+        let pty_active = self.running || self.fullscreen_parser_active();
         if let Some(text) = item.text() {
             if pty_active {
                 self.paste_to_pty(&text, cx);
@@ -2000,10 +2580,22 @@ impl TerminalSessionView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.ssh_session.is_some() {
+            let items: Vec<SshUploadItem> = paths
+                .iter()
+                .cloned()
+                .map(|path| SshUploadItem {
+                    path,
+                    remove_after: false,
+                })
+                .collect();
+            self.start_ssh_upload(items, window, cx);
+            return;
+        }
         let Some(text) = format_dropped_paths_text(paths, cfg!(windows)) else {
             return;
         };
-        if self.running || self.fullscreen_parser.screen().alternate_screen() {
+        if self.running || self.fullscreen_parser_active() {
             self.paste_to_pty(&text, cx);
             self.focus_handle.focus(window, cx);
         } else {
@@ -2034,9 +2626,135 @@ impl TerminalSessionView {
         self.insert_dropped_paths(std::slice::from_ref(&dragged.full_path), window, cx);
     }
 
-    fn paste_to_pty(&self, text: &str, cx: &App) {
+    fn paste_to_pty(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.cancel_scroll_animations();
+        self.snap_fullscreen_to_bottom(cx);
+        self.mark_ssh_user_interacted();
         let bytes = encode_pty_paste(text, self.active_bracketed_paste());
-        self.write_bytes(bytes, cx);
+        for chunk in bytes.chunks(PTY_PASTE_CHUNK_BYTES) {
+            self.write_bytes(chunk.to_vec(), cx);
+        }
+    }
+
+    fn cancel_active_ssh_upload(&mut self) {
+        if let Some(upload) = self.ssh_upload.take() {
+            upload.cancel.cancel();
+        }
+        self.ssh_upload_error = None;
+    }
+
+    fn cancel_ssh_upload(&mut self, cx: &mut Context<Self>) {
+        if let Some(upload) = self.ssh_upload.take() {
+            upload.cancel.cancel();
+        }
+        cx.notify();
+    }
+
+    fn dismiss_ssh_upload_error(&mut self, cx: &mut Context<Self>) {
+        self.ssh_upload_error = None;
+        cx.notify();
+    }
+
+    pub(crate) fn start_ssh_upload(
+        &mut self,
+        items: Vec<SshUploadItem>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        if self.ssh_upload.is_some() {
+            for item in items {
+                if item.remove_after && item.path.exists() {
+                    diag::best_effort(
+                        "terminal.ssh_upload: remove temp file",
+                        std::fs::remove_file(&item.path),
+                    );
+                }
+            }
+            self.ssh_upload_error =
+                Some("Wait for the current SSH upload to finish or cancel it first.".into());
+            cx.notify();
+            return;
+        }
+        self.ssh_upload_error = None;
+        let ssh_command = self.running_command.clone();
+        let core = CoreGlobal::read(cx).core.clone();
+        let cancel = SshUploadCancel::new();
+        let cancel_bg = cancel.clone();
+        let cancel_ui = cancel.clone();
+        let file_count = items.len();
+        let first_file_name = items[0]
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+
+        let latest_progress: Arc<std::sync::Mutex<Option<SshUploadProgress>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let progress_bg = Arc::clone(&latest_progress);
+        let progress_ui = Arc::clone(&latest_progress);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_bg = Arc::clone(&done);
+        let done_ui = Arc::clone(&done);
+
+        let bg_task = cx.background_executor().spawn(async move {
+            let res = core.upload_ssh_files(&ssh_command, &items, &cancel_bg, |progress| {
+                *progress_bg.lock_recover() = Some(progress);
+            });
+            done_bg.store(true, std::sync::atomic::Ordering::Release);
+            res
+        });
+
+        let task = cx.spawn(async move |this, cx: &mut AsyncApp| {
+            while !done_ui.load(std::sync::atomic::Ordering::Acquire) {
+                cx.background_executor()
+                    .timer(Duration::from_millis(25))
+                    .await;
+                let snapshot = progress_ui.lock_recover().clone();
+                if let Some(progress) = snapshot {
+                    let _updated = this.update(cx, |this, cx| {
+                        if let Some(upload) = &mut this.ssh_upload {
+                            upload.progress = Some(progress);
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+            let res = bg_task.await;
+            let _updated = this.update(cx, |this, cx| {
+                this.ssh_upload = None;
+                if cancel_ui.is_cancelled() || this.ssh_session.is_none() {
+                    cx.notify();
+                    return;
+                }
+                match res {
+                    Ok(remote_paths) => {
+                        let pathbufs: Vec<PathBuf> =
+                            remote_paths.into_iter().map(PathBuf::from).collect();
+                        if let Some(text) = format_dropped_paths_text(&pathbufs, false) {
+                            this.paste_to_pty(&text, cx);
+                        }
+                    }
+                    Err(err) => {
+                        this.ssh_upload_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        });
+
+        self.ssh_upload = Some(ActiveSshUpload {
+            cancel,
+            progress: None,
+            file_count,
+            first_file_name,
+            _task: task,
+        });
+        self.focus_handle.focus(window, cx);
+        cx.notify();
     }
 
     fn set_composer_from_history(
@@ -2142,13 +2860,83 @@ impl TerminalSessionView {
         cx.notify();
     }
 
+    fn handle_scroll_jump_key(
+        &mut self,
+        key: &str,
+        fullscreen: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = cx.background_executor().now();
+        if fullscreen {
+            let line_h = self.current_terminal_line_height(cx);
+            let page_px = (f32::from(self.pty_rows) * line_h).max(line_h * 4.0) * 0.9;
+            let max_px = self.max_fullscreen_scroll_px(line_h);
+            match key {
+                "pageup" => {
+                    self.fullscreen_scroll_ease.push(page_px, now);
+                }
+                "pagedown" => {
+                    self.fullscreen_scroll_ease.push(-page_px, now);
+                }
+                "home" => {
+                    self.fullscreen_scroll_ease
+                        .set_target(max_px - self.fullscreen_scroll_offset_px, now);
+                }
+                "end" => {
+                    self.fullscreen_scroll_ease
+                        .set_target(-self.fullscreen_scroll_offset_px, now);
+                }
+                _ => return,
+            }
+            if cx.reduce_motion() {
+                if let Some(delta_px) = self.fullscreen_scroll_ease.drain_all() {
+                    let next = (self.fullscreen_scroll_offset_px + delta_px).clamp(0.0, max_px);
+                    self.fullscreen_scroll_offset_px = next;
+                    cx.notify();
+                }
+            } else {
+                self.schedule_scroll_tick(ScrollTarget::Fullscreen, window, cx);
+            }
+        } else {
+            let viewport_h = f32::from(self.scroll_handle.bounds().size.height).max(200.0);
+            let cur_y = f32::from(self.scroll_handle.offset().y);
+            let max_y = f32::from(self.scroll_handle.max_offset().y).max(0.0);
+            match key {
+                "pageup" => {
+                    self.inline_scroll_ease.push(viewport_h * 0.9, now);
+                }
+                "pagedown" => {
+                    self.inline_scroll_ease.push(-viewport_h * 0.9, now);
+                }
+                "home" => {
+                    self.inline_scroll_ease.set_target(0.0 - cur_y, now);
+                }
+                "end" => {
+                    self.inline_scroll_ease.set_target(-max_y - cur_y, now);
+                }
+                _ => return,
+            }
+            if cx.reduce_motion() {
+                if let Some(delta_y) = self.inline_scroll_ease.drain_all() {
+                    let cur = self.scroll_handle.offset();
+                    let next_y = (f32::from(cur.y) + delta_y).clamp(-max_y, 0.0);
+                    self.scroll_handle.set_offset(point(cur.x, px(next_y)));
+                    cx.notify();
+                }
+            } else {
+                self.schedule_scroll_tick(ScrollTarget::Inline, window, cx);
+            }
+        }
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.history_modal.is_some() {
             return;
         }
         let m = &event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
-        let alt_screen = self.fullscreen_parser.screen().alternate_screen();
+        let parser_active = self.fullscreen_parser_active();
 
         if (m.platform || (m.control && m.shift))
             && !m.alt
@@ -2159,10 +2947,27 @@ impl TerminalSessionView {
             return;
         }
 
-        if (m.platform || (m.control && m.shift)) && !m.alt && key.eq_ignore_ascii_case("v") {
-            let pty_active = self.running || alt_screen;
-            let allow_composer_text = m.control && m.shift;
+        let is_paste_shortcut =
+            ((m.platform || (m.control && m.shift)) && !m.alt && key.eq_ignore_ascii_case("v"))
+                || (m.shift && !m.control && !m.alt && !m.platform && key == "insert");
+        if is_paste_shortcut {
+            let pty_active = self.running || parser_active;
+            let allow_composer_text = (m.control && m.shift) || (m.shift && key == "insert");
             if self.paste_from_clipboard(window, cx, allow_composer_text) || pty_active {
+                cx.stop_propagation();
+                return;
+            }
+        }
+
+        if m.shift
+            && !m.control
+            && !m.alt
+            && !m.platform
+            && matches!(key, "pageup" | "pagedown" | "home" | "end")
+        {
+            let fullscreen = self.is_fullscreen_viewport();
+            if !fullscreen || !self.fullscreen_parser.screen().alternate_screen() {
+                self.handle_scroll_jump_key(key, fullscreen, window, cx);
                 cx.stop_propagation();
                 return;
             }
@@ -2175,8 +2980,11 @@ impl TerminalSessionView {
             && !m.alt
             && !m.shift
             && key.eq_ignore_ascii_case("c")
-            && (self.running || alt_screen)
+            && (self.running || parser_active)
         {
+            self.cancel_scroll_animations();
+            self.snap_fullscreen_to_bottom(cx);
+            self.mark_ssh_user_interacted();
             self.write_bytes(vec![0x03], cx);
             cx.stop_propagation();
             return;
@@ -2187,7 +2995,8 @@ impl TerminalSessionView {
             && !m.alt
             && !m.shift
             && key.eq_ignore_ascii_case("l")
-            && !alt_screen
+            && !self.running
+            && !parser_active
         {
             self.blocks.clear();
             self.persist_terminal_state(cx);
@@ -2201,7 +3010,7 @@ impl TerminalSessionView {
         } else {
             m.control && !m.platform && !m.alt && !m.shift
         };
-        if history_shortcut && key.eq_ignore_ascii_case("r") && !self.running && !alt_screen {
+        if history_shortcut && key.eq_ignore_ascii_case("r") && !self.running && !parser_active {
             self.open_history_modal(window, cx);
             cx.stop_propagation();
             return;
@@ -2250,17 +3059,24 @@ impl TerminalSessionView {
             return;
         }
 
-        if (self.running || alt_screen)
+        if (self.running || parser_active)
             && let Some(bytes) = translate_pty_key(
                 event,
                 self.active_application_cursor(),
                 window.capslock().on,
             )
         {
+            self.cancel_scroll_animations();
+            self.snap_fullscreen_to_bottom(cx);
+            self.mark_ssh_user_interacted();
             self.write_bytes(bytes, cx);
             self.scroll_handle.scroll_to_bottom();
             cx.stop_propagation();
             return;
+        }
+
+        if !key.is_empty() {
+            self.cancel_scroll_animations();
         }
 
         if key == "right"
@@ -2303,7 +3119,9 @@ impl TerminalSessionView {
     /// Tab completes the command line, or goes to the running program; Shift+Tab goes to the
     /// program only. Neither moves focus out of the Terminal.
     fn on_tab(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running || self.fullscreen_parser.screen().alternate_screen() {
+        if self.running || self.fullscreen_parser_active() {
+            self.cancel_scroll_animations();
+            self.snap_fullscreen_to_bottom(cx);
             self.write_bytes(
                 if back {
                     b"\x1b[Z".to_vec()
@@ -2324,7 +3142,7 @@ impl TerminalSessionView {
     }
 
     fn copy_selection(&self, cx: &mut App) -> bool {
-        if self.fullscreen_parser.screen().alternate_screen() {
+        if self.is_fullscreen_viewport() {
             if let Some(sel) = self.fullscreen_selection {
                 let mut screen = self.fullscreen_parser.screen().clone();
                 let text = selected_text(&mut screen, sel);
@@ -2698,9 +3516,13 @@ fn translate_pty_key(event: &KeyDownEvent, app_cursor: bool, capslock: bool) -> 
             "\\" => return Some(vec![0x1c]),
             "]" => return Some(vec![0x1d]),
             "6" | "^" => return Some(vec![0x1e]),
-            "-" | "_" => return Some(vec![0x1f]),
+            "-" | "_" | "/" => return Some(vec![0x1f]),
+            "backspace" => return Some(vec![0x08]),
             _ => {}
         }
+    }
+    if m.control && m.alt && !m.platform && key == "backspace" {
+        return Some(b"\x1b\x08".to_vec());
     }
     if m.alt && !m.platform && !m.control {
         match key {
@@ -2732,17 +3554,39 @@ fn translate_pty_key(event: &KeyDownEvent, app_cursor: bool, capslock: bool) -> 
     if !m.platform
         && let Some(mod_code) = xterm_modifier_code(m)
     {
-        let suffix = match key {
+        let csi_one_suffix = match key {
             "up" => Some('A'),
             "down" => Some('B'),
             "right" => Some('C'),
             "left" => Some('D'),
             "end" => Some('F'),
             "home" => Some('H'),
+            "f1" => Some('P'),
+            "f2" => Some('Q'),
+            "f3" => Some('R'),
+            "f4" => Some('S'),
             _ => None,
         };
-        if let Some(ch) = suffix {
+        if let Some(ch) = csi_one_suffix {
             return Some(format!("\x1b[1;{mod_code}{ch}").into_bytes());
+        }
+        let tilde_code = match key {
+            "insert" => Some(2),
+            "delete" => Some(3),
+            "pageup" => Some(5),
+            "pagedown" => Some(6),
+            "f5" => Some(15),
+            "f6" => Some(17),
+            "f7" => Some(18),
+            "f8" => Some(19),
+            "f9" => Some(20),
+            "f10" => Some(21),
+            "f11" => Some(23),
+            "f12" => Some(24),
+            _ => None,
+        };
+        if let Some(code) = tilde_code {
+            return Some(format!("\x1b[{code};{mod_code}~").into_bytes());
         }
     }
     if m.shift && !m.control && !m.alt && !m.platform && key == "enter" {
@@ -2854,7 +3698,16 @@ fn format_block_duration(ms: i64) -> String {
 
 impl Render for TerminalSessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let alt_screen = self.fullscreen_parser.screen().alternate_screen();
+        let fullscreen = self.is_fullscreen_viewport();
+        let ssh_scrolled_up = self.is_fullscreen_scrolled_up();
+        let ssh_bar = self.ssh_session.as_ref().map(|ssh| {
+            (
+                ssh.target.clone(),
+                ssh.title.as_ref().filter(|t| *t != &ssh.target).cloned(),
+                self.ssh_peek_blocks,
+                ssh_scrolled_up,
+            )
+        });
         let view_entity = cx.entity();
         let palette = OxideTheme::read(cx).palette;
         let terminal_bg = palette.terminal_bg;
@@ -2871,7 +3724,7 @@ impl Render for TerminalSessionView {
         let view_focus_click = view_entity.clone();
         let view_ctx_bg = view_entity.clone();
         if std::mem::take(&mut self.refocus_composer)
-            && !alt_screen
+            && !fullscreen
             && self.focus_handle.is_focused(window)
         {
             self.focus_composer(window, cx);
@@ -3038,7 +3891,237 @@ impl Render for TerminalSessionView {
                         .child(err.clone()),
                 )
             })
-            .child(if alt_screen {
+            .when_some(ssh_bar, |col, (target, title, peeking, scrolled_up)| {
+                col.child(
+                    h_flex()
+                        .id(("ssh-session-bar", self.tab_id))
+                        .flex_none()
+                        .w_full()
+                        .h(px(28.))
+                        .px(px(12.))
+                        .gap(px(8.))
+                        .items_center()
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface)
+                        .child(
+                            Icon::new(LucideIcon::Terminal)
+                                .size(px(12.))
+                                .text_color(palette.text_accent),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(palette.text_accent)
+                                .child("SSH"),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .max_w(px(260.))
+                                .text_xs()
+                                .font_medium()
+                                .text_color(palette.text_bright)
+                                .truncate()
+                                .child(target),
+                        )
+                        .when_some(title, |row, title| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(palette.text_muted)
+                                    .truncate()
+                                    .child(format!("— {title}")),
+                            )
+                        })
+                        .when(
+                            self.ssh_session
+                                .as_ref()
+                                .is_none_or(|s| s.title.as_ref().is_none_or(|t| t == &s.target)),
+                            |row| row.child(div().flex_1()),
+                        )
+                        .when(scrolled_up, |row| {
+                            row.child(
+                                Button::new(("ssh-jump-bottom", self.tab_id))
+                                    .ghost()
+                                    .xsmall()
+                                    .h(px(20.))
+                                    .px(px(7.))
+                                    .label("Jump to bottom")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.snap_fullscreen_to_bottom(cx);
+                                    })),
+                            )
+                        })
+                        .child(
+                            Button::new(("ssh-peek-toggle", self.tab_id))
+                                .outline()
+                                .xsmall()
+                                .h(px(20.))
+                                .px(px(7.))
+                                .label(if peeking {
+                                    "Return to SSH"
+                                } else {
+                                    "Command blocks"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_ssh_peek_blocks(cx);
+                                })),
+                        ),
+                )
+            })
+            .when_some(self.ssh_upload.as_ref(), |col, upload| {
+                let (file_name, idx, count, sent, total) = match &upload.progress {
+                    Some(p) => (
+                        p.file_name.clone(),
+                        p.file_index + 1,
+                        p.file_count,
+                        p.bytes_sent,
+                        p.total_bytes,
+                    ),
+                    None => (
+                        upload.first_file_name.clone(),
+                        1,
+                        upload.file_count,
+                        0,
+                        0,
+                    ),
+                };
+                let pct = sent
+                    .saturating_mul(100)
+                    .checked_div(total)
+                    .unwrap_or(0)
+                    .min(100);
+                let fraction = if total > 0 {
+                    (sent as f32 / total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let title = if count > 1 {
+                    format!("Uploading {file_name} ({idx} of {count})")
+                } else {
+                    format!("Uploading {file_name}")
+                };
+                let stats = if total > 0 {
+                    format!(
+                        "{} / {} ({pct}%)",
+                        format_ssh_upload_bytes(sent),
+                        format_ssh_upload_bytes(total)
+                    )
+                } else {
+                    "Preparing…".to_string()
+                };
+                col.child(
+                    v_flex()
+                        .id(("ssh-upload-bar", self.tab_id))
+                        .flex_none()
+                        .w_full()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .gap(px(6.))
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .bg(palette.surface)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap(px(8.))
+                                .items_center()
+                                .child(
+                                    Icon::new(LucideIcon::Upload)
+                                        .size(px(13.))
+                                        .text_color(palette.text_accent),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(palette.text_bright)
+                                        .truncate()
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .child(stats),
+                                )
+                                .child(
+                                    Button::new(("ssh-upload-cancel", self.tab_id))
+                                        .outline()
+                                        .xsmall()
+                                        .h(px(20.))
+                                        .px(px(7.))
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_ssh_upload(cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(palette.border)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(fraction))
+                                        .rounded_full()
+                                        .bg(palette.text_accent),
+                                ),
+                        ),
+                )
+            })
+            .when_some(self.ssh_upload_error.as_ref(), |col, err| {
+                col.child(
+                    h_flex()
+                        .id(("ssh-upload-error", self.tab_id))
+                        .flex_none()
+                        .w_full()
+                        .px(px(12.))
+                        .py(px(8.))
+                        .gap(px(8.))
+                        .items_center()
+                        .border_b_1()
+                        .border_color(cx.theme().danger)
+                        .bg(palette.surface)
+                        .child(
+                            Icon::new(LucideIcon::TriangleAlert)
+                                .size(px(13.))
+                                .text_color(cx.theme().danger),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .child(err.clone()),
+                        )
+                        .child(
+                            Button::new(("ssh-upload-error-dismiss", self.tab_id))
+                                .outline()
+                                .xsmall()
+                                .h(px(20.))
+                                .px(px(7.))
+                                .label("Dismiss")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dismiss_ssh_upload_error(cx);
+                                })),
+                        ),
+                )
+            })
+            .child(if fullscreen {
                 let screen = self
                     .fullscreen_screen
                     .get_or_insert_with(|| {
@@ -3048,32 +4131,101 @@ impl Render for TerminalSessionView {
                 let view_resize = view_entity.clone();
                 let view_scroll = view_entity.clone();
                 let view_mouse = view_entity.clone();
-                let view_sel = view_entity;
+                let view_sel = view_entity.clone();
+                let view_middle = view_entity.clone();
+                let view_ctx_fs = view_entity;
                 let sel = self.fullscreen_selection;
                 let anchor = self.drag_anchor.clone();
                 let mouse_track = self.mouse_track.clone();
+                let osc8_links = Rc::new(
+                    self.fullscreen_parser
+                        .callbacks()
+                        .osc8
+                        .snapshot(self.fullscreen_parser.screen()),
+                );
                 div()
+                    .id(("terminal-alt-container", self.tab_id))
+                    .test_support()
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .context_menu(move |menu, _, _| {
+                        let v_copy = view_ctx_fs.clone();
+                        let v_paste = view_ctx_fs.clone();
+                        let v_bottom = view_ctx_fs.clone();
+                        let v_clear = view_ctx_fs.clone();
+                        menu.item(context_menu_item(
+                            "ctx-term-fs-copy",
+                            "Copy",
+                            None,
+                            false,
+                            move |_, _, cx| {
+                                v_copy.update(cx, |this, cx| {
+                                    let _ = this.copy_selection(cx);
+                                });
+                            },
+                        ))
+                        .item(context_menu_item(
+                            "ctx-term-fs-paste",
+                            "Paste",
+                            None,
+                            false,
+                            move |_, window, cx| {
+                                v_paste.update(cx, |this, cx| {
+                                    let _ = this.paste_from_clipboard(window, cx, false);
+                                });
+                            },
+                        ))
+                        .separator()
+                        .item(context_menu_item(
+                            "ctx-term-fs-bottom",
+                            "Jump to bottom",
+                            None,
+                            false,
+                            move |_, _, cx| {
+                                v_bottom.update(cx, |this, cx| {
+                                    this.cancel_scroll_animations();
+                                    this.snap_fullscreen_to_bottom(cx);
+                                });
+                            },
+                        ))
+                        .item(context_menu_item(
+                            "ctx-term-fs-clear",
+                            "Clear scrollback",
+                            None,
+                            false,
+                            move |_, _, cx| {
+                                v_clear.update(cx, |this, cx| {
+                                    this.clear_fullscreen_scrollback(cx);
+                                });
+                            },
+                        ))
+                    })
                     .child(
                         TerminalGridElement::new(("terminal-alt-grid", self.tab_id), screen)
                             .fill_height(true)
+                            .scroll_offset_px(self.fullscreen_scroll_offset_px)
                             .show_cursor(true)
                             .selection(sel)
                             .drag_anchor(anchor)
                             .mouse_track(mouse_track)
+                            .osc8_links(osc8_links)
                             .on_resize(move |rows, cols, cx| {
                                 view_resize.update(cx, |this, cx| this.resize_pty(rows, cols, cx));
                             })
-                            .on_scroll(move |lines, row, col, cx| {
+                            .on_scroll(move |scroll, cx| {
                                 view_scroll.update(cx, |this, cx| {
-                                    this.scroll_fullscreen(lines, row, col, cx);
+                                    this.scroll_fullscreen(scroll, cx);
                                 });
                             })
                             .on_mouse(move |kind, row, col, mods, window, cx| {
                                 view_mouse.update(cx, |this, cx| {
                                     this.handle_mouse_event(kind, row, col, mods, window, cx);
+                                });
+                            })
+                            .on_middle_click(move |window, cx| {
+                                view_middle.update(cx, |this, cx| {
+                                    let _ = this.paste_from_clipboard(window, cx, false);
                                 });
                             })
                             .on_selection(move |next_sel, cx| {
@@ -3144,6 +4296,9 @@ impl Render for TerminalSessionView {
                             // macOS bounce.
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll_handle)
+                            .on_scroll(cx.listener(|this, _event: &ScrollEvent, _, _| {
+                                this.inline_scroll_ease.cancel();
+                            }))
                             .pt(px(4.))
                             .context_menu(move |menu, _, _| {
                                 let v_copy = view_ctx_bg.clone();
@@ -3409,6 +4564,35 @@ impl Render for TerminalSessionView {
                                                         )),
                                                 )
                                             })
+                                            .when_some(
+                                                block
+                                                    .ssh_ended_target
+                                                    .as_ref()
+                                                    .filter(|_| {
+                                                        finished && !block.has_visible_output
+                                                    })
+                                                    .cloned(),
+                                                |el, target| {
+                                                    el.child(
+                                                        h_flex()
+                                                            .ml(px(34.))
+                                                            .mr(px(20.))
+                                                            .pb(px(8.))
+                                                            .gap(px(6.))
+                                                            .items_center()
+                                                            .text_size(px(12.))
+                                                            .text_color(palette.text_muted)
+                                                            .child(
+                                                                Icon::new(LucideIcon::Terminal)
+                                                                    .size(px(12.))
+                                                                    .text_color(palette.text_muted),
+                                                            )
+                                                            .child(format!(
+                                                                "SSH session ended · {target}"
+                                                            )),
+                                                    )
+                                                },
+                                            )
                                             .when(
                                                 block.has_visible_output,
                                                 |el| {
@@ -3445,8 +4629,19 @@ impl Render for TerminalSessionView {
                                                         );
                                                     });
                                                     if is_running {
+                                                        let osc8_links = Rc::new({
+                                                            let guard =
+                                                                oxide_core::LockExt::lock_recover(
+                                                                    &*block.parser,
+                                                                );
+                                                            guard
+                                                                .callbacks()
+                                                                .osc8
+                                                                .snapshot(guard.screen())
+                                                        });
                                                         let view_mouse = view_entity.clone();
                                                         grid = grid
+                                                            .osc8_links(osc8_links)
                                                             .mouse_track(self.mouse_track.clone())
                                                             .on_mouse(
                                                                 move |kind, row, col, mods, window, cx| {
@@ -3461,15 +4656,11 @@ impl Render for TerminalSessionView {
                                                     }
                                                     if mouse_active {
                                                         let view_scroll = view_entity.clone();
-                                                        grid = grid.on_scroll(
-                                                            move |lines, row, col, cx| {
-                                                                view_scroll.update(cx, |this, cx| {
-                                                                    this.scroll_fullscreen(
-                                                                        lines, row, col, cx,
-                                                                    );
-                                                                });
-                                                            },
-                                                        );
+                                                        grid = grid.on_scroll(move |scroll, cx| {
+                                                            view_scroll.update(cx, |this, cx| {
+                                                                this.scroll_fullscreen(scroll, cx);
+                                                            });
+                                                        });
                                                     }
                                                     el.child(
                                                         div()
@@ -3529,7 +4720,7 @@ impl Render for TerminalSessionView {
             })
             // The command line is the next prompt of the Terminal itself: no card or fill, and its $
             // lines up with the $ of the Command blocks above.
-            .when(!self.closed && !alt_screen && !self.show_running, |col| {
+            .when(!self.closed && !fullscreen && !self.show_running, |col| {
                 let current = self.composer.read(cx).value().to_string();
                 let ghost = suggestion
                     .as_deref()
@@ -3749,16 +4940,31 @@ fn merge_composer_dropped_text(current: &str, dropped_text: &str) -> String {
     }
 }
 
-/// Encodes text for PTY input, wrapping with bracketed paste markers when `bracketed` is true
-/// and stripping `ESC` (`0x1b`) and C1 CSI (`U+009B`) so pasted text cannot escape bracketed mode.
+/// Encodes text for PTY input, normalizing line endings (`\r\n` / `\n` -> `\r`), wrapping
+/// with bracketed paste markers when `bracketed` is true, and stripping `ESC` (`0x1b`) and C1
+/// control characters (`U+0080..=U+009F`) so pasted text cannot break out of bracketed mode.
 fn encode_pty_paste(text: &str, bracketed: bool) -> Vec<u8> {
-    if !bracketed {
-        return text.as_bytes().to_vec();
+    let mut normalized = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            normalized.push('\r');
+        } else if ch == '\n' {
+            normalized.push('\r');
+        } else {
+            normalized.push(ch);
+        }
     }
-    let mut buf = Vec::with_capacity(text.len() + 12);
+    if !bracketed {
+        return normalized.into_bytes();
+    }
+    let mut buf = Vec::with_capacity(normalized.len() + 12);
     buf.extend_from_slice(b"\x1b[200~");
-    for ch in text.chars() {
-        if ch != '\x1b' && ch != '\u{009b}' {
+    for ch in normalized.chars() {
+        if ch != '\x1b' && !('\u{0080}'..='\u{009f}').contains(&ch) {
             let mut utf8 = [0u8; 4];
             buf.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
         }
@@ -3770,7 +4976,6 @@ fn encode_pty_paste(text: &str, bracketed: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oxide_core::LockExt as _;
 
     /// A view whose sidebar callback records the last running program it was told about.
     fn view_reporting_running(
@@ -4362,6 +5567,134 @@ mod tests {
             translate_pty_key(&make_event("c", true, false, false), false, true),
             Some(vec![0x03])
         );
+        // Extended Ctrl combos.
+        assert_eq!(
+            translate_pty_key(&make_event("/", true, false, false), false, false),
+            Some(vec![0x1f])
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("space", true, false, false), false, false),
+            Some(vec![0x00])
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("[", true, false, false), false, false),
+            Some(vec![0x1b])
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("\\", true, false, false), false, false),
+            Some(vec![0x1c])
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("]", true, false, false), false, false),
+            Some(vec![0x1d])
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("^", true, false, true), false, false),
+            Some(vec![0x1e])
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("_", true, false, true), false, false),
+            Some(vec![0x1f])
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("backspace", true, false, false), false, false),
+            Some(vec![0x08])
+        );
+        // Modified Delete / Insert / PageUp / PageDown.
+        assert_eq!(
+            translate_pty_key(&make_event("delete", false, true, false), false, false),
+            Some(b"\x1b[3;3~".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("delete", true, false, false), false, false),
+            Some(b"\x1b[3;5~".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("delete", false, false, true), false, false),
+            Some(b"\x1b[3;2~".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("pageup", false, false, true), false, false),
+            Some(b"\x1b[5;2~".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("pagedown", true, false, false), false, false),
+            Some(b"\x1b[6;5~".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("insert", false, true, false), false, false),
+            Some(b"\x1b[2;3~".to_vec())
+        );
+        // Modified F1-F12.
+        assert_eq!(
+            translate_pty_key(&make_event("f1", false, false, true), false, false),
+            Some(b"\x1b[1;2P".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("f2", false, true, false), false, false),
+            Some(b"\x1b[1;3Q".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("f3", true, false, false), false, false),
+            Some(b"\x1b[1;5R".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("f4", true, false, true), false, false),
+            Some(b"\x1b[1;6S".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("f5", false, false, true), false, false),
+            Some(b"\x1b[15;2~".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("f6", false, true, false), false, false),
+            Some(b"\x1b[17;3~".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("f7", true, false, false), false, false),
+            Some(b"\x1b[18;5~".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("f8", true, true, false), false, false),
+            Some(b"\x1b[19;7~".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("f9", false, false, true), false, false),
+            Some(b"\x1b[20;2~".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("f10", false, true, false), false, false),
+            Some(b"\x1b[21;3~".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("f11", true, false, false), false, false),
+            Some(b"\x1b[23;5~".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("f12", true, false, true), false, false),
+            Some(b"\x1b[24;6~".to_vec())
+        );
+        // Modified arrows / Home / End & Tab / Shift+Tab.
+        assert_eq!(
+            translate_pty_key(&make_event("down", false, true, false), false, false),
+            Some(b"\x1b[1;3B".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("home", false, false, true), false, false),
+            Some(b"\x1b[1;2H".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("end", true, false, false), false, false),
+            Some(b"\x1b[1;5F".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("tab", false, false, false), false, false),
+            Some(b"\t".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(&make_event("tab", false, false, true), false, false),
+            Some(b"\x1b[Z".to_vec())
+        );
     }
 
     #[gpui_kit::test]
@@ -4729,12 +6062,12 @@ mod tests {
 
         // Click in the empty scroll area above the composer.
         window.simulate_mouse_down(
-            gpui_kit::point(px(100.), px(100.)),
+            point(px(100.), px(100.)),
             MouseButton::Left,
             gpui_kit::Modifiers::none(),
         );
         window.simulate_mouse_up(
-            gpui_kit::point(px(100.), px(100.)),
+            point(px(100.), px(100.)),
             MouseButton::Left,
             gpui_kit::Modifiers::none(),
         );
@@ -5103,5 +6436,1370 @@ mod tests {
         assert!(!is_gh_pr_mutation("gh pr list"));
         assert!(!is_gh_pr_mutation("gh pr view 42"));
         assert!(!is_gh_pr_mutation("echo gh pr create"));
+    }
+
+    fn attach_write_sink(
+        view: &Entity<TerminalSessionView>,
+        window: &mut gpui_kit::VisualTestContext,
+    ) -> Arc<std::sync::Mutex<Vec<Vec<u8>>>> {
+        let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&writes);
+        view.update(window, |v, _| {
+            v.set_pty_write_sink(move |bytes| {
+                sink.lock_recover().push(bytes.to_vec());
+            });
+        });
+        writes
+    }
+
+    fn attach_resize_sink(
+        view: &Entity<TerminalSessionView>,
+        window: &mut gpui_kit::VisualTestContext,
+    ) -> Arc<std::sync::Mutex<Vec<(u16, u16)>>> {
+        let resizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = Arc::clone(&resizes);
+        view.update(window, |v, _| {
+            v.set_pty_resize_sink(move |rows, cols| {
+                sink.lock_recover().push((rows, cols));
+            });
+        });
+        resizes
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_interactive_command_enters_fullscreen_and_resizes_immediately(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let resizes = attach_resize_sink(&view, window);
+
+        for cmd in [
+            "ssh user@host",
+            "ssh -p 2222 -i key prod",
+            "ssh -t host tmux attach",
+            "ssh -o RequestTTY=force host cmd",
+            "mosh user@box",
+            "slogin alice@bastion",
+            "et dev@server",
+        ] {
+            view.update(window, |v, cx| start_block(v, cmd, cx));
+            window.run_until_parked();
+            view.read_with(window, |v, _| {
+                assert!(v.is_fullscreen_viewport(), "expected fullscreen for {cmd}");
+                assert!(v.ssh_session.is_some(), "expected ssh_session for {cmd}");
+            });
+            end_block(&view, window, cmd, 0);
+        }
+
+        resizes.lock_recover().clear();
+        view.update(window, |v, cx| start_block(v, "ssh user@host", cx));
+        window.run_until_parked();
+        view.update(window, |v, cx| v.resize_pty(42, 120, cx));
+        window.run_until_parked();
+
+        assert!(resizes.lock_recover().contains(&(42, 120)));
+        view.read_with(window, |v, _| {
+            let (rows, cols) = v.fullscreen_parser.screen().size();
+            assert_eq!((rows.get(), cols.get()), (42, 120));
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_aliased_command_promoted_by_foreground_process_probe(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        view.update(window, |v, cx| start_block(v, "prod-box", cx));
+        feed(&view, window, "Welcome to prod\r\n");
+
+        view.read_with(window, |v, _| {
+            assert!(!v.is_fullscreen_viewport());
+            assert!(v.ssh_session.is_none());
+        });
+
+        view.update(window, |v, cx| {
+            v.learn_foreground_programs("blk-prod-box", &["ssh".to_string()], cx);
+        });
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| {
+            assert!(v.is_fullscreen_viewport());
+            let ssh = v.ssh_session.as_ref().expect("promoted ssh session");
+            assert_eq!(ssh.target, "prod-box");
+            assert!(
+                v.fullscreen_parser
+                    .screen()
+                    .contents()
+                    .contains("Welcome to prod")
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_oneshot_commands_stay_inline_in_command_block(cx: &mut gpui_kit::TestAppContext) {
+        let (view, window, _) = view_reporting_running(cx);
+        for cmd in [
+            "ssh host 'ls -la'",
+            "ssh -T host uptime",
+            "ssh -N -L 8080:localhost:80 host",
+            "ssh -G host",
+            "ssh -V",
+        ] {
+            view.update(window, |v, cx| start_block(v, cmd, cx));
+            window.run_until_parked();
+            view.read_with(window, |v, _| {
+                assert!(!v.is_fullscreen_viewport(), "expected inline for {cmd}");
+                assert!(v.ssh_session.is_none(), "expected no ssh_session for {cmd}");
+            });
+            end_block(&view, window, cmd, 0);
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_bar_displays_sanitized_target_and_title_and_toggles_inline_blocks(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        view.update(window, |v, cx| start_block(v, "ssh user@prod.example", cx));
+        feed(&view, window, "\x1b]0;vim \u{202e}— remote\x07");
+
+        view.read_with(window, |v, _| {
+            let ssh = v.ssh_session.as_ref().expect("active ssh");
+            assert_eq!(ssh.target, "user@prod.example");
+            assert_eq!(ssh.title.as_deref(), Some("vim — remote"));
+            assert!(v.is_fullscreen_viewport());
+        });
+
+        view.update(window, |v, cx| v.toggle_ssh_peek_blocks(cx));
+        window.run_until_parked();
+        view.read_with(window, |v, _| {
+            assert!(v.ssh_session.is_some());
+            assert!(!v.is_fullscreen_viewport());
+        });
+
+        view.update(window, |v, cx| v.toggle_ssh_peek_blocks(cx));
+        window.run_until_parked();
+        view.read_with(window, |v, _| {
+            assert!(v.ssh_session.is_some());
+            assert!(v.is_fullscreen_viewport());
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn ctrl_l_sends_0x0c_to_pty_when_running_or_ssh_and_clears_blocks_when_idle(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+
+        // Idle: Ctrl+L clears local blocks without writing to PTY.
+        view.update(window, |v, cx| {
+            start_block(v, "echo hi", cx);
+        });
+        end_block(&view, window, "echo hi", 0);
+        view.read_with(window, |v, _| assert_eq!(v.blocks.len(), 1));
+
+        view.update_in(window, |v, window, cx| v.focus_handle.focus(window, cx));
+        window.simulate_keystrokes("ctrl-l");
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| assert_eq!(v.blocks.len(), 0));
+        assert!(writes.lock_recover().is_empty());
+
+        // Normal running command: Ctrl+L sends 0x0c to PTY and keeps blocks.
+        view.update(window, |v, cx| start_block(v, "cat", cx));
+        view.update_in(window, |v, window, cx| v.focus_handle.focus(window, cx));
+        window.simulate_keystrokes("ctrl-l");
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| assert_eq!(v.blocks.len(), 1));
+        assert_eq!(writes.lock_recover().as_slice(), &[vec![0x0c]]);
+        end_block(&view, window, "cat", 0);
+        writes.lock_recover().clear();
+
+        // Full-screen SSH: Ctrl+L sends 0x0c to PTY and keeps blocks.
+        view.update(window, |v, cx| start_block(v, "ssh prod", cx));
+        view.update_in(window, |v, window, cx| v.focus_handle.focus(window, cx));
+        window.simulate_keystrokes("ctrl-l");
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| assert_eq!(v.blocks.len(), 2));
+        assert_eq!(writes.lock_recover().as_slice(), &[vec![0x0c]]);
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_active_modes_read_from_fullscreen_parser_and_reset_on_clean_exit(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+
+        view.update_in(window, |v, window, cx| {
+            start_block(v, "ssh user@prod", cx);
+            v.focus_handle.focus(window, cx);
+        });
+        feed(&view, window, "\x1b[?2004h\x1b[?1h\x1b[?1000h\x1b[?1006h");
+
+        view.read_with(window, |v, _| {
+            assert!(v.active_bracketed_paste());
+            assert!(v.active_application_cursor());
+            assert_eq!(
+                v.active_mouse_protocol(),
+                (
+                    vt100::MouseProtocolMode::PressRelease,
+                    vt100::MouseProtocolEncoding::Sgr
+                )
+            );
+        });
+
+        // Simulate user interaction, then exit cleanly.
+        window.simulate_keystrokes("a");
+        window.run_until_parked();
+        assert!(writes.lock_recover().iter().any(|b| b == b"a"));
+
+        end_block(&view, window, "ssh user@prod", 0);
+        window.run_until_parked();
+
+        window.update(|window, cx| {
+            let v = view.read(cx);
+            assert!(!v.is_fullscreen_viewport());
+            assert!(v.ssh_session.is_none());
+            assert!(!v.active_bracketed_paste());
+            assert!(!v.active_application_cursor());
+            assert_eq!(v.active_mouse_protocol().0, vt100::MouseProtocolMode::None);
+            assert!(!v.fullscreen_parser.screen().alternate_screen());
+            assert!(v.composer.read(cx).focus_handle(cx).is_focused(window));
+            let last = v.blocks.last().expect("ssh summary block");
+            assert_eq!(last.ssh_ended_target.as_deref(), Some("user@prod"));
+            assert!(!last.has_visible_output);
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_quick_failure_preserves_visible_error_output_in_block(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        view.update(window, |v, cx| start_block(v, "ssh bad@host", cx));
+        feed(
+            &view,
+            window,
+            "ssh: connect to host bad port 22: Connection refused\r\n",
+        );
+        end_block(&view, window, "ssh bad@host", 255);
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| {
+            assert!(!v.is_fullscreen_viewport());
+            assert!(v.ssh_session.is_none());
+            let last = v.blocks.last().expect("failed ssh block");
+            assert!(last.ssh_ended_target.is_none());
+            assert!(last.has_visible_output);
+            assert!(last.output.contains("Connection refused"));
+        });
+    }
+
+    #[test]
+    fn dec_1004_toggles_focus_reporting_in_query_handler() {
+        let mut parser =
+            vt100::Parser::new_with_callbacks(nz(24), nz(80), 0, TerminalQueryHandler::default());
+        assert!(!parser.callbacks().focus_reporting);
+        parser.process(b"\x1b[?1004h");
+        assert!(parser.callbacks().focus_reporting);
+        parser.process(b"\x1b[?1004l");
+        assert!(!parser.callbacks().focus_reporting);
+        parser.process(b"\x1b[?2026;1004h");
+        assert!(parser.callbacks().focus_reporting);
+        assert!(parser.callbacks().sync_output);
+        parser.process(b"\x1b[?1004;2026l");
+        assert!(!parser.callbacks().focus_reporting);
+        assert!(!parser.callbacks().sync_output);
+    }
+
+    #[gpui_kit::test]
+    async fn dec_1004_focus_reporting_writes_focus_events_until_disabled_or_command_ends(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+
+        // Activate and render once so `track_focus` is mounted and `window.is_window_active()` is true.
+        window.update(|window, cx| {
+            use gpui_kit::test::TestWindowExt as _;
+            window.activate_window();
+            window.render_frame(cx);
+        });
+        window.run_until_parked();
+
+        // Start an interactive SSH command and enable DEC 1004 focus reporting.
+        view.update(window, |v, cx| start_block(v, "ssh prod", cx));
+        feed(&view, window, "\x1b[?1004h");
+        writes.lock_recover().clear();
+
+        // Focusing the terminal writes \x1b[I; blurring to composer writes \x1b[O.
+        view.update_in(window, |v, window, cx| v.focus_handle.focus(window, cx));
+        window.run_until_parked();
+        view.update_in(window, |v, window, cx| v.focus_composer(window, cx));
+        window.run_until_parked();
+        view.update_in(window, |v, window, cx| v.focus_handle.focus(window, cx));
+        window.run_until_parked();
+
+        assert_eq!(
+            *writes.lock_recover(),
+            vec![b"\x1b[I".to_vec(), b"\x1b[O".to_vec(), b"\x1b[I".to_vec()]
+        );
+
+        // Disabling DEC 1004 stops focus reporting.
+        writes.lock_recover().clear();
+        feed(&view, window, "\x1b[?1004l");
+        view.update_in(window, |v, window, cx| v.focus_composer(window, cx));
+        window.run_until_parked();
+        view.update_in(window, |v, window, cx| v.focus_handle.focus(window, cx));
+        window.run_until_parked();
+        assert!(writes.lock_recover().is_empty());
+
+        // Re-enabling DEC 1004 and ending the command resets focus reporting.
+        feed(&view, window, "\x1b[?1004h");
+        end_block(&view, window, "ssh prod", 0);
+        window.run_until_parked();
+        writes.lock_recover().clear();
+
+        view.update_in(window, |v, window, cx| v.focus_handle.focus(window, cx));
+        window.run_until_parked();
+        view.update_in(window, |v, window, cx| v.focus_composer(window, cx));
+        window.run_until_parked();
+        assert!(writes.lock_recover().is_empty());
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_fullscreen_cmd_click_opens_osc8_and_wrapped_http_links_and_rejects_unsafe_schemes(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        struct RecordingSystem(Arc<std::sync::Mutex<Vec<String>>>);
+        impl oxide_core::System for RecordingSystem {
+            fn open_url(&self, url: &str) {
+                self.0.lock_recover().push(url.to_string());
+            }
+        }
+
+        let (view, window, _) = view_reporting_running(cx);
+        let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let system = Arc::new(RecordingSystem(Arc::clone(&opened)));
+        window.update(|_, cx| {
+            CoreGlobal::read(cx).core.set_system(system);
+        });
+
+        view.update(window, |v, cx| start_block(v, "ssh user@prod", cx));
+        window.run_until_parked();
+
+        // Render once first so `fullscreen_parser` is sized to the test viewport width before we wrap a URL.
+        let origin = window.update(|window, cx| {
+            use gpui_kit::test::TestWindowExt as _;
+            window.render_frame(cx);
+            window
+                .find(("terminal-alt-container", 104u32))
+                .bounds()
+                .origin
+        });
+
+        // Feed an OSC 8 link, several disallowed OSC 8 links, and a soft-wrapped plain HTTPS URL.
+        let cols = view.read_with(window, |v, _| v.fullscreen_parser.screen().size().1.get());
+        let pad = "a".repeat(usize::from(cols).saturating_add(4));
+        let wrapped_url = format!("https://example.com/{pad}");
+        feed(
+            &view,
+            window,
+            &format!(
+                "\x1b]8;;https://oxide.dev/osc8\x07click here\x1b]8;;\x07\r\n\
+                 \x1b]8;;javascript:alert(1)\x07bad js\x1b]8;;\x07 \
+                 \x1b]8;;file:///etc/passwd\x07bad file\x1b]8;;\x07 \
+                 \x1b]8;;ssh://user@host\x07bad ssh\x1b]8;;\x07\r\n\
+                 {wrapped_url}\r\n"
+            ),
+        );
+        window.update(|window, cx| {
+            use gpui_kit::test::TestWindowExt as _;
+            window.render_frame(cx);
+        });
+        window.run_until_parked();
+        let line_h = px(view.read_with(window, |v, cx| v.current_terminal_line_height(cx)));
+        let cell_w = px(8.0);
+        let mods = crate::terminal::grid_element::link_modifiers();
+
+        let click_cell = |window: &mut gpui_kit::VisualTestContext, row: u32, col: u16| {
+            let pt = point(
+                origin.x + cell_w * f32::from(col) + px(2.0),
+                origin.y + line_h * (row as f32) + px(6.0),
+            );
+            window.simulate_mouse_down(pt, MouseButton::Left, mods);
+            window.simulate_mouse_up(pt, MouseButton::Left, mods);
+            window.run_until_parked();
+        };
+
+        // Row 0, col 2: OSC 8 https:// link.
+        click_cell(&mut *window, 0, 2);
+        // Row 1: disallowed schemes (javascript:, file://, ssh://) are ignored.
+        click_cell(&mut *window, 1, 2);
+        click_cell(&mut *window, 1, 9);
+        click_cell(&mut *window, 1, 18);
+        // Row 3, col 2: continuation row of the soft-wrapped plain https:// URL.
+        click_cell(&mut *window, 3, 2);
+
+        assert_eq!(
+            *opened.lock_recover(),
+            vec!["https://oxide.dev/osc8".to_string(), wrapped_url,]
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn idle_ssh_session_shows_sanitized_target_with_no_working_status(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, running_seen) = view_reporting_running(cx);
+        let statuses = recorded_statuses(&view, window);
+
+        start_and_wait(
+            &view,
+            window,
+            "ssh -i ~/.ssh/id_ed25519 -p 2222 user@prod.example",
+        );
+        feed(&view, window, "user@prod:~$ ");
+
+        let running = running_seen
+            .lock_recover()
+            .clone()
+            .expect("running program for SSH");
+        assert_eq!(running.command, "user@prod.example");
+        assert!(running.agent.is_none());
+        assert!(
+            statuses.lock_recover().is_empty(),
+            "idle SSH without OSC 7501 must not show Working"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn remote_agent_inside_ssh_updates_row_name_and_osc_7501_statuses(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, running_seen) = view_reporting_running(cx);
+        let statuses = recorded_statuses(&view, window);
+
+        start_and_wait(&view, window, "ssh user@prod");
+        // Remote Claude Code sets window title and emits OSC 7501 reports.
+        feed(&view, window, "\x1b]0;✳ Claude: Fix SSH links\x07");
+
+        let running = running_seen
+            .lock_recover()
+            .clone()
+            .expect("running program");
+        assert_eq!(running.agent.map(|a| a.id), Some("claude"));
+        assert_eq!(running.session.as_deref(), Some("Claude: Fix SSH links"));
+
+        feed(&view, window, &report("working"));
+        feed(&view, window, &report("blocked"));
+        feed(&view, window, &report("done"));
+        feed(&view, window, &report("working"));
+        feed(&view, window, &report("error"));
+
+        assert_eq!(
+            *statuses.lock_recover(),
+            [
+                Some(TerminalStatus::Working),
+                Some(TerminalStatus::NeedsInput),
+                Some(TerminalStatus::Done),
+                Some(TerminalStatus::Working),
+                Some(TerminalStatus::Failed),
+            ]
+        );
+    }
+
+    struct FakeSshRunner {
+        mode: FakeSshMode,
+        seen_commands: Arc<std::sync::Mutex<Vec<String>>>,
+        seen_max_bytes: Arc<std::sync::Mutex<Vec<u64>>>,
+    }
+
+    enum FakeSshMode {
+        Complete(Vec<String>),
+        Fail(String),
+        WaitForCancel,
+    }
+
+    impl oxide_core::SshTransferRunner for FakeSshRunner {
+        fn upload_files(
+            &self,
+            ssh_command: &str,
+            items: &[SshUploadItem],
+            max_bytes: u64,
+            cancel: &SshUploadCancel,
+            on_progress: &mut dyn FnMut(SshUploadProgress),
+        ) -> oxide_core::Result<Vec<String>> {
+            self.seen_commands
+                .lock_recover()
+                .push(ssh_command.to_string());
+            self.seen_max_bytes.lock_recover().push(max_bytes);
+            if oxide_core::parse_ssh_upload_target(ssh_command).is_err() {
+                return Err(oxide_core::Error::Terminal(
+                    "Cannot infer SSH target from this command.".into(),
+                ));
+            }
+            on_progress(SshUploadProgress {
+                file_index: 0,
+                file_count: items.len(),
+                file_name: items[0]
+                    .path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_string(),
+                bytes_sent: 512,
+                total_bytes: 1024,
+            });
+            match &self.mode {
+                FakeSshMode::Complete(paths) => {
+                    on_progress(SshUploadProgress {
+                        file_index: items.len().saturating_sub(1),
+                        file_count: items.len(),
+                        file_name: items
+                            .last()
+                            .and_then(|i| i.path.file_name())
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file")
+                            .to_string(),
+                        bytes_sent: 1024,
+                        total_bytes: 1024,
+                    });
+                    Ok(paths.clone())
+                }
+                FakeSshMode::Fail(msg) => Err(oxide_core::Error::Terminal(msg.clone())),
+                FakeSshMode::WaitForCancel => {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !cancel.is_cancelled() && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(oxide_core::Error::Terminal("SSH upload cancelled.".into()))
+                }
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_clipboard_image_paste_streams_and_inserts_bracketed_remote_path(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+        let seen_cmds = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_limits = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let runner = Arc::new(FakeSshRunner {
+            mode: FakeSshMode::Complete(vec![
+                "/run/user/1000/oxide-drops-1000/oxide-1-shot.png".into(),
+            ]),
+            seen_commands: Arc::clone(&seen_cmds),
+            seen_max_bytes: Arc::clone(&seen_limits),
+        });
+        window.update(|_, cx| {
+            let core = &CoreGlobal::read(cx).core;
+            core.set_ssh_transfer_runner(runner);
+            core.set_terminal_settings(oxide_core::TerminalSettings {
+                shell: oxide_core::ShellKind::Default,
+                load_user_config: true,
+                ssh_upload_max_mb: 12,
+            })
+            .unwrap();
+        });
+
+        view.update_in(window, |v, window, cx| {
+            start_block(v, "ssh user@prod", cx);
+            v.focus_handle.focus(window, cx);
+        });
+        feed(&view, window, "\x1b[?2004h");
+
+        let img = Image::from_bytes(ImageFormat::Png, vec![1, 2, 3, 4]);
+        window.write_to_clipboard(ClipboardItem::new_image(&img));
+        view.update_in(window, |v, window, cx| {
+            assert!(v.paste_from_clipboard(window, cx, false));
+        });
+        window.executor().advance_clock(Duration::from_millis(50));
+        window.run_until_parked();
+
+        assert_eq!(seen_cmds.lock_recover().as_slice(), &["ssh user@prod"]);
+        assert_eq!(seen_limits.lock_recover().as_slice(), &[12 * 1024 * 1024]);
+        let all_writes: Vec<u8> = writes.lock_recover().concat();
+        assert_eq!(
+            String::from_utf8_lossy(&all_writes),
+            "\x1b[200~'/run/user/1000/oxide-drops-1000/oxide-1-shot.png' \x1b[201~"
+        );
+        view.read_with(window, |v, _| {
+            assert!(v.ssh_upload.is_none());
+            assert!(v.ssh_upload_error.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_multifile_drop_quotes_remote_paths_and_leaves_local_terminals_unchanged(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+        let runner = Arc::new(FakeSshRunner {
+            mode: FakeSshMode::Complete(vec![
+                "/tmp/oxide-drops-1000/a.png".into(),
+                "/tmp/oxide-drops-1000/b name.txt".into(),
+            ]),
+            seen_commands: Arc::new(std::sync::Mutex::new(Vec::new())),
+            seen_max_bytes: Arc::new(std::sync::Mutex::new(Vec::new())),
+        });
+        window.update(|_, cx| {
+            CoreGlobal::read(cx).core.set_ssh_transfer_runner(runner);
+        });
+
+        // 1. Local terminal: dropped paths insert local paths unchanged.
+        view.update_in(window, |v, window, cx| {
+            start_block(v, "cat", cx);
+            v.insert_dropped_paths(&[PathBuf::from("/local/file.txt")], window, cx);
+        });
+        window.run_until_parked();
+        let local_writes = String::from_utf8_lossy(&writes.lock_recover().concat()).to_string();
+        assert!(local_writes.contains("/local/file.txt"));
+        writes.lock_recover().clear();
+        end_block(&view, window, "cat", 0);
+
+        // 2. Active SSH terminal: dropped paths upload and insert POSIX-quoted remote paths.
+        view.update_in(window, |v, window, cx| {
+            start_block(v, "ssh prod", cx);
+            v.insert_dropped_paths(
+                &[PathBuf::from("/local/a.png"), PathBuf::from("/local/b.txt")],
+                window,
+                cx,
+            );
+        });
+        window.executor().advance_clock(Duration::from_millis(50));
+        window.run_until_parked();
+
+        let ssh_writes = String::from_utf8_lossy(&writes.lock_recover().concat()).to_string();
+        assert_eq!(
+            ssh_writes,
+            "'/tmp/oxide-drops-1000/a.png' '/tmp/oxide-drops-1000/b name.txt' "
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_upload_cancel_aborts_with_zero_pty_bytes(cx: &mut gpui_kit::TestAppContext) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+        let runner = Arc::new(FakeSshRunner {
+            mode: FakeSshMode::WaitForCancel,
+            seen_commands: Arc::new(std::sync::Mutex::new(Vec::new())),
+            seen_max_bytes: Arc::new(std::sync::Mutex::new(Vec::new())),
+        });
+        window.update(|_, cx| {
+            CoreGlobal::read(cx).core.set_ssh_transfer_runner(runner);
+        });
+
+        view.update_in(window, |v, window, cx| {
+            start_block(v, "ssh user@prod", cx);
+            v.insert_dropped_paths(&[PathBuf::from("/local/big.bin")], window, cx);
+            assert!(v.ssh_upload.is_some());
+            v.cancel_ssh_upload(cx);
+            assert!(v.ssh_upload.is_none());
+        });
+        window.run_until_parked();
+
+        assert!(
+            writes.lock_recover().is_empty(),
+            "cancelled upload must write zero bytes to PTY"
+        );
+        view.read_with(window, |v, _| {
+            assert!(v.ssh_upload.is_none());
+            assert!(v.ssh_upload_error.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_upload_error_and_uninferable_target_show_dismissible_card_with_zero_pty_bytes(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+        let runner = Arc::new(FakeSshRunner {
+            mode: FakeSshMode::Fail("Permission denied (publickey)".into()),
+            seen_commands: Arc::new(std::sync::Mutex::new(Vec::new())),
+            seen_max_bytes: Arc::new(std::sync::Mutex::new(Vec::new())),
+        });
+        window.update(|_, cx| {
+            CoreGlobal::read(cx).core.set_ssh_transfer_runner(runner);
+        });
+
+        // 1. Runner failure shows dismissible error card and writes zero bytes.
+        view.update_in(window, |v, window, cx| {
+            start_block(v, "ssh user@prod", cx);
+            v.insert_dropped_paths(&[PathBuf::from("/local/shot.png")], window, cx);
+        });
+        window.executor().advance_clock(Duration::from_millis(50));
+        window.run_until_parked();
+        assert!(writes.lock_recover().is_empty());
+        view.update(window, |v, cx| {
+            assert!(
+                v.ssh_upload_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Permission denied"))
+            );
+            v.dismiss_ssh_upload_error(cx);
+            assert!(v.ssh_upload_error.is_none());
+        });
+        end_block(&view, window, "ssh user@prod", 0);
+
+        // 2. Opaque wrapper promoted via process probe fails honestly with zero PTY bytes.
+        view.update_in(window, |v, window, cx| {
+            start_block(v, "prod-box", cx);
+            v.learn_foreground_programs("blk-prod-box", &["ssh".to_string()], cx);
+            assert!(v.ssh_session.is_some());
+            v.insert_dropped_paths(&[PathBuf::from("/local/shot.png")], window, cx);
+        });
+        window.executor().advance_clock(Duration::from_millis(50));
+        window.run_until_parked();
+        assert!(writes.lock_recover().is_empty());
+        view.read_with(window, |v, _| {
+            assert!(
+                v.ssh_upload_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("Cannot infer SSH target"))
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_fullscreen_retains_10k_scrollback_and_scrolls_subpixel_with_jump_and_snap(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+
+        view.update_in(window, |v, window, cx| {
+            start_block(v, "ssh user@prod", cx);
+            v.focus_handle.focus(window, cx);
+        });
+        window.run_until_parked();
+
+        // Feed > 10,000 lines to verify primary-screen scrollback retention.
+        let mut bulk = String::with_capacity(10_500 * 12);
+        for i in 0..10_500 {
+            use std::fmt::Write as _;
+            writeln!(bulk, "line-{i:05}\r").unwrap();
+        }
+        feed(&view, window, &bulk);
+
+        view.read_with(window, |v, _| {
+            assert!(
+                v.fullscreen_parser.screen().scrollback_len() >= 10_000,
+                "expected >= 10,000 scrollback lines, got {}",
+                v.fullscreen_parser.screen().scrollback_len()
+            );
+            assert!(!v.is_fullscreen_scrolled_up());
+        });
+
+        // Sub-pixel trackpad scroll tracks 1:1 and exposes Jump to bottom.
+        view.update(window, |v, cx| {
+            v.scroll_fullscreen(
+                TerminalGridScroll {
+                    delta_px: 37.5,
+                    line_height: 16.0,
+                    is_pixels: true,
+                    row: 0,
+                    col: 0,
+                },
+                cx,
+            );
+        });
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| {
+            assert!((v.fullscreen_scroll_offset_px - 37.5).abs() < 1e-4);
+            assert!(v.is_fullscreen_scrolled_up());
+        });
+
+        // Clicking Jump to bottom returns to live bottom.
+        view.update(window, |v, cx| v.snap_fullscreen_to_bottom(cx));
+        window.run_until_parked();
+        view.read_with(window, |v, _| {
+            assert_eq!(v.fullscreen_scroll_offset_px, 0.0);
+            assert!(!v.is_fullscreen_scrolled_up());
+        });
+
+        // Scroll up again, then type a keystroke -> snaps back to bottom and writes key to PTY.
+        view.update(window, |v, cx| {
+            v.scroll_fullscreen(
+                TerminalGridScroll {
+                    delta_px: 22.25,
+                    line_height: 16.0,
+                    is_pixels: true,
+                    row: 0,
+                    col: 0,
+                },
+                cx,
+            );
+        });
+        window.run_until_parked();
+        view.read_with(window, |v, _| assert!(v.is_fullscreen_scrolled_up()));
+
+        window.simulate_keystrokes("a");
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| {
+            assert_eq!(v.fullscreen_scroll_offset_px, 0.0);
+            assert!(!v.is_fullscreen_scrolled_up());
+        });
+        assert!(writes.lock_recover().iter().any(|b| b == b"a"));
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_nested_alternate_screen_preserves_scrollback_and_routes_mouse_and_wheel(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+
+        view.update_in(window, |v, window, cx| {
+            start_block(v, "ssh user@prod", cx);
+            v.focus_handle.focus(window, cx);
+        });
+        let mut primary = String::new();
+        for i in 0..120 {
+            use std::fmt::Write as _;
+            writeln!(primary, "primary-{i:03}\r").unwrap();
+        }
+        feed(&view, window, &primary);
+
+        let sb_before =
+            view.read_with(window, |v, _| v.fullscreen_parser.screen().scrollback_len());
+        assert!(sb_before >= 50);
+
+        view.update(window, |v, cx| {
+            v.scroll_fullscreen(
+                TerminalGridScroll {
+                    delta_px: 48.0,
+                    line_height: 16.0,
+                    is_pixels: true,
+                    row: 0,
+                    col: 0,
+                },
+                cx,
+            );
+        });
+        window.run_until_parked();
+
+        // Enter nested alternate-screen TUI (1049h): primary scrollback is hidden, wheel sends arrows.
+        feed(&view, window, "\x1b[?1049hTUI-SCREEN\r\n");
+        view.read_with(window, |v, _| {
+            assert!(v.fullscreen_parser.screen().alternate_screen());
+            assert!(!v.is_fullscreen_scrolled_up());
+        });
+
+        writes.lock_recover().clear();
+        view.update(window, |v, cx| {
+            v.scroll_fullscreen(
+                TerminalGridScroll {
+                    delta_px: 32.0,
+                    line_height: 16.0,
+                    is_pixels: false,
+                    row: 2,
+                    col: 3,
+                },
+                cx,
+            );
+        });
+        window.run_until_parked();
+        assert_eq!(
+            writes.lock_recover().as_slice(),
+            &[b"\x1b[A\x1b[A".to_vec()]
+        );
+
+        // Enable SGR mouse reporting (AnyMotion 1003h + SGR 1006h): clicks, drags, and wheel forward.
+        feed(&view, window, "\x1b[?1003h\x1b[?1006h");
+        writes.lock_recover().clear();
+        view.update_in(window, |v, window, cx| {
+            v.handle_mouse_event(
+                TerminalMouseKind::Down(MouseButton::Left),
+                4,
+                9,
+                gpui_kit::Modifiers::default(),
+                window,
+                cx,
+            );
+            v.handle_mouse_event(
+                TerminalMouseKind::Move(Some(MouseButton::Left)),
+                5,
+                10,
+                gpui_kit::Modifiers::default(),
+                window,
+                cx,
+            );
+            v.handle_mouse_event(
+                TerminalMouseKind::Up(MouseButton::Left),
+                5,
+                10,
+                gpui_kit::Modifiers::default(),
+                window,
+                cx,
+            );
+            v.scroll_fullscreen(
+                TerminalGridScroll {
+                    delta_px: 16.0,
+                    line_height: 16.0,
+                    is_pixels: false,
+                    row: 5,
+                    col: 10,
+                },
+                cx,
+            );
+        });
+        window.run_until_parked();
+        assert_eq!(
+            writes.lock_recover().as_slice(),
+            &[
+                b"\x1b[<0;10;5M".to_vec(),
+                b"\x1b[<32;11;6M".to_vec(),
+                b"\x1b[<0;11;6m".to_vec(),
+                b"\x1b[<64;11;6M".to_vec(),
+            ]
+        );
+
+        // Exit nested alternate-screen TUI (1049l): stays in full-screen SSH and restores scrollback.
+        feed(&view, window, "\x1b[?1003l\x1b[?1006l\x1b[?1049l");
+        view.read_with(window, |v, _| {
+            assert!(!v.fullscreen_parser.screen().alternate_screen());
+            assert!(v.is_fullscreen_viewport());
+            assert!(v.ssh_session.is_some());
+            assert_eq!(v.fullscreen_parser.screen().scrollback_len(), sb_before);
+            assert!(
+                v.fullscreen_parser
+                    .screen()
+                    .contents()
+                    .contains("primary-079")
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn keyboard_scroll_jumps_ease_and_cancel_on_reversal_or_typing_in_both_modes(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let _writes = attach_write_sink(&view, window);
+
+        // 1. Full-screen SSH mode: Shift+PageUp / Shift+PageDown / Shift+Home / Shift+End.
+        view.update_in(window, |v, window, cx| {
+            start_block(v, "ssh user@prod", cx);
+            v.focus_handle.focus(window, cx);
+        });
+        let mut bulk = String::new();
+        for i in 0..200 {
+            use std::fmt::Write as _;
+            writeln!(bulk, "row-{i:03}\r").unwrap();
+        }
+        feed(&view, window, &bulk);
+
+        window.simulate_keystrokes("shift-pageup");
+        view.read_with(window, |v, _| {
+            assert!(!v.fullscreen_scroll_ease.is_idle());
+        });
+        for _ in 0..4 {
+            window.executor().advance_clock(Duration::from_millis(16));
+            window.update(|w, cx| {
+                w.simulate_next_frame(cx);
+            });
+            window.run_until_parked();
+        }
+        view.read_with(window, |v, _| {
+            assert!(v.fullscreen_scroll_offset_px > 0.0);
+        });
+
+        // Direction reversal cancels prior ease and scrolls back down.
+        let before_rev = view.read_with(window, |v, _| v.fullscreen_scroll_offset_px);
+        window.simulate_keystrokes("shift-pagedown");
+        for _ in 0..4 {
+            window.executor().advance_clock(Duration::from_millis(16));
+            window.update(|w, cx| {
+                w.simulate_next_frame(cx);
+            });
+            window.run_until_parked();
+        }
+        view.read_with(window, |v, _| {
+            assert!(v.fullscreen_scroll_offset_px < before_rev);
+        });
+
+        // Shift+Home eases to top, typing cancels and snaps to live bottom.
+        window.simulate_keystrokes("shift-home");
+        view.read_with(window, |v, _| {
+            assert!(!v.fullscreen_scroll_ease.is_idle());
+        });
+        window.simulate_keystrokes("x");
+        window.run_until_parked();
+        view.read_with(window, |v, _| {
+            assert!(v.fullscreen_scroll_ease.is_idle());
+            assert_eq!(v.fullscreen_scroll_offset_px, 0.0);
+        });
+
+        // 2. Normal inline mode: Shift+PageUp eases inline_scroll_ease and cancels on typing.
+        end_block(&view, window, "ssh user@prod", 0);
+        window.run_until_parked();
+        for i in 0..40 {
+            let cmd = format!("echo {i}");
+            view.update(window, |v, cx| start_block(v, &cmd, cx));
+            feed(&view, window, &format!("output-{i}\r\noutput-{i}-b\r\n"));
+            end_block(&view, window, &cmd, 0);
+        }
+        window.run_until_parked();
+
+        view.update_in(window, |v, window, cx| {
+            v.scroll_handle.scroll_to_bottom();
+            v.focus_handle.focus(window, cx);
+        });
+        window.run_until_parked();
+
+        window.simulate_keystrokes("shift-pageup");
+        view.read_with(window, |v, _| {
+            assert!(!v.inline_scroll_ease.is_idle());
+        });
+        window.simulate_keystrokes("z");
+        window.run_until_parked();
+        view.read_with(window, |v, _| {
+            assert!(v.inline_scroll_ease.is_idle());
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn fullscreen_ssh_scrollback_drag_selection_and_copy_at_fractional_offset(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+
+        view.update_in(window, |v, window, cx| {
+            v.focus_handle.focus(window, cx);
+            start_block(v, "ssh prod.example.com", cx);
+        });
+        let mut out = String::new();
+        for i in 0..80 {
+            out.push_str(&format!("ssh-row-{i:02} payload\r\n"));
+        }
+        feed(&view, window, &out);
+
+        let (line_h, sb_len) = view.read_with(window, |v, cx| {
+            assert!(v.is_fullscreen_viewport());
+            assert!(!v.fullscreen_parser.screen().alternate_screen());
+            (
+                v.current_terminal_line_height(cx),
+                v.fullscreen_parser.screen().scrollback_len(),
+            )
+        });
+        assert!(sb_len > 10);
+
+        // Scroll up to a fractional sub-pixel offset (3.5 lines above bottom).
+        view.update(window, |v, cx| {
+            v.fullscreen_scroll_offset_px = line_h * 3.5;
+            cx.notify();
+        });
+        window.run_until_parked();
+
+        // Drag-select across the visible top scrollback row (below the 28px SSH strip).
+        let start_pt = point(px(2.), px(34.));
+        let end_pt = point(px(160.), px(34.));
+        window.simulate_mouse_down(start_pt, MouseButton::Left, gpui_kit::Modifiers::none());
+        window.simulate_mouse_move(end_pt, Some(MouseButton::Left), gpui_kit::Modifiers::none());
+        window.simulate_mouse_up(end_pt, MouseButton::Left, gpui_kit::Modifiers::none());
+        window.run_until_parked();
+
+        let sel = view.read_with(window, |v, _| v.fullscreen_selection);
+        assert!(
+            sel.is_some(),
+            "drag in scrolled SSH viewport should set selection"
+        );
+        let (start_cell, _) = sel.unwrap();
+        assert!(
+            (start_cell.0 as usize) < sb_len,
+            "selection row {} should be in scrollback (< {})",
+            start_cell.0,
+            sb_len
+        );
+
+        // Copy with Ctrl+Shift+C.
+        window.simulate_keystrokes("ctrl-shift-c");
+        window.run_until_parked();
+
+        let copied = cx
+            .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .unwrap_or_default();
+        assert!(
+            copied.contains("ssh-row-"),
+            "copied text from scrolled-back SSH viewport should contain row text, got {copied:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn double_and_triple_click_select_word_and_line_in_fullscreen_and_block_grids(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+
+        // 1. Full-screen SSH grid: double-click selects word, triple-click selects full line.
+        view.update_in(window, |v, window, cx| {
+            v.focus_handle.focus(window, cx);
+            start_block(v, "ssh prod.example.com", cx);
+        });
+        feed(
+            &view,
+            window,
+            "commit a1b2c3d /var/log/syslog 192.168.1.10\r\n",
+        );
+
+        // Double-click inside `a1b2c3d` on row 0 (below 28px SSH strip).
+        let sha_pt = point(px(72.), px(36.));
+        window.simulate_event(MouseDownEvent {
+            position: sha_pt,
+            modifiers: gpui_kit::Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        window.simulate_mouse_up(sha_pt, MouseButton::Left, gpui_kit::Modifiers::none());
+        window.run_until_parked();
+
+        window.simulate_keystrokes("ctrl-shift-c");
+        window.run_until_parked();
+        let word = window
+            .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .unwrap_or_default();
+        assert_eq!(word, "a1b2c3d");
+
+        // Triple-click on row 0 selects the full logical line.
+        window.simulate_event(MouseDownEvent {
+            position: sha_pt,
+            modifiers: gpui_kit::Modifiers::none(),
+            button: MouseButton::Left,
+            click_count: 3,
+            first_mouse: false,
+        });
+        window.simulate_mouse_up(sha_pt, MouseButton::Left, gpui_kit::Modifiers::none());
+        window.run_until_parked();
+
+        window.simulate_keystrokes("ctrl-shift-c");
+        window.run_until_parked();
+        let line = window
+            .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .unwrap_or_default();
+        assert_eq!(line, "commit a1b2c3d /var/log/syslog 192.168.1.10");
+
+        // 2. Inline Command block grid: double-click and triple-click also work.
+        end_block(&view, window, "ssh prod.example.com", 0);
+        view.update(window, |v, cx| start_block(v, "echo test", cx));
+        feed(&view, window, "hello_world 10.0.0.1\r\n");
+        end_block(&view, window, "echo test", 0);
+        window.run_until_parked();
+
+        let block_sel = view.update(window, |v, _| {
+            use crate::terminal::grid_element::{logical_line_selection_at, word_selection_at};
+            let block = v.blocks.last_mut().expect("block");
+            let mut screen = block
+                .screen_cache
+                .as_ref()
+                .expect("compacted block screen_cache")
+                .borrow()
+                .clone();
+            let word_sel = word_selection_at(&mut screen, 0, 14).expect("block word");
+            let word_txt = selected_text(&mut screen, word_sel);
+            let line_sel = logical_line_selection_at(&mut screen, 0).expect("block line");
+            let line_txt = selected_text(&mut screen, line_sel);
+            (word_txt, line_txt)
+        });
+        assert_eq!(block_sel.0, "10.0.0.1");
+        assert_eq!(block_sel.1, "hello_world 10.0.0.1");
+    }
+
+    #[gpui_kit::test]
+    async fn shift_bypass_mouse_reporting_and_fullscreen_context_menu_actions(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+
+        view.update_in(window, |v, window, cx| {
+            v.focus_handle.focus(window, cx);
+            start_block(v, "ssh prod.example.com", cx);
+        });
+        let mut out = String::new();
+        for i in 0..40 {
+            out.push_str(&format!("mouse-row-{i:02} content\r\n"));
+        }
+        // Enable SGR mouse reporting (1003 + 1006).
+        out.push_str("\x1b[?1003h\x1b[?1006h");
+        feed(&view, window, &out);
+
+        // Shift+Click & Shift+Drag bypasses remote mouse reporting and selects locally.
+        let p1 = point(px(12.), px(34.));
+        let p2 = point(px(120.), px(34.));
+        window.simulate_mouse_down(p1, MouseButton::Left, gpui_kit::Modifiers::shift());
+        window.simulate_mouse_move(p2, Some(MouseButton::Left), gpui_kit::Modifiers::shift());
+        window.simulate_mouse_up(p2, MouseButton::Left, gpui_kit::Modifiers::shift());
+        window.run_until_parked();
+
+        assert!(
+            oxide_core::LockExt::lock_recover(&*writes).is_empty(),
+            "Shift+Click/Drag must not forward mouse events to PTY"
+        );
+        assert!(
+            view.read_with(window, |v, _| v.fullscreen_selection.is_some()),
+            "Shift+Drag should set local fullscreen_selection"
+        );
+
+        // Shift+Right-Click does not forward to PTY (opens Oxide's context menu instead).
+        window.simulate_mouse_down(p1, MouseButton::Right, gpui_kit::Modifiers::shift());
+        window.simulate_mouse_up(p1, MouseButton::Right, gpui_kit::Modifiers::shift());
+        window.run_until_parked();
+        assert!(
+            oxide_core::LockExt::lock_recover(&*writes).is_empty(),
+            "Shift+Right-Click must not forward mouse events to PTY"
+        );
+
+        // Context menu actions: Jump to bottom & Clear scrollback.
+        view.update(window, |v, cx| {
+            v.fullscreen_scroll_offset_px = 40.0;
+            v.snap_fullscreen_to_bottom(cx);
+            assert_eq!(v.fullscreen_scroll_offset_px, 0.0);
+
+            v.fullscreen_scroll_offset_px = 40.0;
+            v.clear_fullscreen_scrollback(cx);
+            assert_eq!(v.fullscreen_scroll_offset_px, 0.0);
+            assert_eq!(v.fullscreen_parser.screen().scrollback_len(), 0);
+            assert!(v.fullscreen_selection.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn paste_shortcuts_middle_click_bracketed_normalization_and_chunking(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        // Unit check: line ending normalization & ESC/C1 stripping.
+        assert_eq!(encode_pty_paste("a\r\nb\nc", false), b"a\rb\rc");
+        assert_eq!(
+            encode_pty_paste("a\x1b[201~\u{0085}\u{009b}b\r\nc", true),
+            b"\x1b[200~a[201~b\rc\x1b[201~"
+        );
+
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+
+        view.update_in(window, |v, window, cx| {
+            v.focus_handle.focus(window, cx);
+            start_block(v, "ssh prod.example.com", cx);
+        });
+        // Enable bracketed paste on primary-screen SSH parser.
+        feed(&view, window, "\x1b[?2004hready\r\n");
+
+        // 1. Shift+Insert pastes with bracketed markers & normalized line endings.
+        window.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("line1\r\nline2".into()));
+        });
+        window.simulate_keystrokes("shift-insert");
+        window.run_until_parked();
+        {
+            let guard = oxide_core::LockExt::lock_recover(&*writes);
+            assert_eq!(
+                guard.concat(),
+                b"\x1b[200~line1\rline2\x1b[201~",
+                "Shift+Insert should paste with bracketed markers"
+            );
+        }
+
+        // 2. Middle-click pastes when mouse reporting is off.
+        oxide_core::LockExt::lock_recover(&*writes).clear();
+        window.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("mid".into()));
+        });
+        let pt = point(px(40.), px(40.));
+        window.simulate_mouse_down(pt, MouseButton::Middle, gpui_kit::Modifiers::none());
+        window.simulate_mouse_up(pt, MouseButton::Middle, gpui_kit::Modifiers::none());
+        window.run_until_parked();
+        {
+            let guard = oxide_core::LockExt::lock_recover(&*writes);
+            assert_eq!(guard.concat(), b"\x1b[200~mid\x1b[201~");
+        }
+
+        // 3. Large paste (> 4 KiB) is chunked into bounded <= 4096-byte chunks in FIFO order.
+        oxide_core::LockExt::lock_recover(&*writes).clear();
+        let large = "X".repeat(10_000);
+        window.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(large.clone()));
+        });
+        window.simulate_keystrokes("ctrl-shift-v");
+        window.run_until_parked();
+        {
+            let guard = oxide_core::LockExt::lock_recover(&*writes);
+            assert!(
+                guard.len() >= 3,
+                "10 KiB paste should be split into >= 3 chunks, got {}",
+                guard.len()
+            );
+            assert!(
+                guard.iter().all(|c| c.len() <= PTY_PASTE_CHUNK_BYTES),
+                "every chunk must be <= {PTY_PASTE_CHUNK_BYTES} bytes"
+            );
+            let expected = encode_pty_paste(&large, true);
+            assert_eq!(guard.concat(), expected);
+        }
+    }
+
+    #[gpui_kit::test]
+    async fn osc52_write_only_updates_clipboard_and_rejects_reads_and_oversized(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use base64::Engine as _;
+
+        // Unit checks on decode_osc52_clipboard:
+        assert_eq!(
+            decode_osc52_clipboard(b"SGVsbG8=").as_deref(),
+            Some("Hello")
+        );
+        assert_eq!(decode_osc52_clipboard(b"SGVsbG8").as_deref(), Some("Hello"));
+        assert_eq!(decode_osc52_clipboard(b"!!!invalid!!!"), None);
+        // Invalid UTF-8 (`0xff, 0xfe`) -> `/+4=`
+        assert_eq!(decode_osc52_clipboard(b"/+4="), None);
+        // Oversized (> 1 MiB decoded) is rejected.
+        let over = vec![b'A'; OSC52_MAX_DECODED_BYTES + 1];
+        let over_b64 = base64::engine::general_purpose::STANDARD.encode(&over);
+        assert_eq!(decode_osc52_clipboard(over_b64.as_bytes()), None);
+
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+
+        view.update(window, |v, cx| start_block(v, "ssh prod.example.com", cx));
+
+        // 1. BEL-terminated OSC 52 write updates local OS clipboard.
+        feed(&view, window, "\x1b]52;c;dG11eC1jb3B5\x07");
+        let clip_bel = window
+            .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .unwrap_or_default();
+        assert_eq!(clip_bel, "tmux-copy");
+
+        // 2. ST-terminated OSC 52 write updates local OS clipboard.
+        feed(&view, window, "\x1b]52;p;bmVvdmltLXN0\x1b\\");
+        let clip_st = window
+            .update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .unwrap_or_default();
+        assert_eq!(clip_st, "neovim-st");
+
+        // 3. OSC 52 read queries (`?`) are unconditionally rejected with 0 bytes written to PTY.
+        feed(&view, window, "\x1b]52;c;?\x07\x1b]52;;?\x1b\\");
+        assert!(
+            oxide_core::LockExt::lock_recover(&*writes).is_empty(),
+            "OSC 52 read queries must write zero bytes back to PTY"
+        );
+        // Clipboard remains unchanged after read queries or oversized payloads.
+        let over_seq = format!("\x1b]52;c;{over_b64}\x07");
+        feed(&view, window, &over_seq);
+        let clip_after = cx
+            .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .unwrap_or_default();
+        assert_eq!(clip_after, "neovim-st");
     }
 }
