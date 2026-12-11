@@ -22,12 +22,13 @@ use gpui_kit::component::{
     StyledExt as _, h_flex, scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp, ClipboardEntry, ClipboardItem,
-    Context, Div, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable as _, FontWeight,
-    Hsla, Image, ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement as _, Render, Rgba, ScrollEvent, ScrollHandle, Stateful,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
-    deferred, div, img, point, prelude::FluentBuilder as _, px,
+    Anchor, AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp, ClipboardEntry,
+    ClipboardItem, Context, Div, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable as _,
+    FontWeight, Hsla, Image, ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, ParentElement as _, Render, Rgba, ScrollEvent, ScrollHandle,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    TestSupportExt as _, Window, anchored, deferred, div, img, point, prelude::FluentBuilder as _,
+    px,
 };
 use oxide_core::{
     BranchChoice, LockExt as _, SshUploadCancel, SshUploadItem, SshUploadProgress, TerminalBranch,
@@ -160,6 +161,10 @@ pub struct CommandBlock {
     pub wrapped_cols: u16,
     /// Where a drag that selects in this block started.
     pub drag_anchor: Rc<Cell<Option<(u32, u16)>>>,
+    /// Cell where a plain click on a link started, cleared on drag/move.
+    pub link_hint_anchor: Rc<Cell<Option<(u32, u16)>>>,
+    /// Last link-hover state observed by `MouseMoveEvent` for this block's grid.
+    pub link_hover_state: Rc<Cell<bool>>,
     /// Per-row shaped line cache for 120Hz scrolling of static blocks.
     pub line_cache: LineShapeCache,
 }
@@ -198,6 +203,8 @@ impl CommandBlock {
             content_rows: 1,
             wrapped_cols: cols,
             drag_anchor: Rc::new(Cell::new(None)),
+            link_hint_anchor: Rc::new(Cell::new(None)),
+            link_hover_state: Rc::new(Cell::new(false)),
             line_cache: Rc::new(RefCell::new(TerminalLineCache::default())),
         }
     }
@@ -245,6 +252,8 @@ impl CommandBlock {
             content_rows,
             wrapped_cols: cols,
             drag_anchor: Rc::new(Cell::new(None)),
+            link_hint_anchor: Rc::new(Cell::new(None)),
+            link_hover_state: Rc::new(Cell::new(false)),
             line_cache: Rc::new(RefCell::new(TerminalLineCache::default())),
         }
     }
@@ -772,6 +781,8 @@ pub struct TerminalSessionView {
     fullscreen_selection: Option<((u32, u16), (u32, u16))>,
     link_hint: Option<TerminalLinkHint>,
     drag_anchor: Rc<Cell<Option<(u32, u16)>>>,
+    link_hint_anchor: Rc<Cell<Option<(u32, u16)>>>,
+    link_hover_state: Rc<Cell<bool>>,
     mouse_track: MouseTrackState,
     scroll_handle: ScrollHandle,
     /// The candidates Tab offered for the command line's word, while they are open.
@@ -1184,6 +1195,8 @@ impl TerminalSessionView {
             fullscreen_selection: None,
             link_hint: None,
             drag_anchor: Rc::new(Cell::new(None)),
+            link_hint_anchor: Rc::new(Cell::new(None)),
+            link_hover_state: Rc::new(Cell::new(false)),
             mouse_track: Rc::new(RefCell::new(TerminalMouseTrack::default())),
             scroll_handle: ScrollHandle::new(),
             completion: None,
@@ -4369,6 +4382,8 @@ impl Render for TerminalSessionView {
                 let view_ctx_fs = view_entity.clone();
                 let sel = self.fullscreen_selection;
                 let anchor = self.drag_anchor.clone();
+                let link_hint_anchor = self.link_hint_anchor.clone();
+                let link_hover_state = self.link_hover_state.clone();
                 let mouse_track = self.mouse_track.clone();
                 let osc8_links = Rc::new(
                     self.fullscreen_parser
@@ -4441,6 +4456,8 @@ impl Render for TerminalSessionView {
                             .show_cursor(true)
                             .selection(sel)
                             .drag_anchor(anchor)
+                            .link_hint_anchor(link_hint_anchor)
+                            .link_hover_state(link_hover_state)
                             .mouse_track(mouse_track)
                             .osc8_links(osc8_links)
                             .on_resize(move |rows, cols, cx| {
@@ -4486,6 +4503,14 @@ impl Render for TerminalSessionView {
                                 move |target, pos, _, cx| {
                                     view_hint.update(cx, |this, cx| {
                                         this.handle_link_hint(target, pos, cx);
+                                    });
+                                }
+                            })
+                            .on_link_hover({
+                                let view_hover = view_entity.clone();
+                                move |_, _, cx| {
+                                    view_hover.update(cx, |_, cx| {
+                                        cx.notify();
                                     });
                                 }
                             })
@@ -4688,6 +4713,8 @@ impl Render for TerminalSessionView {
                                 let block_token = block.token.clone();
                                 let has_output = block.has_visible_output;
                                 let anchor = block.drag_anchor.clone();
+                                let link_hint_anchor = block.link_hint_anchor.clone();
+                                let link_hover_state = block.link_hover_state.clone();
 
                                 v_flex()
                                     .w_full()
@@ -4878,6 +4905,8 @@ impl Render for TerminalSessionView {
                                                     .failed(failed)
                                                     .selection(block.selection)
                                                     .drag_anchor(anchor)
+                                                    .link_hint_anchor(link_hint_anchor)
+                                                    .link_hover_state(link_hover_state)
                                                     .line_cache(Rc::clone(&block.line_cache))
                                                     .on_selection(move |next_sel, cx| {
                                                         view_sel.update(cx, |this, cx| {
@@ -4911,6 +4940,14 @@ impl Render for TerminalSessionView {
                                                                 this.handle_link_hint(
                                                                     target, pos, cx,
                                                                 );
+                                                            });
+                                                        }
+                                                    })
+                                                    .on_link_hover({
+                                                        let view_hover = view_entity.clone();
+                                                        move |_, _, cx| {
+                                                            view_hover.update(cx, |_, cx| {
+                                                                cx.notify();
                                                             });
                                                         }
                                                     })
@@ -5272,19 +5309,23 @@ impl TerminalSessionView {
         cx: &Context<Self>,
     ) -> AnyElement {
         const MAX_WIDTH: f32 = 340.0;
-        const EST_HEIGHT: f32 = 58.0;
         const MARGIN: f32 = 12.0;
         const OFFSET_Y: f32 = 14.0;
 
         let viewport = window.viewport_size();
-        let max_x = (f32::from(viewport.width) - MAX_WIDTH - MARGIN).max(MARGIN);
-        let x = f32::from(hint.position.x).clamp(MARGIN, max_x);
+        let x = f32::from(hint.position.x)
+            .clamp(MARGIN, (f32::from(viewport.width) - MARGIN).max(MARGIN));
         let click_y = f32::from(hint.position.y);
-        let max_y = (f32::from(viewport.height) - EST_HEIGHT - MARGIN).max(MARGIN);
-        let y = if click_y - EST_HEIGHT - OFFSET_Y >= MARGIN {
-            click_y - EST_HEIGHT - OFFSET_Y
+        let place_above = click_y > 90.0;
+        let anchor = if place_above {
+            Anchor::BottomLeft
         } else {
-            (click_y + OFFSET_Y).min(max_y)
+            Anchor::TopLeft
+        };
+        let y = if place_above {
+            click_y - OFFSET_Y
+        } else {
+            click_y + OFFSET_Y
         };
         let modifier_label = if cfg!(target_os = "macos") {
             "⌘"
@@ -5293,76 +5334,79 @@ impl TerminalSessionView {
         };
 
         deferred(
-            v_flex()
-                .id(("terminal-link-hint-popover", self.tab_id))
-                .test_support()
-                .occlude()
-                .absolute()
-                .left(px(x))
-                .top(px(y))
-                .min_w(px(210.))
-                .max_w(px(MAX_WIDTH))
-                .px(px(10.))
-                .py(px(8.))
-                .gap(px(6.))
-                .bg(cx.theme().popover)
-                .border_1()
-                .border_color(cx.theme().border)
-                .rounded(cx.theme().radius_lg)
-                .shadow_lg()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    if this.link_hint.take().is_some() {
-                        cx.notify();
-                    }
-                }))
+            anchored()
+                .position(point(px(x), px(y)))
+                .anchor(anchor)
+                .snap_to_window_with_margin(px(MARGIN))
                 .child(
-                    h_flex()
-                        .items_center()
+                    v_flex()
+                        .id(("terminal-link-hint-popover", self.tab_id))
+                        .test_support()
+                        .occlude()
+                        .min_w(px(210.))
+                        .max_w(px(MAX_WIDTH))
+                        .px(px(10.))
+                        .py(px(8.))
                         .gap(px(6.))
-                        .min_w_0()
-                        .child(
-                            Icon::new(IconName::ExternalLink)
-                                .size(px(12.))
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(cx.theme().popover_foreground)
-                                .child(hint.display),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.))
+                        .bg(cx.theme().popover)
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .rounded(cx.theme().radius_lg)
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            if this.link_hint.take().is_some() {
+                                cx.notify();
+                            }
+                        }))
                         .child(
                             h_flex()
                                 .items_center()
-                                .gap(px(4.))
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(Kbd::label(modifier_label))
-                                .child("Click to open"),
+                                .gap(px(6.))
+                                .min_w_0()
+                                .child(
+                                    Icon::new(IconName::ExternalLink)
+                                        .size(px(12.))
+                                        .text_color(cx.theme().muted_foreground),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(cx.theme().popover_foreground)
+                                        .child(hint.display),
+                                ),
                         )
                         .child(
-                            Button::new(("terminal-link-hint-open", self.tab_id))
-                                .outline()
-                                .xsmall()
-                                .h(px(20.))
-                                .px(px(8.))
-                                .label("Open")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_link_hint(window, cx);
-                                })),
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(Kbd::label(modifier_label))
+                                        .child("Click to open"),
+                                )
+                                .child(
+                                    Button::new(("terminal-link-hint-open", self.tab_id))
+                                        .outline()
+                                        .xsmall()
+                                        .h(px(20.))
+                                        .px(px(8.))
+                                        .label("Open")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_link_hint(window, cx);
+                                        })),
+                                ),
                         ),
                 ),
         )
