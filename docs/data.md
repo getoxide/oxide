@@ -70,6 +70,7 @@ Small app-level facts as text rows. Only the keys below exist; a new key needs a
 | Key | Value | Status | Written when |
 | --- | --- | --- | --- |
 | `app_state.terminal_settings` | JSON `{"shell": ..., "loadUserConfig": bool}`; `shell` is `default`, `zsh`, `bash`, `powershell` or `pwsh`, and must be supported on this OS (ADR-0016) or the default is used. Default: `{"shell":"default","loadUserConfig":true}` | Live; read by `terminal_settings` (type `TerminalSettings`, `crates/oxide-core/src/lib.rs`; `ShellKind`, `crates/oxide-platform/src/terminal.rs`) | `set_terminal_settings`, when the user saves Terminal settings |
+| `app_state.project_scan_roots` | JSON array of folder path strings (tilde-expanded against `user_home`). Absent means scan `user_home` | Live; read by `project_scan_roots` and `rescan_projects` (`crates/oxide-core/src/lib.rs`) | `set_project_scan_roots`, when the user edits Project scan folders in Settings |
 | `app_state.selection` | JSON `[project_id, terminal_id or null]` | Leftover from the version that kept Terminals per Project. Read once by `previous_selection` to convert that version's saved session; only the Project of the pair is used | Not written by current code; `adopt_legacy` keeps it |
 
 Other rows an older version left (`favourite_models`, `last_scan`, ...) are not read; `adopt_legacy` drops them when it converts an old database.

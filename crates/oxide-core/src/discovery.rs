@@ -10,9 +10,9 @@ use std::sync::Mutex;
 use rayon::prelude::*;
 
 /// How many folders below a scan root are looked into (the root is depth 0).
-const MAX_DEPTH: usize = 4;
+const MAX_DEPTH: usize = 5;
 
-/// Dependency and build folders; nothing worth finding lives in them.
+/// Dependency, build, OS, and media folders; nothing worth discovering lives in them.
 const SKIPPED: &[&str] = &[
     "node_modules",
     "target",
@@ -23,29 +23,36 @@ const SKIPPED: &[&str] = &[
     "venv",
     "__pycache__",
     "Pods",
+    // OS, system, and user media folders under home.
+    "AppData",
+    "Application Data",
+    "Cookies",
+    "Local Settings",
+    "My Documents",
+    "NetHood",
+    "PrintHood",
+    "Recent",
+    "SendTo",
+    "Start Menu",
+    "Templates",
+    "Contacts",
+    "Favorites",
+    "Links",
+    "Saved Games",
+    "Searches",
+    "3D Objects",
+    "Library",
+    "Applications",
+    "Pictures",
+    "Music",
+    "Movies",
+    "Videos",
+    "Public",
 ];
 
-/// Conventional project folders, resolved against the user's home without configuration.
+/// Default scan root: the user's home folder, without guessing fixed subfolder names.
 pub fn default_roots(user_home: &Path) -> Vec<PathBuf> {
-    [
-        "Developer",
-        "developer",
-        "Projects",
-        "projects",
-        "Code",
-        "code",
-        "dev",
-        "src",
-        "workspace",
-        "Workspace",
-        "repos",
-        "Repos",
-        "source/repos",
-        "Documents/GitHub",
-    ]
-    .iter()
-    .map(|folder| user_home.join(folder))
-    .collect()
+    vec![user_home.to_path_buf()]
 }
 
 /// Canonical (symlink-resolved) paths of every repository under `roots`, sorted.
