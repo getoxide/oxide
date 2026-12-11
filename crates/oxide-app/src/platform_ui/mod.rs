@@ -209,128 +209,133 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                             format!("Uploading {} files", uploads.len())
                         };
                         row.child(
-                            Popover::new("titlebar-ssh-upload-popover")
-                                .anchor(Anchor::TopRight)
-                                .open(ssh_upload_popover_open)
-                                .on_open_change(move |open, window, cx| {
-                                    on_toggle(*open, window, cx);
-                                })
-                                .w(px(320.0))
-                                .p(px(10.0))
-                                .trigger(
-                                    Button::new("titlebar-ssh-upload")
-                                        .ghost()
-                                        .small()
-                                        .size(px(26.0))
-                                        .occlude()
-                                        .selected(ssh_upload_popover_open)
-                                        .icon(
-                                            Icon::new(LucideIcon::Upload)
-                                                .size(px(16.0))
-                                                .text_color(palette.text_accent),
+                            div().occlude().child(
+                                Popover::new("titlebar-ssh-upload-popover")
+                                    .anchor(Anchor::TopRight)
+                                    .open(ssh_upload_popover_open)
+                                    .on_open_change(move |open, window, cx| {
+                                        on_toggle(*open, window, cx);
+                                    })
+                                    .w(px(320.0))
+                                    .p(px(10.0))
+                                    .trigger(
+                                        Button::new("titlebar-ssh-upload")
+                                            .ghost()
+                                            .small()
+                                            .size(px(26.0))
+                                            .selected(ssh_upload_popover_open)
+                                            .icon(
+                                                Icon::new(LucideIcon::Upload)
+                                                    .size(px(16.0))
+                                                    .text_color(palette.text_accent),
+                                            )
+                                            .tooltip(trigger_tip),
+                                    )
+                                    .content(move |_, _, cx| {
+                                        let palette = OxideTheme::read(cx).palette;
+                                        v_flex().w_full().gap(px(10.0)).children(
+                                            uploads.iter().map(|upload| {
+                                                let on_cancel_row = on_cancel.clone();
+                                                let tab_id = upload.tab_id;
+                                                let pct = upload
+                                                    .bytes_sent
+                                                    .saturating_mul(100)
+                                                    .checked_div(upload.total_bytes)
+                                                    .unwrap_or(0)
+                                                    .min(100);
+                                                let fraction = if upload.total_bytes > 0 {
+                                                    (upload.bytes_sent as f32
+                                                        / upload.total_bytes as f32)
+                                                        .clamp(0.0, 1.0)
+                                                } else {
+                                                    0.0
+                                                };
+                                                let title = if upload.file_count > 1 {
+                                                    format!(
+                                                        "{} ({} of {})",
+                                                        upload.file_name,
+                                                        upload.file_index,
+                                                        upload.file_count
+                                                    )
+                                                } else {
+                                                    upload.file_name.clone()
+                                                };
+                                                let stats = if upload.total_bytes > 0 {
+                                                    format!(
+                                                        "{} / {} ({pct}%)",
+                                                        format_ssh_upload_bytes(upload.bytes_sent),
+                                                        format_ssh_upload_bytes(upload.total_bytes)
+                                                    )
+                                                } else {
+                                                    "Preparing…".to_string()
+                                                };
+                                                v_flex()
+                                                    .w_full()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        h_flex()
+                                                            .w_full()
+                                                            .gap(px(8.0))
+                                                            .items_center()
+                                                            .child(
+                                                                Icon::new(LucideIcon::Upload)
+                                                                    .size(px(13.0))
+                                                                    .text_color(
+                                                                        palette.text_accent,
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .text_xs()
+                                                                    .font_medium()
+                                                                    .text_color(palette.text_bright)
+                                                                    .truncate()
+                                                                    .child(title),
+                                                            )
+                                                            .child(
+                                                                Button::new((
+                                                                    "titlebar-ssh-upload-cancel",
+                                                                    tab_id,
+                                                                ))
+                                                                .outline()
+                                                                .xsmall()
+                                                                .h(px(20.0))
+                                                                .px(px(7.0))
+                                                                .label("Cancel")
+                                                                .on_click(move |_, window, cx| {
+                                                                    on_cancel_row(
+                                                                        tab_id, window, cx,
+                                                                    );
+                                                                }),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w_full()
+                                                            .h(px(4.0))
+                                                            .rounded_full()
+                                                            .bg(palette.border)
+                                                            .overflow_hidden()
+                                                            .child(
+                                                                div()
+                                                                    .h_full()
+                                                                    .w(relative(fraction))
+                                                                    .rounded_full()
+                                                                    .bg(palette.text_accent),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(palette.text_muted)
+                                                            .child(stats),
+                                                    )
+                                            }),
                                         )
-                                        .tooltip(trigger_tip),
-                                )
-                                .content(move |_, _, cx| {
-                                    let palette = OxideTheme::read(cx).palette;
-                                    v_flex().w_full().gap(px(10.0)).children(uploads.iter().map(
-                                        |upload| {
-                                            let on_cancel_row = on_cancel.clone();
-                                            let tab_id = upload.tab_id;
-                                            let pct = upload
-                                                .bytes_sent
-                                                .saturating_mul(100)
-                                                .checked_div(upload.total_bytes)
-                                                .unwrap_or(0)
-                                                .min(100);
-                                            let fraction = if upload.total_bytes > 0 {
-                                                (upload.bytes_sent as f32
-                                                    / upload.total_bytes as f32)
-                                                    .clamp(0.0, 1.0)
-                                            } else {
-                                                0.0
-                                            };
-                                            let title = if upload.file_count > 1 {
-                                                format!(
-                                                    "{} ({} of {})",
-                                                    upload.file_name,
-                                                    upload.file_index,
-                                                    upload.file_count
-                                                )
-                                            } else {
-                                                upload.file_name.clone()
-                                            };
-                                            let stats = if upload.total_bytes > 0 {
-                                                format!(
-                                                    "{} / {} ({pct}%)",
-                                                    format_ssh_upload_bytes(upload.bytes_sent),
-                                                    format_ssh_upload_bytes(upload.total_bytes)
-                                                )
-                                            } else {
-                                                "Preparing…".to_string()
-                                            };
-                                            v_flex()
-                                                .w_full()
-                                                .gap(px(6.0))
-                                                .child(
-                                                    h_flex()
-                                                        .w_full()
-                                                        .gap(px(8.0))
-                                                        .items_center()
-                                                        .child(
-                                                            Icon::new(LucideIcon::Upload)
-                                                                .size(px(13.0))
-                                                                .text_color(palette.text_accent),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .text_xs()
-                                                                .font_medium()
-                                                                .text_color(palette.text_bright)
-                                                                .truncate()
-                                                                .child(title),
-                                                        )
-                                                        .child(
-                                                            Button::new((
-                                                                "titlebar-ssh-upload-cancel",
-                                                                tab_id,
-                                                            ))
-                                                            .outline()
-                                                            .xsmall()
-                                                            .h(px(20.0))
-                                                            .px(px(7.0))
-                                                            .label("Cancel")
-                                                            .on_click(move |_, window, cx| {
-                                                                on_cancel_row(tab_id, window, cx);
-                                                            }),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w_full()
-                                                        .h(px(4.0))
-                                                        .rounded_full()
-                                                        .bg(palette.border)
-                                                        .overflow_hidden()
-                                                        .child(
-                                                            div()
-                                                                .h_full()
-                                                                .w(relative(fraction))
-                                                                .rounded_full()
-                                                                .bg(palette.text_accent),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(palette.text_muted)
-                                                        .child(stats),
-                                                )
-                                        },
-                                    ))
-                                }),
+                                    }),
+                            ),
                         )
                     })
                     .child({
