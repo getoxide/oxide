@@ -1,7 +1,7 @@
 //! Retained [`IssuesSurface`] entity for browsing, creating, and updating GitHub issues.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -212,6 +212,7 @@ pub struct IssuesSurface {
     edit_comment_input: Entity<TextareaState>,
     edit_comment_preview: bool,
     editing_comment: Option<(String, Entity<TextareaState>)>,
+    collapsed_comments: HashSet<String>,
 
     label_filter_input: Entity<InputState>,
     assignee_filter_input: Entity<InputState>,
@@ -367,6 +368,7 @@ impl IssuesSurface {
             edit_comment_input,
             edit_comment_preview: false,
             editing_comment: None,
+            collapsed_comments: HashSet::new(),
             label_filter_input,
             assignee_filter_input,
             close_reason: IssueCloseReason::Completed,
@@ -731,6 +733,7 @@ impl IssuesSurface {
             self.blocked_by_open = true;
             self.blocking_open = true;
             self.body_open = true;
+            self.collapsed_comments.clear();
         }
         self.editing_title = false;
         self.editing_body = false;
@@ -1327,6 +1330,7 @@ impl IssuesSurface {
         self.detail_cache = None;
         self.detail_slots.clear();
         self.detail_list_state.reset(0);
+        self.collapsed_comments.clear();
     }
 
     fn refresh_detail_cache(&mut self) {
@@ -1448,6 +1452,7 @@ impl IssuesSurface {
         let weak_cancel = cx.entity().downgrade();
         let weak_preview = cx.entity().downgrade();
         let weak_del = cx.entity().downgrade();
+        let weak_collapse = cx.entity().downgrade();
         let weak_react = cx.entity().downgrade();
         let weak_ref = cx.entity().downgrade();
 
@@ -1457,6 +1462,7 @@ impl IssuesSurface {
                     this.edit_comment_preview = false;
                     this.edit_comment_input
                         .update(cx, |s, cx| s.set_value(body, window, cx));
+                    this.collapsed_comments.remove(&id);
                     this.remeasure_editing_comment_slot(&id);
                     this.editing_comment = Some((id, this.edit_comment_input.clone()));
                     cx.notify();
@@ -1525,6 +1531,15 @@ impl IssuesSurface {
                         },
                     )
                     .detach();
+                });
+            }),
+            on_toggle_comment_collapse: Arc::new(move |key, idx, cx| {
+                let _updated = weak_collapse.update(cx, |this, cx| {
+                    if !this.collapsed_comments.remove(&key) {
+                        this.collapsed_comments.insert(key);
+                    }
+                    this.remeasure_slot(IssueDetailSlot::Timeline(idx));
+                    cx.notify();
                 });
             }),
             on_toggle_reaction: Arc::new(move |sid, content, add, cx| {
@@ -4038,6 +4053,7 @@ impl IssuesSurface {
                     workspace_model: &self.workspace_model,
                     text_views: Some(Rc::clone(&self.markdown_views)),
                     editing_comment: editing_ref,
+                    collapsed_comments: &self.collapsed_comments,
                     submitting: self.submitting,
                     callbacks,
                 };
@@ -4506,6 +4522,93 @@ mod tests {
             });
             window.render_frame(cx);
             assert!(surface.read(cx).body_open);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn collapsing_comment_hides_body_and_persists_across_refresh_but_resets_on_switch(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_temp, handle, surface) = setup_surface(cx);
+        let comment = oxide_core::TimelineComment {
+            id: "IC_comment_1".to_string(),
+            author: "alice".to_string(),
+            body: "Comment body to collapse".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            reactions: None,
+        };
+        let mut d1 = sample_detail(1, "Issue One", "Body for issue one");
+        d1.timeline = vec![oxide_core::TimelineItem::Comment(comment.clone())];
+        let mut d1_refreshed = sample_detail(1, "Issue One", "Body for issue one");
+        d1_refreshed.timeline = vec![oxide_core::TimelineItem::Comment(comment)];
+        let d2 = sample_detail(2, "Issue Two", "Body for issue two");
+
+        cx.update_window(handle, |_, window, cx| {
+            GithubProjectCache::try_entity(cx)
+                .expect("cache global")
+                .update(cx, |cache, _| {
+                    cache.put_state(
+                        1,
+                        IssuesState {
+                            availability: GithubAvailability::Ready,
+                            guidance: None,
+                        },
+                    );
+                    cache.put_issues_list(
+                        1,
+                        (false, false, String::new()),
+                        vec![
+                            sample_summary(1, "Issue One"),
+                            sample_summary(2, "Issue Two"),
+                        ],
+                    );
+                    cache.put_issue_detail(1, 1, d1);
+                    cache.put_issue_detail(1, 2, d2);
+                });
+
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+                s.open_detail(1, cx);
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("issue-tl-body-0").is_some());
+            assert!(window.try_find("issue-tl-collapse-0").is_some());
+
+            // Click collapse button on the comment.
+            window.click("issue-tl-collapse-0", cx);
+            window.render_frame(cx);
+            assert!(surface.read(cx).collapsed_comments.contains("IC_comment_1"));
+            assert!(window.try_find("issue-tl-body-0").is_none());
+
+            // Refreshing the same issue preserves the collapsed comment.
+            surface.update(cx, |s, cx| {
+                s.fetch_detail(1, cx);
+            });
+            let req_id = surface.read(cx).detail_request_id;
+            surface.update(cx, |s, cx| {
+                s.apply_detail_result(req_id, 1, 1, Ok((d1_refreshed, None)), cx);
+            });
+            window.render_frame(cx);
+            assert!(surface.read(cx).collapsed_comments.contains("IC_comment_1"));
+            assert!(window.try_find("issue-tl-body-0").is_none());
+
+            // Clicking expand restores the comment body.
+            window.click("issue-tl-collapse-0", cx);
+            window.render_frame(cx);
+            assert!(surface.read(cx).collapsed_comments.is_empty());
+            assert!(window.try_find("issue-tl-body-0").is_some());
+
+            // Collapse again, then switch to another issue: collapsed state resets.
+            window.click("issue-tl-collapse-0", cx);
+            window.render_frame(cx);
+            assert!(surface.read(cx).collapsed_comments.contains("IC_comment_1"));
+
+            surface.update(cx, |s, cx| {
+                s.open_detail(2, cx);
+            });
+            window.render_frame(cx);
+            assert!(surface.read(cx).collapsed_comments.is_empty());
         })
         .unwrap();
     }

@@ -373,6 +373,7 @@ pub struct PullRequestsSurface {
     editing_comment: Option<(String, Entity<TextareaState>)>,
     edit_comment_input: Entity<TextareaState>,
     edit_comment_preview: bool,
+    collapsed_comments: HashSet<String>,
     label_filter_input: Entity<InputState>,
     reviewer_filter_input: Entity<InputState>,
     assignee_filter_input: Entity<InputState>,
@@ -600,6 +601,7 @@ impl PullRequestsSurface {
             editing_comment: None,
             edit_comment_input,
             edit_comment_preview: false,
+            collapsed_comments: HashSet::new(),
             label_filter_input,
             reviewer_filter_input,
             assignee_filter_input,
@@ -1052,6 +1054,7 @@ impl PullRequestsSurface {
 
     pub fn open_detail(&mut self, number: u32, cx: &mut Context<Self>) {
         self.description_open = false;
+        self.collapsed_comments.clear();
         self.checks_open = false;
         self.checks_anim = 0.0;
         self.checks_anim_gen = self.checks_anim_gen.wrapping_add(1);
@@ -1076,6 +1079,7 @@ impl PullRequestsSurface {
             self.markdown_views.borrow_mut().clear();
             self.title_expanded = false;
             self.description_open = false;
+            self.collapsed_comments.clear();
             self.checks_open = false;
             self.checks_anim = 0.0;
             self.checks_anim_gen = self.checks_anim_gen.wrapping_add(1);
@@ -1768,6 +1772,7 @@ impl PullRequestsSurface {
         self.detail_cache = None;
         self.detail_slots.clear();
         self.detail_list_state.reset(0);
+        self.collapsed_comments.clear();
     }
 
     fn refresh_detail_cache(&mut self) {
@@ -1942,6 +1947,7 @@ impl PullRequestsSurface {
         let weak_cancel = cx.entity().downgrade();
         let weak_preview = cx.entity().downgrade();
         let weak_del = cx.entity().downgrade();
+        let weak_collapse = cx.entity().downgrade();
         let weak_react = cx.entity().downgrade();
         let weak_ref = cx.entity().downgrade();
 
@@ -1951,6 +1957,7 @@ impl PullRequestsSurface {
                     this.edit_comment_preview = false;
                     this.edit_comment_input
                         .update(cx, |s, cx| s.set_value(body, window, cx));
+                    this.collapsed_comments.remove(&id);
                     this.remeasure_editing_comment_slot(&id);
                     this.editing_comment = Some((id, this.edit_comment_input.clone()));
                     cx.notify();
@@ -2019,6 +2026,15 @@ impl PullRequestsSurface {
                         },
                     )
                     .detach();
+                });
+            }),
+            on_toggle_comment_collapse: Arc::new(move |key, idx, cx| {
+                let _updated = weak_collapse.update(cx, |this, cx| {
+                    if !this.collapsed_comments.remove(&key) {
+                        this.collapsed_comments.insert(key);
+                    }
+                    this.remeasure_slot(PrDetailSlot::Timeline(idx));
+                    cx.notify();
                 });
             }),
             on_toggle_reaction: Arc::new(move |sid, content, add, cx| {
@@ -3437,6 +3453,7 @@ impl PullRequestsSurface {
                     workspace_model: &self.workspace_model,
                     text_views: Some(Rc::clone(&self.markdown_views)),
                     editing_comment: editing_ref,
+                    collapsed_comments: &self.collapsed_comments,
                     submitting: self.submitting,
                     callbacks,
                 };
@@ -5040,6 +5057,88 @@ mod tests {
             });
             window.render_frame(cx);
             assert_eq!(surface.read(cx).list_refresh_pulse_gen, 1);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn collapsing_pr_comment_and_review_hides_body_and_resets_on_switch(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_temp, handle, surface) = setup_surface(cx);
+        let mut d1 = sample_pr_detail(1, "PR One", "PR body one");
+        d1.timeline = vec![
+            oxide_core::TimelineItem::Comment(oxide_core::TimelineComment {
+                id: "IC_pr_comment_1".to_string(),
+                author: "alice".to_string(),
+                body: "PR comment body".to_string(),
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                reactions: None,
+            }),
+            oxide_core::TimelineItem::Review(oxide_core::TimelineReview {
+                id: "PRR_pr_review_1".to_string(),
+                author: "bob".to_string(),
+                body: "Review body".to_string(),
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                state: oxide_core::ReviewState::Approved,
+                reactions: None,
+            }),
+        ];
+        let d2 = sample_pr_detail(2, "PR Two", "PR body two");
+
+        cx.update_window(handle, |_, window, cx| {
+            GithubProjectCache::try_entity(cx)
+                .expect("cache global")
+                .update(cx, |cache, _| {
+                    cache.put_state(
+                        1,
+                        IssuesState {
+                            availability: GithubAvailability::Ready,
+                            guidance: None,
+                        },
+                    );
+                    cache.put_prs_list(
+                        1,
+                        (false, String::new()),
+                        vec![sample_pr(1, "PR One"), sample_pr(2, "PR Two")],
+                    );
+                    cache.put_pr_detail(1, 1, d1);
+                    cache.put_pr_detail(1, 2, d2);
+                });
+
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+                s.open_detail(1, cx);
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("pr-tl-body-0").is_some());
+            assert!(window.try_find("pr-tl-rev-body-1").is_some());
+
+            // Collapse both comment and review.
+            window.click("pr-tl-collapse-0", cx);
+            window.click("pr-tl-rev-collapse-1", cx);
+            window.render_frame(cx);
+            assert!(
+                surface
+                    .read(cx)
+                    .collapsed_comments
+                    .contains("IC_pr_comment_1")
+            );
+            assert!(
+                surface
+                    .read(cx)
+                    .collapsed_comments
+                    .contains("PRR_pr_review_1")
+            );
+            assert!(window.try_find("pr-tl-body-0").is_none());
+            assert!(window.try_find("pr-tl-rev-body-1").is_none());
+
+            // Switch to PR 2 resets collapsed state.
+            surface.update(cx, |s, cx| {
+                s.open_detail(2, cx);
+            });
+            window.render_frame(cx);
+            assert!(surface.read(cx).collapsed_comments.is_empty());
         })
         .unwrap();
     }

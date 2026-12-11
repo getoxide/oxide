@@ -2,19 +2,21 @@
 //! vertical rail, entry cards, and activity rows.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, Size, StyledExt as _, WindowExt as _,
-    h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, Size, StyledExt as _,
+    WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Entity, Hsla, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
+    px,
 };
 use oxide_core::{CheckState, ReviewState, SignedImage, TimelineItem};
 
@@ -31,6 +33,7 @@ use crate::theme::OxideTheme;
 use crate::workspace::model::WorkspaceModel;
 
 pub type CommentIdCallback = Arc<dyn Fn(String, &mut App) + Send + Sync>;
+pub type CommentToggleCollapseCallback = Arc<dyn Fn(String, usize, &mut App) + Send + Sync>;
 pub type CommentStartEditCallback =
     Arc<dyn Fn(String, String, &mut Window, &mut App) + Send + Sync>;
 pub type CommentSaveCallback = Arc<dyn Fn(String, String, &mut App) + Send + Sync>;
@@ -46,6 +49,7 @@ pub struct TimelineCallbacks {
     pub on_cancel_edit_comment: CommentCancelCallback,
     pub on_toggle_edit_preview: EditPreviewToggleCallback,
     pub on_delete_comment: CommentIdCallback,
+    pub on_toggle_comment_collapse: CommentToggleCollapseCallback,
     pub on_toggle_reaction: ReactionToggleCallback,
     pub on_open_reference: ReferenceCallback,
 }
@@ -62,6 +66,7 @@ pub struct TimelineRenderProps<'a> {
     pub workspace_model: &'a Entity<WorkspaceModel>,
     pub text_views: Option<Rc<RefCell<MarkdownViewCache>>>,
     pub editing_comment: Option<(&'a str, &'a Entity<TextareaState>, bool)>,
+    pub collapsed_comments: &'a HashSet<String>,
     pub submitting: bool,
     pub callbacks: &'a TimelineCallbacks,
 }
@@ -94,8 +99,50 @@ pub struct TimelineItemProps<'a> {
     pub workspace_model: &'a Entity<WorkspaceModel>,
     pub text_views: Option<Rc<RefCell<MarkdownViewCache>>>,
     pub editing_comment: Option<(&'a str, &'a Entity<TextareaState>, bool)>,
+    pub collapsed_comments: &'a HashSet<String>,
     pub submitting: bool,
     pub callbacks: &'a TimelineCallbacks,
+}
+
+/// Stable per-item key for tracking collapsed comments and reviews in a timeline.
+pub fn comment_collapse_key(idx: usize, id: &str) -> String {
+    if id.is_empty() {
+        format!("idx:{idx}")
+    } else {
+        id.to_string()
+    }
+}
+
+fn collapse_toggle_button(
+    id: String,
+    is_collapsed: bool,
+    collapse_key: String,
+    idx: usize,
+    on_toggle: CommentToggleCollapseCallback,
+) -> AnyElement {
+    let btn_id = format!("{id}-btn");
+    div()
+        .id(SharedString::from(id))
+        .test_support()
+        .child(
+            Button::new(SharedString::from(btn_id))
+                .ghost()
+                .xsmall()
+                .icon(if is_collapsed {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronUp
+                })
+                .tooltip(if is_collapsed {
+                    "Expand comment"
+                } else {
+                    "Collapse comment"
+                })
+                .on_click(move |_, _, cx| {
+                    on_toggle(collapse_key.clone(), idx, cx);
+                }),
+        )
+        .into_any_element()
 }
 
 fn timeline_rail_row(idx: usize, total_rows: usize, inner: AnyElement, cx: &App) -> AnyElement {
@@ -146,11 +193,14 @@ pub fn render_timeline_item(
             let is_editing = props
                 .editing_comment
                 .is_some_and(|(id, _, _)| id == comment.id);
+            let collapse_key = comment_collapse_key(idx, &comment.id);
+            let is_collapsed = !is_editing && props.collapsed_comments.contains(&collapse_key);
             let cid_edit = comment.id.clone();
             let cbody_edit = comment.body.clone();
             let cid_del = comment.id.clone();
             let on_start_edit = Arc::clone(&props.callbacks.on_start_edit_comment);
             let on_del = Arc::clone(&props.callbacks.on_delete_comment);
+            let on_toggle_collapse = Arc::clone(&props.callbacks.on_toggle_comment_collapse);
 
             let header = h_flex()
                     .w_full()
@@ -160,8 +210,7 @@ pub fn render_timeline_item(
                     .flex_wrap()
                     .items_center()
                     .bg(palette.elevated)
-                    .border_b_1()
-                    .border_color(palette.border)
+                    .when(!is_collapsed, |h| h.border_b_1().border_color(palette.border))
                     .child(
                         div()
                             .text_xs()
@@ -235,9 +284,20 @@ pub fn render_timeline_item(
                                     }),
                                 ),
                         )
+                    })
+                    .when(!is_editing, |row| {
+                        row.child(collapse_toggle_button(
+                            format!("{id_prefix}-collapse-{idx}"),
+                            is_collapsed,
+                            collapse_key,
+                            idx,
+                            on_toggle_collapse,
+                        ))
                     });
 
-            let body_el = if let Some((_, edit_input, preview)) =
+            let body_el = if is_collapsed {
+                None
+            } else if let Some((_, edit_input, preview)) =
                 props.editing_comment.filter(|(id, _, _)| *id == comment.id)
             {
                 let cid_save = comment.id.clone();
@@ -248,90 +308,100 @@ pub fn render_timeline_item(
                 let cid_submit = comment.id.clone();
                 let on_cancel = Arc::clone(&props.callbacks.on_cancel_edit_comment);
                 let edit_prefix = format!("{id_prefix}-edit-box-{idx}");
-                v_flex()
-                    .w_full()
-                    .p_2p5()
-                    .gap_2()
-                    .child(render_markdown_editor(
-                        MarkdownEditorProps {
-                            id_prefix: &edit_prefix,
-                            textarea: edit_input,
-                            preview_active: preview,
-                            disabled: false,
-                            md: md_ctx.clone(),
-                            on_toggle_preview: Arc::clone(&props.callbacks.on_toggle_edit_preview),
-                            on_submit: Some(Arc::new(move |_, cx| {
-                                let body = input_for_submit.read(cx).value().to_string();
-                                if !body.trim().is_empty() {
-                                    on_save_submit(cid_submit.clone(), body, cx);
-                                }
-                            })),
-                        },
-                        cx,
-                    ))
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .justify_end()
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "{id_prefix}-edit-cancel-{idx}"
-                                )))
-                                .ghost()
-                                .xsmall()
-                                .label("Cancel")
-                                .on_click(move |_, _, cx| on_cancel(cx)),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "{id_prefix}-edit-save-{idx}"
-                                )))
-                                .primary()
-                                .xsmall()
-                                .disabled(props.submitting)
-                                .material_loading(
-                                    SharedString::from(format!(
-                                        "{id_prefix}-edit-save-spinner-{idx}"
-                                    )),
-                                    props.submitting,
-                                    None,
-                                    "Save",
-                                    Size::XSmall,
+                Some(
+                    v_flex()
+                        .w_full()
+                        .p_2p5()
+                        .gap_2()
+                        .child(render_markdown_editor(
+                            MarkdownEditorProps {
+                                id_prefix: &edit_prefix,
+                                textarea: edit_input,
+                                preview_active: preview,
+                                disabled: false,
+                                md: md_ctx.clone(),
+                                on_toggle_preview: Arc::clone(
+                                    &props.callbacks.on_toggle_edit_preview,
+                                ),
+                                on_submit: Some(Arc::new(move |_, cx| {
+                                    let body = input_for_submit.read(cx).value().to_string();
+                                    if !body.trim().is_empty() {
+                                        on_save_submit(cid_submit.clone(), body, cx);
+                                    }
+                                })),
+                            },
+                            cx,
+                        ))
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .justify_end()
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "{id_prefix}-edit-cancel-{idx}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Cancel")
+                                    .on_click(move |_, _, cx| on_cancel(cx)),
                                 )
-                                .on_click(move |_, _, cx| {
-                                    let body = input_for_save.read(cx).value().to_string();
-                                    on_save(cid_save.clone(), body, cx);
-                                }),
-                            ),
-                    )
-                    .into_any_element()
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "{id_prefix}-edit-save-{idx}"
+                                    )))
+                                    .primary()
+                                    .xsmall()
+                                    .disabled(props.submitting)
+                                    .material_loading(
+                                        SharedString::from(format!(
+                                            "{id_prefix}-edit-save-spinner-{idx}"
+                                        )),
+                                        props.submitting,
+                                        None,
+                                        "Save",
+                                        Size::XSmall,
+                                    )
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            let body = input_for_save.read(cx).value().to_string();
+                                            on_save(cid_save.clone(), body, cx);
+                                        },
+                                    ),
+                                ),
+                        )
+                        .into_any_element(),
+                )
             } else {
                 let has_body = !comment.body.trim().is_empty();
                 let has_reactions = comment
                     .reactions
                     .as_ref()
                     .is_some_and(|r| !r.is_empty() || !comment.id.is_empty());
-                v_flex()
-                    .w_full()
-                    .when(has_body || has_reactions, |col| col.px_2p5().py_2().gap_2())
-                    .when(has_body, |col| {
-                        col.child(render_markdown(
-                            SharedString::from(format!("{id_prefix}-md-{idx}")),
-                            &comment.body,
-                            &md_ctx,
-                            cx,
-                        ))
-                    })
-                    .when_some(comment.reactions.as_ref(), |col, reactions| {
-                        col.child(render_reaction_bar(
-                            &format!("{id_prefix}-c-{idx}"),
-                            &comment.id,
-                            reactions,
-                            &props.callbacks.on_toggle_reaction,
-                            cx,
-                        ))
-                    })
-                    .into_any_element()
+                Some(
+                    v_flex()
+                        .id(SharedString::from(format!("{id_prefix}-body-{idx}")))
+                        .test_support()
+                        .w_full()
+                        .when(has_body || has_reactions, |col| col.px_2p5().py_2().gap_2())
+                        .when(has_body, |col| {
+                            col.child(render_markdown(
+                                SharedString::from(format!("{id_prefix}-md-{idx}")),
+                                &comment.body,
+                                &md_ctx,
+                                cx,
+                            ))
+                        })
+                        .when_some(comment.reactions.as_ref(), |col, reactions| {
+                            col.child(render_reaction_bar(
+                                &format!("{id_prefix}-c-{idx}"),
+                                &comment.id,
+                                reactions,
+                                &props.callbacks.on_toggle_reaction,
+                                cx,
+                            ))
+                        })
+                        .into_any_element(),
+                )
             };
 
             entry_row(
@@ -351,6 +421,16 @@ pub fn render_timeline_item(
                 ReviewState::ChangesRequested => palette.tint(palette.error, 0.40),
                 _ => palette.border,
             };
+            let has_body = !review.body.trim().is_empty();
+            let has_reactions = review
+                .reactions
+                .as_ref()
+                .is_some_and(|r| !r.is_empty() || !review.id.is_empty());
+            let can_collapse = has_body || has_reactions;
+            let collapse_key = comment_collapse_key(idx, &review.id);
+            let is_collapsed = can_collapse && props.collapsed_comments.contains(&collapse_key);
+            let on_toggle_collapse = Arc::clone(&props.callbacks.on_toggle_comment_collapse);
+
             let header = h_flex()
                 .w_full()
                 .px_2p5()
@@ -359,8 +439,9 @@ pub fn render_timeline_item(
                 .flex_wrap()
                 .items_center()
                 .bg(palette.elevated)
-                .border_b_1()
-                .border_color(palette.border)
+                .when(can_collapse && !is_collapsed, |h| {
+                    h.border_b_1().border_color(palette.border)
+                })
                 .child(
                     div()
                         .text_xs()
@@ -391,34 +472,48 @@ pub fn render_timeline_item(
                         .text_xs()
                         .text_color(palette.text_disabled)
                         .child(format_relative_iso(&review.created_at)),
-                );
+                )
+                .when(can_collapse, |row| {
+                    row.child(collapse_toggle_button(
+                        format!("{id_prefix}-rev-collapse-{idx}"),
+                        is_collapsed,
+                        collapse_key,
+                        idx,
+                        on_toggle_collapse,
+                    ))
+                });
 
-            let has_body = !review.body.trim().is_empty();
-            let has_reactions = review
-                .reactions
-                .as_ref()
-                .is_some_and(|r| !r.is_empty() || !review.id.is_empty());
-            let body_el = v_flex()
-                .w_full()
-                .when(has_body || has_reactions, |col| col.px_2p5().py_2().gap_2())
-                .when(has_body, |col| {
-                    col.child(render_markdown(
-                        SharedString::from(format!("{id_prefix}-rev-md-{idx}")),
-                        &review.body,
-                        &md_ctx,
-                        cx,
-                    ))
-                })
-                .when_some(review.reactions.as_ref(), |col, reactions| {
-                    col.child(render_reaction_bar(
-                        &format!("{id_prefix}-r-{idx}"),
-                        &review.id,
-                        reactions,
-                        &props.callbacks.on_toggle_reaction,
-                        cx,
-                    ))
-                })
-                .into_any_element();
+            let body_el = if !can_collapse || is_collapsed {
+                None
+            } else {
+                Some(
+                    v_flex()
+                        .id(SharedString::from(format!("{id_prefix}-rev-body-{idx}")))
+                        .test_support()
+                        .w_full()
+                        .px_2p5()
+                        .py_2()
+                        .gap_2()
+                        .when(has_body, |col| {
+                            col.child(render_markdown(
+                                SharedString::from(format!("{id_prefix}-rev-md-{idx}")),
+                                &review.body,
+                                &md_ctx,
+                                cx,
+                            ))
+                        })
+                        .when_some(review.reactions.as_ref(), |col, reactions| {
+                            col.child(render_reaction_bar(
+                                &format!("{id_prefix}-r-{idx}"),
+                                &review.id,
+                                reactions,
+                                &props.callbacks.on_toggle_reaction,
+                                cx,
+                            ))
+                        })
+                        .into_any_element(),
+                )
+            };
 
             entry_row(
                 &review.author,
@@ -943,6 +1038,7 @@ pub fn render_timeline(props: &TimelineRenderProps<'_>, cx: &mut App) -> AnyElem
         workspace_model: props.workspace_model,
         text_views: props.text_views.clone(),
         editing_comment: props.editing_comment,
+        collapsed_comments: props.collapsed_comments,
         submitting: props.submitting,
         callbacks: props.callbacks,
     };
@@ -1003,7 +1099,7 @@ fn entry_row(
     project_id: Option<u32>,
     border_color: Hsla,
     header: AnyElement,
-    body: AnyElement,
+    body: Option<AnyElement>,
     cx: &mut App,
 ) -> AnyElement {
     let palette = OxideTheme::read(cx).palette;
@@ -1033,7 +1129,7 @@ fn entry_row(
                 .bg(palette.surface)
                 .overflow_hidden()
                 .child(header)
-                .child(body),
+                .when_some(body, |card, body| card.child(body)),
         )
         .into_any_element()
 }
