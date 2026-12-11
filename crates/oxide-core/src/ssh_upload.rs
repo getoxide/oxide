@@ -116,11 +116,16 @@ pub trait SshTransferRunner: Send + Sync + 'static {
 #[derive(Default)]
 pub(crate) struct RealSshTransferRunner {
     search_path: Mutex<Option<Vec<PathBuf>>>,
+    control_dir: Mutex<Option<PathBuf>>,
 }
 
 impl RealSshTransferRunner {
     pub(crate) fn set_search_path(&self, dirs: Option<Vec<PathBuf>>) {
         *self.search_path.lock_recover() = dirs;
+    }
+
+    pub(crate) fn set_control_dir(&self, dir: Option<PathBuf>) {
+        *self.control_dir.lock_recover() = dir;
     }
 }
 
@@ -134,11 +139,13 @@ impl SshTransferRunner for RealSshTransferRunner {
         on_progress: &mut dyn FnMut(SshUploadProgress),
     ) -> Result<Vec<String>> {
         let search_path = self.search_path.lock_recover().clone();
+        let control_dir = self.control_dir.lock_recover().clone();
         upload_files_real(
             ssh_command,
             items,
             max_bytes,
             search_path.as_deref(),
+            control_dir.as_deref(),
             cancel,
             on_progress,
         )
@@ -172,6 +179,16 @@ impl SshUploadTarget {
     /// Builds the hardened `ssh` argument array with `BatchMode=yes`, `ConnectTimeout=10`,
     /// `-T`, forwarded transport-safe flags, `--`, destination, and the remote shell command.
     pub fn build_args(&self, remote_command: &str) -> Vec<String> {
+        self.build_args_with_control_path(remote_command, None)
+    }
+
+    /// Like [`Self::build_args`], optionally injecting `-o ControlPath=<path>` so the upload
+    /// multiplexes over an active Oxide terminal SSH master socket.
+    pub fn build_args_with_control_path(
+        &self,
+        remote_command: &str,
+        control_path: Option<&Path>,
+    ) -> Vec<String> {
         let mut args = vec![
             "-o".to_string(),
             "BatchMode=yes".to_string(),
@@ -179,11 +196,49 @@ impl SshUploadTarget {
             "ConnectTimeout=10".to_string(),
             "-T".to_string(),
         ];
+        if let Some(path) = control_path.and_then(|p| p.to_str()) {
+            args.push("-o".to_string());
+            args.push(format!("ControlPath={path}"));
+        }
         args.extend(self.forwarded_args.iter().cloned());
         args.push("--".to_string());
         args.push(self.destination.clone());
         args.push(remote_command.to_string());
         args
+    }
+
+    /// Whether the user's `ssh` command already specifies `-S` or `-o ControlPath=...`.
+    pub fn has_control_path_or_socket(&self) -> bool {
+        let mut i = 0;
+        while i < self.forwarded_args.len() {
+            let arg = self.forwarded_args[i].as_str();
+            if arg == "-S" {
+                return true;
+            }
+            if arg == "-o"
+                && let Some(opt) = self.forwarded_args.get(i + 1)
+                && opt.to_ascii_lowercase().starts_with("controlpath=")
+            {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Builds arguments for `ssh -O check` to test whether a ControlMaster socket is active.
+    pub fn build_control_check_args(&self, control_path: &Path) -> Option<Vec<String>> {
+        let path = control_path.to_str()?;
+        let mut args = vec![
+            "-O".to_string(),
+            "check".to_string(),
+            "-o".to_string(),
+            format!("ControlPath={path}"),
+        ];
+        args.extend(self.forwarded_args.iter().cloned());
+        args.push("--".to_string());
+        args.push(self.destination.clone());
+        Some(args)
     }
 }
 
@@ -437,6 +492,7 @@ fn upload_files_real(
     items: &[SshUploadItem],
     max_bytes: u64,
     search_path: Option<&[PathBuf]>,
+    control_dir: Option<&Path>,
     cancel: &SshUploadCancel,
     on_progress: &mut dyn FnMut(SshUploadProgress),
 ) -> Result<Vec<String>> {
@@ -490,6 +546,7 @@ fn upload_files_real(
             &SingleFileUpload {
                 ssh_exe: &ssh_exe,
                 target: &target,
+                control_dir,
                 local_path: &path,
                 file_name: &file_name,
                 file_index,
@@ -508,6 +565,7 @@ fn upload_files_real(
 struct SingleFileUpload<'a> {
     ssh_exe: &'a Path,
     target: &'a SshUploadTarget,
+    control_dir: Option<&'a Path>,
     local_path: &'a Path,
     file_name: &'a str,
     file_index: usize,
@@ -517,13 +575,50 @@ struct SingleFileUpload<'a> {
     cancel: &'a SshUploadCancel,
 }
 
+fn active_oxide_control_path(
+    ssh_exe: &Path,
+    target: &SshUploadTarget,
+    control_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let dir = control_dir?;
+    if target.has_control_path_or_socket() {
+        return None;
+    }
+    let dir_str = dir.to_str()?;
+    if dir_str.len() + 42 > 104 {
+        return None;
+    }
+    let has_socket = std::fs::read_dir(dir)
+        .ok()
+        .and_then(|mut entries| entries.next())
+        .is_some();
+    if !has_socket {
+        return None;
+    }
+    let control_path = dir.join("%C");
+    let check_args = target.build_control_check_args(&control_path)?;
+    let mut check_cmd = resolved_command(ssh_exe);
+    hide_console(&mut check_cmd);
+    let active = check_cmd
+        .args(&check_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    active.then_some(control_path)
+}
+
 fn upload_single_file(
     req: &SingleFileUpload<'_>,
     on_progress: &mut dyn FnMut(SshUploadProgress),
 ) -> Result<String> {
     let safe_name = safe_remote_filename(req.local_path);
     let remote_cmd = remote_upload_command(&safe_name)?;
-    let args = req.target.build_args(&remote_cmd);
+    let active_control = active_oxide_control_path(req.ssh_exe, req.target, req.control_dir);
+    let args = req
+        .target
+        .build_args_with_control_path(&remote_cmd, active_control.as_deref());
 
     let mut cmd = resolved_command(req.ssh_exe);
     hide_console(&mut cmd);

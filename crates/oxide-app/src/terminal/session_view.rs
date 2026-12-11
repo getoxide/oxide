@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::storage::UiStorage;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{
     Copy as InputCopy, Enter as InputEnter, Escape as InputEscape, IndentInline, Input, InputEvent,
     InputState, MoveDown, MoveRight, MoveUp, OutdentInline, Paste as InputPaste, Position,
@@ -26,7 +26,7 @@ use gpui_kit::{
     ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
     ParentElement as _, Render, Rgba, ScrollEvent, ScrollHandle, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
-    div, img, point, prelude::FluentBuilder as _, px, relative,
+    div, img, point, prelude::FluentBuilder as _, px,
 };
 use oxide_core::{
     BranchChoice, LockExt as _, SshUploadCancel, SshUploadItem, SshUploadProgress, TerminalBranch,
@@ -659,6 +659,22 @@ pub struct GhPrCommandFinished {
 
 impl EventEmitter<GhPrCommandFinished> for TerminalSessionView {}
 
+/// An active SSH file upload started, progressed, finished, or was cancelled.
+pub struct SshUploadChanged;
+
+impl EventEmitter<SshUploadChanged> for TerminalSessionView {}
+
+/// Snapshot of an in-flight SSH file upload for titlebar status and popover rendering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshUploadStatusSnapshot {
+    pub tab_id: u32,
+    pub file_name: String,
+    pub file_index: usize,
+    pub file_count: usize,
+    pub bytes_sent: u64,
+    pub total_bytes: u64,
+}
+
 fn is_gh_pr_mutation(command: &str) -> bool {
     const MUTATING_SUBCOMMANDS: &[&str] = &["create", "merge", "close", "reopen", "ready", "edit"];
 
@@ -688,6 +704,8 @@ fn is_gh_pr_mutation(command: &str) -> bool {
 }
 
 /// Retained terminal view for one sidebar Terminal tab.
+pub type OpenLocalFileCallback = Rc<dyn Fn(PathBuf, &mut Window, &mut App) + 'static>;
+
 pub struct TerminalSessionView {
     tab_id: u32,
     project_id: Option<u32>,
@@ -699,6 +717,7 @@ pub struct TerminalSessionView {
     ssh_peek_blocks: bool,
     ssh_upload: Option<ActiveSshUpload>,
     ssh_upload_error: Option<String>,
+    on_open_file: Option<OpenLocalFileCallback>,
     cwd: String,
     shell_cwd: Option<String>,
     restore_cwd: Option<String>,
@@ -963,7 +982,7 @@ fn clipboard_text_only(item: &ClipboardItem) -> Option<String> {
     item.text().filter(|text| !text.is_empty())
 }
 
-fn format_ssh_upload_bytes(bytes: u64) -> String {
+pub(crate) fn format_ssh_upload_bytes(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
     } else if bytes < 1024 * 1024 {
@@ -1108,6 +1127,7 @@ impl TerminalSessionView {
             ssh_peek_blocks: false,
             ssh_upload: None,
             ssh_upload_error: None,
+            on_open_file: None,
             cwd: readable_path(initial_cwd),
             shell_cwd: restored_cwd.clone(),
             restore_cwd: restored_cwd,
@@ -1326,6 +1346,7 @@ impl TerminalSessionView {
             || (self.ssh_session.is_some() && !self.ssh_peek_blocks)
     }
 
+    #[cfg(test)]
     fn toggle_ssh_peek_blocks(&mut self, cx: &mut Context<Self>) {
         if self.ssh_session.is_some() {
             self.ssh_peek_blocks = !self.ssh_peek_blocks;
@@ -1405,6 +1426,7 @@ impl TerminalSessionView {
         (self.fullscreen_parser.screen().scrollback_len() as f32) * line_height
     }
 
+    #[cfg(test)]
     fn is_fullscreen_scrolled_up(&self) -> bool {
         self.ssh_session.is_some()
             && !self.ssh_peek_blocks
@@ -2114,7 +2136,7 @@ impl TerminalSessionView {
                         let mut finished_command: Option<String> = None;
                         let ended_ssh = self.ssh_session.take();
                         self.ssh_peek_blocks = false;
-                        self.cancel_active_ssh_upload();
+                        self.cancel_active_ssh_upload(cx);
                         if let Some(block) = self.blocks.iter_mut().find(|b| b.token == token) {
                             block.ended = true;
                             block.exit_code = Some(exit_code);
@@ -2299,7 +2321,7 @@ impl TerminalSessionView {
         if !running {
             self.ssh_session = None;
             self.ssh_peek_blocks = false;
-            self.cancel_active_ssh_upload();
+            self.cancel_active_ssh_upload(cx);
             self.show_running = false;
             self.refocus_composer = true;
             (self.on_running_change)(None, cx);
@@ -2324,7 +2346,7 @@ impl TerminalSessionView {
         } else {
             self.ssh_session = None;
             self.ssh_peek_blocks = false;
-            self.cancel_active_ssh_upload();
+            self.cancel_active_ssh_upload(cx);
         }
         // A command line that names the agent or SSH needs no look at its processes.
         let probe = detect_cli_agent(Some(&self.running_command)).is_none()
@@ -2876,18 +2898,77 @@ impl TerminalSessionView {
         }
     }
 
-    fn cancel_active_ssh_upload(&mut self) {
+    fn cancel_active_ssh_upload(&mut self, cx: &mut Context<Self>) {
+        let had_upload = self.ssh_upload.is_some();
         if let Some(upload) = self.ssh_upload.take() {
             upload.cancel.cancel();
         }
         self.ssh_upload_error = None;
+        if had_upload {
+            cx.emit(SshUploadChanged);
+        }
     }
 
-    fn cancel_ssh_upload(&mut self, cx: &mut Context<Self>) {
+    pub fn set_on_open_file(&mut self, cb: OpenLocalFileCallback) {
+        self.on_open_file = Some(cb);
+    }
+
+    fn resolve_local_path_candidate(&self, raw: &str) -> Option<PathBuf> {
+        if self.ssh_session.is_some() {
+            return None;
+        }
+        let expanded = if raw == "~" || raw.starts_with("~/") {
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from)?;
+            if raw == "~" {
+                home
+            } else {
+                home.join(&raw[2..])
+            }
+        } else {
+            let p = std::path::Path::new(raw);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                let base = self.shell_cwd.as_deref().unwrap_or(&self.cwd);
+                std::path::Path::new(base).join(p)
+            }
+        };
+        std::fs::canonicalize(&expanded).ok()
+    }
+
+    pub fn cancel_ssh_upload(&mut self, cx: &mut Context<Self>) {
+        let had_upload = self.ssh_upload.is_some();
         if let Some(upload) = self.ssh_upload.take() {
             upload.cancel.cancel();
         }
+        if had_upload {
+            cx.emit(SshUploadChanged);
+        }
         cx.notify();
+    }
+
+    pub fn ssh_upload_snapshot(&self) -> Option<SshUploadStatusSnapshot> {
+        let upload = self.ssh_upload.as_ref()?;
+        let (file_name, file_index, file_count, bytes_sent, total_bytes) = match &upload.progress {
+            Some(p) => (
+                p.file_name.clone(),
+                p.file_index + 1,
+                p.file_count,
+                p.bytes_sent,
+                p.total_bytes,
+            ),
+            None => (upload.first_file_name.clone(), 1, upload.file_count, 0, 0),
+        };
+        Some(SshUploadStatusSnapshot {
+            tab_id: self.tab_id,
+            file_name,
+            file_index,
+            file_count,
+            bytes_sent,
+            total_bytes,
+        })
     }
 
     fn dismiss_ssh_upload_error(&mut self, cx: &mut Context<Self>) {
@@ -2958,6 +3039,7 @@ impl TerminalSessionView {
                     let _updated = this.update(cx, |this, cx| {
                         if let Some(upload) = &mut this.ssh_upload {
                             upload.progress = Some(progress);
+                            cx.emit(SshUploadChanged);
                             cx.notify();
                         }
                     });
@@ -2966,6 +3048,7 @@ impl TerminalSessionView {
             let res = bg_task.await;
             let _updated = this.update(cx, |this, cx| {
                 this.ssh_upload = None;
+                cx.emit(SshUploadChanged);
                 if cancel_ui.is_cancelled() || this.ssh_session.is_none() {
                     cx.notify();
                     return;
@@ -2993,6 +3076,7 @@ impl TerminalSessionView {
             first_file_name,
             _task: task,
         });
+        cx.emit(SshUploadChanged);
         self.focus_handle.focus(window, cx);
         cx.notify();
     }
@@ -4018,15 +4102,6 @@ fn format_block_duration(ms: i64) -> String {
 impl Render for TerminalSessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fullscreen = self.is_fullscreen_viewport();
-        let ssh_scrolled_up = self.is_fullscreen_scrolled_up();
-        let ssh_bar = self.ssh_session.as_ref().map(|ssh| {
-            (
-                ssh.target.clone(),
-                ssh.title.as_ref().filter(|t| *t != &ssh.target).cloned(),
-                self.ssh_peek_blocks,
-                ssh_scrolled_up,
-            )
-        });
         let view_entity = cx.entity();
         let palette = OxideTheme::read(cx).palette;
         let terminal_bg = palette.terminal_bg;
@@ -4210,197 +4285,6 @@ impl Render for TerminalSessionView {
                         .child(err.clone()),
                 )
             })
-            .when_some(ssh_bar, |col, (target, title, peeking, scrolled_up)| {
-                col.child(
-                    h_flex()
-                        .id(("ssh-session-bar", self.tab_id))
-                        .flex_none()
-                        .w_full()
-                        .h(px(28.))
-                        .px(px(12.))
-                        .gap(px(8.))
-                        .items_center()
-                        .border_b_1()
-                        .border_color(palette.border)
-                        .bg(palette.surface)
-                        .child(
-                            Icon::new(LucideIcon::Terminal)
-                                .size(px(12.))
-                                .text_color(palette.text_accent),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(palette.text_accent)
-                                .child("SSH"),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .max_w(px(260.))
-                                .text_xs()
-                                .font_medium()
-                                .text_color(palette.text_bright)
-                                .truncate()
-                                .child(target),
-                        )
-                        .when_some(title, |row, title| {
-                            row.child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .truncate()
-                                    .child(format!("— {title}")),
-                            )
-                        })
-                        .when(
-                            self.ssh_session
-                                .as_ref()
-                                .is_none_or(|s| s.title.as_ref().is_none_or(|t| t == &s.target)),
-                            |row| row.child(div().flex_1()),
-                        )
-                        .when(scrolled_up, |row| {
-                            row.child(
-                                Button::new(("ssh-jump-bottom", self.tab_id))
-                                    .ghost()
-                                    .xsmall()
-                                    .h(px(20.))
-                                    .px(px(7.))
-                                    .label("Jump to bottom")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.snap_fullscreen_to_bottom(cx);
-                                    })),
-                            )
-                        })
-                        .child(
-                            Button::new(("ssh-peek-toggle", self.tab_id))
-                                .outline()
-                                .xsmall()
-                                .h(px(20.))
-                                .px(px(7.))
-                                .label(if peeking {
-                                    "Return to SSH"
-                                } else {
-                                    "Command blocks"
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_ssh_peek_blocks(cx);
-                                })),
-                        ),
-                )
-            })
-            .when_some(self.ssh_upload.as_ref(), |col, upload| {
-                let (file_name, idx, count, sent, total) = match &upload.progress {
-                    Some(p) => (
-                        p.file_name.clone(),
-                        p.file_index + 1,
-                        p.file_count,
-                        p.bytes_sent,
-                        p.total_bytes,
-                    ),
-                    None => (
-                        upload.first_file_name.clone(),
-                        1,
-                        upload.file_count,
-                        0,
-                        0,
-                    ),
-                };
-                let pct = sent
-                    .saturating_mul(100)
-                    .checked_div(total)
-                    .unwrap_or(0)
-                    .min(100);
-                let fraction = if total > 0 {
-                    (sent as f32 / total as f32).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let title = if count > 1 {
-                    format!("Uploading {file_name} ({idx} of {count})")
-                } else {
-                    format!("Uploading {file_name}")
-                };
-                let stats = if total > 0 {
-                    format!(
-                        "{} / {} ({pct}%)",
-                        format_ssh_upload_bytes(sent),
-                        format_ssh_upload_bytes(total)
-                    )
-                } else {
-                    "Preparing…".to_string()
-                };
-                col.child(
-                    v_flex()
-                        .id(("ssh-upload-bar", self.tab_id))
-                        .flex_none()
-                        .w_full()
-                        .px(px(12.))
-                        .py(px(8.))
-                        .gap(px(6.))
-                        .border_b_1()
-                        .border_color(palette.border)
-                        .bg(palette.surface)
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .gap(px(8.))
-                                .items_center()
-                                .child(
-                                    Icon::new(LucideIcon::Upload)
-                                        .size(px(13.))
-                                        .text_color(palette.text_accent),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(palette.text_bright)
-                                        .truncate()
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_xs()
-                                        .text_color(palette.text_muted)
-                                        .child(stats),
-                                )
-                                .child(
-                                    Button::new(("ssh-upload-cancel", self.tab_id))
-                                        .outline()
-                                        .xsmall()
-                                        .h(px(20.))
-                                        .px(px(7.))
-                                        .label("Cancel")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.cancel_ssh_upload(cx);
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(4.))
-                                .rounded_full()
-                                .bg(palette.border)
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(fraction))
-                                        .rounded_full()
-                                        .bg(palette.text_accent),
-                                ),
-                        ),
-                )
-            })
             .when_some(self.ssh_upload_error.as_ref(), |col, err| {
                 col.child(
                     h_flex()
@@ -4452,7 +4336,7 @@ impl Render for TerminalSessionView {
                 let view_mouse = view_entity.clone();
                 let view_sel = view_entity.clone();
                 let view_middle = view_entity.clone();
-                let view_ctx_fs = view_entity;
+                let view_ctx_fs = view_entity.clone();
                 let sel = self.fullscreen_selection;
                 let anchor = self.drag_anchor.clone();
                 let mouse_track = self.mouse_track.clone();
@@ -4558,7 +4442,23 @@ impl Render for TerminalSessionView {
                                     "open terminal link",
                                     CoreGlobal::read(cx).core.open_terminal_link(&url),
                                 );
-                            }),
+                            })
+                            .when_some(
+                                (self.ssh_session.is_none())
+                                    .then(|| self.on_open_file.clone())
+                                    .flatten(),
+                                |grid, on_open_file| {
+                                    let view_open = view_entity.clone();
+                                    grid.on_open_file(move |raw, window, cx| {
+                                        let resolved = view_open.read_with(cx, |this, _| {
+                                            this.resolve_local_path_candidate(&raw)
+                                        });
+                                        if let Some(path) = resolved {
+                                            on_open_file(path, window, cx);
+                                        }
+                                    })
+                                },
+                            ),
                     )
                     .into_any_element()
             } else {
@@ -4946,21 +4846,39 @@ impl Render for TerminalSessionView {
                                                                 .core
                                                                 .open_terminal_link(&url),
                                                         );
-                                                    });
+                                                    })
+                                                    .osc8_links(Rc::new({
+                                                        let guard =
+                                                            oxide_core::LockExt::lock_recover(
+                                                                &*block.parser,
+                                                            );
+                                                        guard
+                                                            .callbacks()
+                                                            .osc8
+                                                            .snapshot(guard.screen())
+                                                    }))
+                                                    .when_some(
+                                                        self.on_open_file.clone(),
+                                                        |grid, on_open_file| {
+                                                            let view_open = view_entity.clone();
+                                                            grid.on_open_file(
+                                                                move |raw, window, cx| {
+                                                                    let resolved = view_open
+                                                                        .read_with(cx, |this, _| {
+                                                                            this.resolve_local_path_candidate(&raw)
+                                                                        });
+                                                                    if let Some(path) = resolved {
+                                                                        on_open_file(
+                                                                            path, window, cx,
+                                                                        );
+                                                                    }
+                                                                },
+                                                            )
+                                                        },
+                                                    );
                                                     if is_running {
-                                                        let osc8_links = Rc::new({
-                                                            let guard =
-                                                                oxide_core::LockExt::lock_recover(
-                                                                    &*block.parser,
-                                                                );
-                                                            guard
-                                                                .callbacks()
-                                                                .osc8
-                                                                .snapshot(guard.screen())
-                                                        });
                                                         let view_mouse = view_entity.clone();
                                                         grid = grid
-                                                            .osc8_links(osc8_links)
                                                             .mouse_track(self.mouse_track.clone())
                                                             .on_mouse(
                                                                 move |kind, row, col, mods, window, cx| {
@@ -7731,6 +7649,30 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn local_block_resolves_local_files_for_cmd_click_and_ssh_ignores_them(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let target_file = tmp.path().join("notes.md");
+        std::fs::write(&target_file, "# hi").expect("write file");
+        let canonical = std::fs::canonicalize(&target_file).expect("canonicalize");
+
+        let (view, window, _) = view_reporting_running(cx);
+        view.update(window, |v, _| {
+            v.shell_cwd = Some(tmp.path().to_string_lossy().into_owned());
+        });
+
+        let resolved_local =
+            view.read_with(window, |v, _| v.resolve_local_path_candidate("notes.md"));
+        assert_eq!(resolved_local.as_ref(), Some(&canonical));
+
+        view.update(window, |v, cx| start_block(v, "ssh prod.example", cx));
+        let resolved_ssh =
+            view.read_with(window, |v, _| v.resolve_local_path_candidate("notes.md"));
+        assert_eq!(resolved_ssh, None);
+    }
+
+    #[gpui_kit::test]
     async fn idle_ssh_session_shows_sanitized_target_with_no_working_status(
         cx: &mut gpui_kit::TestAppContext,
     ) {
@@ -8381,9 +8323,9 @@ mod tests {
         });
         window.run_until_parked();
 
-        // Drag-select across the visible top scrollback row (below the 28px SSH strip).
-        let start_pt = point(px(2.), px(34.));
-        let end_pt = point(px(160.), px(34.));
+        // Drag-select across the visible top scrollback row.
+        let start_pt = point(px(2.), px(8.));
+        let end_pt = point(px(160.), px(8.));
         window.simulate_mouse_down(start_pt, MouseButton::Left, gpui_kit::Modifiers::none());
         window.simulate_mouse_move(end_pt, Some(MouseButton::Left), gpui_kit::Modifiers::none());
         window.simulate_mouse_up(end_pt, MouseButton::Left, gpui_kit::Modifiers::none());
@@ -8432,8 +8374,8 @@ mod tests {
             "commit a1b2c3d /var/log/syslog 192.168.1.10\r\n",
         );
 
-        // Double-click inside `a1b2c3d` on row 0 (below 28px SSH strip).
-        let sha_pt = point(px(72.), px(36.));
+        // Double-click inside `a1b2c3d` on row 0.
+        let sha_pt = point(px(72.), px(8.));
         window.simulate_event(MouseDownEvent {
             position: sha_pt,
             modifiers: gpui_kit::Modifiers::none(),
@@ -8515,8 +8457,8 @@ mod tests {
         feed(&view, window, &out);
 
         // Shift+Click & Shift+Drag bypasses remote mouse reporting and selects locally.
-        let p1 = point(px(12.), px(34.));
-        let p2 = point(px(120.), px(34.));
+        let p1 = point(px(12.), px(8.));
+        let p2 = point(px(120.), px(8.));
         window.simulate_mouse_down(p1, MouseButton::Left, gpui_kit::Modifiers::shift());
         window.simulate_mouse_move(p2, Some(MouseButton::Left), gpui_kit::Modifiers::shift());
         window.simulate_mouse_up(p2, MouseButton::Left, gpui_kit::Modifiers::shift());

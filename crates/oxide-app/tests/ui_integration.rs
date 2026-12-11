@@ -10430,6 +10430,8 @@ fn titlebar_update_button_starts_install_on_first_click(cx: &mut TestAppContext)
                     sidebar_visible: true,
                     settings_open: false,
                     dock_visible: true,
+                    ssh_uploads: Vec::new(),
+                    ssh_upload_popover_open: false,
                     error_text: None,
                     update_available_version: Some("9.9.9"),
                     update_installing: false,
@@ -10439,6 +10441,8 @@ fn titlebar_update_button_starts_install_on_first_click(cx: &mut TestAppContext)
                     on_toggle_sidebar: Box::new(|_, _| {}),
                     on_toggle_settings: Box::new(|_, _| {}),
                     on_toggle_dock: Box::new(|_, _| {}),
+                    on_toggle_ssh_upload_popover: Box::new(|_, _, _| {}),
+                    on_cancel_ssh_upload: Box::new(|_, _, _| {}),
                     on_click_update: Box::new(move |_: &mut Window, _: &mut gpui_kit::App| {
                         install_clicks.set(install_clicks.get() + 1);
                     }) as TitlebarAction,
@@ -10468,6 +10472,81 @@ fn titlebar_update_button_starts_install_on_first_click(cx: &mut TestAppContext)
             install_clicks.get(),
             1,
             "the titlebar Update button must start installation directly"
+        );
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn titlebar_ssh_upload_button_toggles_popover_and_shows_file(cx: &mut TestAppContext) {
+    use oxide_app_lib::platform_ui::{TitlebarProps, render_titlebar};
+    use oxide_app_lib::terminal::session_view::SshUploadStatusSnapshot;
+
+    struct Harness {
+        open: bool,
+    }
+
+    impl Render for Harness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let entity = cx.entity().downgrade();
+            div().size_full().child(render_titlebar(
+                TitlebarProps {
+                    sidebar_visible: true,
+                    settings_open: false,
+                    dock_visible: true,
+                    ssh_uploads: vec![SshUploadStatusSnapshot {
+                        tab_id: 1,
+                        file_name: "photo.png".to_string(),
+                        file_index: 1,
+                        file_count: 1,
+                        bytes_sent: 512,
+                        total_bytes: 1024,
+                    }],
+                    ssh_upload_popover_open: self.open,
+                    error_text: None,
+                    update_available_version: None,
+                    update_installing: false,
+                    update_restart_ready: false,
+                    update_tooltip: None,
+                    menu_bar: None,
+                    on_toggle_sidebar: Box::new(|_, _| {}),
+                    on_toggle_settings: Box::new(|_, _| {}),
+                    on_toggle_dock: Box::new(|_, _| {}),
+                    on_toggle_ssh_upload_popover: Box::new(move |open, _, cx| {
+                        let _updated = entity.update(cx, |this, cx| {
+                            this.open = open;
+                            cx.notify();
+                        });
+                    }),
+                    on_cancel_ssh_upload: Box::new(|_, _, _| {}),
+                    on_click_update: Box::new(|_, _| {}),
+                    on_dismiss_error: Box::new(|_, _| {}),
+                    on_close_window: Box::new(|_, _| {}),
+                },
+                cx,
+            ))
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, view) =
+        open_test_window(cx, 1280., 800., |_, cx| cx.new(|_| Harness { open: false }));
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("titlebar-ssh-upload", cx);
+        window.render_frame(cx);
+        assert!(
+            view.read(cx).open,
+            "clicking titlebar-ssh-upload must open the upload popover"
+        );
+        window.click("titlebar-ssh-upload", cx);
+        window.render_frame(cx);
+        assert!(
+            !view.read(cx).open,
+            "clicking titlebar-ssh-upload again must close the upload popover"
         );
     })
     .expect("update window");

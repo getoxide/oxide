@@ -106,6 +106,7 @@ pub struct TerminalGridElement {
     on_scroll: Option<TerminalScrollCallback>,
     on_mouse: Option<TerminalMouseCallback>,
     on_open_url: Option<TerminalOpenUrlCallback>,
+    on_open_file: Option<TerminalOpenUrlCallback>,
     on_middle_click: Option<TerminalMiddleClickCallback>,
     osc8_links: Option<Rc<Osc8Snapshot>>,
 }
@@ -133,6 +134,7 @@ impl TerminalGridElement {
             on_scroll: None,
             on_mouse: None,
             on_open_url: None,
+            on_open_file: None,
             on_middle_click: None,
             osc8_links: None,
         }
@@ -172,6 +174,11 @@ impl TerminalGridElement {
 
     pub fn on_open_url(mut self, cb: impl Fn(String, &mut Window, &mut App) + 'static) -> Self {
         self.on_open_url = Some(Rc::new(cb));
+        self
+    }
+
+    pub fn on_open_file(mut self, cb: impl Fn(String, &mut Window, &mut App) + 'static) -> Self {
+        self.on_open_file = Some(Rc::new(cb));
         self
     }
 
@@ -1201,21 +1208,47 @@ impl Element for TerminalGridElement {
         screen.set_scrollback(0);
         drop(screen);
 
+        let viewport_row_offset = scrollback_len;
+        let max_col = cols.saturating_sub(1);
+        let max_logical_row = start_row.saturating_add(visible_rows).saturating_sub(1);
+        let max_pty_row = screen_rows.get().saturating_sub(1);
+
         let mouse_reporting =
             mouse_mode != vt100::MouseProtocolMode::None && self.on_mouse.is_some();
+        let link_hovered = is_link_modifier(window.modifiers())
+            && bounds.contains(&window.mouse_position())
+            && (self.on_open_url.is_some() || self.on_open_file.is_some())
+            && {
+                let pos = window.mouse_position();
+                let col = (((pos.x - bounds.origin.x) / layout.cell_width)
+                    .floor()
+                    .max(0.0) as u16)
+                    .min(max_col);
+                let visual_row = ((pos.y - row_origin_y) / layout.line_height)
+                    .floor()
+                    .max(0.0) as u32;
+                let row = visual_row.saturating_add(start_row).min(max_logical_row);
+                let has_url = self.on_open_url.is_some()
+                    && (self
+                        .osc8_links
+                        .as_ref()
+                        .and_then(|links| links.url_at_cell(row, col))
+                        .is_some()
+                        || url_at_cell(&mut self.screen.borrow_mut(), row, col).is_some());
+                has_url
+                    || (self.on_open_file.is_some()
+                        && file_path_at_cell(&mut self.screen.borrow_mut(), row, col).is_some())
+            };
         window.set_cursor_style(
-            if mouse_reporting {
+            if link_hovered {
+                CursorStyle::PointingHand
+            } else if mouse_reporting {
                 CursorStyle::Arrow
             } else {
                 CursorStyle::IBeam
             },
             &paint_state.hitbox,
         );
-
-        let viewport_row_offset = scrollback_len;
-        let max_col = cols.saturating_sub(1);
-        let max_logical_row = start_row.saturating_add(visible_rows).saturating_sub(1);
-        let max_pty_row = screen_rows.get().saturating_sub(1);
 
         if let Some(on_scroll) = &self.on_scroll {
             let hitbox = paint_state.hitbox.clone();
@@ -1251,14 +1284,15 @@ impl Element for TerminalGridElement {
             });
         }
 
-        if let Some(on_open_url) = &self.on_open_url {
+        if self.on_open_url.is_some() || self.on_open_file.is_some() {
             let hitbox = paint_state.hitbox.clone();
             let screen = Rc::clone(&self.screen);
             let osc8_links = self.osc8_links.clone();
             let cell_w = layout.cell_width;
             let line_h = layout.line_height;
             let origin_x = bounds.origin.x;
-            let on_open_url = Rc::clone(on_open_url);
+            let on_open_url = self.on_open_url.clone();
+            let on_open_file = self.on_open_file.clone();
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                 if event.button == MouseButton::Left
                     && is_link_modifier(event.modifiers)
@@ -1271,16 +1305,29 @@ impl Element for TerminalGridElement {
                         .floor()
                         .max(0.0) as u32;
                     let row = visual_row.saturating_add(start_row).min(max_logical_row);
-                    let url = osc8_links
-                        .as_ref()
-                        .and_then(|links| links.url_at_cell(row, col))
-                        .or_else(|| {
+                    if let Some(on_open_url) = &on_open_url {
+                        let url = osc8_links
+                            .as_ref()
+                            .and_then(|links| links.url_at_cell(row, col))
+                            .or_else(|| {
+                                let mut guard = screen.borrow_mut();
+                                url_at_cell(&mut guard, row, col)
+                            });
+                        if let Some(url) = url {
+                            on_open_url(url, window, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
+                    if let Some(on_open_file) = &on_open_file {
+                        let path = {
                             let mut guard = screen.borrow_mut();
-                            url_at_cell(&mut guard, row, col)
-                        });
-                    if let Some(url) = url {
-                        on_open_url(url, window, cx);
-                        cx.stop_propagation();
+                            file_path_at_cell(&mut guard, row, col)
+                        };
+                        if let Some(path) = path {
+                            on_open_file(path, window, cx);
+                            cx.stop_propagation();
+                        }
                     }
                 }
             });
@@ -1733,8 +1780,11 @@ pub fn word_selection_at(
     ))
 }
 
-/// Returns the `http://` or `https://` URL under `(row, col)`, joining soft-wrapped terminal rows.
-pub fn url_at_cell(screen: &mut vt100::Screen, row: u32, col: u16) -> Option<String> {
+fn joined_logical_line_at(
+    screen: &mut vt100::Screen,
+    row: u32,
+    col: u16,
+) -> Option<(String, usize)> {
     let (screen_rows, screen_cols) = screen.size();
     let cols = screen_cols.get();
     let scrollback_len = u32::try_from(screen.scrollback_len()).unwrap_or(u32::MAX);
@@ -1775,8 +1825,12 @@ pub fn url_at_cell(screen: &mut vt100::Screen, row: u32, col: u16) -> Option<Str
         }
     }
     screen.set_scrollback(0);
+    target_offset.map(|offset| (joined, offset))
+}
 
-    let target = target_offset?;
+/// Returns the `http://` or `https://` URL under `(row, col)`, joining soft-wrapped terminal rows.
+pub fn url_at_cell(screen: &mut vt100::Screen, row: u32, col: u16) -> Option<String> {
+    let (joined, target) = joined_logical_line_at(screen, row, col)?;
     let mut search_from = 0;
     while search_from < joined.len() {
         let rest = &joined[search_from..];
@@ -1799,6 +1853,88 @@ pub fn url_at_cell(screen: &mut vt100::Screen, row: u32, col: u16) -> Option<Str
         search_from = raw_end.max(start + 1);
     }
     None
+}
+
+/// Returns a local file path token under `(row, col)` (stripping optional `:line` / `:line:col`
+/// suffixes and surrounding quotes/punctuation), joining soft-wrapped terminal rows.
+pub fn file_path_at_cell(screen: &mut vt100::Screen, row: u32, col: u16) -> Option<String> {
+    let (joined, target) = joined_logical_line_at(screen, row, col)?;
+    if target >= joined.len() {
+        return None;
+    }
+    let bytes = joined.as_bytes();
+    if bytes[target].is_ascii_whitespace() {
+        return None;
+    }
+    let mut start = target;
+    while start > 0 && !bytes[start - 1].is_ascii_whitespace() {
+        start -= 1;
+    }
+    let mut end = target;
+    while end < bytes.len() && !bytes[end].is_ascii_whitespace() {
+        end += 1;
+    }
+    let raw = &joined[start..end];
+    let trimmed = raw
+        .trim_end_matches([',', ';', '.', ':'])
+        .trim_matches(['"', '\'', '`', '(', ')', '[', ']', '<', '>']);
+    if trimmed.is_empty() || trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return None;
+    }
+    let stripped = strip_line_col_suffix(trimmed);
+    if looks_like_file_path(stripped) {
+        Some(stripped.to_string())
+    } else {
+        None
+    }
+}
+
+fn strip_line_col_suffix(token: &str) -> &str {
+    let mut s = token;
+    for _ in 0..2 {
+        let Some((prefix, tail)) = s.rsplit_once(':') else {
+            break;
+        };
+        if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) && !prefix.is_empty() {
+            // Preserve Windows drive letters like `C:`.
+            if prefix.len() == 1 && prefix.as_bytes()[0].is_ascii_alphabetic() {
+                break;
+            }
+            s = prefix;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn looks_like_file_path(token: &str) -> bool {
+    if token.is_empty() || token.chars().any(char::is_control) {
+        return false;
+    }
+    if token.starts_with('/')
+        || token.starts_with("./")
+        || token.starts_with("../")
+        || token.starts_with("~/")
+        || token.starts_with("\\\\")
+        || (token.len() >= 3
+            && token.as_bytes()[0].is_ascii_alphabetic()
+            && token.as_bytes()[1] == b':'
+            && (token.as_bytes()[2] == b'\\' || token.as_bytes()[2] == b'/'))
+    {
+        return true;
+    }
+    if token.contains('/') || token.contains('\\') {
+        return true;
+    }
+    // Plain filename with extension like `Cargo.toml` or `main.rs`.
+    if let Some((stem, ext)) = token.rsplit_once('.') {
+        return !stem.is_empty()
+            && !ext.is_empty()
+            && ext.len() <= 12
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric());
+    }
+    false
 }
 
 /// Maximum byte length accepted for an OSC 8 hyperlink URL payload (ADR-0016).
@@ -2420,5 +2556,24 @@ mod tests {
         // Triple-click soft-wrapped logical line spans rows 2..=3
         let sel_line = logical_line_selection_at(&mut screen, 2).expect("line sel");
         assert_eq!(sel_line, ((2, 0), (3, 39)));
+    }
+
+    #[test]
+    fn file_path_at_cell_extracts_paths_with_line_col_and_ignores_urls_or_words() {
+        let mut parser = vt100::Parser::new(nz(6), nz(60), 0);
+        parser.process(b"error at ./src/main.rs:42:10 in \"crates/app/lib.rs\",\r\n");
+        parser.process(b"see https://oxide.dev or just hello\r\n");
+        let mut screen = parser.screen().clone();
+
+        assert_eq!(
+            file_path_at_cell(&mut screen, 0, 12).as_deref(),
+            Some("./src/main.rs")
+        );
+        assert_eq!(
+            file_path_at_cell(&mut screen, 0, 35).as_deref(),
+            Some("crates/app/lib.rs")
+        );
+        assert_eq!(file_path_at_cell(&mut screen, 1, 8), None);
+        assert_eq!(file_path_at_cell(&mut screen, 1, 31), None);
     }
 }

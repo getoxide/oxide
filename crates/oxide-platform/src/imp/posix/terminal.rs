@@ -465,6 +465,8 @@ pub fn create_shell_init_file(
 
     let dir = home.join("terminal");
     super::fs::create_private_dir_all(&dir)?;
+    let ssh_dir = home.join("ssh");
+    super::fs::create_private_dir_all(&ssh_dir)?;
     let stem = format!(
         "oxide-terminal-{}-{id}-{}",
         std::process::id(),
@@ -482,7 +484,8 @@ pub fn create_shell_init_file(
         } else {
             &ZSH_CLEAN_STARTUP_FILES
         };
-        create_zsh_startup_files(&zdotdir, files)?;
+        let ssh_wrapper = zsh_ssh_wrapper(&ssh_dir);
+        create_zsh_startup_files(&zdotdir, files, ssh_wrapper.as_deref())?;
         return Ok(Some(zdotdir));
     }
     let path = dir.join(format!("{stem}.bashrc"));
@@ -494,15 +497,113 @@ pub fn create_shell_init_file(
         file.write_all(b"PS1=$_OXIDE_PS1\nPS2=\nunset _OXIDE_PS1 PROMPT_COMMAND\n")?;
     }
     file.write_all(BASH_BLOCK_HOOKS.as_bytes())?;
+    if let Some(ssh_wrapper) = bash_ssh_wrapper(&ssh_dir) {
+        file.write_all(ssh_wrapper.as_bytes())?;
+    }
     Ok(Some(path))
 }
 
-fn create_zsh_startup_files(zdotdir: &Path, files: &[(&str, &str)]) -> io::Result<()> {
+/// Returns the private socket directory path if it is valid UTF-8 and leaves room for OpenSSH's
+/// 40-character `%C` hash within the 104-byte Unix domain socket `sun_path` limit on macOS.
+fn ssh_control_dir_for_shell(ssh_dir: &Path) -> Option<String> {
+    let text = ssh_dir.to_str()?;
+    // `<dir>/%C` + NUL = len + 42 bytes; keep within 104 bytes.
+    if text.len() + 42 > 104 {
+        return None;
+    }
+    Some(text.replace('\'', "'\\''"))
+}
+
+fn zsh_ssh_wrapper(ssh_dir: &Path) -> Option<String> {
+    let dir = ssh_control_dir_for_shell(ssh_dir)?;
+    Some(format!(
+        r#"if (( ! $+aliases[ssh] && ! $+functions[ssh] )); then
+  function ssh {{
+    emulate -L zsh
+    local _oxide_cm_dir='{dir}'
+    local _oxide_arg _oxide_prev= _oxide_skip=0
+    if (( $# == 0 )); then
+      _oxide_skip=1
+    fi
+    for _oxide_arg in "$@"; do
+      if [[ $_oxide_prev == -o ]]; then
+        case "$_oxide_arg" in
+          [Cc]ontrol[Mm]aster*|[Cc]ontrol[Pp]ath*) _oxide_skip=1 ;;
+        esac
+        _oxide_prev=
+        continue
+      fi
+      case "$_oxide_arg" in
+        --) break ;;
+        -V|-G|-Q*|-O|-O*|-S|-S*|-W|-W*) _oxide_skip=1; break ;;
+        -o) _oxide_prev=-o ;;
+        -o[Cc]ontrol[Mm]aster*|-o[Cc]ontrol[Pp]ath*) _oxide_skip=1; break ;;
+      esac
+    done
+    if (( ! _oxide_skip )) && [[ -d $_oxide_cm_dir ]]; then
+      command ssh -o ControlMaster=auto -o "ControlPath=$_oxide_cm_dir/%C" "$@"
+    else
+      command ssh "$@"
+    fi
+  }}
+fi
+"#
+    ))
+}
+
+fn bash_ssh_wrapper(ssh_dir: &Path) -> Option<String> {
+    let dir = ssh_control_dir_for_shell(ssh_dir)?;
+    Some(format!(
+        r#"if ! alias ssh >/dev/null 2>&1 && ! declare -F ssh >/dev/null 2>&1; then
+  function ssh {{
+    local _oxide_cm_dir='{dir}'
+    local _oxide_arg _oxide_prev="" _oxide_skip=0
+    if [ "$#" -eq 0 ]; then
+      _oxide_skip=1
+    elif [ "$#" -gt 0 ]; then
+      for _oxide_arg in "$@"; do
+        if [ "$_oxide_prev" = "-o" ]; then
+          case "$_oxide_arg" in
+            [Cc]ontrol[Mm]aster*|[Cc]ontrol[Pp]ath*) _oxide_skip=1 ;;
+          esac
+          _oxide_prev=""
+          continue
+        fi
+        case "$_oxide_arg" in
+          --) break ;;
+          -V|-G|-Q*|-O|-O*|-S|-S*|-W|-W*) _oxide_skip=1; break ;;
+          -o) _oxide_prev="-o" ;;
+          -o[Cc]ontrol[Mm]aster*|-o[Cc]ontrol[Pp]ath*) _oxide_skip=1; break ;;
+        esac
+      done
+    fi
+    if [ "$_oxide_skip" -eq 0 ] && [ -d "$_oxide_cm_dir" ]; then
+      command ssh -o ControlMaster=auto -o "ControlPath=$_oxide_cm_dir/%C" "$@"
+    else
+      command ssh "$@"
+    fi
+  }}
+fi
+"#
+    ))
+}
+
+fn create_zsh_startup_files(
+    zdotdir: &Path,
+    files: &[(&str, &str)],
+    ssh_wrapper: Option<&str>,
+) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     // Not recursive: a folder that already exists is refused rather than trusted.
     std::fs::DirBuilder::new().mode(0o700).create(zdotdir)?;
     for (name, content) in files {
-        super::fs::create_new_private_file(&zdotdir.join(name))?.write_all(content.as_bytes())?;
+        let mut file = super::fs::create_new_private_file(&zdotdir.join(name))?;
+        file.write_all(content.as_bytes())?;
+        if *name == ".zshrc"
+            && let Some(wrapper) = ssh_wrapper
+        {
+            file.write_all(wrapper.as_bytes())?;
+        }
     }
     Ok(())
 }
@@ -758,7 +859,7 @@ mod tests {
     fn a_zsh_block_terminal_is_a_login_shell_reading_private_startup_files() {
         let home = tempfile::tempdir().expect("temporary home");
         let zdotdir = home.path().join(format!("terminal{ZSH_INIT_SUFFIX}"));
-        create_zsh_startup_files(&zdotdir, &ZSH_STARTUP_FILES).expect("startup files");
+        create_zsh_startup_files(&zdotdir, &ZSH_STARTUP_FILES, None).expect("startup files");
         let mode = |path: &Path| {
             std::fs::metadata(path)
                 .expect("metadata")
@@ -771,7 +872,7 @@ mod tests {
             assert_eq!(mode(&zdotdir.join(name)), 0o600, "{name}");
         }
         // A folder that is already there (planted or left over) is never reused.
-        assert!(create_zsh_startup_files(&zdotdir, &ZSH_STARTUP_FILES).is_err());
+        assert!(create_zsh_startup_files(&zdotdir, &ZSH_STARTUP_FILES, None).is_err());
 
         let launch = shell_launch(true, Some(&zdotdir), ShellKind::Zsh, true);
         assert_eq!(launch.name, "zsh");
@@ -1033,5 +1134,109 @@ mod tests {
             "{stdout}"
         );
         assert_eq!(stdout.matches("_oxide_quiet_prompt").count(), 1, "{stdout}");
+    }
+
+    #[test]
+    fn ssh_control_dir_for_shell_enforces_sun_path_limit_and_escapes_quotes() {
+        assert_eq!(
+            ssh_control_dir_for_shell(Path::new("/Users/a/.oxide/ssh")).as_deref(),
+            Some("/Users/a/.oxide/ssh")
+        );
+        assert_eq!(
+            ssh_control_dir_for_shell(Path::new("/tmp/o'x/ssh")).as_deref(),
+            Some("/tmp/o'\\''x/ssh")
+        );
+        let too_long = format!("/{}/ssh", "a".repeat(70));
+        assert!(ssh_control_dir_for_shell(Path::new(&too_long)).is_none());
+    }
+
+    #[test]
+    fn zsh_and_bash_ssh_wrappers_inject_control_master_and_respect_skips() {
+        let short_dir = PathBuf::from(format!("/tmp/ox-cm-{}", std::process::id()));
+        if short_dir.exists() {
+            std::fs::remove_dir_all(&short_dir).expect("remove stale short dir");
+        }
+        std::fs::create_dir_all(&short_dir).expect("create short dir");
+
+        let fake_bin = short_dir.join("bin");
+        std::fs::create_dir_all(&fake_bin).expect("create fake bin");
+        let fake_ssh = fake_bin.join("ssh");
+        std::fs::write(&fake_ssh, "#!/bin/sh\nprintf 'ARGS:%s\\n' \"$*\"\n").expect("fake ssh");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake ssh");
+        }
+
+        if let Some(zsh) = resolve_zsh() {
+            let zdotdir = create_shell_init_file(&short_dir, 91, ShellKind::Zsh, false)
+                .expect("init")
+                .expect("zdotdir");
+            let cmd = format!(
+                "PATH={}:/usr/bin:/bin; ssh matteo@192.168.58.105; ssh -V; ssh -S /tmp/s host; ssh -o ControlMaster=no host",
+                fake_bin.display()
+            );
+            let out = crate::command::resolved_command(&zsh)
+                .args(["-l", "-i", "-c", &cmd])
+                .env("ZDOTDIR", &zdotdir)
+                .env("HOME", &short_dir)
+                .stdin(Stdio::null())
+                .output()
+                .expect("run zsh");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let lines: Vec<&str> = stdout.lines().filter(|l| l.starts_with("ARGS:")).collect();
+            assert_eq!(
+                lines.len(),
+                4,
+                "stdout={stdout} stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                lines[0].contains("-o ControlMaster=auto -o ControlPath="),
+                "{lines:?}"
+            );
+            assert!(lines[0].contains("matteo@192.168.58.105"), "{lines:?}");
+            assert_eq!(lines[1], "ARGS:-V");
+            assert_eq!(lines[2], "ARGS:-S /tmp/s host");
+            assert_eq!(lines[3], "ARGS:-o ControlMaster=no host");
+        }
+
+        if let Some(bash) = resolve_bash() {
+            let rc = create_shell_init_file(&short_dir, 92, ShellKind::Bash, false)
+                .expect("init")
+                .expect("rcfile");
+            let out = crate::command::resolved_command(&bash)
+                .args(["--noprofile", "--rcfile"])
+                .arg(&rc)
+                .args([
+                    "-i",
+                    "-c",
+                    "set -u; ssh matteo@192.168.58.105; ssh -V; ssh -S /tmp/s host; ssh -o ControlMaster=no host",
+                ])
+                .env("HOME", &short_dir)
+                .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
+                .stdin(Stdio::null())
+                .output()
+                .expect("run bash");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let lines: Vec<&str> = stdout.lines().filter(|l| l.starts_with("ARGS:")).collect();
+            assert_eq!(
+                lines.len(),
+                4,
+                "stdout={stdout} stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                lines[0].contains("-o ControlMaster=auto -o ControlPath="),
+                "{lines:?}"
+            );
+            assert!(lines[0].contains("matteo@192.168.58.105"), "{lines:?}");
+            assert_eq!(lines[1], "ARGS:-V");
+            assert_eq!(lines[2], "ARGS:-S /tmp/s host");
+            assert_eq!(lines[3], "ARGS:-o ControlMaster=no host");
+        }
+
+        std::fs::remove_dir_all(&short_dir).expect("cleanup short dir");
     }
 }

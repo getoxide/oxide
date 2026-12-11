@@ -254,6 +254,7 @@ impl Core {
         };
         let known_projects = Arc::new(Mutex::new(Arc::new(known_projects(rows))));
         let real_ssh_transfer_runner = Arc::new(ssh_upload::RealSshTransferRunner::default());
+        real_ssh_transfer_runner.set_control_dir(Some(home.join("ssh")));
         let ssh_transfer_runner: Arc<dyn SshTransferRunner> = real_ssh_transfer_runner.clone();
         Ok(Self {
             home,
@@ -1150,7 +1151,7 @@ impl Core {
         Ok(self.project_for_resolved_path(&full))
     }
 
-    fn project_for_resolved_path(&self, full: &Path) -> Option<(u32, String)> {
+    pub fn project_for_resolved_path(&self, full: &Path) -> Option<(u32, String)> {
         let projects = Arc::clone(&self.known_projects.lock_recover());
         projects
             .iter()
@@ -1183,6 +1184,11 @@ impl Core {
         // `resolve` canonicalizes; on Windows that is a `\\?\` path Explorer's `/select` ignores.
         self.system().reveal_in_finder(dunce::simplified(&full));
         Ok(())
+    }
+
+    /// Shows an existing local path in the OS file manager.
+    pub fn reveal_local_path(&self, path: &Path) {
+        self.system().reveal_in_finder(dunce::simplified(path));
     }
 
     /// The Terminal's folder, refusing one that is no longer `expected`.

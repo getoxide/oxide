@@ -476,3 +476,43 @@ fn core_allows_injecting_custom_ssh_transfer_runner() {
         "Core must clean up temp files even with injected runner"
     );
 }
+
+#[test]
+fn target_detects_control_path_and_builds_control_check_and_upload_args() {
+    let plain = parse_ssh_upload_target("ssh matteo@192.168.58.105").unwrap();
+    assert!(!plain.has_control_path_or_socket());
+
+    let cm_path = Path::new("/Users/m/.oxide/ssh/%C");
+    assert_eq!(
+        plain.build_control_check_args(cm_path).unwrap(),
+        vec![
+            "-O",
+            "check",
+            "-o",
+            "ControlPath=/Users/m/.oxide/ssh/%C",
+            "--",
+            "matteo@192.168.58.105",
+        ]
+    );
+    assert_eq!(
+        plain.build_args_with_control_path("echo ok", Some(cm_path)),
+        vec![
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-T",
+            "-o",
+            "ControlPath=/Users/m/.oxide/ssh/%C",
+            "--",
+            "matteo@192.168.58.105",
+            "echo ok",
+        ]
+    );
+
+    let with_s = parse_ssh_upload_target("ssh -S /tmp/mux matteo@host").unwrap();
+    assert!(with_s.has_control_path_or_socket());
+
+    let with_cp = parse_ssh_upload_target("ssh -o ControlPath=/tmp/mux matteo@host").unwrap();
+    assert!(with_cp.has_control_path_or_socket());
+}
