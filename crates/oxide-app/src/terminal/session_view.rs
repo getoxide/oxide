@@ -415,11 +415,96 @@ fn decode_osc52_clipboard(data: &[u8]) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
+/// Kitty keyboard protocol flag 1: disambiguate escape codes (e.g. `Esc` -> `CSI 27 u`).
+const KITTY_DISAMBIGUATE: u8 = 0b00001;
+/// Bitmask of Kitty keyboard protocol flags implemented by Oxide.
+const KITTY_SUPPORTED_FLAGS: u8 = KITTY_DISAMBIGUATE;
+/// Upper bound on each screen's Kitty keyboard stack so a misbehaving program cannot grow it
+/// unboundedly.
+const KITTY_STACK_LIMIT: usize = 32;
+
+/// Separate Kitty keyboard progressive-enhancement stacks for the main and alternate screens.
+#[derive(Default)]
+pub(crate) struct KittyKeyboardStack {
+    main: Vec<u8>,
+    alt: Vec<u8>,
+}
+
+impl KittyKeyboardStack {
+    fn stack(&self, alt_screen: bool) -> &Vec<u8> {
+        if alt_screen { &self.alt } else { &self.main }
+    }
+
+    fn stack_mut(&mut self, alt_screen: bool) -> &mut Vec<u8> {
+        if alt_screen {
+            &mut self.alt
+        } else {
+            &mut self.main
+        }
+    }
+
+    pub(crate) fn flags(&self, alt_screen: bool) -> u8 {
+        self.stack(alt_screen).last().copied().unwrap_or(0)
+    }
+
+    fn any_active(&self) -> bool {
+        !self.main.is_empty() || !self.alt.is_empty()
+    }
+
+    fn push(&mut self, alt_screen: bool, flags: u16) {
+        let masked = (flags as u8) & KITTY_SUPPORTED_FLAGS;
+        let stack = self.stack_mut(alt_screen);
+        if stack.len() >= KITTY_STACK_LIMIT {
+            stack.remove(0);
+        }
+        stack.push(masked);
+    }
+
+    fn pop(&mut self, alt_screen: bool, count: u16) {
+        let n = usize::from(count.max(1));
+        let stack = self.stack_mut(alt_screen);
+        let new_len = stack.len().saturating_sub(n);
+        stack.truncate(new_len);
+    }
+
+    fn set(&mut self, alt_screen: bool, flags: u16, mode: u16) {
+        let masked = (flags as u8) & KITTY_SUPPORTED_FLAGS;
+        let effective_mode = if mode == 0 { 1 } else { mode };
+        let current = self.flags(alt_screen);
+        let next = match effective_mode {
+            1 => masked,
+            2 => current | masked,
+            3 => current & !masked,
+            _ => return,
+        };
+        let stack = self.stack_mut(alt_screen);
+        if let Some(top) = stack.last_mut() {
+            *top = next;
+        } else {
+            stack.push(next);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.main.clear();
+        self.alt.clear();
+    }
+
+    fn clear_alt(&mut self) {
+        self.alt.clear();
+    }
+
+    fn clear_screen(&mut self, alt_screen: bool) {
+        self.stack_mut(alt_screen).clear();
+    }
+}
+
 #[derive(Default)]
 pub struct TerminalQueryHandler {
     replies: Vec<u8>,
     sync_output: bool,
     pub(crate) focus_reporting: bool,
+    pub(crate) kitty_keyboard: KittyKeyboardStack,
     fg_rgb: (u8, u8, u8),
     bg_rgb: (u8, u8, u8),
     window_title: Option<String>,
@@ -490,6 +575,31 @@ impl vt100::Callbacks for TerminalQueryHandler {
                         _ => {}
                     }
                 }
+            }
+            (Some(b'?'), 'u') => {
+                if params.is_empty() || (params.len() == 1 && params[0].first().copied() == Some(0))
+                {
+                    let flags = self.kitty_keyboard.flags(screen.alternate_screen());
+                    self.replies
+                        .extend_from_slice(format!("\x1b[?{flags}u").as_bytes());
+                }
+            }
+            (Some(b'>'), 'u') => {
+                let flags = params.first().and_then(|p| p.first().copied()).unwrap_or(0);
+                self.kitty_keyboard.push(screen.alternate_screen(), flags);
+            }
+            (Some(b'<'), 'u') => {
+                let count = params.first().and_then(|p| p.first().copied()).unwrap_or(1);
+                self.kitty_keyboard.pop(screen.alternate_screen(), count);
+            }
+            (Some(b'='), 'u') => {
+                let flags = params.first().and_then(|p| p.first().copied()).unwrap_or(0);
+                let mode = params.get(1).and_then(|p| p.first().copied()).unwrap_or(1);
+                self.kitty_keyboard
+                    .set(screen.alternate_screen(), flags, mode);
+            }
+            (Some(b'!'), 'p') => {
+                self.kitty_keyboard.clear_screen(screen.alternate_screen());
             }
             _ => {}
         }
@@ -1238,12 +1348,21 @@ impl TerminalSessionView {
             || screen.bracketed_paste()
             || screen.application_cursor()
             || self.fullscreen_parser.callbacks().focus_reporting
+            || self
+                .fullscreen_parser
+                .callbacks()
+                .kitty_keyboard
+                .any_active()
             || self.ssh_session.is_some();
         if needs_reset {
             self.fullscreen_parser.process(
                 b"\x1b[?1049l\x1b[?1047l\x1b[?47l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1004l\x1b[?1006l\x1b[?1015l\x1b[?2004l\x1b[?1l\x1b[?25h",
             );
             self.fullscreen_parser.callbacks_mut().focus_reporting = false;
+            self.fullscreen_parser
+                .callbacks_mut()
+                .kitty_keyboard
+                .clear();
             self.fullscreen_screen = None;
             self.fullscreen_selection = None;
             self.wheel_lines = 0.0;
@@ -1562,6 +1681,32 @@ impl TerminalSessionView {
         })
     }
 
+    fn active_kitty_keyboard_flags(&self) -> u8 {
+        let screen = self.fullscreen_parser.screen();
+        if screen.alternate_screen() || self.ssh_session.is_some() {
+            return self
+                .fullscreen_parser
+                .callbacks()
+                .kitty_keyboard
+                .flags(screen.alternate_screen());
+        }
+        let fs_flags = self
+            .fullscreen_parser
+            .callbacks()
+            .kitty_keyboard
+            .flags(false);
+        if fs_flags != 0 {
+            return fs_flags;
+        }
+        self.active_block_parser().map_or(0, |p| {
+            let guard = oxide_core::LockExt::lock_recover(&**p);
+            guard
+                .callbacks()
+                .kitty_keyboard
+                .flags(guard.screen().alternate_screen())
+        })
+    }
+
     fn active_mouse_protocol(&self) -> (vt100::MouseProtocolMode, vt100::MouseProtocolEncoding) {
         let screen = self.fullscreen_parser.screen();
         let mode = screen.mouse_protocol_mode();
@@ -1601,6 +1746,12 @@ impl TerminalSessionView {
         self.fullscreen_screen = None;
         let next_sb = self.fullscreen_parser.screen().scrollback_len();
         let is_alt = self.fullscreen_parser.screen().alternate_screen();
+        if !is_alt {
+            self.fullscreen_parser
+                .callbacks_mut()
+                .kitty_keyboard
+                .clear_alt();
+        }
         if !was_alt && !is_alt && self.fullscreen_scroll_offset_px > 0.0 && next_sb > prev_sb {
             let line_h = self.current_terminal_line_height(cx);
             let max_px = self.max_fullscreen_scroll_px(line_h);
@@ -3018,7 +3169,12 @@ impl TerminalSessionView {
             self.cancel_scroll_animations();
             self.snap_fullscreen_to_bottom(cx);
             self.mark_ssh_user_interacted();
-            self.write_bytes(vec![0x03], cx);
+            let bytes = if (self.active_kitty_keyboard_flags() & KITTY_DISAMBIGUATE) != 0 {
+                b"\x1b[99;5u".to_vec()
+            } else {
+                vec![0x03]
+            };
+            self.write_bytes(bytes, cx);
             cx.stop_propagation();
             return;
         }
@@ -3097,6 +3253,7 @@ impl TerminalSessionView {
                 event,
                 self.active_application_cursor(),
                 window.capslock().on,
+                self.active_kitty_keyboard_flags(),
             )
         {
             self.cancel_scroll_animations();
@@ -3155,14 +3312,16 @@ impl TerminalSessionView {
         if self.running || self.fullscreen_parser_active() {
             self.cancel_scroll_animations();
             self.snap_fullscreen_to_bottom(cx);
-            self.write_bytes(
-                if back {
-                    b"\x1b[Z".to_vec()
+            let bytes = if back {
+                if (self.active_kitty_keyboard_flags() & KITTY_DISAMBIGUATE) != 0 {
+                    b"\x1b[9;2u".to_vec()
                 } else {
-                    b"\t".to_vec()
-                },
-                cx,
-            );
+                    b"\x1b[Z".to_vec()
+                }
+            } else {
+                b"\t".to_vec()
+            };
+            self.write_bytes(bytes, cx);
             self.scroll_handle.scroll_to_bottom();
         } else if let Some(menu) = self.completion.as_mut() {
             menu.step(back);
@@ -3533,9 +3692,71 @@ fn xterm_modifier_code(m: &gpui_kit::Modifiers) -> Option<u8> {
     (code > 1).then_some(code)
 }
 
-fn translate_pty_key(event: &KeyDownEvent, app_cursor: bool, capslock: bool) -> Option<Vec<u8>> {
+fn kitty_csi_u(codepoint: u32, mod_code: Option<u8>) -> Vec<u8> {
+    match mod_code {
+        Some(m) => format!("\x1b[{codepoint};{m}u").into_bytes(),
+        None => format!("\x1b[{codepoint}u").into_bytes(),
+    }
+}
+
+fn translate_pty_key(
+    event: &KeyDownEvent,
+    app_cursor: bool,
+    capslock: bool,
+    kitty_flags: u8,
+) -> Option<Vec<u8>> {
     let m = &event.keystroke.modifiers;
     let key = event.keystroke.key.as_str();
+    let kitty_disambiguate = (kitty_flags & KITTY_DISAMBIGUATE) != 0;
+    let mod_code = xterm_modifier_code(m);
+
+    // On macOS non-US layouts (e.g. Italian Option++ -> ']'), Option composes a
+    // printable ASCII symbol into `key_char` while `key` remains the base keycap.
+    if m.alt
+        && !m.platform
+        && !m.control
+        && key.len() == 1
+        && let Some(kc) = event.keystroke.key_char.as_deref()
+        && kc.len() == 1
+        && kc.is_ascii()
+        && !kc.as_bytes()[0].is_ascii_control()
+        && !kc.eq_ignore_ascii_case(key)
+    {
+        if cfg!(target_os = "macos") {
+            return Some(kc.as_bytes().to_vec());
+        }
+        if !kitty_disambiguate {
+            let mut out = vec![0x1b];
+            out.extend_from_slice(kc.as_bytes());
+            return Some(out);
+        }
+    }
+
+    if kitty_disambiguate && !m.platform {
+        match key {
+            "escape" => return Some(kitty_csi_u(27, mod_code)),
+            "enter" if mod_code.is_some() => return Some(kitty_csi_u(13, mod_code)),
+            "tab" if mod_code.is_some() => return Some(kitty_csi_u(9, mod_code)),
+            "backspace" if mod_code.is_some() => return Some(kitty_csi_u(127, mod_code)),
+            "f3" if mod_code.is_some() => {
+                if let Some(mc) = mod_code {
+                    return Some(format!("\x1b[13;{mc}~").into_bytes());
+                }
+            }
+            _ => {}
+        }
+        if m.control || m.alt {
+            if matches!(key, "space" | " ") {
+                return Some(kitty_csi_u(u32::from(b' '), mod_code));
+            }
+            let mut chars = key.chars();
+            if let (Some(ch), None) = (chars.next(), chars.next()) {
+                let cp = u32::from(ch.to_ascii_lowercase());
+                return Some(kitty_csi_u(cp, mod_code));
+            }
+        }
+    }
+
     if m.control && !m.platform && !m.alt {
         if key.len() == 1 {
             let byte = key.as_bytes()[0].to_ascii_lowercase();
@@ -5499,27 +5720,27 @@ mod tests {
         };
 
         assert_eq!(
-            translate_pty_key(&make_event("c", true, false, false), false, false),
+            translate_pty_key(&make_event("c", true, false, false), false, false, 0),
             Some(vec![0x03])
         );
         assert_eq!(
-            translate_pty_key(&make_event("r", true, false, false), false, false),
+            translate_pty_key(&make_event("r", true, false, false), false, false, 0),
             Some(vec![0x12])
         );
         assert_eq!(
-            translate_pty_key(&make_event("up", false, false, false), false, false),
+            translate_pty_key(&make_event("up", false, false, false), false, false, 0),
             Some(b"\x1b[A".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("up", false, false, false), true, false),
+            translate_pty_key(&make_event("up", false, false, false), true, false, 0),
             Some(b"\x1bOA".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("up", true, false, false), false, false),
+            translate_pty_key(&make_event("up", true, false, false), false, false, 0),
             Some(b"\x1b[1;5A".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("enter", false, false, true), false, false),
+            translate_pty_key(&make_event("enter", false, false, true), false, false, 0),
             Some(b"\x1b\r".to_vec())
         );
         // Italian macOS Option++ produces ']', Option+Shift++ produces '}';
@@ -5538,7 +5759,8 @@ mod tests {
             translate_pty_key(
                 &make_event_with_char("+", Some("]"), false, true, false),
                 false,
-                false
+                false,
+                0
             ),
             Some(expected_alt_plus)
         );
@@ -5546,7 +5768,8 @@ mod tests {
             translate_pty_key(
                 &make_event_with_char("+", Some("}"), false, true, true),
                 false,
-                false
+                false,
+                0
             ),
             Some(expected_alt_shift_plus)
         );
@@ -5555,12 +5778,13 @@ mod tests {
             translate_pty_key(
                 &make_event_with_char("b", Some("∫"), false, true, false),
                 false,
-                false
+                false,
+                0
             ),
             Some(b"\x1bb".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("b", false, true, false), false, false),
+            translate_pty_key(&make_event("b", false, true, false), false, false, 0),
             Some(b"\x1bb".to_vec())
         );
         // Caps Lock uppercases letters when Shift/Ctrl/Alt are not held (macOS key_char stays lowercase).
@@ -5568,7 +5792,8 @@ mod tests {
             translate_pty_key(
                 &make_event_with_char("a", Some("a"), false, false, false),
                 false,
-                true
+                true,
+                0
             ),
             Some(b"A".to_vec())
         );
@@ -5576,7 +5801,8 @@ mod tests {
             translate_pty_key(
                 &make_event_with_char("è", Some("è"), false, false, false),
                 false,
-                true
+                true,
+                0
             ),
             Some("È".as_bytes().to_vec())
         );
@@ -5584,7 +5810,8 @@ mod tests {
             translate_pty_key(
                 &make_event_with_char("1", Some("1"), false, false, false),
                 false,
-                true
+                true,
+                0
             ),
             Some(b"1".to_vec())
         );
@@ -5592,142 +5819,449 @@ mod tests {
             translate_pty_key(
                 &make_event_with_char("a", Some("a"), false, false, true),
                 false,
-                true
+                true,
+                0
             ),
             Some(b"a".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("c", true, false, false), false, true),
+            translate_pty_key(&make_event("c", true, false, false), false, true, 0),
             Some(vec![0x03])
         );
         // Extended Ctrl combos.
         assert_eq!(
-            translate_pty_key(&make_event("/", true, false, false), false, false),
+            translate_pty_key(&make_event("/", true, false, false), false, false, 0),
             Some(vec![0x1f])
         );
         assert_eq!(
-            translate_pty_key(&make_event("space", true, false, false), false, false),
+            translate_pty_key(&make_event("space", true, false, false), false, false, 0),
             Some(vec![0x00])
         );
         assert_eq!(
-            translate_pty_key(&make_event("[", true, false, false), false, false),
+            translate_pty_key(&make_event("[", true, false, false), false, false, 0),
             Some(vec![0x1b])
         );
         assert_eq!(
-            translate_pty_key(&make_event("\\", true, false, false), false, false),
+            translate_pty_key(&make_event("\\", true, false, false), false, false, 0),
             Some(vec![0x1c])
         );
         assert_eq!(
-            translate_pty_key(&make_event("]", true, false, false), false, false),
+            translate_pty_key(&make_event("]", true, false, false), false, false, 0),
             Some(vec![0x1d])
         );
         assert_eq!(
-            translate_pty_key(&make_event("^", true, false, true), false, false),
+            translate_pty_key(&make_event("^", true, false, true), false, false, 0),
             Some(vec![0x1e])
         );
         assert_eq!(
-            translate_pty_key(&make_event("_", true, false, true), false, false),
+            translate_pty_key(&make_event("_", true, false, true), false, false, 0),
             Some(vec![0x1f])
         );
         assert_eq!(
-            translate_pty_key(&make_event("backspace", true, false, false), false, false),
+            translate_pty_key(
+                &make_event("backspace", true, false, false),
+                false,
+                false,
+                0
+            ),
             Some(vec![0x08])
         );
         // Modified Delete / Insert / PageUp / PageDown.
         assert_eq!(
-            translate_pty_key(&make_event("delete", false, true, false), false, false),
+            translate_pty_key(&make_event("delete", false, true, false), false, false, 0),
             Some(b"\x1b[3;3~".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("delete", true, false, false), false, false),
+            translate_pty_key(&make_event("delete", true, false, false), false, false, 0),
             Some(b"\x1b[3;5~".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("delete", false, false, true), false, false),
+            translate_pty_key(&make_event("delete", false, false, true), false, false, 0),
             Some(b"\x1b[3;2~".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("pageup", false, false, true), false, false),
+            translate_pty_key(&make_event("pageup", false, false, true), false, false, 0),
             Some(b"\x1b[5;2~".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("pagedown", true, false, false), false, false),
+            translate_pty_key(&make_event("pagedown", true, false, false), false, false, 0),
             Some(b"\x1b[6;5~".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("insert", false, true, false), false, false),
+            translate_pty_key(&make_event("insert", false, true, false), false, false, 0),
             Some(b"\x1b[2;3~".to_vec())
         );
         // Modified F1-F12.
         assert_eq!(
-            translate_pty_key(&make_event("f1", false, false, true), false, false),
+            translate_pty_key(&make_event("f1", false, false, true), false, false, 0),
             Some(b"\x1b[1;2P".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("f2", false, true, false), false, false),
+            translate_pty_key(&make_event("f2", false, true, false), false, false, 0),
             Some(b"\x1b[1;3Q".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("f3", true, false, false), false, false),
+            translate_pty_key(&make_event("f3", true, false, false), false, false, 0),
             Some(b"\x1b[1;5R".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("f4", true, false, true), false, false),
+            translate_pty_key(&make_event("f4", true, false, true), false, false, 0),
             Some(b"\x1b[1;6S".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("f5", false, false, true), false, false),
+            translate_pty_key(&make_event("f5", false, false, true), false, false, 0),
             Some(b"\x1b[15;2~".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("f6", false, true, false), false, false),
+            translate_pty_key(&make_event("f6", false, true, false), false, false, 0),
             Some(b"\x1b[17;3~".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("f7", true, false, false), false, false),
+            translate_pty_key(&make_event("f7", true, false, false), false, false, 0),
             Some(b"\x1b[18;5~".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("f8", true, true, false), false, false),
+            translate_pty_key(&make_event("f8", true, true, false), false, false, 0),
             Some(b"\x1b[19;7~".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("f9", false, false, true), false, false),
+            translate_pty_key(&make_event("f9", false, false, true), false, false, 0),
             Some(b"\x1b[20;2~".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("f10", false, true, false), false, false),
+            translate_pty_key(&make_event("f10", false, true, false), false, false, 0),
             Some(b"\x1b[21;3~".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("f11", true, false, false), false, false),
+            translate_pty_key(&make_event("f11", true, false, false), false, false, 0),
             Some(b"\x1b[23;5~".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("f12", true, false, true), false, false),
+            translate_pty_key(&make_event("f12", true, false, true), false, false, 0),
             Some(b"\x1b[24;6~".to_vec())
         );
         // Modified arrows / Home / End & Tab / Shift+Tab.
         assert_eq!(
-            translate_pty_key(&make_event("down", false, true, false), false, false),
+            translate_pty_key(&make_event("down", false, true, false), false, false, 0),
             Some(b"\x1b[1;3B".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("home", false, false, true), false, false),
+            translate_pty_key(&make_event("home", false, false, true), false, false, 0),
             Some(b"\x1b[1;2H".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("end", true, false, false), false, false),
+            translate_pty_key(&make_event("end", true, false, false), false, false, 0),
             Some(b"\x1b[1;5F".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("tab", false, false, false), false, false),
+            translate_pty_key(&make_event("tab", false, false, false), false, false, 0),
             Some(b"\t".to_vec())
         );
         assert_eq!(
-            translate_pty_key(&make_event("tab", false, false, true), false, false),
+            translate_pty_key(&make_event("tab", false, false, true), false, false, 0),
             Some(b"\x1b[Z".to_vec())
         );
+    }
+
+    #[test]
+    fn translates_pty_keys_with_kitty_disambiguate() {
+        let make_event_with_char =
+            |key: &str, key_char: Option<&str>, control: bool, alt: bool, shift: bool| {
+                KeyDownEvent {
+                    keystroke: gpui_kit::Keystroke {
+                        modifiers: gpui_kit::Modifiers {
+                            control,
+                            alt,
+                            shift,
+                            platform: false,
+                            function: false,
+                        },
+                        key: key.to_string(),
+                        key_char: key_char.map(str::to_string),
+                    },
+                    is_held: false,
+                    prefer_character_input: false,
+                }
+            };
+        let make_event = |key: &str, control: bool, alt: bool, shift: bool| {
+            make_event_with_char(key, None, control, alt, shift)
+        };
+
+        // Escape is always disambiguated as CSI 27 u.
+        assert_eq!(
+            translate_pty_key(
+                &make_event("escape", false, false, false),
+                false,
+                false,
+                KITTY_DISAMBIGUATE
+            ),
+            Some(b"\x1b[27u".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(
+                &make_event("escape", false, false, true),
+                false,
+                false,
+                KITTY_DISAMBIGUATE
+            ),
+            Some(b"\x1b[27;2u".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(
+                &make_event("escape", true, false, false),
+                false,
+                false,
+                KITTY_DISAMBIGUATE
+            ),
+            Some(b"\x1b[27;5u".to_vec())
+        );
+
+        // Unmodified Enter, Tab, Backspace, and plain text remain legacy under flag 1.
+        assert_eq!(
+            translate_pty_key(
+                &make_event("enter", false, false, false),
+                false,
+                false,
+                KITTY_DISAMBIGUATE
+            ),
+            Some(b"\r".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(
+                &make_event("tab", false, false, false),
+                false,
+                false,
+                KITTY_DISAMBIGUATE
+            ),
+            Some(b"\t".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(
+                &make_event("backspace", false, false, false),
+                false,
+                false,
+                KITTY_DISAMBIGUATE
+            ),
+            Some(vec![0x7f])
+        );
+        assert_eq!(
+            translate_pty_key(
+                &make_event_with_char("a", Some("a"), false, false, false),
+                false,
+                false,
+                KITTY_DISAMBIGUATE
+            ),
+            Some(b"a".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(
+                &make_event_with_char("a", Some("A"), false, false, true),
+                false,
+                false,
+                KITTY_DISAMBIGUATE
+            ),
+            Some(b"A".to_vec())
+        );
+
+        // Modified Enter, Tab, Backspace, and F3 use Kitty disambiguated encodings.
+        assert_eq!(
+            translate_pty_key(
+                &make_event("enter", false, false, true),
+                false,
+                false,
+                KITTY_DISAMBIGUATE
+            ),
+            Some(b"\x1b[13;2u".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(
+                &make_event("enter", true, false, false),
+                false,
+                false,
+                KITTY_DISAMBIGUATE
+            ),
+            Some(b"\x1b[13;5u".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(
+                &make_event("tab", false, false, true),
+                false,
+                false,
+                KITTY_DISAMBIGUATE
+            ),
+            Some(b"\x1b[9;2u".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(
+                &make_event("backspace", true, false, false),
+                false,
+                false,
+                KITTY_DISAMBIGUATE
+            ),
+            Some(b"\x1b[127;5u".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(
+                &make_event("backspace", false, true, false),
+                false,
+                false,
+                KITTY_DISAMBIGUATE
+            ),
+            Some(b"\x1b[127;3u".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(
+                &make_event("f3", false, false, true),
+                false,
+                false,
+                KITTY_DISAMBIGUATE
+            ),
+            Some(b"\x1b[13;2~".to_vec())
+        );
+
+        // Ctrl and Alt combos use CSI u with Unicode codepoint.
+        assert_eq!(
+            translate_pty_key(
+                &make_event("c", true, false, false),
+                false,
+                false,
+                KITTY_DISAMBIGUATE
+            ),
+            Some(b"\x1b[99;5u".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(
+                &make_event("c", true, false, true),
+                false,
+                false,
+                KITTY_DISAMBIGUATE
+            ),
+            Some(b"\x1b[99;6u".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(
+                &make_event("[", true, false, false),
+                false,
+                false,
+                KITTY_DISAMBIGUATE
+            ),
+            Some(b"\x1b[91;5u".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(
+                &make_event("space", true, false, false),
+                false,
+                false,
+                KITTY_DISAMBIGUATE
+            ),
+            Some(b"\x1b[32;5u".to_vec())
+        );
+        assert_eq!(
+            translate_pty_key(
+                &make_event("b", false, true, false),
+                false,
+                false,
+                KITTY_DISAMBIGUATE
+            ),
+            Some(b"\x1b[98;3u".to_vec())
+        );
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                translate_pty_key(
+                    &make_event_with_char("+", Some("]"), false, true, false),
+                    false,
+                    false,
+                    KITTY_DISAMBIGUATE
+                ),
+                Some(b"]".to_vec())
+            );
+        }
+    }
+
+    #[test]
+    fn kitty_keyboard_protocol_query_push_pop_set_and_alt_screen_stacks() {
+        let mut parser =
+            vt100::Parser::new_with_callbacks(nz(24), nz(80), 0, TerminalQueryHandler::default());
+        let feed_and_take_replies =
+            |parser: &mut vt100::Parser<TerminalQueryHandler>, bytes: &[u8]| -> Vec<u8> {
+                parser.process(bytes);
+                std::mem::take(&mut parser.callbacks_mut().replies)
+            };
+
+        // Initial query reports 0.
+        assert_eq!(feed_and_take_replies(&mut parser, b"\x1b[?u"), b"\x1b[?0u");
+
+        // Push flag 1 -> query replies 1.
+        assert_eq!(
+            feed_and_take_replies(&mut parser, b"\x1b[>1u\x1b[?u"),
+            b"\x1b[?1u"
+        );
+
+        // Unsupported bits are masked off (31 -> 1).
+        assert_eq!(
+            feed_and_take_replies(&mut parser, b"\x1b[>31u\x1b[?u"),
+            b"\x1b[?1u"
+        );
+
+        // Push 0 disables until popped.
+        assert_eq!(
+            feed_and_take_replies(&mut parser, b"\x1b[>0u\x1b[?u"),
+            b"\x1b[?0u"
+        );
+        assert_eq!(
+            feed_and_take_replies(&mut parser, b"\x1b[<u\x1b[?u"),
+            b"\x1b[?1u"
+        );
+
+        // Pop remaining entries and over-pop safely floors at 0.
+        assert_eq!(
+            feed_and_take_replies(&mut parser, b"\x1b[<10u\x1b[?u"),
+            b"\x1b[?0u"
+        );
+
+        // Set mode 1 (replace), mode 2 (union), mode 3 (clear), omitted mode (defaults to 1).
+        assert_eq!(
+            feed_and_take_replies(&mut parser, b"\x1b[=1;1u\x1b[?u"),
+            b"\x1b[?1u"
+        );
+        assert_eq!(
+            feed_and_take_replies(&mut parser, b"\x1b[=1;3u\x1b[?u"),
+            b"\x1b[?0u"
+        );
+        assert_eq!(
+            feed_and_take_replies(&mut parser, b"\x1b[=1;2u\x1b[?u"),
+            b"\x1b[?1u"
+        );
+        assert_eq!(
+            feed_and_take_replies(&mut parser, b"\x1b[=0u\x1b[?u"),
+            b"\x1b[?0u"
+        );
+
+        // Separate stacks for main screen vs alternate screen.
+        assert_eq!(
+            feed_and_take_replies(&mut parser, b"\x1b[?1049h\x1b[>1u\x1b[?u"),
+            b"\x1b[?1u"
+        );
+        assert_eq!(
+            feed_and_take_replies(&mut parser, b"\x1b[?1049l\x1b[?u"),
+            b"\x1b[?0u"
+        );
+        assert_eq!(
+            feed_and_take_replies(&mut parser, b"\x1b[?1049h\x1b[?u"),
+            b"\x1b[?1u"
+        );
+
+        // DECSTR soft reset clears the current screen's stack.
+        assert_eq!(
+            feed_and_take_replies(&mut parser, b"\x1b[!p\x1b[?u"),
+            b"\x1b[?0u"
+        );
+
+        // Stack depth cap does not grow unboundedly.
+        for _ in 0..100 {
+            parser.process(b"\x1b[>1u");
+        }
+        assert!(parser.callbacks().kitty_keyboard.alt.len() <= KITTY_STACK_LIMIT);
     }
 
     #[gpui_kit::test]
@@ -8081,5 +8615,73 @@ mod tests {
             .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
             .unwrap_or_default();
         assert_eq!(clip_after, "neovim-st");
+    }
+
+    #[gpui_kit::test]
+    async fn ssh_session_supports_kitty_keyboard_disambiguate_and_resets_on_exit(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+
+        view.update_in(window, |v, window, cx| {
+            start_block(v, "ssh prod.example.com", cx);
+            v.focus_handle.focus(window, cx);
+        });
+
+        // Program queries Kitty keyboard support and DA1.
+        feed(&view, window, "\x1b[?u\x1b[c");
+        assert_eq!(
+            oxide_core::LockExt::lock_recover(&*writes).concat(),
+            b"\x1b[?0u\x1b[?62;22c"
+        );
+        oxide_core::LockExt::lock_recover(&*writes).clear();
+
+        // Program enables Kitty disambiguate mode.
+        feed(&view, window, "\x1b[>1u");
+        window.simulate_keystrokes("escape shift-enter shift-tab ctrl-c");
+        window.run_until_parked();
+        assert_eq!(
+            oxide_core::LockExt::lock_recover(&*writes).concat(),
+            b"\x1b[27u\x1b[13;2u\x1b[9;2u\x1b[99;5u"
+        );
+        oxide_core::LockExt::lock_recover(&*writes).clear();
+
+        // Program pops Kitty mode -> Escape returns to legacy 0x1b.
+        feed(&view, window, "\x1b[<u");
+        window.simulate_keystrokes("escape");
+        window.run_until_parked();
+        assert_eq!(
+            oxide_core::LockExt::lock_recover(&*writes).concat(),
+            vec![0x1b]
+        );
+        oxide_core::LockExt::lock_recover(&*writes).clear();
+
+        // Alt-screen exit without popping clears the alt stack and restores legacy Escape.
+        feed(&view, window, "\x1b[?1049h\x1b[>1u");
+        window.simulate_keystrokes("escape");
+        window.run_until_parked();
+        assert_eq!(
+            oxide_core::LockExt::lock_recover(&*writes).concat(),
+            b"\x1b[27u"
+        );
+        oxide_core::LockExt::lock_recover(&*writes).clear();
+
+        feed(&view, window, "\x1b[?1049l");
+        window.simulate_keystrokes("escape");
+        window.run_until_parked();
+        assert_eq!(
+            oxide_core::LockExt::lock_recover(&*writes).concat(),
+            vec![0x1b]
+        );
+        oxide_core::LockExt::lock_recover(&*writes).clear();
+
+        // `leave_fullscreen` clears any active main-screen Kitty stack as well.
+        feed(&view, window, "\x1b[>1u");
+        view.update(window, |v, _| {
+            assert_eq!(v.active_kitty_keyboard_flags(), KITTY_DISAMBIGUATE);
+            v.leave_fullscreen();
+            assert_eq!(v.active_kitty_keyboard_flags(), 0);
+        });
     }
 }
