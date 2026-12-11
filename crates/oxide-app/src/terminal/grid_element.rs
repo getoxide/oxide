@@ -1272,7 +1272,6 @@ impl Element for TerminalGridElement {
             (row, col)
         };
         let link_hovered = has_link_handlers
-            && (!mouse_reporting || is_link_modifier(window.modifiers()))
             && bounds
                 .intersect(&visible)
                 .contains(&window.mouse_position())
@@ -1333,6 +1332,136 @@ impl Element for TerminalGridElement {
             });
         }
 
+        let pending_hint = self
+            .link_hint_anchor
+            .clone()
+            .unwrap_or_else(|| Rc::new(Cell::new(None)));
+
+        if let Some(on_mouse) = &self.on_mouse
+            && mouse_reporting
+        {
+            let hitbox = paint_state.hitbox.clone();
+            let cell_w = layout.cell_width;
+            let line_h = layout.line_height;
+            let origin_x = bounds.origin.x;
+            let track = self
+                .mouse_track
+                .clone()
+                .unwrap_or_else(|| Rc::new(RefCell::new(TerminalMouseTrack::default())));
+            let cell_at = move |pos: gpui_kit::Point<Pixels>| -> (u16, u16) {
+                let col = (((pos.x - origin_x) / cell_w).floor().max(0.0) as u16).min(max_col);
+                let visual_row = ((pos.y - row_origin_y) / line_h).floor().max(0.0) as u32;
+                let logical_row = visual_row.saturating_add(start_row).min(max_logical_row);
+                let pty_row = u16::try_from(logical_row.saturating_sub(viewport_row_offset))
+                    .unwrap_or(max_pty_row)
+                    .min(max_pty_row);
+                (pty_row, col)
+            };
+
+            let on_down = Rc::clone(on_mouse);
+            let hitbox_down = hitbox.clone();
+            let track_down = Rc::clone(&track);
+            let pending_mouse_down = Rc::clone(&pending_hint);
+            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                if phase.bubble()
+                    && !event.modifiers.shift
+                    && !is_link_modifier(event.modifiers)
+                    && pending_mouse_down.get().is_none()
+                    && matches!(
+                        event.button,
+                        MouseButton::Left | MouseButton::Middle | MouseButton::Right
+                    )
+                    && hitbox_down.is_hovered(window)
+                {
+                    let (row, col) = cell_at(event.position);
+                    {
+                        let mut guard = track_down.borrow_mut();
+                        guard.pressed = Some(event.button);
+                        guard.last_cell = Some((row, col));
+                    }
+                    on_down(
+                        TerminalMouseKind::Down(event.button),
+                        row,
+                        col,
+                        event.modifiers,
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }
+            });
+
+            let on_up = Rc::clone(on_mouse);
+            let track_up = Rc::clone(&track);
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                if !phase.bubble() {
+                    return;
+                }
+                let was_pressed = {
+                    let mut guard = track_up.borrow_mut();
+                    if guard.pressed == Some(event.button) {
+                        guard.pressed = None;
+                        guard.last_cell = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if was_pressed {
+                    let (row, col) = cell_at(event.position);
+                    on_up(
+                        TerminalMouseKind::Up(event.button),
+                        row,
+                        col,
+                        event.modifiers,
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }
+            });
+
+            let on_move = Rc::clone(on_mouse);
+            let hitbox_move = hitbox;
+            let track_move = track;
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if !phase.bubble() || event.modifiers.shift {
+                    return;
+                }
+                let pressed = track_move.borrow().pressed;
+                let should_send = match mouse_mode {
+                    vt100::MouseProtocolMode::ButtonMotion => pressed.is_some(),
+                    vt100::MouseProtocolMode::AnyMotion => {
+                        pressed.is_some() || hitbox_move.is_hovered(window)
+                    }
+                    _ => false,
+                };
+                if !should_send {
+                    return;
+                }
+                let (row, col) = cell_at(event.position);
+                let changed = {
+                    let mut guard = track_move.borrow_mut();
+                    if guard.last_cell == Some((row, col)) {
+                        false
+                    } else {
+                        guard.last_cell = Some((row, col));
+                        true
+                    }
+                };
+                if changed {
+                    on_move(
+                        TerminalMouseKind::Move(pressed),
+                        row,
+                        col,
+                        event.modifiers,
+                        window,
+                        cx,
+                    );
+                }
+            });
+        }
+
         if has_link_handlers {
             let hitbox = paint_state.hitbox.clone();
             let screen = Rc::clone(&self.screen);
@@ -1348,10 +1477,7 @@ impl Element for TerminalGridElement {
                 .link_hover_state
                 .clone()
                 .unwrap_or_else(|| Rc::new(Cell::new(link_hovered)));
-            let pending_hint = self
-                .link_hint_anchor
-                .clone()
-                .unwrap_or_else(|| Rc::new(Cell::new(None)));
+            let pending_hint = Rc::clone(&pending_hint);
 
             let cell_at_event = move |pos: gpui_kit::Point<Pixels>| -> (u32, u16) {
                 let col = (((pos.x - origin_x) / cell_w).floor().max(0.0) as u16).min(max_col);
@@ -1400,7 +1526,6 @@ impl Element for TerminalGridElement {
                         }
                     }
                 } else if has_hint
-                    && !mouse_reporting
                     && !event.modifiers.shift
                     && !event.modifiers.alt
                     && event.click_count == 1
@@ -1436,7 +1561,6 @@ impl Element for TerminalGridElement {
                     pending_move.set(None);
                 }
                 let now_hovered = hovered
-                    && (!mouse_reporting || is_link_modifier(event.modifiers))
                     && link_target_at_cell(
                         &screen_move,
                         osc8_move.as_deref(),
@@ -1486,129 +1610,6 @@ impl Element for TerminalGridElement {
                     }
                 });
             }
-        }
-
-        if let Some(on_mouse) = &self.on_mouse
-            && mouse_reporting
-        {
-            let hitbox = paint_state.hitbox.clone();
-            let cell_w = layout.cell_width;
-            let line_h = layout.line_height;
-            let origin_x = bounds.origin.x;
-            let track = self
-                .mouse_track
-                .clone()
-                .unwrap_or_else(|| Rc::new(RefCell::new(TerminalMouseTrack::default())));
-            let cell_at = move |pos: gpui_kit::Point<Pixels>| -> (u16, u16) {
-                let col = (((pos.x - origin_x) / cell_w).floor().max(0.0) as u16).min(max_col);
-                let visual_row = ((pos.y - row_origin_y) / line_h).floor().max(0.0) as u32;
-                let logical_row = visual_row.saturating_add(start_row).min(max_logical_row);
-                let pty_row = u16::try_from(logical_row.saturating_sub(viewport_row_offset))
-                    .unwrap_or(max_pty_row)
-                    .min(max_pty_row);
-                (pty_row, col)
-            };
-
-            let on_down = Rc::clone(on_mouse);
-            let hitbox_down = hitbox.clone();
-            let track_down = Rc::clone(&track);
-            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                if phase.bubble()
-                    && !event.modifiers.shift
-                    && !is_link_modifier(event.modifiers)
-                    && matches!(
-                        event.button,
-                        MouseButton::Left | MouseButton::Middle | MouseButton::Right
-                    )
-                    && hitbox_down.is_hovered(window)
-                {
-                    let (row, col) = cell_at(event.position);
-                    {
-                        let mut guard = track_down.borrow_mut();
-                        guard.pressed = Some(event.button);
-                        guard.last_cell = Some((row, col));
-                    }
-                    on_down(
-                        TerminalMouseKind::Down(event.button),
-                        row,
-                        col,
-                        event.modifiers,
-                        window,
-                        cx,
-                    );
-                    cx.stop_propagation();
-                }
-            });
-
-            let on_move = Rc::clone(on_mouse);
-            let hitbox_move = hitbox;
-            let track_move = Rc::clone(&track);
-            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                if !phase.bubble() || event.modifiers.shift {
-                    return;
-                }
-                let pressed = track_move.borrow().pressed;
-                let should_send = match mouse_mode {
-                    vt100::MouseProtocolMode::ButtonMotion => pressed.is_some(),
-                    vt100::MouseProtocolMode::AnyMotion => {
-                        pressed.is_some() || hitbox_move.is_hovered(window)
-                    }
-                    _ => false,
-                };
-                if !should_send {
-                    return;
-                }
-                let (row, col) = cell_at(event.position);
-                let changed = {
-                    let mut guard = track_move.borrow_mut();
-                    if guard.last_cell == Some((row, col)) {
-                        false
-                    } else {
-                        guard.last_cell = Some((row, col));
-                        true
-                    }
-                };
-                if changed {
-                    on_move(
-                        TerminalMouseKind::Move(pressed),
-                        row,
-                        col,
-                        event.modifiers,
-                        window,
-                        cx,
-                    );
-                }
-            });
-
-            let on_up = Rc::clone(on_mouse);
-            let track_up = track;
-            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                if !phase.bubble() {
-                    return;
-                }
-                let was_pressed = {
-                    let mut guard = track_up.borrow_mut();
-                    if guard.pressed == Some(event.button) {
-                        guard.pressed = None;
-                        guard.last_cell = None;
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if was_pressed {
-                    let (row, col) = cell_at(event.position);
-                    on_up(
-                        TerminalMouseKind::Up(event.button),
-                        row,
-                        col,
-                        event.modifiers,
-                        window,
-                        cx,
-                    );
-                    cx.stop_propagation();
-                }
-            });
         }
 
         if let Some(on_middle_click) = &self.on_middle_click

@@ -8020,6 +8020,69 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    async fn mouse_reporting_hover_and_plain_click_shows_link_hint_without_forwarding_click(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        view.update_in(window, |v, window, cx| {
+            v.focus_handle.focus(window, cx);
+            start_block(v, "agy", cx);
+        });
+        window.run_until_parked();
+
+        // Enable alt-screen + AnyMotion mouse reporting (as TUI apps like `agy` do).
+        feed(
+            &view,
+            window,
+            "\x1b[?1049h\x1b[?1003h\x1b[?1006hPR: https://github.com/getoxide/oxide/pull/810\r\n",
+        );
+        window.update(|window, cx| {
+            use gpui_kit::test::TestWindowExt as _;
+            window.render_frame(cx);
+        });
+        window.run_until_parked();
+
+        let origin = window.update(|window, _| {
+            use gpui_kit::test::TestWindowExt as _;
+            window
+                .find(("terminal-alt-container", 104u32))
+                .bounds()
+                .origin
+        });
+        let cell_w = px(8.0);
+        let non_link_pt = point(origin.x + px(2.0), origin.y + px(6.0));
+        let url_pt = point(origin.x + cell_w * 8.0 + px(2.0), origin.y + px(6.0));
+
+        // 1. Hovering onto a URL sets `link_hover_state` even while mouse reporting is active.
+        window.simulate_mouse_move(url_pt, None, gpui_kit::Modifiers::none());
+        window.run_until_parked();
+        assert!(view.read_with(window, |v, _| v.link_hover_state.get()));
+
+        // Moving off the URL clears `link_hover_state`.
+        window.simulate_mouse_move(non_link_pt, None, gpui_kit::Modifiers::none());
+        window.run_until_parked();
+        assert!(!view.read_with(window, |v, _| v.link_hover_state.get()));
+
+        // 2. Plain click on the URL opens the hint popover without forwarding a click to the PTY.
+        window.simulate_mouse_move(url_pt, None, gpui_kit::Modifiers::none());
+        window.simulate_mouse_down(url_pt, MouseButton::Left, gpui_kit::Modifiers::none());
+        assert!(
+            view.read_with(window, |v, _| v.mouse_track.borrow().pressed.is_none()),
+            "plain click on link must not record PTY mouse press"
+        );
+        window.simulate_mouse_up(url_pt, MouseButton::Left, gpui_kit::Modifiers::none());
+        window.run_until_parked();
+
+        let hint_url = view.read_with(window, |v, _| {
+            v.link_hint.as_ref().map(|h| h.display.clone())
+        });
+        assert_eq!(
+            hint_url.as_deref(),
+            Some("https://github.com/getoxide/oxide/pull/810")
+        );
+    }
+
+    #[gpui_kit::test]
     async fn local_block_resolves_local_files_for_cmd_click_and_ssh_ignores_them(
         cx: &mut gpui_kit::TestAppContext,
     ) {
