@@ -30,6 +30,15 @@ pub fn render_review_state_icon(
     state: ReviewState,
     cx: &App,
 ) -> AnyElement {
+    render_review_state_icon_sized(id, state, None, cx)
+}
+
+fn render_review_state_icon_sized(
+    id: impl Into<ElementId>,
+    state: ReviewState,
+    size_px: Option<f32>,
+    cx: &App,
+) -> AnyElement {
     let palette = OxideTheme::read(cx).palette;
     let (icon, color, tip) = match state {
         ReviewState::Approved => (LucideIcon::CircleCheck, palette.success, "Approved"),
@@ -46,11 +55,15 @@ pub fn render_review_state_icon(
         ),
         ReviewState::Requested => (LucideIcon::Clock, palette.text_disabled, "Awaiting review"),
     };
+    let icon_el = match size_px {
+        Some(s) => Icon::new(icon).size(px(s)).text_color(color),
+        None => Icon::new(icon).xsmall().text_color(color),
+    };
     div()
         .id(id)
         .flex_shrink_0()
         .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-        .child(Icon::new(icon).xsmall().text_color(color))
+        .child(icon_el)
         .into_any_element()
 }
 
@@ -131,18 +144,25 @@ pub fn render_people_card(props: PeopleCardProps<'_>, cx: &mut App) -> AnyElemen
         } else {
             body = body.children(reviewers.iter().enumerate().map(|(idx, r)| {
                 h_flex()
-                    .gap_1()
+                    .h(px(22.0))
+                    .px_1p5()
+                    .gap_1p5()
                     .items_center()
-                    .child(render_avatar(&r.login, 16.0, pid, cx))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.element)
+                    .child(render_avatar(&r.login, 14.0, pid, cx))
                     .child(
                         div()
                             .text_xs()
                             .text_color(palette.text)
                             .child(r.login.clone()),
                     )
-                    .child(render_review_state_icon(
+                    .child(render_review_state_icon_sized(
                         SharedString::from(format!("{id_prefix}-rev-icon-{idx}")),
                         r.state,
+                        Some(12.0),
                         cx,
                     ))
             }));
