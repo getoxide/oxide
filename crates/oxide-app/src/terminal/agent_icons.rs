@@ -263,6 +263,7 @@ pub fn detect_cli_agent_process(name: &str) -> Option<CliAgent> {
 
 /// Names an agent CLI may put in the window title, and the agent each one means.
 const TITLE_NAMES: &[(&str, &str)] = &[
+    ("antigravity", "antigravity"),
     ("claude", "claude"),
     ("codex", "codex"),
     ("gemini", "gemini"),
@@ -275,11 +276,12 @@ const TITLE_NAMES: &[(&str, &str)] = &[
     ("droid", "droid"),
     ("crush", "crush"),
     ("kimi", "kimi"),
-    ("antigravity", "antigravity"),
 ];
 
 /// Text only an agent's own interface prints, and the agent it means.
 const SCREEN_MARKS: &[(&str, &str)] = &[
+    ("Antigravity CLI", "antigravity"),
+    ("Welcome to the Antigravity CLI", "antigravity"),
     ("Welcome to Claude Code", "claude"),
     ("OpenAI Codex", "codex"),
     ("Gemini CLI", "gemini"),
@@ -402,6 +404,20 @@ mod tests {
         assert_eq!(
             detect_cli_agent_in_output("\x1b[?25lWelcome to Claude Code").map(|a| a.id),
             Some("claude")
+        );
+        assert_eq!(
+            detect_cli_agent_in_output(
+                "\x1b[?25l\x1b[?2004hAntigravity CLI 1.5.30\nGemini 4 Hydrogen (Medium)"
+            )
+            .map(|a| a.id),
+            Some("antigravity")
+        );
+        assert_eq!(
+            detect_cli_agent_in_output(
+                "\x1b[?25lAntigravity CLI 1.5.30\nImport extensions from Gemini CLI"
+            )
+            .map(|a| a.id),
+            Some("antigravity")
         );
         assert_eq!(
             detect_cli_agent_in_output("\x1b[?25l>> auto mode on (shift+tab to cycle)"),
