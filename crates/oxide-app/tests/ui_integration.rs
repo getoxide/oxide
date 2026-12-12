@@ -690,11 +690,31 @@ fn code_workbench_svg_supports_modes_and_native_inspection_controls(cx: &mut Tes
             window.find("image-inspection-viewport").label(),
             Some(expected_backdrop)
         );
+        let before_scroll_pan = window.find("image-inspection-content").bounds().center();
         window.scroll(
             "image-inspection-viewport",
-            ScrollDelta::Pixels(point(px(0.), px(40.))),
+            ScrollDelta::Pixels(point(px(20.), px(40.))),
             cx,
         );
+        let after_scroll_pan = window.find("image-inspection-content").bounds().center();
+        assert!((f32::from(after_scroll_pan.x - before_scroll_pan.x) - 20.).abs() < 1.);
+        assert!((f32::from(after_scroll_pan.y - before_scroll_pan.y) - 40.).abs() < 1.);
+        assert_eq!(
+            window.find("svg-image-status").label(),
+            Some(status(100).as_str())
+        );
+
+        let pinch_center = window.find("image-inspection-viewport").bounds().center();
+        window.dispatch_event(
+            gpui_kit::PlatformInput::Pinch(gpui_kit::PinchEvent {
+                position: pinch_center,
+                delta: 0.25,
+                modifiers: gpui_kit::Modifiers::default(),
+                phase: gpui_kit::TouchPhase::Moved,
+            }),
+            cx,
+        );
+        window.render_frame(cx);
         assert_ne!(
             window.find("svg-image-status").label(),
             Some(status(100).as_str())
