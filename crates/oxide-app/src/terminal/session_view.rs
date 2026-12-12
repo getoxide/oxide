@@ -2046,10 +2046,6 @@ impl TerminalSessionView {
                             if used_alt {
                                 block.used_alt_screen = true;
                             }
-                            if block.agent.is_none() {
-                                block.agent = detect_cli_agent_in_output(&text);
-                                running_changed |= block.agent.is_some();
-                            }
                             if text.len() >= OUTPUT_LIMIT {
                                 let start = text.ceil_char_boundary(text.len() - OUTPUT_LIMIT);
                                 block.output.clear();
@@ -2063,6 +2059,19 @@ impl TerminalSessionView {
                                     block.output.drain(..safe);
                                     block.truncated = true;
                                 }
+                            }
+                            if block.agent.is_none()
+                                && !block.truncated
+                                && block.output.len() < 64 * 1024
+                            {
+                                let from = block.output.floor_char_boundary(
+                                    block
+                                        .output
+                                        .len()
+                                        .saturating_sub(text.len() + AGENT_LOOKBACK),
+                                );
+                                block.agent = detect_cli_agent_in_output(&block.output[from..]);
+                                running_changed |= block.agent.is_some();
                             }
                         }
                         self.apply_reports(cx);
@@ -9152,8 +9161,18 @@ mod tests {
         );
         oxide_core::LockExt::lock_recover(&*writes).clear();
 
-        // Program enables Kitty disambiguate mode.
-        feed(&view, window, "\x1b[>1u");
+        // Program enables Kitty disambiguate mode (e.g. Antigravity CLI `>5u` + `?u`).
+        feed(
+            &view,
+            window,
+            "\x1b[?2026$p\x1b[?2027$p\x1b]7501;?\x07\x1b[?25l\x1b[?5W\x1b[?2004h\x1b[>4;2m\x1b[>5u\x1b[?u",
+        );
+        assert!(
+            oxide_core::LockExt::lock_recover(&*writes)
+                .concat()
+                .ends_with(b"\x1b[?1u")
+        );
+        oxide_core::LockExt::lock_recover(&*writes).clear();
         window.simulate_keystrokes("escape shift-enter shift-tab ctrl-c");
         window.run_until_parked();
         assert_eq!(
