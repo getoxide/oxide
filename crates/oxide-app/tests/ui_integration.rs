@@ -458,11 +458,31 @@ fn code_workbench_raster_preview_supports_native_inspection_controls(cx: &mut Te
             );
         }
 
+        let before_scroll_pan = window.find("image-inspection-content").bounds().center();
         window.scroll(
             "image-inspection-viewport",
-            ScrollDelta::Pixels(point(px(0.), px(40.))),
+            ScrollDelta::Pixels(point(px(20.), px(40.))),
             cx,
         );
+        let after_scroll_pan = window.find("image-inspection-content").bounds().center();
+        assert!((f32::from(after_scroll_pan.x - before_scroll_pan.x) - 20.).abs() < 1.);
+        assert!((f32::from(after_scroll_pan.y - before_scroll_pan.y) - 40.).abs() < 1.);
+        assert_eq!(
+            window.find("raster-image-status").label(),
+            Some(format!("PNG · 1 × 1 px · {expected_size} B · 100%").as_str())
+        );
+
+        let pinch_center = window.find("image-inspection-viewport").bounds().center();
+        window.dispatch_event(
+            gpui_kit::PlatformInput::Pinch(gpui_kit::PinchEvent {
+                position: pinch_center,
+                delta: 0.25,
+                modifiers: gpui_kit::Modifiers::default(),
+                phase: gpui_kit::TouchPhase::Moved,
+            }),
+            cx,
+        );
+        window.render_frame(cx);
         assert_ne!(
             window.find("raster-image-status").label(),
             Some(format!("PNG · 1 × 1 px · {expected_size} B · 100%").as_str())
@@ -1000,6 +1020,32 @@ fn image_lightbox_reuses_the_native_inspection_surface(cx: &mut TestAppContext) 
             window.find("lightbox-inspection-viewport").label(),
             Some(expected_backdrop)
         );
+        let lightbox_vp_center = window
+            .find("lightbox-inspection-viewport")
+            .bounds()
+            .center();
+        window.dispatch_event(
+            gpui_kit::PlatformInput::Pinch(gpui_kit::PinchEvent {
+                position: lightbox_vp_center,
+                delta: 0.25,
+                modifiers: gpui_kit::Modifiers::default(),
+                phase: gpui_kit::TouchPhase::Moved,
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        assert_eq!(window.find("lightbox-zoom-readout").label(), Some("125%"));
+
+        let before_pan = window.find("lightbox-inspection-content").bounds().center();
+        window.scroll(
+            "lightbox-inspection-viewport",
+            ScrollDelta::Pixels(point(px(18.), px(-24.))),
+            cx,
+        );
+        let after_pan = window.find("lightbox-inspection-content").bounds().center();
+        assert!((f32::from(after_pan.x - before_pan.x) - 18.).abs() < 1.);
+        assert!((f32::from(after_pan.y - before_pan.y) - (-24.)).abs() < 1.);
+
         window.click("lightbox-close", cx);
         assert!(window.try_find("github-image-lightbox").is_none());
     })
@@ -2283,6 +2329,73 @@ fn code_workbench_markdown_uses_github_cache_and_chips_other_remote_images(
         let external_open = format!("markdown-remote-image:{external_url}-img-open-0");
         window.click(external_open, cx);
         assert_eq!(opened.borrow().as_slice(), &[external_url.to_string()]);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn markdown_comment_wide_image_hugs_aspect_ratio_without_vertical_letterboxing(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("markdown-wide-image");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let github_url = "https://raw.githubusercontent.com/getoxide/oxide/main/assets/wide.png";
+    std::fs::write(
+        repo_dir.join("README.md"),
+        format!("![Wide]({github_url})\n"),
+    )
+    .expect("write README");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let png = synthetic_raster_bytes(image::ImageFormat::Png);
+    cx.update(|cx| {
+        GithubImageCache::try_entity(cx)
+            .expect("GitHub image cache")
+            .update(cx, |cache, cx| {
+                cache.record_fetched_entry(
+                    github_url.to_string(),
+                    Some((
+                        Arc::new(GpuiImage::from_bytes(GpuiImageFormat::Png, png.clone())),
+                        png.len(),
+                        Some((1200, 300)),
+                    )),
+                    cx,
+                );
+            });
+    });
+
+    let (handle, wb) = open_test_window(cx, 540., 700., move |_, cx| {
+        cx.new(|cx| {
+            CodeWorkbenchView::new(project.id, project.path.clone(), Rc::new(|_, _| {}), cx)
+        })
+    });
+    cx.update_window(handle, |_, window, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("README.md".to_string(), true, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cached_id = format!("markdown-remote-image:{github_url}-img-0");
+        let bounds = window.find(cached_id).bounds();
+        assert!(
+            bounds.size.width > px(300.) && bounds.size.width <= px(540.),
+            "expected wide image to fit container width, got {:?}",
+            bounds.size
+        );
+        assert!(
+            bounds.size.height < px(160.),
+            "expected 4:1 wide image height to hug its aspect ratio (~125px) instead of max_h 260px, got {:?}",
+            bounds.size
+        );
     })
     .unwrap();
 }

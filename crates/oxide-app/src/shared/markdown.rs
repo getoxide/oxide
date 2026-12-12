@@ -2228,7 +2228,36 @@ pub(crate) fn render_markdown_image(
             let wm_for_click = md.workspace_model.clone();
             let img_id = SharedString::from(format!("{base_id}-img-{seg_idx}"));
             let image_element_id = format!("{img_id}-content");
-            Button::new(img_id)
+            let (button_max_w, image_content) = if let Some((nat_w, nat_h)) = natural_size
+                && nat_w > 0
+                && nat_h > 0
+            {
+                let max_h_px = 16.25 * 16.0;
+                let aspect = nat_w as f32 / nat_h as f32;
+                let scale = (max_h_px / nat_h as f32).min(1.0);
+                let target_w = (nat_w as f32 * scale).max(48.0);
+                let el = div()
+                    .w_full()
+                    .max_h(rems(16.25))
+                    .aspect_ratio(aspect)
+                    .child(
+                        img(ImageSource::Image(image))
+                            .id(image_element_id)
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .into_any_element();
+                (Some(px(target_w)), el)
+            } else {
+                let el = img(ImageSource::Image(image))
+                    .id(image_element_id)
+                    .w_full()
+                    .max_h(rems(16.25))
+                    .object_fit(ObjectFit::Contain)
+                    .into_any_element();
+                (None, el)
+            };
+            let button = Button::new(img_id)
                 .ghost()
                 .accessibility_label(if alt_for_click.trim().is_empty() {
                     "View image full size".to_string()
@@ -2240,6 +2269,7 @@ pub(crate) fn render_markdown_image(
                 .h_auto()
                 .relative()
                 .w_full()
+                .when_some(button_max_w, |btn, max_w| btn.max_w(max_w))
                 .rounded(radius)
                 .border_1()
                 .border_color(palette.border)
@@ -2267,13 +2297,7 @@ pub(crate) fn render_markdown_image(
                         );
                     }
                 })
-                .child(
-                    img(ImageSource::Image(image))
-                        .id(image_element_id)
-                        .w_full()
-                        .max_h(rems(16.25))
-                        .object_fit(ObjectFit::Contain),
-                )
+                .child(image_content)
                 .child(
                     div()
                         .absolute()
@@ -2290,7 +2314,12 @@ pub(crate) fn render_markdown_image(
                                 .xsmall()
                                 .text_color(palette.text_muted),
                         ),
-                )
+                );
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .items_start()
+                .child(button)
                 .into_any_element()
         }
         None if loadable => render_image_loading_placeholder(&alt, radius, cx),
