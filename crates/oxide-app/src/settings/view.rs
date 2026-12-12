@@ -13,9 +13,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, FocusHandle,
-    FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    TestSupportExt as _, Window, div, px, relative,
+    FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
+    PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, TestSupportExt as _, Window, div, px, relative,
 };
 use oxide_core::{
     AvailableShell, DEFAULT_SSH_UPLOAD_MAX_MB, GithubAccountStatus, InstallChannel,
@@ -150,6 +150,7 @@ impl SelectItem for SelectOption {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsSectionId {
     Appearance,
+    Projects,
     Terminal,
     Code,
     Session,
@@ -159,8 +160,9 @@ pub enum SettingsSectionId {
 }
 
 impl SettingsSectionId {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Appearance,
+        Self::Projects,
         Self::Terminal,
         Self::Code,
         Self::Session,
@@ -172,6 +174,7 @@ impl SettingsSectionId {
     pub fn label(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
+            Self::Projects => "Projects",
             Self::Terminal => "Terminal",
             Self::Code => "Code",
             Self::Session => "Session",
@@ -184,6 +187,9 @@ impl SettingsSectionId {
     pub fn description(self) -> Option<&'static str> {
         match self {
             Self::Appearance => Some("Changes apply right away."),
+            Self::Projects => Some(
+                "Folders Oxide scans for Git repositories. By default, your home folder is scanned while skipping system and cache directories.",
+            ),
             Self::Terminal => {
                 Some("Applies to newly opened Terminals; running Terminals stay unaffected.")
             }
@@ -202,6 +208,7 @@ impl SettingsSectionId {
     pub fn icon(self) -> LucideIcon {
         match self {
             Self::Appearance => LucideIcon::Palette,
+            Self::Projects => LucideIcon::FolderGit2,
             Self::Terminal => LucideIcon::SquareTerminal,
             Self::Code => LucideIcon::Code,
             Self::Session => LucideIcon::RotateCcw,
@@ -214,6 +221,7 @@ impl SettingsSectionId {
     pub fn test_id(self) -> &'static str {
         match self {
             Self::Appearance => "settings-tab-appearance",
+            Self::Projects => "settings-tab-projects",
             Self::Terminal => "settings-tab-terminal",
             Self::Code => "settings-tab-code",
             Self::Session => "settings-tab-session",
@@ -277,6 +285,12 @@ pub struct SettingsView {
     shell_select: SelectEntity,
     ssh_upload_max_mb_input: Entity<InputState>,
     merged_pr_linger_select: SelectEntity,
+
+    project_scan_roots: Vec<String>,
+    projects_loading: bool,
+    projects_rescanning: bool,
+    projects_status: Option<String>,
+    projects_error: Option<String>,
 
     code_settings: CodeEditorSettings,
     code_selects: CodeSelects,
@@ -767,6 +781,11 @@ impl SettingsView {
             shell_select,
             ssh_upload_max_mb_input,
             merged_pr_linger_select,
+            project_scan_roots: Vec::new(),
+            projects_loading: false,
+            projects_rescanning: false,
+            projects_status: None,
+            projects_error: None,
             code_settings,
             code_selects,
             language_tools,
@@ -823,6 +842,7 @@ impl SettingsView {
         self.recording_shortcut = None;
         self.shortcut_error = None;
         match section {
+            SettingsSectionId::Projects => self.load_project_scan_roots(cx),
             SettingsSectionId::Terminal => self.load_terminal_settings(window, cx),
             SettingsSectionId::Code => self.load_language_tools(cx),
             SettingsSectionId::Github => self.load_github(cx),
@@ -881,6 +901,124 @@ impl SettingsView {
                 cx.notify();
             },
         )
+        .detach();
+    }
+
+    fn load_project_scan_roots(&mut self, cx: &mut Context<Self>) {
+        if !cx.has_global::<CoreGlobal>() {
+            return;
+        }
+        self.projects_loading = true;
+        self.projects_error = None;
+        run_core(
+            cx,
+            |core| core.project_scan_roots(),
+            |this, result, cx| {
+                this.projects_loading = false;
+                match result {
+                    Ok(roots) => this.project_scan_roots = roots,
+                    Err(err) => this.projects_error = Some(err.to_string()),
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+    }
+
+    fn save_project_scan_roots(&mut self, next: Vec<String>, rescan: bool, cx: &mut Context<Self>) {
+        if !cx.has_global::<CoreGlobal>() {
+            return;
+        }
+        self.projects_error = None;
+        self.projects_status = None;
+        if rescan {
+            self.projects_rescanning = true;
+        }
+        run_core(
+            cx,
+            move |core| {
+                let saved = core.set_project_scan_roots(next)?;
+                let count = if rescan {
+                    Some(core.rescan_projects()?.len())
+                } else {
+                    None
+                };
+                Ok::<_, oxide_core::Error>((saved, count))
+            },
+            |this, result, cx| {
+                this.projects_rescanning = false;
+                match result {
+                    Ok::<_, oxide_core::Error>((saved, count)) => {
+                        this.project_scan_roots = saved;
+                        if let Some(total) = count {
+                            this.projects_status = Some(format!("{total} Projects indexed."));
+                        }
+                    }
+                    Err(err) => this.projects_error = Some(err.to_string()),
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+        cx.notify();
+    }
+
+    fn rescan_projects_now(&mut self, cx: &mut Context<Self>) {
+        if !cx.has_global::<CoreGlobal>() || self.projects_rescanning {
+            return;
+        }
+        self.projects_rescanning = true;
+        self.projects_error = None;
+        self.projects_status = None;
+        run_core(
+            cx,
+            |core| core.rescan_projects().map(|ps| ps.len()),
+            |this, result, cx| {
+                this.projects_rescanning = false;
+                match result {
+                    Ok(total) => {
+                        this.projects_status = Some(format!("{total} Projects indexed."));
+                    }
+                    Err(err) => this.projects_error = Some(err.to_string()),
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+        cx.notify();
+    }
+
+    fn reset_project_scan_roots(&mut self, cx: &mut Context<Self>) {
+        if !cx.has_global::<CoreGlobal>() {
+            return;
+        }
+        let defaults = cx.global::<CoreGlobal>().core.default_project_scan_roots();
+        self.save_project_scan_roots(defaults, true, cx);
+    }
+
+    fn pick_scan_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select a folder to scan for Git repositories".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let path_str = path.to_string_lossy().into_owned();
+            let _updated = this.update(cx, |this, cx| {
+                let mut next = this.project_scan_roots.clone();
+                if !next.contains(&path_str) {
+                    next.push(path_str);
+                }
+                this.save_project_scan_roots(next, true, cx);
+            });
+        })
         .detach();
     }
 
@@ -1556,6 +1694,118 @@ impl SettingsView {
             .child(card(p, rows))
             .child(footer)
             .into_any_element()
+    }
+
+    fn render_projects(&mut self, p: OxidePalette, cx: &mut Context<Self>) -> AnyElement {
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if self.projects_loading && self.project_scan_roots.is_empty() {
+            rows.push(block(note_text(
+                p,
+                "Loading project scan folders…",
+                SECTION_NOTE_WIDTH,
+            )));
+        } else if self.project_scan_roots.is_empty() {
+            rows.push(block(note_text(
+                p,
+                "No scan folders configured. Add a folder to discover Git repositories automatically.",
+                SECTION_NOTE_WIDTH,
+            )));
+        } else {
+            for (ix, root) in self.project_scan_roots.iter().enumerate() {
+                let root_to_remove = root.clone();
+                rows.push(row(
+                    h_flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .min_w_0()
+                        .child(
+                            Icon::new(LucideIcon::Folder)
+                                .size(px(14.0))
+                                .flex_shrink_0()
+                                .text_color(p.text_muted),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(p.text)
+                                .truncate()
+                                .child(root.clone()),
+                        ),
+                    controls().child(button(
+                        p,
+                        ("settings-remove-scan-root", ix),
+                        "Remove",
+                        ButtonKind::Normal,
+                        false,
+                        Box::new(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            let next = this
+                                .project_scan_roots
+                                .iter()
+                                .filter(|r| *r != &root_to_remove)
+                                .cloned()
+                                .collect();
+                            this.save_project_scan_roots(next, false, cx);
+                        })),
+                    )),
+                ));
+            }
+        }
+
+        let rescan_label = if self.projects_rescanning {
+            "Scanning…"
+        } else {
+            "Rescan now"
+        };
+        rows.push(row(
+            label(
+                p,
+                "Discovery folders",
+                Some(
+                    "Add folders outside your home directory (e.g. another drive) or rescan now."
+                        .into(),
+                ),
+                SECTION_NOTE_WIDTH,
+            ),
+            controls()
+                .child(button(
+                    p,
+                    "settings-add-scan-root",
+                    "Add Folder…",
+                    ButtonKind::Primary,
+                    false,
+                    Box::new(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.pick_scan_root(window, cx);
+                    })),
+                ))
+                .child(button(
+                    p,
+                    "settings-rescan-projects",
+                    rescan_label,
+                    ButtonKind::Normal,
+                    self.projects_rescanning,
+                    Box::new(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.rescan_projects_now(cx);
+                    })),
+                ))
+                .child(button(
+                    p,
+                    "settings-reset-scan-roots",
+                    "Reset to default",
+                    ButtonKind::Normal,
+                    false,
+                    Box::new(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.reset_project_scan_roots(cx);
+                    })),
+                )),
+        ));
+
+        if let Some(status) = self.projects_status.clone() {
+            rows.push(block(note_text(p, status, SECTION_NOTE_WIDTH)));
+        }
+        if let Some(err) = self.projects_error.clone() {
+            rows.push(block(error_text(p, err)));
+        }
+        card(p, rows)
     }
 
     fn render_terminal(&mut self, p: OxidePalette, cx: &mut Context<Self>) -> AnyElement {
@@ -2650,6 +2900,7 @@ impl Render for SettingsView {
 
         let body = match section {
             SettingsSectionId::Appearance => self.render_appearance(p, cx),
+            SettingsSectionId::Projects => self.render_projects(p, cx),
             SettingsSectionId::Terminal => self.render_terminal(p, cx),
             SettingsSectionId::Code => self.render_code(p, cx),
             SettingsSectionId::Session => self.render_session(p, cx),

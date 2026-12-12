@@ -65,7 +65,7 @@ fn every_column_of_oxide_db_is_listed_in_the_data_dictionary() {
 
 #[test]
 fn every_app_state_key_core_knows_is_listed_in_the_data_dictionary() {
-    for key in ["terminal_settings", "selection"] {
+    for key in ["terminal_settings", "project_scan_roots", "selection"] {
         assert!(
             DATA_DOC.contains(&format!("`app_state.{key}`")),
             "docs/data.md has no row for app_state key {key}"

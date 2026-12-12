@@ -273,7 +273,8 @@ mod discovery {
     fn a_missing_scan_root_is_ignored_and_tilde_means_the_user_home() {
         let tmp = tempfile::tempdir().unwrap();
         let user_home = tmp.path().join("user").canonicalize_or_create();
-        repo(&user_home.join("Developer/mine"));
+        repo(&user_home.join("custom-folder/mine"));
+        repo(&user_home.join("AppData/Local/ignored"));
         let core = Core::open_with_user_home(tmp.path().join("oxide"), &user_home).unwrap();
 
         assert_eq!(names(&core.rescan_projects().unwrap()), ["mine"]);
@@ -335,5 +336,45 @@ mod discovery {
         repo(&f.root.join("x"));
 
         assert_eq!(names(&f.core.rescan_projects().unwrap()), ["x"]);
+    }
+
+    #[test]
+    fn configured_scan_roots_override_default_and_persist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_home = tmp.path().join("user").canonicalize_or_create();
+        let extra = tmp.path().join("other-drive").canonicalize_or_create();
+        repo(&user_home.join("home-repo"));
+        repo(&extra.join("drive-repo"));
+
+        let core_home = tmp.path().join("oxide");
+        let core = Core::open_with_user_home(&core_home, &user_home).unwrap();
+        let saved = core
+            .set_project_scan_roots(vec![
+                extra.to_string_lossy().into_owned(),
+                extra.to_string_lossy().into_owned(),
+                "   ".to_string(),
+            ])
+            .unwrap();
+        assert_eq!(saved, vec![extra.to_string_lossy().into_owned()]);
+        assert_eq!(names(&core.rescan_projects().unwrap()), ["drive-repo"]);
+
+        drop(core);
+        let reopened = Core::open_with_user_home(&core_home, &user_home).unwrap();
+        assert_eq!(
+            reopened.project_scan_roots().unwrap(),
+            vec![extra.to_string_lossy().into_owned()]
+        );
+    }
+
+    #[test]
+    fn discover_project_registers_repo_without_unhiding_hidden_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user_home = tmp.path().join("user").canonicalize_or_create();
+        let outside = tmp.path().join("outside/repo").canonicalize_or_create();
+        repo(&outside);
+
+        let core = Core::open_with_user_home(tmp.path().join("oxide"), &user_home).unwrap();
+        let projects = core.discover_project(&outside.to_string_lossy()).unwrap();
+        assert_eq!(names(&projects), ["repo"]);
     }
 }

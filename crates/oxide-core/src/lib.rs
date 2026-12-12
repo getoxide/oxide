@@ -492,6 +492,59 @@ impl Core {
         }
     }
 
+    /// Default folders scanned for Git repositories (the user's home folder).
+    pub fn default_project_scan_roots(&self) -> Vec<String> {
+        discovery::default_roots(&self.user_home)
+            .into_iter()
+            .map(|p| dunce::simplified(&p).to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Folders scanned by [`Core::rescan_projects`]. Defaults to the user's home folder when
+    /// no custom roots have been saved.
+    pub fn project_scan_roots(&self) -> Result<Vec<String>> {
+        use rusqlite::OptionalExtension as _;
+        let db = self.db.lock_recover();
+        let stored: Option<String> = db
+            .query_row(
+                "SELECT value FROM app_state WHERE key = 'project_scan_roots'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = stored else {
+            return Ok(self.default_project_scan_roots());
+        };
+        Ok(serde_json::from_str::<Vec<String>>(&raw)
+            .unwrap_or_else(|_| self.default_project_scan_roots()))
+    }
+
+    /// Validates, deduplicates, and persists the folders scanned by [`Core::rescan_projects`].
+    pub fn set_project_scan_roots(&self, roots: Vec<String>) -> Result<Vec<String>> {
+        let mut normalized = Vec::with_capacity(roots.len());
+        for root in roots {
+            let trimmed = root.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let owned = trimmed.to_string();
+            if !normalized.contains(&owned) {
+                normalized.push(owned);
+            }
+        }
+        let encoded = serde_json::to_string(&normalized).map_err(|error| Error::Io {
+            path: self.home.clone(),
+            source: std::io::Error::other(format!("encode project scan roots: {error}")),
+        })?;
+        let db = self.db.lock_recover();
+        db.execute(
+            "INSERT INTO app_state (key, value) VALUES ('project_scan_roots', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [encoded],
+        )?;
+        Ok(normalized)
+    }
+
     /// Validates and persists Terminal shell settings in `app_state`.
     pub fn set_terminal_settings(&self, settings: TerminalSettings) -> Result<TerminalSettings> {
         if !oxide_platform::terminal::is_shell_supported(settings.shell) {
@@ -791,11 +844,15 @@ impl Core {
         Ok(rows.into_iter().map(build_project_summary).collect())
     }
 
-    /// Scans conventional folders in the user home for Git repositories, records new ones
-    /// as Projects (keyed by canonical path) and returns all Projects.
+    /// Scans configured folders (defaulting to the user home) for Git repositories, records new
+    /// ones as Projects (keyed by canonical path) and returns all Projects.
     /// Existing records, hidden or missing, are left untouched.
     pub fn rescan_projects(&self) -> Result<Vec<ProjectSummary>> {
-        let roots = discovery::default_roots(&self.user_home);
+        let roots: Vec<PathBuf> = self
+            .project_scan_roots()?
+            .into_iter()
+            .map(|r| self.expand_home(r.trim()))
+            .collect();
         let found = discovery::find_repositories(&roots);
         {
             let db = self.db.lock_recover();
@@ -812,6 +869,36 @@ impl Core {
                 )?;
             }
             tx.commit()?;
+        }
+        self.refresh_places()?;
+        self.list_projects()
+    }
+
+    /// Registers a folder discovered automatically (e.g. from a Terminal's working directory)
+    /// without unhiding it if the user previously hid it, then refreshes Terminal places.
+    pub fn discover_project(&self, path: &str) -> Result<Vec<ProjectSummary>> {
+        let expanded = self.expand_home(path.trim());
+        let canonical = expanded.canonicalize().map_err(|source| Error::Io {
+            path: expanded.clone(),
+            source,
+        })?;
+        if !canonical.is_dir() {
+            return Err(Error::InvalidPath(format!(
+                "{} is not a folder",
+                canonical.display()
+            )));
+        }
+        let simplified = dunce::simplified(&canonical);
+        let name = simplified
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| simplified.to_string_lossy().into_owned());
+        {
+            let db = self.db.lock_recover();
+            db.execute(
+                "INSERT OR IGNORE INTO projects (name, path) VALUES (?1, ?2)",
+                (name, simplified.to_string_lossy()),
+            )?;
         }
         self.refresh_places()?;
         self.list_projects()
@@ -1694,17 +1781,20 @@ fn expand_home_for(user_home: &Path, root: &str) -> PathBuf {
     }
 }
 
-/// Strips legacy Windows `\\?\` verbatim prefixes from `projects.path` when no row already holds
-/// the simplified path, so existing databases get clean paths for Explorer, Git, and LSPs.
+/// Strips legacy Windows `\\?\` verbatim prefixes from `projects.path`, merging into any
+/// existing simplified row so existing databases get clean paths for Explorer, Git, and LSPs.
 fn normalize_verbatim_project_paths(db: &Connection) {
-    let Ok(mut stmt) = db.prepare("SELECT id, path FROM projects WHERE path LIKE '\\\\?\\\\%'")
+    let Ok(mut stmt) = db.prepare("SELECT id, path FROM projects WHERE substr(path, 1, 4) = ?1")
     else {
         return;
     };
-    let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?))) else {
+    let Ok(rows) = stmt.query_map([r"\\?\"], |r| {
+        Ok((r.get::<_, u32>(0)?, r.get::<_, String>(1)?))
+    }) else {
         return;
     };
     let candidates: Vec<(u32, String)> = rows.flatten().collect();
+    drop(stmt);
     for (id, raw) in candidates {
         let simplified = dunce::simplified(Path::new(&raw))
             .to_string_lossy()
@@ -1712,14 +1802,34 @@ fn normalize_verbatim_project_paths(db: &Connection) {
         if simplified == raw {
             continue;
         }
-        let exists = db
+        let existing_id: Option<u32> = db
             .query_row(
-                "SELECT EXISTS (SELECT 1 FROM projects WHERE path = ?1)",
+                "SELECT id FROM projects WHERE path = ?1",
                 [&simplified],
-                |r| r.get::<_, bool>(0),
+                |r| r.get(0),
             )
-            .unwrap_or(true);
-        if !exists {
+            .ok();
+        if let Some(target_id) = existing_id {
+            diag::best_effort(
+                "merge verbatim project metadata",
+                db.execute(
+                    "UPDATE projects
+                     SET acted_upon = MAX(acted_upon, (SELECT acted_upon FROM projects WHERE id = ?2)),
+                         last_used_at = COALESCE(
+                             MAX(last_used_at, (SELECT last_used_at FROM projects WHERE id = ?2)),
+                             last_used_at,
+                             (SELECT last_used_at FROM projects WHERE id = ?2)
+                         ),
+                         trusted = COALESCE(trusted, (SELECT trusted FROM projects WHERE id = ?2))
+                     WHERE id = ?1",
+                    (target_id, id),
+                ),
+            );
+            diag::best_effort(
+                "delete duplicate verbatim project",
+                db.execute("DELETE FROM projects WHERE id = ?1", [id]),
+            );
+        } else {
             diag::best_effort(
                 "normalize verbatim project path",
                 db.execute(
@@ -1794,6 +1904,77 @@ mod tests {
         assert_eq!(
             expand_home_for(home, "~other/Projects"),
             PathBuf::from("~other/Projects")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn normalize_verbatim_project_paths_strips_prefix_and_merges_duplicates() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE projects (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                path TEXT NOT NULL UNIQUE,
+                hidden INTEGER NOT NULL DEFAULT 0,
+                acted_upon INTEGER NOT NULL DEFAULT 0,
+                last_used_at TEXT,
+                trusted INTEGER
+            );",
+        )
+        .unwrap();
+
+        db.execute(
+            "INSERT INTO projects (id, name, path, acted_upon, last_used_at, trusted)
+             VALUES (1, 'oxide', ?1, 1, '2026-01-02T00:00:00.000Z', 1)",
+            [r"\\?\C:\Users\ada\Documents\oxide"],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO projects (id, name, path, acted_upon, last_used_at, trusted)
+             VALUES (2, 'dup', ?1, 1, '2026-01-03T00:00:00.000Z', 1)",
+            [r"\\?\C:\Users\ada\Documents\dup"],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO projects (id, name, path, acted_upon, last_used_at, trusted)
+             VALUES (3, 'dup', ?1, 0, NULL, NULL)",
+            [r"C:\Users\ada\Documents\dup"],
+        )
+        .unwrap();
+
+        normalize_verbatim_project_paths(&db);
+
+        type NormalizedRow = (u32, String, i64, Option<String>, Option<i64>);
+        let mut stmt = db
+            .prepare("SELECT id, path, acted_upon, last_used_at, trusted FROM projects ORDER BY id")
+            .unwrap();
+        let rows: Vec<NormalizedRow> = stmt
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    1,
+                    r"C:\Users\ada\Documents\oxide".to_string(),
+                    1,
+                    Some("2026-01-02T00:00:00.000Z".to_string()),
+                    Some(1),
+                ),
+                (
+                    3,
+                    r"C:\Users\ada\Documents\dup".to_string(),
+                    1,
+                    Some("2026-01-03T00:00:00.000Z".to_string()),
+                    Some(1),
+                ),
+            ]
         );
     }
 }

@@ -459,7 +459,28 @@ fn expanded_heavy_pr_and_issue_description_scroll_within_120hz_budget(cx: &mut T
                         guidance: None,
                     },
                 );
+                cache.put_issues_list(
+                    1,
+                    (false, false, String::new()),
+                    vec![IssueSummary {
+                        number: 724,
+                        title: issue_detail.title.clone(),
+                        state: issue_detail.state.clone(),
+                        state_reason: issue_detail.state_reason.clone(),
+                        author: issue_detail.author.clone(),
+                        url: issue_detail.url.clone(),
+                        created_at: issue_detail.created_at.clone(),
+                        labels: vec![],
+                        assignees: vec![],
+                        comments_count: issue_detail.timeline.len() as u32,
+                        parent: None,
+                        sub_issues_total: 0,
+                        sub_issues_completed: 0,
+                        blocked_by_count: 0,
+                    }],
+                );
                 cache.put_issue_detail(1, 724, issue_detail);
+                cache.put_prs_list(1, (false, String::new()), vec![pr_detail.pull_request.clone()]);
                 cache.put_pr_detail(1, 724, pr_detail);
             });
 

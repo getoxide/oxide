@@ -1,7 +1,7 @@
 //! Single authoritative [`WorkspaceModel`] entity owning projects, terminal tabs,
 //! active selection, panel visibility, split layouts, and session persistence.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
 use gpui_kit::{App, AsyncWindowContext, Context, PromptLevel, Task, Window};
@@ -99,6 +99,8 @@ pub struct WorkspaceModel {
     quit_prompt_open: bool,
     /// Tabs whose "Close terminal?" check or dialog is still open, so a repeated request waits.
     closing_tabs: BTreeSet<u32>,
+    /// Repositories already queued for automatic registration from a Terminal cwd.
+    auto_discovered_repos: HashSet<String>,
     _layout_save_task: Option<Task<()>>,
 }
 
@@ -185,6 +187,7 @@ impl WorkspaceModel {
             drawn_terminal: None,
             quit_prompt_open: false,
             closing_tabs: BTreeSet::new(),
+            auto_discovered_repos: HashSet::new(),
             _layout_save_task: None,
         };
 
@@ -650,11 +653,32 @@ impl WorkspaceModel {
     ) {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
             let changed_pid = tab.project_id != place.project_id;
+            let discover_repo = if place.project_id.is_none() {
+                place.repository.clone()
+            } else {
+                None
+            };
             tab.folder = Some(place.folder);
             tab.project_id = place.project_id;
             tab.repository = place.repository;
             if changed_pid && let Some(pid) = place.project_id {
                 GithubProjectCache::prefetch(pid, cx);
+            }
+            if let Some(repo) = discover_repo
+                && cx.has_global::<CoreGlobal>()
+                && self.auto_discovered_repos.insert(repo.clone())
+            {
+                run_core(
+                    cx,
+                    move |core| core.discover_project(&repo),
+                    |this, result, cx| {
+                        if let Ok(projects) = result {
+                            this.projects = projects;
+                            cx.notify();
+                        }
+                    },
+                )
+                .detach();
             }
             cx.notify();
         }
