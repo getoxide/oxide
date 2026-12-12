@@ -16,8 +16,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Bounds, Context, FocusHandle, Image, ImageSource, InteractiveElement as _, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement as _,
-    Pixels, Point, Render, RenderImage, ScrollEvent, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledImage as _, TestSupportExt as _, Window, canvas, div, img, point, px, rems,
+    PinchEvent, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, TestSupportExt as _, Window,
+    canvas, div, img, point, px, rems,
 };
 
 use crate::theme::OxideTheme;
@@ -209,6 +210,23 @@ impl ImageInspectionState {
         cx.notify();
     }
 
+    fn zoom_at_window_position(
+        &mut self,
+        new_scale: f32,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let bounds = self.canvas_bounds.get();
+        let (canvas_w, canvas_h) = self.measured_canvas_size();
+        let old_scale = self.effective_scale(canvas_w, canvas_h);
+        let clamped_scale = new_scale.clamp(MIN_ZOOM, MAX_ZOOM);
+        let center = bounds.center();
+        let cursor_rel = point(position.x - center.x, position.y - center.y);
+        self.pan = zoom_around_cursor(old_scale, clamped_scale, self.pan, cursor_rel);
+        self.zoom_mode = ImageZoomMode::Custom(clamped_scale);
+        cx.notify();
+    }
+
     fn control_id(&self, control: &str) -> SharedString {
         format!("{}-{control}", self.id).into()
     }
@@ -385,23 +403,42 @@ impl Render for ImageInspectionState {
                     .when(self.panning.is_none() && is_zoomed_beyond_fit, |element| {
                         element.cursor_grab()
                     })
-                    .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
-                        let delta_y = f32::from(event.delta.pixel_delta(px(32.0)).y);
-                        if delta_y.abs() <= f32::EPSILON {
+                    .on_pinch(cx.listener(|this, event: &PinchEvent, _, cx| {
+                        let delta = event.delta;
+                        if !delta.is_finite() || delta.abs() <= f32::EPSILON {
                             return;
                         }
-                        let bounds = this.canvas_bounds.get();
                         let (canvas_w, canvas_h) = this.measured_canvas_size();
                         let old_scale = this.effective_scale(canvas_w, canvas_h);
-                        let new_scale =
-                            (old_scale * (delta_y * 0.0025).exp()).clamp(MIN_ZOOM, MAX_ZOOM);
-                        let center = bounds.center();
-                        let cursor_rel =
-                            point(event.position.x - center.x, event.position.y - center.y);
-                        this.pan = zoom_around_cursor(old_scale, new_scale, this.pan, cursor_rel);
-                        this.zoom_mode = ImageZoomMode::Custom(new_scale);
+                        let factor = (1.0 + delta).max(0.01);
+                        this.zoom_at_window_position(old_scale * factor, event.position, cx);
                         cx.stop_propagation();
-                        cx.notify();
+                    }))
+                    .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                        let is_zoom_modifier = event.modifiers.control || event.modifiers.platform;
+                        match event.delta {
+                            ScrollDelta::Pixels(delta) if !is_zoom_modifier => {
+                                if f32::from(delta.x).abs() <= f32::EPSILON
+                                    && f32::from(delta.y).abs() <= f32::EPSILON
+                                {
+                                    return;
+                                }
+                                this.pan = point(this.pan.x + delta.x, this.pan.y + delta.y);
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                            _ => {
+                                let delta_y = f32::from(event.delta.pixel_delta(px(32.0)).y);
+                                if delta_y.abs() <= f32::EPSILON {
+                                    return;
+                                }
+                                let (canvas_w, canvas_h) = this.measured_canvas_size();
+                                let old_scale = this.effective_scale(canvas_w, canvas_h);
+                                let new_scale = old_scale * (delta_y * 0.0025).exp();
+                                this.zoom_at_window_position(new_scale, event.position, cx);
+                                cx.stop_propagation();
+                            }
+                        }
                     }))
                     .on_mouse_down(
                         MouseButton::Middle,
@@ -539,7 +576,7 @@ impl Render for ImageInspectionState {
                         .bg(palette.surface)
                         .text_xs()
                         .text_color(palette.text_muted)
-                        .child("Scroll to zoom · Drag to pan · Double-click to reset")
+                        .child("Pinch or scroll wheel to zoom · Two-finger scroll or drag to pan · Double-click to reset")
                         .child(if is_fit {
                             format!("Fit ({zoom_pct}%)")
                         } else {
