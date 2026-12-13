@@ -168,6 +168,7 @@ pub struct IssuesSurface {
     active: bool,
     mode: IssuesMode,
     issue_stack: Vec<u32>,
+    open_issues_by_project: HashMap<u32, Vec<u32>>,
     state: Option<IssuesState>,
     issues: Vec<IssueSummary>,
     issues_list_state: ListState,
@@ -327,6 +328,7 @@ impl IssuesSurface {
             active: false,
             mode: IssuesMode::List,
             issue_stack: Vec::new(),
+            open_issues_by_project: HashMap::new(),
             state: None,
             issues: Vec::new(),
             issues_list_state: ListState::new(0, ListAlignment::Top, px(84.0)),
@@ -478,6 +480,9 @@ impl IssuesSurface {
     }
 
     pub fn reset_to_list(&mut self, cx: &mut Context<Self>) {
+        if let Some(pid) = self.project_id {
+            self.open_issues_by_project.remove(&pid);
+        }
         if self.mode != IssuesMode::List {
             self.mode = IssuesMode::List;
             self.issue_stack.clear();
@@ -497,6 +502,20 @@ impl IssuesSurface {
     pub fn set_project(&mut self, project_id: Option<u32>, cx: &mut Context<Self>) {
         if self.project_id == project_id {
             return;
+        }
+        if let Some(prev_pid) = self.project_id {
+            match self.mode {
+                IssuesMode::Detail(number) => {
+                    let mut stack = std::mem::take(&mut self.issue_stack);
+                    if stack.last().copied() != Some(number) {
+                        stack.push(number);
+                    }
+                    self.open_issues_by_project.insert(prev_pid, stack);
+                }
+                IssuesMode::List | IssuesMode::Create => {
+                    self.open_issues_by_project.remove(&prev_pid);
+                }
+            }
         }
         self.project_id = project_id;
         self.mode = IssuesMode::List;
@@ -518,7 +537,15 @@ impl IssuesSurface {
         self.error = None;
         if let Some(pid) = project_id {
             let (has_data, is_fresh, prefetching) = self.hydrate_from_cache(pid, cx);
-            if has_data {
+            let reopened_stack = self.open_issues_by_project.get(&pid).cloned();
+            if let Some(stack) = reopened_stack
+                && let Some(&number) = stack.last()
+            {
+                self.issue_stack = stack;
+                self.loading = false;
+                self.awaiting_prefetch = false;
+                self.fetch_detail(number, cx);
+            } else if has_data {
                 self.loading = false;
                 cx.notify();
                 if !is_fresh && !prefetching {
@@ -4609,6 +4636,103 @@ mod tests {
             });
             window.render_frame(cx);
             assert!(surface.read(cx).collapsed_comments.is_empty());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn switching_projects_preserves_open_issue_and_stack_per_project(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_temp, handle, surface) = setup_surface(cx);
+        let d1 = sample_detail(1, "Project 1 Issue 1", "Body 1");
+        let d2 = sample_detail(2, "Project 1 Issue 2", "Body 2");
+        let d20 = sample_detail(20, "Project 2 Issue 20", "Body 20");
+
+        cx.update_window(handle, |_, window, cx| {
+            GithubProjectCache::try_entity(cx)
+                .expect("cache global")
+                .update(cx, |cache, _| {
+                    for pid in [1, 2] {
+                        cache.put_state(
+                            pid,
+                            IssuesState {
+                                availability: GithubAvailability::Ready,
+                                guidance: None,
+                            },
+                        );
+                    }
+                    cache.put_issues_list(
+                        1,
+                        (false, false, String::new()),
+                        vec![
+                            sample_summary(1, "Project 1 Issue 1"),
+                            sample_summary(2, "Project 1 Issue 2"),
+                        ],
+                    );
+                    cache.put_issues_list(
+                        2,
+                        (false, false, String::new()),
+                        vec![sample_summary(20, "Project 2 Issue 20")],
+                    );
+                    cache.put_issue_detail(1, 1, d1);
+                    cache.put_issue_detail(1, 2, d2);
+                    cache.put_issue_detail(2, 20, d20);
+                });
+
+            // Open issue #1 then #2 in project 1 (stack = [1, 2]).
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+                s.open_detail(1, cx);
+                s.open_detail(2, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(surface.read(cx).mode, IssuesMode::Detail(2));
+            assert_eq!(surface.read(cx).issue_stack, vec![1, 2]);
+
+            // Switch to project 2 (starts on list) and open issue #20.
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(2), cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(surface.read(cx).mode, IssuesMode::List);
+
+            surface.update(cx, |s, cx| {
+                s.open_detail(20, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(surface.read(cx).mode, IssuesMode::Detail(20));
+
+            // Switch back to project 1: issue #2 and its stack [1, 2] are restored.
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(surface.read(cx).mode, IssuesMode::Detail(2));
+            assert_eq!(surface.read(cx).issue_stack, vec![1, 2]);
+            assert_eq!(surface.read(cx).detail.as_ref().map(|d| d.number), Some(2));
+
+            // Navigating back from #2 returns to #1.
+            surface.update(cx, |s, cx| {
+                s.navigate_back_from_detail(cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(surface.read(cx).mode, IssuesMode::Detail(1));
+
+            // Reset to list on project 1, switch to project 2 and back: project 1 stays on list,
+            // and project 2 still has #20 open.
+            surface.update(cx, |s, cx| {
+                s.reset_to_list(cx);
+                s.set_project(Some(2), cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(surface.read(cx).mode, IssuesMode::Detail(20));
+
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(surface.read(cx).mode, IssuesMode::List);
         })
         .unwrap();
     }

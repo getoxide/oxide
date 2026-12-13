@@ -321,6 +321,7 @@ pub struct PullRequestsSurface {
     workspace_model: Entity<WorkspaceModel>,
     active: bool,
     mode: PrMode,
+    open_pr_by_project: HashMap<u32, u32>,
     state: Option<IssuesState>,
     prs: Vec<PullRequest>,
     pr_list_state: ListState,
@@ -552,6 +553,7 @@ impl PullRequestsSurface {
             workspace_model,
             active: false,
             mode: PrMode::List,
+            open_pr_by_project: HashMap::new(),
             state: None,
             prs: Vec::new(),
             pr_list_state: ListState::new(0, ListAlignment::Top, px(240.0)),
@@ -724,6 +726,9 @@ impl PullRequestsSurface {
     }
 
     pub fn reset_to_list(&mut self, cx: &mut Context<Self>) {
+        if let Some(pid) = self.project_id {
+            self.open_pr_by_project.remove(&pid);
+        }
         if !matches!(self.mode, PrMode::List) {
             self.mode = PrMode::List;
             self.title_expanded = false;
@@ -742,6 +747,16 @@ impl PullRequestsSurface {
     pub fn set_project(&mut self, project_id: Option<u32>, cx: &mut Context<Self>) {
         if self.project_id == project_id {
             return;
+        }
+        if let Some(prev_pid) = self.project_id {
+            match self.mode {
+                PrMode::Detail(number) => {
+                    self.open_pr_by_project.insert(prev_pid, number);
+                }
+                PrMode::List | PrMode::Create => {
+                    self.open_pr_by_project.remove(&prev_pid);
+                }
+            }
         }
         self.project_id = project_id;
         self.mode = PrMode::List;
@@ -768,7 +783,11 @@ impl PullRequestsSurface {
         self.error = None;
         if let Some(pid) = project_id {
             let (has_data, is_fresh, prefetching) = self.hydrate_from_cache(pid, cx);
-            if has_data {
+            if let Some(number) = self.open_pr_by_project.get(&pid).copied() {
+                self.loading = false;
+                self.awaiting_prefetch = false;
+                self.fetch_detail(number, cx);
+            } else if has_data {
                 self.loading = false;
                 cx.notify();
                 if !is_fresh && !prefetching {
@@ -3695,7 +3714,7 @@ impl PullRequestsSurface {
                     .flex_wrap()
                     .gap_x_2()
                     .gap_y_0p5()
-                    .items_baseline()
+                    .items_center()
                     .child(
                         div()
                             .text_sm()
@@ -5139,6 +5158,94 @@ mod tests {
             });
             window.render_frame(cx);
             assert!(surface.read(cx).collapsed_comments.is_empty());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn switching_projects_preserves_open_pr_per_project(cx: &mut gpui_kit::TestAppContext) {
+        let (_temp, handle, surface) = setup_surface(cx);
+        let d1 = sample_pr_detail(10, "Project 1 PR", "Body 1");
+        let d2 = sample_pr_detail(20, "Project 2 PR", "Body 2");
+
+        cx.update_window(handle, |_, window, cx| {
+            GithubProjectCache::try_entity(cx)
+                .expect("cache global")
+                .update(cx, |cache, _| {
+                    for pid in [1, 2] {
+                        cache.put_state(
+                            pid,
+                            IssuesState {
+                                availability: GithubAvailability::Ready,
+                                guidance: None,
+                            },
+                        );
+                    }
+                    cache.put_prs_list(
+                        1,
+                        (false, String::new()),
+                        vec![sample_pr(10, "Project 1 PR")],
+                    );
+                    cache.put_prs_list(
+                        2,
+                        (false, String::new()),
+                        vec![sample_pr(20, "Project 2 PR")],
+                    );
+                    cache.put_pr_detail(1, 10, d1);
+                    cache.put_pr_detail(2, 20, d2);
+                });
+
+            // Open PR #10 in project 1.
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+                s.open_detail(10, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(surface.read(cx).mode, PrMode::Detail(10));
+
+            // Switch to project 2 (starts on list) and open PR #20.
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(2), cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(surface.read(cx).mode, PrMode::List);
+
+            surface.update(cx, |s, cx| {
+                s.open_detail(20, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(surface.read(cx).mode, PrMode::Detail(20));
+
+            // Switch back to project 1: PR #10 is still open.
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(1), cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(surface.read(cx).mode, PrMode::Detail(10));
+            assert_eq!(
+                surface
+                    .read(cx)
+                    .detail
+                    .as_ref()
+                    .map(|d| d.pull_request.number),
+                Some(10)
+            );
+
+            // Switch back to project 2: PR #20 is still open.
+            surface.update(cx, |s, cx| {
+                s.set_project(Some(2), cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(surface.read(cx).mode, PrMode::Detail(20));
+
+            // Go back to list on project 2, switch to project 1 and back: project 2 stays on list.
+            surface.update(cx, |s, cx| {
+                s.reset_to_list(cx);
+                s.set_project(Some(1), cx);
+                s.set_project(Some(2), cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(surface.read(cx).mode, PrMode::List);
         })
         .unwrap();
     }
