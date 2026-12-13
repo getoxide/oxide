@@ -2809,6 +2809,17 @@ impl TerminalSessionView {
         let Some(item) = cx.read_from_clipboard() else {
             return false;
         };
+        self.paste_clipboard_item(&item, window, cx, allow_composer_text, false)
+    }
+
+    fn paste_clipboard_item(
+        &mut self,
+        item: &ClipboardItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        allow_composer_text: bool,
+        ignore_empty_text: bool,
+    ) -> bool {
         if self.ssh_session.is_some() {
             let items = clipboard_upload_items_from_entries(item.entries());
             if !items.is_empty() {
@@ -2824,6 +2835,9 @@ impl TerminalSessionView {
         }
         let pty_active = self.running || self.fullscreen_parser_active();
         if let Some(text) = item.text() {
+            if ignore_empty_text && text.is_empty() {
+                return false;
+            }
             if pty_active {
                 self.paste_to_pty(&text, cx);
                 return true;
@@ -2880,6 +2894,27 @@ impl TerminalSessionView {
             return true;
         }
         false
+    }
+
+    /// On Linux, pastes clipboard text, images, or file paths on bare `Ctrl+V` (uploading images
+    /// and files in SSH sessions, or pasting materialized paths in local sessions). When idle and
+    /// the composer is already focused, returns `false` for text so `Textarea`'s own `InputPaste`
+    /// binding handles it once without double-pasting.
+    fn handle_linux_ctrl_v(
+        &mut self,
+        linux: bool,
+        keystroke: &gpui_kit::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !linux || !is_bare_ctrl_v(keystroke) {
+            return false;
+        }
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        let allow_composer_text = !self.composer.read(cx).focus_handle(cx).is_focused(window);
+        self.paste_clipboard_item(&item, window, cx, allow_composer_text, true)
     }
 
     pub(crate) fn insert_dropped_paths(
@@ -3349,7 +3384,8 @@ impl TerminalSessionView {
             self.running || parser_active,
             window,
             cx,
-        ) {
+        ) || self.handle_linux_ctrl_v(cfg!(target_os = "linux"), &event.keystroke, window, cx)
+        {
             cx.stop_propagation();
             return;
         }
@@ -9416,6 +9452,136 @@ mod tests {
         let handled_idle_focused = view.update_in(window, |v, window, cx| {
             v.composer.read(cx).focus_handle(cx).focus(window, cx);
             v.handle_windows_ctrl_v(true, &bare_ctrl_v, false, window, cx)
+        });
+        assert!(!handled_idle_focused);
+        view.update(window, |v, cx| {
+            assert_eq!(v.composer.read(cx).value(), "echo hi");
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn linux_ctrl_v_pastes_text_images_and_ssh_uploads(cx: &mut gpui_kit::TestAppContext) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+
+        view.update_in(window, |v, window, cx| {
+            v.focus_handle.focus(window, cx);
+            start_block(v, "ssh prod.example.com", cx);
+        });
+        feed(&view, window, "\x1b[?2004hready\r\n");
+
+        let bare_ctrl_v = gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                control: true,
+                shift: false,
+                alt: false,
+                platform: false,
+                function: false,
+            },
+            key: "v".into(),
+            key_char: None,
+        };
+
+        // Text clipboard on Linux with active PTY pastes to PTY.
+        window.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("line1\r\nline2".into()));
+        });
+        let handled = view.update_in(window, |v, window, cx| {
+            v.handle_linux_ctrl_v(true, &bare_ctrl_v, window, cx)
+        });
+        assert!(handled);
+        window.run_until_parked();
+        assert_eq!(
+            oxide_core::LockExt::lock_recover(&*writes).concat(),
+            b"\x1b[200~line1\rline2\x1b[201~"
+        );
+        oxide_core::LockExt::lock_recover(&*writes).clear();
+
+        // Non-Linux ignores handle_linux_ctrl_v.
+        let handled_non_linux = view.update_in(window, |v, window, cx| {
+            v.handle_linux_ctrl_v(false, &bare_ctrl_v, window, cx)
+        });
+        assert!(!handled_non_linux);
+        assert!(oxide_core::LockExt::lock_recover(&*writes).is_empty());
+
+        // Image + companion text on Linux in an SSH session uploads via SSH instead of sending 0x16.
+        let runner = Arc::new(FakeSshRunner {
+            mode: FakeSshMode::WaitForCancel,
+            seen_commands: Arc::new(std::sync::Mutex::new(Vec::new())),
+            seen_max_bytes: Arc::new(std::sync::Mutex::new(Vec::new())),
+        });
+        window.update(|_, cx| {
+            CoreGlobal::read(cx).core.set_ssh_transfer_runner(runner);
+        });
+        let png = Image::from_bytes(ImageFormat::Png, vec![0x89, b'P', b'N', b'G']);
+        let mut image_entries: Vec<_> = ClipboardItem::new_string("shot.png".into())
+            .into_entries()
+            .collect();
+        image_entries.push(ClipboardEntry::Image(png));
+        window.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem {
+                entries: image_entries,
+            });
+        });
+        let handled_ssh_img = view.update_in(window, |v, window, cx| {
+            v.handle_linux_ctrl_v(true, &bare_ctrl_v, window, cx)
+        });
+        assert!(handled_ssh_img);
+        view.update_in(window, |v, _, cx| {
+            assert!(v.ssh_upload.is_some());
+            v.cancel_ssh_upload(cx);
+        });
+        window.run_until_parked();
+        assert!(oxide_core::LockExt::lock_recover(&*writes).is_empty());
+
+        // Image + companion text on Linux in a local session materializes and pastes the path.
+        view.update_in(window, |v, _, cx| {
+            start_block(v, "claude", cx);
+        });
+        let handled_local_img = view.update_in(window, |v, window, cx| {
+            v.handle_linux_ctrl_v(true, &bare_ctrl_v, window, cx)
+        });
+        assert!(handled_local_img);
+        window.run_until_parked();
+        let pasted_bytes = oxide_core::LockExt::lock_recover(&*writes).concat();
+        let pasted_str = String::from_utf8_lossy(&pasted_bytes);
+        assert!(
+            pasted_str.contains("oxide-drops") && pasted_str.contains(".png"),
+            "expected pasted materialized image path, got: {pasted_str}"
+        );
+        oxide_core::LockExt::lock_recover(&*writes).clear();
+
+        // Empty text clipboard does not intercept Ctrl+V.
+        window.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+        });
+        let handled_empty = view.update_in(window, |v, window, cx| {
+            v.handle_linux_ctrl_v(true, &bare_ctrl_v, window, cx)
+        });
+        assert!(!handled_empty);
+        assert!(oxide_core::LockExt::lock_recover(&*writes).is_empty());
+
+        // When idle and composer is NOT focused, Linux Ctrl+V inserts into composer.
+        end_block(&view, window, "claude", 0);
+        window.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("echo hi".into()));
+        });
+        let handled_idle_unfocused = view.update_in(window, |v, window, cx| {
+            v.focus_handle.focus(window, cx);
+            v.handle_linux_ctrl_v(true, &bare_ctrl_v, window, cx)
+        });
+        assert!(handled_idle_unfocused);
+        view.update(window, |v, cx| {
+            assert_eq!(v.composer.read(cx).value(), "echo hi");
+        });
+
+        // When idle and composer IS focused, returns false so Textarea handles InputPaste once.
+        window.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(" more".into()));
+        });
+        let handled_idle_focused = view.update_in(window, |v, window, cx| {
+            v.composer.read(cx).focus_handle(cx).focus(window, cx);
+            v.handle_linux_ctrl_v(true, &bare_ctrl_v, window, cx)
         });
         assert!(!handled_idle_focused);
         view.update(window, |v, cx| {
