@@ -2264,6 +2264,7 @@ fn joined_url_logical_line_at(
     let mut joined = String::new();
     let mut target_offset = None;
     let mut prev_was_url_cont = false;
+    let mut prev_edge_with_indent = false;
     let mut r = first_row;
     while r < total_rows {
         let Some(seg) =
@@ -2282,7 +2283,8 @@ fn joined_url_logical_line_at(
                 can_continue_url(seg.text.trim_end(), next.text.trim_start(), seg_len)
             });
 
-        let leading_ws = if prev_was_url_cont {
+        let has_leading_ws = seg.text.starts_with(char::is_whitespace);
+        let leading_ws = if prev_was_url_cont || (prev_edge_with_indent && has_leading_ws) {
             seg.text.len() - seg.text.trim_start().len()
         } else {
             0
@@ -2314,6 +2316,7 @@ fn joined_url_logical_line_at(
         joined.push_str(slice);
         if continues_via_edge || continues_via_url {
             prev_was_url_cont = continues_via_url;
+            prev_edge_with_indent = continues_via_edge && has_leading_ws;
             r += 1;
         } else {
             break;
