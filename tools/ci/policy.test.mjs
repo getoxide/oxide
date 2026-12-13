@@ -56,7 +56,7 @@ describe("lanesFor", () => {
   });
 
   test("a bundled app asset or dev icon change turns on rust and all bundle platforms", () => {
-    assert.deepEqual(lanesFor(["crates/oxide-app/assets/fonts/Inter.ttf"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, bundlePlatforms: ALL_PLATFORMS });
+    assert.deepEqual(lanesFor(["crates/oxide-app/assets/fonts/Inter-Regular.ttf"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, bundlePlatforms: ALL_PLATFORMS });
     assert.deepEqual(lanesFor(["crates/oxide-app/icons-dev/128x128@2x.png"], "pull_request"), { ...ALL_OFF, rust: true, bundle: true, bundlePlatforms: ALL_PLATFORMS });
   });
 

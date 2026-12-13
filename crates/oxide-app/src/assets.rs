@@ -67,11 +67,22 @@ icon_assets!(
 
 const DEV_DOCK_ICON_PNG: &[u8] = include_bytes!("../icons-dev/128x128@2x.png");
 
-const FONT_INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter.ttf");
-const FONT_INTER_ITALIC: &[u8] = include_bytes!("../assets/fonts/Inter-Italic.ttf");
-const FONT_JETBRAINS_MONO_REGULAR: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono.ttf");
-const FONT_JETBRAINS_MONO_ITALIC: &[u8] =
-    include_bytes!("../assets/fonts/JetBrainsMono-Italic.ttf");
+/// Static instances, one file per weight: GPUI renders a variable font only at its default
+/// instance, so a variable Inter or JetBrains Mono would draw every weight as Regular.
+const BUNDLED_FONTS: &[&[u8]] = &[
+    include_bytes!("../assets/fonts/Inter-Regular.ttf"),
+    include_bytes!("../assets/fonts/Inter-Medium.ttf"),
+    include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/Inter-Bold.ttf"),
+    include_bytes!("../assets/fonts/Inter-Italic.ttf"),
+    include_bytes!("../assets/fonts/Inter-BoldItalic.ttf"),
+    include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
+    include_bytes!("../assets/fonts/JetBrainsMono-Medium.ttf"),
+    include_bytes!("../assets/fonts/JetBrainsMono-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf"),
+    include_bytes!("../assets/fonts/JetBrainsMono-Italic.ttf"),
+    include_bytes!("../assets/fonts/JetBrainsMono-BoldItalic.ttf"),
+];
 
 const AGENT_ICONS: &[(&str, &[u8])] = &[
     (
@@ -220,11 +231,9 @@ impl AssetSource for OxideAssets {
 
 /// Registers the bundled Inter and JetBrains Mono fonts with GPUI's text system.
 pub fn register_bundled_fonts(cx: &mut App) {
-    let fonts = vec![
-        Cow::Borrowed(FONT_INTER_REGULAR),
-        Cow::Borrowed(FONT_INTER_ITALIC),
-        Cow::Borrowed(FONT_JETBRAINS_MONO_REGULAR),
-        Cow::Borrowed(FONT_JETBRAINS_MONO_ITALIC),
-    ];
+    let fonts = BUNDLED_FONTS
+        .iter()
+        .map(|bytes| Cow::Borrowed(*bytes))
+        .collect();
     diag::best_effort("register bundled fonts", cx.text_system().add_fonts(fonts));
 }
