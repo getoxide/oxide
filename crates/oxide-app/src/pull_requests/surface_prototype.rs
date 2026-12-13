@@ -5,7 +5,7 @@
 //! wrap, and the Description toggle stops looking like a stray card?
 //!
 //! Plan: three layouts next to the current one, on the real detail panel with real data.
-//! Switch them from the floating bar at the bottom of the panel (debug builds only;
+//! The panel starts on 0 (Current). Switch them from the floating bar at the bottom of the panel (debug builds only;
 //! click it once, then ← / → also cycle), or start on one with
 //! `OXIDE_PR_VARIANT=0|A|B|C cargo run -p oxide-app`.
 //!
@@ -40,10 +40,12 @@ impl ProtoVariant {
             .to_ascii_uppercase()
             .as_str()
         {
-            "0" | "CURRENT" => Self::Current,
+            "A" => Self::Banner,
             "B" => Self::Tabs,
             "C" => Self::Inspector,
-            _ => Self::Banner,
+            // Unset: the panel as on main, so integration tests (which build without
+            // cfg(test)) keep exercising the current layout.
+            _ => Self::Current,
         }
     }
 
