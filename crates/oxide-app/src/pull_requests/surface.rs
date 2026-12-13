@@ -63,6 +63,11 @@ use crate::shared::timeline::{
 use crate::theme::{FontRole, OxideTheme};
 use crate::workspace::model::WorkspaceModel;
 
+// PROTOTYPE: alternative detail layouts, see surface_prototype.rs.
+#[path = "surface_prototype.rs"]
+mod prototype;
+use prototype::{ProtoTab, ProtoVariant};
+
 const SEARCH_DELAY_MS: u64 = 350;
 const AUTO_REFRESH_SECS: u64 = 15;
 const CHECKS_FAST_POLL_SECS: u64 = 6;
@@ -266,6 +271,15 @@ enum PrDetailSlot {
     Timeline(usize),
     TimelineTruncated,
     Composer,
+    // PROTOTYPE slots.
+    ProtoHeader,
+    ProtoStatusCard,
+    ProtoSpacer,
+    ProtoSectionTitle,
+    ProtoDescToggle,
+    ProtoDescBlock(usize),
+    ProtoDescEmpty,
+    ProtoDescReactions,
 }
 
 struct PrDetailCache {
@@ -407,6 +421,10 @@ pub struct PullRequestsSurface {
     _poll_task: Option<Task<()>>,
     _fast_poll_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
+    // PROTOTYPE state.
+    proto_variant: ProtoVariant,
+    proto_tab: ProtoTab,
+    proto_focus: gpui_kit::FocusHandle,
 }
 
 impl PullRequestsSurface {
@@ -628,6 +646,9 @@ impl PullRequestsSurface {
             _poll_task: Some(poll_task),
             _fast_poll_task: Some(fast_poll_task),
             _subscriptions: subs,
+            proto_variant: ProtoVariant::from_env(),
+            proto_tab: ProtoTab::Overview,
+            proto_focus: cx.focus_handle(),
         }
     }
 
@@ -1863,6 +1884,9 @@ impl PullRequestsSurface {
         d: &PullRequestDetail,
         cache: &PrDetailCache,
     ) -> Vec<PrDetailSlot> {
+        if self.proto_variant != ProtoVariant::Current {
+            return self.build_proto_slots(d, cache);
+        }
         let mut slots = Vec::with_capacity(
             8 + cache.description_blocks.len() + cache.deduped_checks.len() + d.timeline.len(),
         );
@@ -2885,127 +2909,132 @@ impl PullRequestsSurface {
             .or_else(|| summary.as_ref().map(|p| p.url.clone()))
             .filter(|u| !u.is_empty());
 
-        let nav = h_flex()
-            .w_full()
-            .min_h(px(40.0))
-            .px_3()
-            .py_1p5()
-            .gap_2()
-            .items_center()
-            .border_b_1()
-            .border_color(palette.border)
-            .child(
-                Button::new("pr-detail-back")
-                    .ghost()
-                    .small()
-                    .icon(IconName::ArrowLeft)
-                    .label("Pull requests")
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.reset_to_list(cx);
-                    })),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(if let Some(title) = header_title {
-                        h_flex()
-                            .id("pr-detail-nav-title")
-                            .test_support()
-                            .w_full()
-                            .min_w_0()
-                            .gap_1()
-                            .items_center()
-                            .child(
-                                div()
-                                    .id("pr-detail-title")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .when(!self.title_expanded, |d| d.truncate())
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.title_expanded = !this.title_expanded;
-                                        cx.notify();
-                                    }))
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(palette.text_bright)
-                                    .child(title.to_string()),
-                            )
-                            .child(
-                                div()
-                                    .font_family(mono_font)
-                                    .text_xs()
-                                    .text_color(palette.text_disabled)
-                                    .flex_shrink_0()
-                                    .child(format!("#{number}")),
-                            )
-                            .into_any_element()
-                    } else {
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(render_title_skeleton("pr", cx)),
-                            )
-                            .child(
-                                div()
-                                    .font_family(mono_font)
-                                    .text_xs()
-                                    .text_color(palette.text_muted)
-                                    .flex_shrink_0()
-                                    .child(format!("#{number}")),
-                            )
-                            .into_any_element()
-                    }),
-            )
-            .when_some(header_url, |row, url| {
-                let url_copy = url.clone();
-                let url_open = url;
-                let wm = self.workspace_model.clone();
-                row.child(
-                    h_flex()
-                        .gap(px(2.0))
-                        .items_center()
-                        .flex_shrink_0()
-                        .child(
-                            Button::new("pr-copy-link")
-                                .ghost()
-                                .xsmall()
-                                .icon(if self.copied_link {
-                                    Icon::new(IconName::Check)
-                                } else {
-                                    Icon::new(LucideIcon::Link)
-                                })
-                                .tooltip(if self.copied_link {
-                                    "Copied link"
-                                } else {
-                                    "Copy link"
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.copy_link(&url_copy, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("pr-open-github")
-                                .ghost()
-                                .xsmall()
-                                .icon(LucideIcon::Github)
-                                .tooltip("Open this pull request on GitHub")
-                                .on_click(move |_, window, cx| {
-                                    wm.update(cx, |m, cx| {
-                                        m.open_external_link(&url_open, window, cx)
-                                    });
-                                }),
-                        ),
+        let nav = if self.proto_variant != ProtoVariant::Current {
+            self.render_proto_nav(number, header_url, cx)
+        } else {
+            h_flex()
+                .w_full()
+                .min_h(px(40.0))
+                .px_3()
+                .py_1p5()
+                .gap_2()
+                .items_center()
+                .border_b_1()
+                .border_color(palette.border)
+                .child(
+                    Button::new("pr-detail-back")
+                        .ghost()
+                        .small()
+                        .icon(IconName::ArrowLeft)
+                        .label("Pull requests")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.reset_to_list(cx);
+                        })),
                 )
-            });
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(if let Some(title) = header_title {
+                            h_flex()
+                                .id("pr-detail-nav-title")
+                                .test_support()
+                                .w_full()
+                                .min_w_0()
+                                .gap_1()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .id("pr-detail-title")
+                                        .flex_1()
+                                        .min_w_0()
+                                        .when(!self.title_expanded, |d| d.truncate())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.title_expanded = !this.title_expanded;
+                                            cx.notify();
+                                        }))
+                                        .text_sm()
+                                        .font_semibold()
+                                        .text_color(palette.text_bright)
+                                        .child(title.to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono_font)
+                                        .text_xs()
+                                        .text_color(palette.text_disabled)
+                                        .flex_shrink_0()
+                                        .child(format!("#{number}")),
+                                )
+                                .into_any_element()
+                        } else {
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap_2()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(render_title_skeleton("pr", cx)),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono_font)
+                                        .text_xs()
+                                        .text_color(palette.text_muted)
+                                        .flex_shrink_0()
+                                        .child(format!("#{number}")),
+                                )
+                                .into_any_element()
+                        }),
+                )
+                .when_some(header_url, |row, url| {
+                    let url_copy = url.clone();
+                    let url_open = url;
+                    let wm = self.workspace_model.clone();
+                    row.child(
+                        h_flex()
+                            .gap(px(2.0))
+                            .items_center()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new("pr-copy-link")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(if self.copied_link {
+                                        Icon::new(IconName::Check)
+                                    } else {
+                                        Icon::new(LucideIcon::Link)
+                                    })
+                                    .tooltip(if self.copied_link {
+                                        "Copied link"
+                                    } else {
+                                        "Copy link"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.copy_link(&url_copy, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("pr-open-github")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(LucideIcon::Github)
+                                    .tooltip("Open this pull request on GitHub")
+                                    .on_click(move |_, window, cx| {
+                                        wm.update(cx, |m, cx| {
+                                            m.open_external_link(&url_open, window, cx)
+                                        });
+                                    }),
+                            ),
+                    )
+                })
+                .into_any_element()
+        };
 
         let body_and_footer = if let Some(d) = detail {
             if self.detail_cache.is_none() {
@@ -3093,12 +3122,16 @@ impl PullRequestsSurface {
             div().into_any_element()
         };
 
+        let proto_tabs_header = self.render_proto_tabs_header(cx);
+        let proto_switcher = self.render_proto_switcher(cx);
         v_flex()
             .id("prs-surface")
             .test_support()
+            .relative()
             .size_full()
             .bg(palette.background)
             .child(nav)
+            .when_some(proto_tabs_header, |col, h| col.child(h))
             .when_some(self.error.clone(), |col, err| {
                 col.child(
                     div()
@@ -3110,6 +3143,7 @@ impl PullRequestsSurface {
                 )
             })
             .child(body_and_footer)
+            .when_some(proto_switcher, |col, s| col.child(s))
             .into_any_element()
     }
 
@@ -3123,6 +3157,19 @@ impl PullRequestsSurface {
         let Some(&slot) = self.detail_slots.get(ix) else {
             return div().id(("pr-slot-missing", ix)).into_any_element();
         };
+        if matches!(
+            slot,
+            PrDetailSlot::ProtoHeader
+                | PrDetailSlot::ProtoStatusCard
+                | PrDetailSlot::ProtoSpacer
+                | PrDetailSlot::ProtoSectionTitle
+                | PrDetailSlot::ProtoDescToggle
+                | PrDetailSlot::ProtoDescBlock(_)
+                | PrDetailSlot::ProtoDescEmpty
+                | PrDetailSlot::ProtoDescReactions
+        ) {
+            return self.render_proto_slot(slot, number, callbacks, cx);
+        }
         let (Some(d), Some(cache)) = (self.detail.as_ref(), self.detail_cache.as_ref()) else {
             return div().id(("pr-slot-empty", ix)).into_any_element();
         };
@@ -3489,6 +3536,7 @@ impl PullRequestsSurface {
             }
 
             PrDetailSlot::Composer => self.render_pr_detail_composer_slot(number, cx),
+            _ => div().id(("pr-slot-proto", ix)).into_any_element(),
         }
     }
 
@@ -3880,7 +3928,13 @@ impl PullRequestsSurface {
                     .border_color(palette.border)
                     .bg(palette.surface)
                     .overflow_hidden()
-                    .when(live, |c| c.child(header))
+                    .when(self.proto_merge_header(live), |c| {
+                        c.child(if self.proto_variant == ProtoVariant::Inspector {
+                            self.render_proto_status_block_for_detail(cx)
+                        } else {
+                            header.into_any_element()
+                        })
+                    })
                     .children(card_rows),
             )
             .into_any_element()
