@@ -1765,19 +1765,115 @@ fn logical_row_grid_index(screen: &mut vt100::Screen, row: u32, scrollback_len: 
     }
 }
 
-fn read_terminal_row(
+fn is_box_drawing_char(ch: char) -> bool {
+    ('\u{2500}'..='\u{257F}').contains(&ch)
+}
+
+fn is_vertical_pane_border(ch: char) -> bool {
+    matches!(
+        ch,
+        '│' | '┃'
+            | '║'
+            | '┆'
+            | '┇'
+            | '┊'
+            | '┋'
+            | '╎'
+            | '╏'
+            | '├'
+            | '┤'
+            | '┼'
+            | '┠'
+            | '┨'
+            | '╂'
+            | '╞'
+            | '╡'
+            | '╪'
+            | '╟'
+            | '╢'
+            | '╫'
+            | '╠'
+            | '╣'
+            | '╬'
+    )
+}
+
+fn cell_is_vertical_pane_border(screen: &vt100::Screen, grid_row: u16, col: u16) -> bool {
+    screen
+        .cell(grid_row, col)
+        .filter(|cell| cell.has_contents())
+        .and_then(|cell| cell.contents().chars().next())
+        .is_some_and(is_vertical_pane_border)
+}
+
+fn pane_column_bounds(
+    screen: &mut vt100::Screen,
+    row: u32,
+    col: u16,
+    scrollback_len: u32,
+    cols: u16,
+) -> Option<(u16, u16)> {
+    let grid_row = logical_row_grid_index(screen, row, scrollback_len);
+    if cell_is_vertical_pane_border(screen, grid_row, col) {
+        return None;
+    }
+    let mut seg_start = 0;
+    let mut c = col;
+    while c > 0 {
+        c -= 1;
+        if cell_is_vertical_pane_border(screen, grid_row, c) {
+            seg_start = c + 1;
+            break;
+        }
+    }
+    let mut seg_end = cols;
+    for c in (col + 1)..cols {
+        if cell_is_vertical_pane_border(screen, grid_row, c) {
+            seg_end = c;
+            break;
+        }
+    }
+    (seg_start < seg_end).then_some((seg_start, seg_end))
+}
+
+struct TerminalRowSegment {
+    text: String,
+    col_offsets: Vec<usize>,
+    edge_wrapped: bool,
+}
+
+fn read_terminal_row_segment(
     screen: &mut vt100::Screen,
     row: u32,
     scrollback_len: u32,
+    seg_start: u16,
+    seg_end: u16,
     cols: u16,
-) -> (String, Vec<usize>, bool) {
+) -> Option<TerminalRowSegment> {
     let grid_row = logical_row_grid_index(screen, row, scrollback_len);
+    if seg_start > 0 && !cell_is_vertical_pane_border(screen, grid_row, seg_start - 1) {
+        return None;
+    }
+    if seg_end < cols && !cell_is_vertical_pane_border(screen, grid_row, seg_end) {
+        return None;
+    }
+
+    let vt_wrapped = seg_start == 0 && seg_end == cols && screen.row_wrapped(grid_row);
     let mut text = String::new();
-    let mut col_offsets = Vec::with_capacity(usize::from(cols) + 1);
+    let mut col_offsets = Vec::with_capacity(usize::from(seg_end - seg_start) + 1);
     let mut last_non_empty = false;
-    for c in 0..cols {
+    for c in seg_start..seg_end {
         col_offsets.push(text.len());
         if let Some(cell) = screen.cell(grid_row, c) {
+            if cell.has_contents()
+                && cell
+                    .contents()
+                    .chars()
+                    .next()
+                    .is_some_and(is_vertical_pane_border)
+            {
+                return None;
+            }
             if !cell.is_wide_continuation() {
                 if cell.has_contents() {
                     text.push_str(cell.contents());
@@ -1785,15 +1881,65 @@ fn read_terminal_row(
                     text.push(' ');
                 }
             }
-            if c + 1 == cols {
-                last_non_empty = cell.has_contents();
+            if c + 1 == seg_end {
+                let has_non_space = cell.has_contents() && cell.contents() != " ";
+                let wide_cont_non_empty = cell.is_wide_continuation()
+                    && c > seg_start
+                    && screen
+                        .cell(grid_row, c - 1)
+                        .is_some_and(|prev| prev.has_contents());
+                last_non_empty = has_non_space || wide_cont_non_empty;
             }
         } else {
             text.push(' ');
         }
     }
     col_offsets.push(text.len());
-    (text, col_offsets, last_non_empty)
+    Some(TerminalRowSegment {
+        text,
+        col_offsets,
+        edge_wrapped: vt_wrapped || last_non_empty,
+    })
+}
+
+fn read_terminal_row(
+    screen: &mut vt100::Screen,
+    row: u32,
+    scrollback_len: u32,
+    cols: u16,
+) -> (String, Vec<usize>, bool) {
+    let seg = read_terminal_row_segment(screen, row, scrollback_len, 0, cols, cols).unwrap_or_else(
+        || {
+            let grid_row = logical_row_grid_index(screen, row, scrollback_len);
+            let mut text = String::new();
+            let mut col_offsets = Vec::with_capacity(usize::from(cols) + 1);
+            let mut last_non_empty = false;
+            for c in 0..cols {
+                col_offsets.push(text.len());
+                if let Some(cell) = screen.cell(grid_row, c) {
+                    if !cell.is_wide_continuation() {
+                        if cell.has_contents() {
+                            text.push_str(cell.contents());
+                        } else {
+                            text.push(' ');
+                        }
+                    }
+                    if c + 1 == cols {
+                        last_non_empty = cell.has_contents();
+                    }
+                } else {
+                    text.push(' ');
+                }
+            }
+            col_offsets.push(text.len());
+            TerminalRowSegment {
+                text,
+                col_offsets,
+                edge_wrapped: screen.row_wrapped(grid_row) || last_non_empty,
+            }
+        },
+    );
+    (seg.text, seg.col_offsets, seg.edge_wrapped)
 }
 
 fn trim_trailing_url_punctuation(mut url: &str) -> &str {
@@ -1820,6 +1966,7 @@ fn url_end_offset(s: &str) -> usize {
         if ch.is_whitespace()
             || ch.is_control()
             || matches!(ch, '<' | '>' | '"' | '\'' | '`' | '\\')
+            || is_box_drawing_char(ch)
         {
             break;
         }
@@ -1948,12 +2095,22 @@ fn joined_logical_line_at(
     if row >= total_rows || col >= cols {
         return None;
     }
+    let (seg_start, seg_end) = pane_column_bounds(screen, row, col, scrollback_len, cols)?;
 
     // Walk backward across rows whose final column is non-empty (wrapped lines).
     let mut first_row = row;
     while first_row > 0 {
-        let (_, _, wrapped) = read_terminal_row(screen, first_row - 1, scrollback_len, cols);
-        if !wrapped {
+        let Some(prev) = read_terminal_row_segment(
+            screen,
+            first_row - 1,
+            scrollback_len,
+            seg_start,
+            seg_end,
+            cols,
+        ) else {
+            break;
+        };
+        if !prev.edge_wrapped {
             break;
         }
         first_row -= 1;
@@ -1963,20 +2120,205 @@ fn joined_logical_line_at(
     let mut target_offset = None;
     let mut r = first_row;
     while r < total_rows {
-        let (row_text, col_offsets, wrapped) = read_terminal_row(screen, r, scrollback_len, cols);
+        let Some(seg) =
+            read_terminal_row_segment(screen, r, scrollback_len, seg_start, seg_end, cols)
+        else {
+            break;
+        };
         let row_base = joined.len();
         if r == row {
-            let rel = col_offsets
-                .get(usize::from(col))
+            let rel = seg
+                .col_offsets
+                .get(usize::from(col - seg_start))
                 .copied()
-                .unwrap_or(row_text.len());
+                .unwrap_or(seg.text.len());
             target_offset = Some(row_base + rel);
         }
-        if wrapped {
-            joined.push_str(&row_text);
+        if seg.edge_wrapped {
+            joined.push_str(&seg.text);
             r += 1;
         } else {
-            joined.push_str(row_text.trim_end());
+            joined.push_str(seg.text.trim_end());
+            break;
+        }
+    }
+    screen.set_scrollback(0);
+    target_offset.map(|offset| (joined, offset))
+}
+
+fn can_continue_url(prev_trimmed: &str, next_trimmed: &str, seg_len: usize) -> bool {
+    if prev_trimmed.is_empty() || next_trimmed.is_empty() {
+        return false;
+    }
+    if next_trimmed.starts_with("https://") || next_trimmed.starts_with("http://") {
+        return false;
+    }
+    let Some(first_next_char) = next_trimmed.chars().next() else {
+        return false;
+    };
+    if matches!(
+        first_next_char,
+        '<' | '>' | '"' | '\'' | '`' | '\\' | '[' | '(' | '$' | '•' | '●' | '❯'
+    ) || is_box_drawing_char(first_next_char)
+    {
+        return false;
+    }
+    let next_token_len = url_end_offset(next_trimmed);
+    if next_token_len == 0 {
+        return false;
+    }
+
+    let last_prev_token = prev_trimmed
+        .rsplit(char::is_whitespace)
+        .next()
+        .unwrap_or("");
+    if last_prev_token.is_empty() {
+        return false;
+    }
+    let Some(last_prev_char) = prev_trimmed.chars().next_back() else {
+        return false;
+    };
+    if matches!(last_prev_char, ')' | ']' | '}' | '"' | '\'' | '>' | '`') {
+        return false;
+    }
+    let prev_looks_url_like = last_prev_token.contains("://")
+        || last_prev_token.contains('/')
+        || last_prev_token.contains('=')
+        || last_prev_token.contains('&')
+        || last_prev_token.contains('?')
+        || last_prev_token.contains('%')
+        || last_prev_token.contains('_')
+        || last_prev_token.contains('-')
+        || last_prev_token.contains('.')
+        || last_prev_token.len() >= 40;
+    if !prev_looks_url_like {
+        return false;
+    }
+
+    let explicit_url_break = matches!(
+        last_prev_char,
+        '&' | '?' | '=' | '/' | '-' | '_' | '%' | '+' | '#' | '~'
+    ) || (last_prev_char == ':' && last_prev_token.contains("://"))
+        || matches!(first_next_char, '&' | '?' | '=' | '/' | '%' | '#');
+    if explicit_url_break {
+        return true;
+    }
+
+    let next_token = &next_trimmed[..next_token_len];
+    let next_is_single_token = next_trimmed[next_token_len..].trim().is_empty();
+    let prev_cols = prev_trimmed.chars().count();
+    let near_edge = prev_cols + 12 >= seg_len || prev_cols >= 50;
+    let next_has_url_syntax = next_token.contains('/')
+        || next_token.contains('=')
+        || next_token.contains('&')
+        || next_token.contains('?')
+        || next_token.contains('#')
+        || next_token.contains('%')
+        || next_token.contains('_')
+        || next_token.contains('-')
+        || next_token.contains('.')
+        || next_token.bytes().any(|b| b.is_ascii_digit());
+
+    near_edge && (next_is_single_token || next_has_url_syntax)
+}
+
+fn joined_url_logical_line_at(
+    screen: &mut vt100::Screen,
+    row: u32,
+    col: u16,
+) -> Option<(String, usize)> {
+    let (screen_rows, screen_cols) = screen.size();
+    let cols = screen_cols.get();
+    let scrollback_len = u32::try_from(screen.scrollback_len()).unwrap_or(u32::MAX);
+    let total_rows = scrollback_len.saturating_add(u32::from(screen_rows.get()));
+    if row >= total_rows || col >= cols {
+        return None;
+    }
+    let (seg_start, seg_end) = pane_column_bounds(screen, row, col, scrollback_len, cols)?;
+    let seg_len = usize::from(seg_end - seg_start);
+
+    let mut curr_seg =
+        read_terminal_row_segment(screen, row, scrollback_len, seg_start, seg_end, cols)?;
+    let mut first_row = row;
+    while first_row > 0 {
+        let Some(prev) = read_terminal_row_segment(
+            screen,
+            first_row - 1,
+            scrollback_len,
+            seg_start,
+            seg_end,
+            cols,
+        ) else {
+            break;
+        };
+        if prev.edge_wrapped
+            || can_continue_url(prev.text.trim_end(), curr_seg.text.trim_start(), seg_len)
+        {
+            curr_seg = prev;
+            first_row -= 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut joined = String::new();
+    let mut target_offset = None;
+    let mut prev_was_url_cont = false;
+    let mut prev_edge_with_indent = false;
+    let mut r = first_row;
+    while r < total_rows {
+        let Some(seg) =
+            read_terminal_row_segment(screen, r, scrollback_len, seg_start, seg_end, cols)
+        else {
+            break;
+        };
+        let next_seg = if r + 1 < total_rows {
+            read_terminal_row_segment(screen, r + 1, scrollback_len, seg_start, seg_end, cols)
+        } else {
+            None
+        };
+        let continues_via_edge = seg.edge_wrapped && next_seg.is_some();
+        let continues_via_url = !continues_via_edge
+            && next_seg.as_ref().is_some_and(|next| {
+                can_continue_url(seg.text.trim_end(), next.text.trim_start(), seg_len)
+            });
+
+        let has_leading_ws = seg.text.starts_with(char::is_whitespace);
+        let leading_ws = if prev_was_url_cont || (prev_edge_with_indent && has_leading_ws) {
+            seg.text.len() - seg.text.trim_start().len()
+        } else {
+            0
+        };
+        let slice = if continues_via_edge {
+            &seg.text[leading_ws..]
+        } else {
+            seg.text[leading_ws..].trim_end()
+        };
+
+        if r == row {
+            let rel = seg
+                .col_offsets
+                .get(usize::from(col - seg_start))
+                .copied()
+                .unwrap_or(seg.text.len());
+            if rel < leading_ws {
+                screen.set_scrollback(0);
+                return None;
+            }
+            let adj_rel = rel - leading_ws;
+            if adj_rel > slice.len() {
+                screen.set_scrollback(0);
+                return None;
+            }
+            target_offset = Some(joined.len() + adj_rel);
+        }
+
+        joined.push_str(slice);
+        if continues_via_edge || continues_via_url {
+            prev_was_url_cont = continues_via_url;
+            prev_edge_with_indent = continues_via_edge && has_leading_ws;
+            r += 1;
+        } else {
             break;
         }
     }
@@ -2015,7 +2357,7 @@ fn link_target_at_cell(
 
 /// Returns the `http://` or `https://` URL under `(row, col)`, joining soft-wrapped terminal rows.
 pub fn url_at_cell(screen: &mut vt100::Screen, row: u32, col: u16) -> Option<String> {
-    let (joined, target) = joined_logical_line_at(screen, row, col)?;
+    let (joined, target) = joined_url_logical_line_at(screen, row, col)?;
     let mut search_from = 0;
     while search_from < joined.len() {
         let rest = &joined[search_from..];
@@ -2447,6 +2789,103 @@ mod tests {
         // Click outside the URL ("Open:" at col 1, or "enter" on row 3).
         assert_eq!(url_at_cell(screen, 0, 1), None);
         assert_eq!(url_at_cell(screen, 3, 5), None);
+    }
+
+    #[test]
+    fn url_at_cell_handles_tmux_split_panes_and_box_borders() {
+        // 80-col screen with a vertical `│` pane divider at col 40.
+        let mut parser = vt100::Parser::new(nz(10), nz(80), 0);
+        // Left pane URL touches `│` on row 0 and continues on row 1.
+        // Right pane URL starts after `│ ` on row 0 and wraps at col 79 onto row 1.
+        let left_part1 = "https://example.com/left-pane/very-long-";
+        let left_part2 = "path/continuation?foo=bar";
+        let right_part1 = "https://example.com/right-pane/very-lo";
+        let right_part2 = "ng/continuation?baz=qux";
+        assert_eq!(left_part1.len(), 40);
+        assert_eq!(right_part1.len(), 38);
+
+        parser.process(
+            format!(
+                "\x1b[1;1H{left_part1}│ {right_part1}\
+                 \x1b[2;1H{left_part2:<40}│ {right_part2}"
+            )
+            .as_bytes(),
+        );
+        let screen = parser.screen_mut();
+
+        let expected_left = format!("{left_part1}{left_part2}");
+        let expected_right = format!("{right_part1}{right_part2}");
+
+        assert_eq!(
+            url_at_cell(screen, 0, 5).as_deref(),
+            Some(expected_left.as_str())
+        );
+        assert_eq!(
+            url_at_cell(screen, 1, 5).as_deref(),
+            Some(expected_left.as_str())
+        );
+        assert_eq!(
+            url_at_cell(screen, 0, 45).as_deref(),
+            Some(expected_right.as_str())
+        );
+        assert_eq!(
+            url_at_cell(screen, 1, 45).as_deref(),
+            Some(expected_right.as_str())
+        );
+        // Clicking the pane divider itself must not return a URL.
+        assert_eq!(url_at_cell(screen, 0, 40), None);
+    }
+
+    #[test]
+    fn url_at_cell_joins_indented_and_hard_wrapped_multiline_urls_without_joining_prose() {
+        let mut parser = vt100::Parser::new(nz(12), nz(100), 0);
+        parser.process(
+            concat!(
+                "│ https://github.com/getoxide/oxide/compare/main...fix/                 │\r\n",
+                "│ multi-line-links?expand=1&tab=files&                                  │\r\n",
+                "│ continuation=part3                                                    │\r\n",
+                "\r\n",
+                "Open https://example.com\r\n",
+                "Then run cargo test\r\n",
+                "https://example.com/first\r\n",
+                "https://example.com/second\r\n",
+            )
+            .as_bytes(),
+        );
+        let screen = parser.screen_mut();
+
+        let expected_box_url = "https://github.com/getoxide/oxide/compare/main...fix/multi-line-links?expand=1&tab=files&continuation=part3";
+        assert_eq!(
+            url_at_cell(screen, 0, 10).as_deref(),
+            Some(expected_box_url)
+        );
+        assert_eq!(
+            url_at_cell(screen, 1, 10).as_deref(),
+            Some(expected_box_url)
+        );
+        assert_eq!(
+            url_at_cell(screen, 2, 10).as_deref(),
+            Some(expected_box_url)
+        );
+        // Clicking inside leading space before continuation on row 1 returns None.
+        assert_eq!(url_at_cell(screen, 1, 1), None);
+
+        // Prose on the next line must not be joined onto a short URL.
+        assert_eq!(
+            url_at_cell(screen, 4, 10).as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(url_at_cell(screen, 5, 2), None);
+
+        // Consecutive separate URLs must not be joined.
+        assert_eq!(
+            url_at_cell(screen, 6, 10).as_deref(),
+            Some("https://example.com/first")
+        );
+        assert_eq!(
+            url_at_cell(screen, 7, 10).as_deref(),
+            Some("https://example.com/second")
+        );
     }
 
     #[gpui_kit::test]
