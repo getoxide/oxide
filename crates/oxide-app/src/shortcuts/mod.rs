@@ -2121,7 +2121,10 @@ mod tests {
                 .find(|b| b.action().name() == SwitchTerminalBranch.name())
                 .expect("SwitchTerminalBranch keybinding registered");
             let predicate = binding.predicate().expect("workspace predicate");
-            assert_eq!(predicate.to_string(), WORKSPACE_CONTEXT);
+            assert_eq!(
+                predicate.to_string(),
+                format!("{WORKSPACE_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}")
+            );
         });
     }
 
@@ -2390,7 +2393,10 @@ mod tests {
                     .find(|b| b.action().name() == action_name)
                     .expect("terminal jump keybinding registered");
                 let predicate = binding.predicate().expect("workspace predicate");
-                assert_eq!(predicate.to_string(), WORKSPACE_CONTEXT);
+                assert_eq!(
+                    predicate.to_string(),
+                    format!("{WORKSPACE_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}")
+                );
             }
         });
     }
