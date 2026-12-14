@@ -983,7 +983,8 @@ impl Render for FilesView {
             .to_string();
 
         let is_focused = self.focus_handle.is_focused(window);
-        let show_container_ring = is_focused && self.selected_path.is_none();
+        let kb_visible = crate::shared::is_keyboard_focus_visible(cx);
+        let show_container_ring = kb_visible && is_focused && self.selected_path.is_none();
         let entity_for_menu = cx.entity();
 
         v_flex()
@@ -1376,11 +1377,15 @@ impl Render for FilesView {
                                             .justify_between()
                                             .rounded(theme.radius)
                                             .border_1()
-                                            .border_color(if is_row_highlighted {
-                                                theme.ring
-                                            } else {
-                                                theme.transparent
-                                            })
+                                            .border_color(
+                                                if crate::shared::is_keyboard_focus_visible(cx)
+                                                    && is_row_highlighted
+                                                {
+                                                    theme.ring
+                                                } else {
+                                                    theme.transparent
+                                                },
+                                            )
                                             .cursor_pointer()
                                             .when(is_row_highlighted, |el| el.bg(theme.list_active))
                                             .when(!is_row_highlighted, |el| {

@@ -2964,7 +2964,9 @@ impl PullRequestsSurface {
             PullRequestPhase::Open
         };
         let status = card_status::status_box(pr).filter(|_| !is_merged);
-        let is_highlighted = surface_focused && self.highlighted_pr == Some(number);
+        let is_highlighted = crate::shared::is_keyboard_focus_visible(cx)
+            && surface_focused
+            && self.highlighted_pr == Some(number);
         let card_border = if is_highlighted {
             palette.focus_ring
         } else if is_merged {
@@ -3444,7 +3446,8 @@ impl PullRequestsSurface {
             .iter()
             .position(|&tab| tab == self.detail_tab)
             .unwrap_or_default();
-        let tabs_focused = self.detail_tabs_focus.is_focused(window);
+        let tabs_focused = crate::shared::is_keyboard_focus_visible(cx)
+            && self.detail_tabs_focus.is_focused(window);
         let show_icons = !self.detail_tabs_compact;
         let surface = cx.entity();
 
@@ -4281,7 +4284,8 @@ impl PullRequestsSurface {
                         .read(cx)
                         .clone()
                 });
-                let row_focused = row_focus.as_ref().is_some_and(|fh| fh.is_focused(window));
+                let row_focused = crate::shared::is_keyboard_focus_visible(cx)
+                    && row_focus.as_ref().is_some_and(|fh| fh.is_focused(window));
                 let show_detail = row.state != RowState::Done;
                 let counts = is_ci.then(|| ci_bar_segments(&cache.deduped_checks, &palette));
                 h_flex()
@@ -4904,7 +4908,8 @@ impl PullRequestsSurface {
                 .read(cx)
                 .clone()
         });
-        let pill_focused = pill_focus.as_ref().is_some_and(|fh| fh.is_focused(window));
+        let pill_focused = crate::shared::is_keyboard_focus_visible(cx)
+            && pill_focus.as_ref().is_some_and(|fh| fh.is_focused(window));
 
         div()
             .id(pill_id)

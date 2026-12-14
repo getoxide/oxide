@@ -4108,9 +4108,11 @@ impl CodeWorkbenchView {
                         .id(preview_pane_id)
                         .test_support()
                         .track_focus(&self.split_preview_focus)
-                        .when(self.split_preview_focus.is_focused(window), |el| {
-                            el.focus_ring_style(window, cx)
-                        })
+                        .when(
+                            crate::shared::is_keyboard_focus_visible(cx)
+                                && self.split_preview_focus.is_focused(window),
+                            |el| el.focus_ring_style(window, cx),
+                        )
                         .relative()
                         .flex_1()
                         .h_full()
@@ -7129,7 +7131,8 @@ impl Render for CodeWorkbenchView {
                                 } else {
                                     tab_focuses.first().cloned()
                                 };
-                                let tab_focused = tab_focus.is_focused(window);
+                                let tab_focused = crate::shared::is_keyboard_focus_visible(cx)
+                                    && tab_focus.is_focused(window);
 
                                 h_flex()
                                     .id(("code-tab", idx))
@@ -8436,8 +8439,8 @@ impl Render for CodeWorkbenchView {
                                                                         )
                                                                         .read(cx)
                                                                         .clone();
-                                                                    let lang_focused =
-                                                                        lang_focus.is_focused(window);
+                                                                    let lang_focused = crate::shared::is_keyboard_focus_visible(cx)
+                                                                        && lang_focus.is_focused(window);
                                                                     h_flex()
                                                                         .id(("lang-mode", idx))
                                                                         .test_support()

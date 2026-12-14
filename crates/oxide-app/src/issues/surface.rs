@@ -2631,7 +2631,9 @@ impl IssuesSurface {
         let mono_font = cx.theme().mono_font_family.clone();
         let pid = self.project_id;
         let number = issue.number;
-        let is_highlighted = list_active && self.highlighted_issue_number == Some(number);
+        let is_highlighted = crate::shared::is_keyboard_focus_visible(cx)
+            && list_active
+            && self.highlighted_issue_number == Some(number);
         let phase = issue_phase(&issue.state, &issue.state_reason);
         let has_badges = !issue.labels.is_empty()
             || issue.blocked_by_count > 0
@@ -2943,7 +2945,8 @@ impl IssuesSurface {
                                 .read(cx)
                                 .clone()
                         };
-                        let tpl_focused = tpl_focus.is_focused(window);
+                        let tpl_focused = crate::shared::is_keyboard_focus_visible(cx)
+                            && tpl_focus.is_focused(window);
                         h_flex()
                             .id(SharedString::from(format!("issue-tpl-{idx}")))
                             .test_support()
@@ -3002,7 +3005,8 @@ impl IssuesSurface {
                             )
                     }))
                     .child({
-                        let blank_focused = blank_tpl_focus.is_focused(window);
+                        let blank_focused = crate::shared::is_keyboard_focus_visible(cx)
+                            && blank_tpl_focus.is_focused(window);
                         h_flex()
                             .id("issue-tpl-blank")
                             .test_support()

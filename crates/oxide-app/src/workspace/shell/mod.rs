@@ -276,6 +276,9 @@ impl WorkspaceShell {
             cx.observe_window_bounds(window, |this, window, cx| {
                 this.schedule_window_save(window, cx);
             }),
+            cx.observe_keystrokes(|_, _, _, cx| {
+                crate::shared::set_keyboard_focus_visible(true, cx);
+            }),
         ];
 
         let shell_weak_close = cx.entity().downgrade();
@@ -1484,11 +1487,14 @@ impl WorkspaceShell {
         let prs_view_reset = self.prs_view.clone();
         let prs_view_key_reset = self.prs_view.clone();
         let prs_view_focus = self.prs_view.clone();
-        let issues_tab_focused = self.issues_tab_focus_handle.is_focused(window);
-        let prs_tab_focused = self.prs_tab_focus_handle.is_focused(window);
+        let issues_tab_focused = crate::shared::is_keyboard_focus_visible(cx)
+            && self.issues_tab_focus_handle.is_focused(window);
+        let prs_tab_focused = crate::shared::is_keyboard_focus_visible(cx)
+            && self.prs_tab_focus_handle.is_focused(window);
         let issues_tab_fh_for_prs = self.issues_tab_focus_handle.clone();
         let prs_tab_fh_for_issues = self.prs_tab_focus_handle.clone();
-        let show_right_dock_ring = self.right_dock_keyboard_focus_visible
+        let show_right_dock_ring = crate::shared::is_keyboard_focus_visible(cx)
+            && self.right_dock_keyboard_focus_visible
             && match active_tool {
                 RightTool::Issues => self.issues_view.read(cx).focus_handle().is_focused(window),
                 RightTool::PullRequests => self.prs_view.read(cx).focus_handle().is_focused(window),
@@ -1502,12 +1508,6 @@ impl WorkspaceShell {
             .h_full()
             .flex_shrink_0()
             .bg(cx.theme().background)
-            .border_1()
-            .border_color(if show_right_dock_ring {
-                palette.focus_ring
-            } else {
-                cx.theme().transparent
-            })
             .on_mouse_down(
                 gpui_kit::MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -1517,6 +1517,16 @@ impl WorkspaceShell {
                     }
                 }),
             )
+            .when(show_right_dock_ring, |dock| {
+                dock.child(
+                    div()
+                        .id("workspace-tools-dock-focus-ring")
+                        .absolute()
+                        .inset_0()
+                        .border_1()
+                        .border_color(palette.focus_ring),
+                )
+            })
             .child(
                 h_flex()
                     .w_full()
@@ -1794,6 +1804,19 @@ impl Render for WorkspaceShell {
                     }
                 }
             }))
+            .child(
+                gpui_kit::canvas(
+                    |_, _, _| {},
+                    |_, _, window, _| {
+                        window.on_mouse_event(|_: &gpui_kit::MouseDownEvent, phase, _, cx| {
+                            if phase == gpui_kit::DispatchPhase::Capture {
+                                crate::shared::set_keyboard_focus_visible(false, cx);
+                            }
+                        });
+                    },
+                )
+                .size_0(),
+            )
             .child(render_titlebar(
                 TitlebarProps {
                     sidebar_visible,

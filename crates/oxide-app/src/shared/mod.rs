@@ -98,6 +98,35 @@ pub fn wire_activatable<E: gpui_kit::StatefulInteractiveElement>(el: E, action: 
     })
 }
 
+/// Tracks whether the user's most recent interaction was keyboard navigation (true) or a mouse
+/// click (false), so focus rings appear only for keyboard navigation (`:focus-visible`).
+#[derive(Default)]
+pub struct FocusVisibilityGlobal {
+    pub keyboard_visible: bool,
+}
+
+impl gpui_kit::Global for FocusVisibilityGlobal {}
+
+/// Returns `true` when keyboard focus rings should be visible.
+pub fn is_keyboard_focus_visible(cx: &gpui_kit::App) -> bool {
+    cx.try_global::<FocusVisibilityGlobal>()
+        .is_some_and(|g| g.keyboard_visible)
+}
+
+/// Updates whether keyboard focus rings should be visible and refreshes windows if changed.
+pub fn set_keyboard_focus_visible(visible: bool, cx: &mut gpui_kit::App) {
+    if cx
+        .try_global::<FocusVisibilityGlobal>()
+        .is_some_and(|g| g.keyboard_visible == visible)
+    {
+        return;
+    }
+    cx.set_global(FocusVisibilityGlobal {
+        keyboard_visible: visible,
+    });
+    cx.refresh_windows();
+}
+
 /// Wires a keyed tab-stop `FocusHandle`, hover/active/focus-ring styling, and keyboard/mouse
 /// activation onto a selectable option row.
 #[allow(clippy::too_many_arguments)]
@@ -127,7 +156,7 @@ where
     if !enabled {
         return el;
     }
-    let focused = focus.is_focused(window);
+    let focused = is_keyboard_focus_visible(cx) && focus.is_focused(window);
     let el = el
         .track_focus(&focus)
         .border_1()

@@ -370,6 +370,7 @@ impl WorkspaceShell {
     ) {
         self.sidebar_focused_item = Some(item);
         self.sidebar_keyboard_focus_visible = true;
+        crate::shared::set_keyboard_focus_visible(true, cx);
         let fh = self
             .sidebar_row_focus_handles
             .entry(item)
@@ -728,6 +729,7 @@ impl WorkspaceShell {
             .sidebar_row_focus_handles
             .get(&SidebarFocusItem::Terminal(tab_id));
         let is_row_focused = !is_renaming
+            && crate::shared::is_keyboard_focus_visible(cx)
             && self.sidebar_keyboard_focus_visible
             && row_focus_handle.is_some_and(|fh| fh.is_focused(window));
         let row_bounds_cache = Rc::clone(&self.sidebar_row_bounds);
@@ -1237,11 +1239,12 @@ impl WorkspaceShell {
                             let group_focus_handle = self
                                 .sidebar_row_focus_handles
                                 .get(&SidebarFocusItem::ProjectGroup(pid));
-                            let is_group_focused = self.sidebar_keyboard_focus_visible
+                            let is_group_focused = crate::shared::is_keyboard_focus_visible(cx)
+                                && self.sidebar_keyboard_focus_visible
                                 && group_focus_handle.is_some_and(|fh| fh.is_focused(window));
                             let group_new_fh = self.group_new_focus_handles.get(&pid);
-                            let is_group_new_focused =
-                                group_new_fh.is_some_and(|fh| fh.is_focused(window));
+                            let is_group_new_focused = crate::shared::is_keyboard_focus_visible(cx)
+                                && group_new_fh.is_some_and(|fh| fh.is_focused(window));
                             let group_bounds_cache = Rc::clone(&self.sidebar_row_bounds);
 
                             v_flex()

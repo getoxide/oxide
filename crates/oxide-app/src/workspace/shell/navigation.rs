@@ -169,6 +169,7 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        crate::shared::set_keyboard_focus_visible(true, cx);
         match landmark {
             FocusLandmark::TerminalsView => {
                 self.focus_terminals_view_row(window, cx);
