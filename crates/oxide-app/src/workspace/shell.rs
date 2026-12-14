@@ -2512,6 +2512,7 @@ impl WorkspaceShell {
                                 cx.theme().muted_foreground
                             })
                             .hover(|s| s.text_color(cx.theme().foreground))
+                            .active(|s| s.opacity(0.7))
                             .on_click(move |_, _, cx| {
                                 if active_tool == RightTool::Issues {
                                     issues_view_reset.update(cx, |v, cx| v.reset_to_list(cx));
@@ -2544,6 +2545,7 @@ impl WorkspaceShell {
                                 cx.theme().muted_foreground
                             })
                             .hover(|s| s.text_color(cx.theme().foreground))
+                            .active(|s| s.opacity(0.7))
                             .on_click(move |_, _, cx| {
                                 if active_tool == RightTool::PullRequests {
                                     prs_view_reset.update(cx, |v, cx| v.reset_to_list(cx));

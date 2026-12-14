@@ -2531,6 +2531,7 @@ impl PullRequestsSurface {
                         &pr.head,
                         &pr.base,
                         false,
+                        true,
                         cx,
                     )),
             )
@@ -2919,37 +2920,8 @@ impl PullRequestsSurface {
                     .id(("pr-detail-branches", self.detail_scroll_generation))
                     .w_full()
                     .min_w_0()
-                    .gap_1()
-                    .items_center()
                     .overflow_x_scroll()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .child(self.render_branch_pill(
-                                "pr-detail-head".into(),
-                                head,
-                                true,
-                                cx,
-                            )),
-                    )
-                    .child(
-                        Icon::new(LucideIcon::ArrowRight)
-                            .size(px(12.0))
-                            .flex_shrink_0()
-                            .text_color(palette.text_disabled),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .child(self.render_branch_pill(
-                                "pr-detail-base".into(),
-                                base,
-                                true,
-                                cx,
-                            )),
-                    ),
+                    .child(self.render_branch_pair("pr-detail", head, base, true, false, cx)),
             )
             .into_any_element()
     }
@@ -3150,7 +3122,9 @@ impl PullRequestsSurface {
         {
             self.detail_cache = Some(PrDetailCache::from_detail(d));
         }
-        let tabs = detail.is_some().then(|| self.render_pr_detail_tabs(cx));
+        // Also while loading under a known header, so the content does not shift when it arrives.
+        let tabs = (detail.is_some() || (self.detail_loading && has_header))
+            .then(|| self.render_pr_detail_tabs(cx));
 
         let body_and_footer = if let Some(d) = detail {
             self.sync_detail_slots();
@@ -4245,30 +4219,45 @@ impl PullRequestsSurface {
         head: &str,
         base: &str,
         copyable: bool,
+        wrap: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = OxideTheme::read(cx).palette;
+        // Without wrapping, each pill keeps its full width for the caller to scroll.
+        let pill = |pill: AnyElement| {
+            if wrap {
+                pill
+            } else {
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .child(pill)
+                    .into_any_element()
+            }
+        };
         h_flex()
-            .flex_wrap()
+            .when(wrap, |row| row.flex_wrap())
+            .when(!wrap, |row| row.flex_shrink_0())
             .gap_1()
             .items_center()
-            .child(self.render_branch_pill(
+            .child(pill(self.render_branch_pill(
                 SharedString::from(format!("{id_prefix}-head")),
                 head,
                 copyable,
                 cx,
-            ))
+            )))
             .child(
                 Icon::new(LucideIcon::ArrowRight)
                     .size(px(12.0))
+                    .flex_shrink_0()
                     .text_color(palette.text_disabled),
             )
-            .child(self.render_branch_pill(
+            .child(pill(self.render_branch_pill(
                 SharedString::from(format!("{id_prefix}-base")),
                 base,
                 copyable,
                 cx,
-            ))
+            )))
             .into_any_element()
     }
 
@@ -4469,6 +4458,7 @@ mod tests {
             assert!(window.try_find("pr-detail-loaded").is_none());
             assert!(window.try_find("pr-detail-title").is_some());
             assert!(window.try_find("pr-detail-header-meta").is_some());
+            assert!(window.try_find("pr-tab-overview").is_some());
             assert!(window.try_find("pr-detail-skeleton").is_some());
         })
         .unwrap();
@@ -5234,7 +5224,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn add_reaction_is_a_round_button(cx: &mut gpui_kit::TestAppContext) {
+    fn add_reaction_button_is_a_26px_square(cx: &mut gpui_kit::TestAppContext) {
         let (_temp, handle, surface) = setup_surface(cx);
         let detail = sample_pr_detail(1, "PR One", "Body");
 

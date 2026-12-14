@@ -1685,6 +1685,8 @@ pub fn cached_markdown_blocks(body: &str) -> Arc<[MarkdownBlock]> {
 ///
 /// The component `TextViewStyle` cannot refine headings beyond their size, so Markdown that needs
 /// GitHub's rule under headings renders through the base `TextView` with this style.
+/// Copied from the private `base_text_view_style` in gpui-component 0.13.0 (`src/text/mod.rs`):
+/// compare the two when upgrading it.
 fn themed_text_view_style(cx: &App) -> BaseTextViewStyle {
     let theme = cx.theme();
     let corners = StyleRefinement::default().rounded(theme.semantic_tokens().radius.md);
