@@ -30,6 +30,12 @@ actions!(
         OpenFiles,
         OpenIssues,
         OpenPullRequests,
+        FocusNextRegion,
+        FocusPreviousRegion,
+        FocusTerminalsView,
+        FocusTerminalHalf,
+        FocusCodeHalf,
+        ToggleCentreHalf,
         ToggleMaximizeHalf,
         SaveFile,
         SaveAllFiles,
@@ -96,6 +102,12 @@ pub enum ShortcutActionId {
     OpenFiles,
     OpenIssues,
     OpenPullRequests,
+    FocusNextRegion,
+    FocusPreviousRegion,
+    FocusTerminalsView,
+    FocusTerminalHalf,
+    FocusCodeHalf,
+    ToggleCentreHalf,
     ToggleMaximizeHalf,
     SaveFile,
     SaveAllFiles,
@@ -184,6 +196,48 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         category: ShortcutCategory::Navigation,
         label: "Open Settings",
         default_binding: "Mod+,",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FocusNextRegion,
+        category: ShortcutCategory::Navigation,
+        label: "Focus next region",
+        default_binding: "F6",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FocusPreviousRegion,
+        category: ShortcutCategory::Navigation,
+        label: "Focus previous region",
+        default_binding: "Shift+F6",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FocusTerminalsView,
+        category: ShortcutCategory::Navigation,
+        label: "Focus Terminals",
+        default_binding: "Mod+Shift+U",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FocusTerminalHalf,
+        category: ShortcutCategory::Navigation,
+        label: "Focus Terminal half",
+        default_binding: "Mod+Shift+J",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FocusCodeHalf,
+        category: ShortcutCategory::Navigation,
+        label: "Focus Code half",
+        default_binding: "Mod+Shift+D",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::ToggleCentreHalf,
+        category: ShortcutCategory::Navigation,
+        label: "Switch between Terminal and Code halves",
+        default_binding: "Mod+Shift+R",
         scope: ShortcutScope::Global,
     },
     ShortcutSpec {
@@ -909,6 +963,12 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
         ShortcutActionId::OpenFiles => Box::new(OpenFiles),
         ShortcutActionId::OpenIssues => Box::new(OpenIssues),
         ShortcutActionId::OpenPullRequests => Box::new(OpenPullRequests),
+        ShortcutActionId::FocusNextRegion => Box::new(FocusNextRegion),
+        ShortcutActionId::FocusPreviousRegion => Box::new(FocusPreviousRegion),
+        ShortcutActionId::FocusTerminalsView => Box::new(FocusTerminalsView),
+        ShortcutActionId::FocusTerminalHalf => Box::new(FocusTerminalHalf),
+        ShortcutActionId::FocusCodeHalf => Box::new(FocusCodeHalf),
+        ShortcutActionId::ToggleCentreHalf => Box::new(ToggleCentreHalf),
         ShortcutActionId::ToggleMaximizeHalf => Box::new(ToggleMaximizeHalf),
         ShortcutActionId::SaveFile => Box::new(SaveFile),
         ShortcutActionId::SaveAllFiles => Box::new(SaveAllFiles),
@@ -1271,10 +1331,17 @@ fn build_menus() -> Vec<Menu> {
                 MenuItem::action("Toggle Sidebar", ToggleSidebar),
                 MenuItem::action("Toggle Right Dock", ToggleTools),
                 MenuItem::separator(),
+                MenuItem::action("Focus Next Region", FocusNextRegion),
+                MenuItem::action("Focus Previous Region", FocusPreviousRegion),
+                MenuItem::separator(),
+                MenuItem::action("Terminals", FocusTerminalsView),
                 MenuItem::action("Files", OpenFiles),
                 MenuItem::action("Issues", OpenIssues),
                 MenuItem::action("Pull Requests", OpenPullRequests),
                 MenuItem::separator(),
+                MenuItem::action("Focus Terminal Half", FocusTerminalHalf),
+                MenuItem::action("Focus Code Half", FocusCodeHalf),
+                MenuItem::action("Switch Terminal / Code Half", ToggleCentreHalf),
                 MenuItem::action("Maximize / Restore Half", ToggleMaximizeHalf),
             ],
             disabled: false,
@@ -1694,5 +1761,84 @@ mod tests {
         let ctrl_h = ParsedShortcut::parse("Ctrl+H").expect("Ctrl+H");
         assert!(mod_h.same_on_os(&ctrl_h, false));
         assert!(!mod_h.same_on_os(&ctrl_h, true));
+    }
+
+    #[gpui_kit::test]
+    fn focus_navigation_shortcuts_are_registered_and_terminal_safe(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let expected = [
+            (
+                ShortcutActionId::FocusNextRegion,
+                "F6",
+                FocusNextRegion.name(),
+            ),
+            (
+                ShortcutActionId::FocusPreviousRegion,
+                "Shift+F6",
+                FocusPreviousRegion.name(),
+            ),
+            (
+                ShortcutActionId::FocusTerminalsView,
+                "Mod+Shift+U",
+                FocusTerminalsView.name(),
+            ),
+            (
+                ShortcutActionId::FocusTerminalHalf,
+                "Mod+Shift+J",
+                FocusTerminalHalf.name(),
+            ),
+            (
+                ShortcutActionId::FocusCodeHalf,
+                "Mod+Shift+D",
+                FocusCodeHalf.name(),
+            ),
+            (
+                ShortcutActionId::ToggleCentreHalf,
+                "Mod+Shift+R",
+                ToggleCentreHalf.name(),
+            ),
+        ];
+
+        let menus = build_menus();
+        for (id, binding, action_name) in expected {
+            let spec = SHORTCUT_SPECS
+                .iter()
+                .find(|s| s.id == id)
+                .expect("shortcut spec registered");
+            assert_eq!(spec.category, ShortcutCategory::Navigation);
+            assert_eq!(spec.scope, ShortcutScope::Global);
+            assert_eq!(spec.default_binding, binding);
+
+            let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid shortcut");
+            assert!(!parsed.is_terminal_conflict(true), "{id:?} macOS conflict");
+            assert!(
+                !parsed.is_terminal_conflict(false),
+                "{id:?} Linux/Windows conflict"
+            );
+            assert!(
+                menus
+                    .iter()
+                    .any(|m| menu_contains_action(&m.items, action_name)),
+                "{action_name} must be present in native menus"
+            );
+        }
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(ShortcutsGlobal::from_overrides(BTreeMap::new()));
+            apply_keybindings_and_menus(cx);
+
+            let key_bindings_ref = cx.key_bindings();
+            let key_bindings = key_bindings_ref.borrow();
+            for (_, _, action_name) in expected {
+                let binding = key_bindings
+                    .bindings()
+                    .find(|b| b.action().name() == action_name)
+                    .expect("navigation keybinding registered");
+                let predicate = binding.predicate().expect("workspace predicate");
+                assert_eq!(predicate.to_string(), WORKSPACE_CONTEXT);
+            }
+        });
     }
 }

@@ -1524,6 +1524,22 @@ impl CodeWorkbenchView {
             .write(&keys::code_tabs(&pid.to_string()), &paths);
     }
 
+    /// Moves the keyboard focus into the active editor or preview.
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        if let Some(tab) = self.active_tab()
+            && tab.has_text_buffer()
+            && tab.view_mode != FileViewMode::Preview
+        {
+            tab.editor_state.read(cx).focus_handle(cx).focus(window, cx);
+        } else {
+            self.focus_handle.focus(window, cx);
+        }
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
+    }
+
     /// Returns whether the code workbench or any of its editor tabs has focus.
     pub(crate) fn focus_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_handle.focus(window, cx);
@@ -1626,7 +1642,7 @@ impl CodeWorkbenchView {
     }
 
     pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
-        self.focus_handle.is_focused(window)
+        self.focus_handle.contains_focused(window, cx)
             || self
                 .tabs
                 .iter()
