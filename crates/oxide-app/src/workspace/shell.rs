@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::shared::resize_handle::{HandleEdge, resize_handle};
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
@@ -45,8 +46,8 @@ use crate::shortcuts::{
     OpenIssues, OpenPullRequests, OpenSettings, PreviousTerminal, QuickOpen, Quit, SaveAllFiles,
     SaveFile, SelectTerminal1, SelectTerminal2, SelectTerminal3, SelectTerminal4, SelectTerminal5,
     SelectTerminal6, SelectTerminal7, SelectTerminal8, SelectTerminal9, ShortcutActionId,
-    ShortcutsGlobal, TerminalZoomIn, TerminalZoomOut, TerminalZoomReset, ToggleCentreHalf,
-    ToggleMaximizeHalf, ToggleSidebar, ToggleTools, WORKSPACE_CONTEXT,
+    ShortcutsGlobal, SwitchTerminalBranch, TerminalZoomIn, TerminalZoomOut, TerminalZoomReset,
+    ToggleCentreHalf, ToggleMaximizeHalf, ToggleSidebar, ToggleTools, WORKSPACE_CONTEXT,
 };
 use crate::terminal::session_view::{
     GhPrCommandFinished, SshUploadChanged, SshUploadStatusSnapshot, TerminalSessionView,
@@ -173,7 +174,7 @@ pub struct WorkspaceShell {
     _subscriptions: Vec<Subscription>,
 }
 
-type FocusCallback = Arc<dyn Fn(&mut Window, &mut App)>;
+type FocusCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
 impl WorkspaceShell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -954,7 +955,7 @@ impl WorkspaceShell {
 
     fn restore_terminal_focus_callback(&self, cx: &Context<Self>) -> FocusCallback {
         let shell_weak = cx.entity().downgrade();
-        Arc::new(move |window: &mut Window, cx: &mut App| {
+        Rc::new(move |window: &mut Window, cx: &mut App| {
             if let Some(shell) = shell_weak.upgrade() {
                 shell.update(cx, |shell, cx| {
                     if !shell.focus_active_terminal(window, cx) && window.focused(cx).is_none() {
@@ -966,31 +967,50 @@ impl WorkspaceShell {
     }
 
     fn open_new_terminal_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prior_focus = window.focused(cx).filter(|fh| fh != &self.focus_handle);
+        let confirmed = Arc::new(AtomicBool::new(false));
         let model = self.model.read(cx);
         let projects = model.projects.clone();
         let current_project = model.selected_project().map(|p| p.id);
         let model_home = self.model.clone();
         let model_proj = self.model.clone();
         let restore_terminal_focus = self.restore_terminal_focus_callback(cx);
+        let restore_on_cancel: FocusCallback = {
+            let confirmed = Arc::clone(&confirmed);
+            let restore_terminal = Rc::clone(&restore_terminal_focus);
+            Rc::new(move |window: &mut Window, cx: &mut App| {
+                if confirmed.load(Ordering::Relaxed) {
+                    restore_terminal(window, cx);
+                } else if let Some(fh) = &prior_focus {
+                    fh.focus(window, cx);
+                } else {
+                    restore_terminal(window, cx);
+                }
+            })
+        };
+        let confirmed_home = Arc::clone(&confirmed);
+        let confirmed_proj = Arc::clone(&confirmed);
         let callbacks = PickerCallbacks {
-            on_open_home: Arc::new(move |_, cx| {
+            on_open_home: Rc::new(move |_, cx| {
+                confirmed_home.store(true, Ordering::Relaxed);
                 model_home.update(cx, |m, cx| m.open_terminal(None, cx));
             }),
-            on_open_project: Arc::new(move |project, _, cx| {
+            on_open_project: Rc::new(move |project, _, cx| {
+                confirmed_proj.store(true, Ordering::Relaxed);
                 model_proj.update(cx, |m, cx| m.open_terminal_for_project(project.id, cx));
             }),
-            on_cancel: restore_terminal_focus.clone(),
+            on_cancel: Rc::clone(&restore_on_cancel),
         };
         let picker =
             cx.new(|cx| NewTerminalPicker::new(projects, current_project, callbacks, window, cx));
         let picker_for_dialog = picker.clone();
         let dialog_id = window.open_dialog(cx, move |dialog, _, _| {
-            let on_close_restore = Arc::clone(&restore_terminal_focus);
+            let on_close_restore = Rc::clone(&restore_on_cancel);
             dialog
                 .title("New Terminal")
                 .w(px(520.0))
                 .on_close(move |_, window, cx| {
-                    let restore = Arc::clone(&on_close_restore);
+                    let restore = Rc::clone(&on_close_restore);
                     window.defer(cx, move |window, cx| restore(window, cx));
                 })
                 .child(picker_for_dialog.clone())
@@ -1472,6 +1492,17 @@ impl WorkspaceShell {
     ) {
         crate::theme::zoom_terminal_font(None, cx);
         cx.notify();
+    }
+
+    fn on_switch_terminal_branch(
+        &mut self,
+        _: &SwitchTerminalBranch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.active_terminal_view(cx) {
+            view.update(cx, |tv, cx| tv.open_branch_popover(window, cx));
+        }
     }
 
     fn begin_sidebar_drag(&mut self, payload: &SidebarDragPayload, cx: &mut Context<Self>) {
@@ -3817,6 +3848,7 @@ impl Render for WorkspaceShell {
             .on_action(cx.listener(Self::on_terminal_zoom_in))
             .on_action(cx.listener(Self::on_terminal_zoom_out))
             .on_action(cx.listener(Self::on_terminal_zoom_reset))
+            .on_action(cx.listener(Self::on_switch_terminal_branch))
             .on_action(
                 cx.listener(|this, _: &gpui_kit::component::input::Escape, window, cx| {
                     if let Some((tab_id, _, _)) = this.renaming_tab.take() {
