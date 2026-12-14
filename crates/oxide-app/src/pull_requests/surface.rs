@@ -2400,7 +2400,7 @@ impl Render for PullRequestsSurface {
                             {
                                 self.pr_list_synced_generation = self.pr_list_generation;
                                 self.pr_list_state
-                                    .reset_with_uniform_height(total_rows, px(136.0));
+                                    .reset_with_uniform_height(total_rows, px(120.0));
                             }
                             let list_state = self.pr_list_state.clone();
                             let surface = cx.entity();
@@ -4822,7 +4822,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn list_card_lays_out_like_the_detail_header(cx: &mut gpui_kit::TestAppContext) {
+    fn list_card_puts_state_and_number_above_the_title(cx: &mut gpui_kit::TestAppContext) {
         let (_temp, handle, surface) = setup_surface(cx);
         let mut pr = sample_pr(1, &"A very long pull request title ".repeat(4));
         pr.head = "dependabot/cargo/a-very-long-head-branch-name-".repeat(3);
@@ -4839,7 +4839,7 @@ mod tests {
             let number = window.find("pr-row-1-number").bounds();
             assert!(number.left() >= state.right(), "number follows the state");
             assert!(
-                number.bottom() <= title.top(),
+                number.top() < state.bottom() && number.bottom() > state.top(),
                 "number shares the state row"
             );
             assert!(
