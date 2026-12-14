@@ -7135,7 +7135,6 @@ impl Render for CodeWorkbenchView {
                                     .id(("code-tab", idx))
                                     .test_support()
                                     .track_focus(&tab_focus)
-                                    .when(tab_focused, |el| el.focus_ring_style(window, cx))
                                     .group(tab_group.clone())
                                     .relative()
                                     .px_3()
@@ -7143,6 +7142,9 @@ impl Render for CodeWorkbenchView {
                                     .items_center()
                                     .border_r_1()
                                     .border_color(theme.border)
+                                    .when(tab_focused, |el| {
+                                        el.border_b_2().border_color(palette.focus_ring)
+                                    })
                                     .cursor_pointer()
                                     .when(is_active, |el| el.bg(theme.tab_active))
                                     .when(!is_active, |el| el.hover(|h| h.bg(theme.list_hover)))

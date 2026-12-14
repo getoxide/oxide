@@ -14,9 +14,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, Axis, Bounds, ClipboardItem, Context, Empty, Focusable as _,
-    HoverListenerMode, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement as _, Pixels, Point, Render, StatefulInteractiveElement as _, StyleRefinement,
-    Styled as _, TestSupportExt as _, Window, canvas, div, img, px, relative, transparent_black,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Pixels,
+    Point, Render, StatefulInteractiveElement as _, StyleRefinement, Styled as _,
+    TestSupportExt as _, Window, canvas, div, img, px, relative, transparent_black,
 };
 
 use super::navigation::FocusLandmark;
@@ -778,7 +778,6 @@ impl WorkspaceShell {
             } else {
                 cx.theme().transparent
             })
-            .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                 let next = if *hovered {
                     Some(tab_id)

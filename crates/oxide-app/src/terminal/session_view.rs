@@ -19,7 +19,7 @@ use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, InteractiveElementExt as _, Sizable as _,
-    StyledExt as _, ThemeStyled as _, h_flex, scroll::ScrollableElement as _, v_flex,
+    StyledExt as _, h_flex, scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::{
     Anchor, AnyElement, AnyWindowHandle, App, AppContext as _, AsyncApp, ClipboardEntry,
@@ -4017,7 +4017,7 @@ impl TerminalSessionView {
                                         })),
                                 ),
                         )
-                        .content(move |_, window, cx| {
+                        .content(move |_, _window, cx| {
                             let query = filter_state.read(cx).value().trim().to_ascii_lowercase();
                             let shown: Vec<&BranchChoice> = choices
                                 .iter()
@@ -4056,10 +4056,14 @@ impl TerminalSessionView {
                                     .gap(px(8.))
                                     .items_center()
                                     .rounded(px(6.))
-                                    .when(selected, |el| el.bg(palette.element))
-                                    .when(highlighted, |el| {
-                                        el.bg(palette.element_hover).focus_ring_style(window, cx)
+                                    .border_1()
+                                    .border_color(if highlighted {
+                                        palette.focus_ring
+                                    } else {
+                                        gpui_kit::transparent_black()
                                     })
+                                    .when(selected, |el| el.bg(palette.element))
+                                    .when(highlighted, |el| el.bg(palette.element_hover))
                                     .when(!blocked, |el| {
                                         el.cursor_pointer()
                                             .hover(|s| s.bg(palette.element_hover))

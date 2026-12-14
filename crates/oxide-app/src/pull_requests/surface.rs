@@ -14,7 +14,7 @@ use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Selectable as _, Sizable as _,
-    Size, StyledExt as _, ThemeStyled as _, h_flex,
+    Size, StyledExt as _, h_flex,
     scroll::{ScrollableElement as _, Scrollbar},
     tab::{Tab, TabBar},
     v_flex,
@@ -578,6 +578,13 @@ impl PullRequestsSurface {
             }));
         }
 
+        let focus_handle = cx.focus_handle();
+        subs.push(cx.on_blur(&focus_handle, window, |this, _, cx| {
+            if this.mode == PrMode::List && this.highlighted_pr.take().is_some() {
+                cx.notify();
+            }
+        }));
+
         let poll_task = cx.spawn(async move |weak, cx| {
             loop {
                 cx.background_executor()
@@ -625,7 +632,7 @@ impl PullRequestsSurface {
         Self {
             project_id: None,
             workspace_model,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             detail_tabs_focus: cx.focus_handle().tab_stop(true),
             active: false,
             mode: PrMode::List,
@@ -1004,7 +1011,7 @@ impl PullRequestsSurface {
                 .any(|(a, b)| a.number != b.number);
         self.list_key = Some(key);
         self.prs = list;
-        self.ensure_highlighted_pr();
+        self.sync_highlighted_pr();
         self.track_conflicts(left, cx);
         if reordered {
             self.pr_list_generation = self.pr_list_generation.wrapping_add(1);
@@ -1396,6 +1403,16 @@ impl PullRequestsSurface {
             .collect()
     }
 
+    fn sync_highlighted_pr(&mut self) {
+        let Some(cur) = self.highlighted_pr else {
+            return;
+        };
+        let numbers = self.visible_pr_numbers();
+        if !numbers.contains(&cur) {
+            self.highlighted_pr = numbers.first().copied();
+        }
+    }
+
     fn ensure_highlighted_pr(&mut self) -> Option<u32> {
         let numbers = self.visible_pr_numbers();
         if let Some(cur) = self.highlighted_pr
@@ -1726,6 +1743,12 @@ impl PullRequestsSurface {
                     self.open_detail(number, cx);
                     cx.stop_propagation();
                 }
+            }
+            "escape"
+                if self.focus_handle.is_focused(window) && self.highlighted_pr.take().is_some() =>
+            {
+                cx.notify();
+                cx.stop_propagation();
             }
             _ => {}
         }
@@ -2923,11 +2946,9 @@ impl PullRequestsSurface {
             PullRequestPhase::Open
         };
         let status = card_status::status_box(pr).filter(|_| !is_merged);
-        let is_highlighted = self.highlighted_pr == Some(number);
-        let card_border = if is_highlighted && surface_focused {
+        let is_highlighted = surface_focused && self.highlighted_pr == Some(number);
+        let card_border = if is_highlighted {
             palette.focus_ring
-        } else if is_highlighted {
-            palette.element_border
         } else if is_merged {
             palette.tint(palette.hint, 0.35)
         } else {
@@ -3047,7 +3068,9 @@ impl PullRequestsSurface {
                     .bg(card_bg)
                     .overflow_hidden()
                     .cursor_pointer()
-                    .hover(|el| el.bg(palette.elevated).border_color(palette.element_border))
+                    .when(!is_highlighted, |el| {
+                        el.hover(|el| el.bg(palette.elevated).border_color(palette.element_border))
+                    })
                     .active(|el| el.bg(palette.element_active))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_detail(number, cx);
@@ -3414,7 +3437,13 @@ impl PullRequestsSurface {
             .flex_shrink_0()
             .track_focus(&self.detail_tabs_focus)
             .tab_stop(true)
-            .when(tabs_focused, |el| el.focus_ring_style(window, cx))
+            .border_1()
+            .border_color(if tabs_focused {
+                palette.focus_ring
+            } else {
+                cx.theme().transparent
+            })
+            .rounded(cx.theme().radius)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 let mods = &ev.keystroke.modifiers;
                 if mods.control || mods.platform || mods.alt || mods.shift {
@@ -4222,8 +4251,10 @@ impl PullRequestsSurface {
                     .border_color(palette.border)
                     .when(tinted, |r| r.bg(palette.tint(color, 0.06)))
                     .when_some(row_focus, |r, fh| {
-                        r.track_focus(&fh)
-                            .when(row_focused, |r| r.focus_ring_style(window, cx))
+                        r.track_focus(&fh).when(row_focused, |r| {
+                            r.bg(palette.tint(color, 0.12))
+                                .border_color(palette.focus_ring)
+                        })
                     })
                     .when(expandable, |r| {
                         r.cursor_pointer()
@@ -4824,7 +4855,9 @@ impl PullRequestsSurface {
             .py(px(1.0))
             .rounded(px(4.0))
             .border_1()
-            .border_color(if is_copied {
+            .border_color(if pill_focused {
+                palette.focus_ring
+            } else if is_copied {
                 palette.success
             } else {
                 palette.border
@@ -4837,10 +4870,7 @@ impl PullRequestsSurface {
             } else {
                 palette.text_muted
             })
-            .when_some(pill_focus, |el, fh| {
-                el.track_focus(&fh)
-                    .when(pill_focused, |el| el.focus_ring_style(window, cx))
-            })
+            .when_some(pill_focus, |el, fh| el.track_focus(&fh))
             .when(copyable, |el| {
                 el.cursor_pointer()
                     .when(!is_copied, |el| {

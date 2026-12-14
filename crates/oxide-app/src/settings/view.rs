@@ -3179,6 +3179,12 @@ impl Render for SettingsView {
                     .gap(px(8.0))
                     .items_center()
                     .rounded(px(6.0))
+                    .border_1()
+                    .border_color(if active && rail_focused {
+                        p.focus_ring
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
                     .text_size(px(13.0))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
@@ -3188,7 +3194,6 @@ impl Render for SettingsView {
                     .text_color(if active { p.text_bright } else { p.text_muted })
                     .cursor_pointer()
                     .when(active, |el| el.bg(p.elevated))
-                    .when(active && rail_focused, |el| el.focus_ring_style(window, cx))
                     .when(!active, |el| {
                         el.hover(move |s| s.bg(p.surface).text_color(p.text))
                     })

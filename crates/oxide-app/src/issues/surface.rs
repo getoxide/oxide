@@ -13,7 +13,7 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, Size,
-    StyledExt as _, ThemeStyled as _, h_flex,
+    StyledExt as _, h_flex,
     scroll::{ScrollableElement as _, Scrollbar},
     v_flex,
 };
@@ -316,6 +316,21 @@ impl IssuesSurface {
             }));
         }
 
+        let focus_handle = cx.focus_handle();
+        let list_focus_handle = cx.focus_handle().tab_stop(true);
+        for fh in [&focus_handle, &list_focus_handle] {
+            subs.push(cx.on_blur(fh, window, |this, window, cx| {
+                if this.mode == IssuesMode::List
+                    && !this.focus_handle.is_focused(window)
+                    && !this.list_focus_handle.is_focused(window)
+                    && (this.highlighted_issue_ix.take().is_some()
+                        || this.highlighted_issue_number.take().is_some())
+                {
+                    cx.notify();
+                }
+            }));
+        }
+
         let poll_task = cx.spawn(async move |weak, cx| {
             loop {
                 cx.background_executor()
@@ -332,8 +347,8 @@ impl IssuesSurface {
         Self {
             project_id: None,
             workspace_model,
-            focus_handle: cx.focus_handle(),
-            list_focus_handle: cx.focus_handle().tab_stop(true),
+            focus_handle,
+            list_focus_handle,
             active: false,
             mode: IssuesMode::List,
             issue_stack: Vec::new(),
@@ -768,6 +783,13 @@ impl IssuesSurface {
                         self.open_detail(num, cx);
                         cx.stop_propagation();
                     }
+                }
+                "escape"
+                    if self.highlighted_issue_ix.take().is_some()
+                        || self.highlighted_issue_number.take().is_some() =>
+                {
+                    cx.notify();
+                    cx.stop_propagation();
                 }
                 _ => {}
             }
@@ -2604,7 +2626,7 @@ impl IssuesSurface {
         ix: usize,
         total_rows: usize,
         list_active: bool,
-        window: &Window,
+        _window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(issue) = self.issues.get(ix) else {
@@ -2651,9 +2673,11 @@ impl IssuesSurface {
                     } else {
                         palette.surface
                     })
-                    .when(is_highlighted, |el| el.focus_ring_style(window, cx))
+                    .overflow_hidden()
                     .cursor_pointer()
-                    .hover(|el| el.bg(palette.elevated).border_color(palette.element_border))
+                    .when(!is_highlighted, |el| {
+                        el.hover(|el| el.bg(palette.elevated).border_color(palette.element_border))
+                    })
                     .active(|el| el.bg(palette.element_active))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.highlighted_issue_ix = Some(ix);
@@ -2937,17 +2961,15 @@ impl IssuesSurface {
                             .items_center()
                             .justify_between()
                             .rounded(radius)
-                            .border_b_1()
+                            .border_1()
                             .border_color(if tpl_focused {
                                 palette.focus_ring
                             } else {
                                 palette.border
                             })
-                            .when(tpl_focused, |el| {
-                                el.bg(palette.elevated).focus_ring_style(window, cx)
-                            })
+                            .when(tpl_focused, |el| el.bg(palette.elevated))
                             .cursor_pointer()
-                            .hover(|s| s.bg(palette.elevated))
+                            .when(!tpl_focused, |el| el.hover(|s| s.bg(palette.elevated)))
                             .active(|s| s.bg(palette.element_active))
                             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
                                 if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
@@ -2998,17 +3020,15 @@ impl IssuesSurface {
                             .items_center()
                             .justify_between()
                             .rounded(radius)
-                            .border_b_1()
+                            .border_1()
                             .border_color(if blank_focused {
                                 palette.focus_ring
                             } else {
                                 palette.border
                             })
-                            .when(blank_focused, |el| {
-                                el.bg(palette.elevated).focus_ring_style(window, cx)
-                            })
+                            .when(blank_focused, |el| el.bg(palette.elevated))
                             .cursor_pointer()
-                            .hover(|s| s.bg(palette.elevated))
+                            .when(!blank_focused, |el| el.hover(|s| s.bg(palette.elevated)))
                             .active(|s| s.bg(palette.element_active))
                             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                                 if matches!(ev.keystroke.key.as_str(), "enter" | "space") {

@@ -117,6 +117,7 @@ where
         + gpui_kit::component::ThemeStyled,
 {
     use gpui_kit::Styled as _;
+    use gpui_kit::component::ActiveTheme as _;
 
     let focus = window
         .use_keyed_state(focus_key, cx, |_, cx| cx.focus_handle().tab_stop(true))
@@ -128,13 +129,15 @@ where
     let focused = focus.is_focused(window);
     let el = el
         .track_focus(&focus)
+        .border_1()
+        .border_color(if focused {
+            cx.theme().ring
+        } else {
+            gpui_kit::transparent_black()
+        })
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .active(move |s| s.bg(active_bg));
-    let el = if focused {
-        el.bg(hover_bg).focus_ring_style(window, cx)
-    } else {
-        el
-    };
+    let el = if focused { el.bg(hover_bg) } else { el };
     wire_activatable(el, on_activate)
 }

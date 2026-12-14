@@ -9,8 +9,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::{Cancel, Confirm, DialogId};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, Size, StyledExt as _, ThemeStyled as _,
-    WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, Size, StyledExt as _, WindowExt as _, h_flex,
+    v_flex,
 };
 use gpui_kit::{
     App, AppContext as _, AsyncApp, Context, Entity, FocusHandle, Focusable as _,
@@ -786,13 +786,18 @@ impl Render for NewTerminalPicker {
                                         .px_2()
                                         .py_1()
                                         .rounded(cx.theme().radius)
+                                        .border_1()
+                                        .border_color(if row_focused {
+                                            cx.theme().ring
+                                        } else {
+                                            cx.theme().transparent
+                                        })
                                         .justify_between()
                                         .cursor_pointer()
                                         .when(selected, |el| el.bg(cx.theme().list_active))
                                         .when(!selected, |el| {
                                             el.hover(|s| s.bg(cx.theme().list_hover))
                                         })
-                                        .when(row_focused, |el| el.focus_ring_style(window, cx))
                                         .active(|s| s.bg(cx.theme().list_active))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             let cb = Rc::clone(&this.callbacks.on_open_home);
@@ -826,6 +831,12 @@ impl Render for NewTerminalPicker {
                                             .px_2()
                                             .py_1()
                                             .rounded(cx.theme().radius)
+                                            .border_1()
+                                            .border_color(if row_focused {
+                                                cx.theme().ring
+                                            } else {
+                                                cx.theme().transparent
+                                            })
                                             .justify_between()
                                             .gap_2()
                                             .cursor_pointer()
@@ -833,7 +844,6 @@ impl Render for NewTerminalPicker {
                                             .when(!selected, |el| {
                                                 el.hover(|s| s.bg(cx.theme().list_hover))
                                             })
-                                            .when(row_focused, |el| el.focus_ring_style(window, cx))
                                             .active(|s| s.bg(cx.theme().list_active))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 let cb = Rc::clone(&this.callbacks.on_open_project);
@@ -885,6 +895,12 @@ impl Render for NewTerminalPicker {
                                     .px_2()
                                     .py_1()
                                     .rounded(cx.theme().radius)
+                                    .border_1()
+                                    .border_color(if !self.busy && row_focused {
+                                        cx.theme().ring
+                                    } else {
+                                        cx.theme().transparent
+                                    })
                                     .gap_2()
                                     .when(self.busy, |el| el.opacity(0.55))
                                     .when(!self.busy, |el| {
@@ -894,7 +910,6 @@ impl Render for NewTerminalPicker {
                                             .when(!selected, |el| {
                                                 el.hover(|s| s.bg(cx.theme().list_hover))
                                             })
-                                            .when(row_focused, |el| el.focus_ring_style(window, cx))
                                             .active(|s| s.bg(cx.theme().list_active))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.trigger_action(action_id, window, cx);
