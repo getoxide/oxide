@@ -58,6 +58,7 @@ use crate::shared::markdown::{
 use crate::shared::markdown_editor::{MarkdownEditorProps, render_markdown_editor};
 use crate::shared::people::{PeopleCardProps, render_people_card};
 use crate::shared::reactions::{render_reaction_bar, toggle_reaction_groups};
+use crate::shared::search_field::render_search_field_with_id;
 use crate::shared::split_button::{SplitButtonProps, render_split_button, render_split_menu_item};
 use crate::shared::timeline::{
     TimelineCallbacks, TimelineItemProps, render_timeline_item, render_timeline_truncated_row,
@@ -299,6 +300,9 @@ struct PrHeaderProps<'a> {
 /// Right-dock GitHub Pull Requests surface.
 type OpenIssueCallback = Arc<dyn Fn(u32, &mut App) + Send + Sync>;
 
+/// Below this width, in rems, the detail tabs drop their icons so none is clipped.
+const DETAIL_TAB_ICONS_MIN_REMS: f32 = 23.0;
+
 /// The tabs under the header of the pull request detail, in display order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrDetailTab {
@@ -315,6 +319,22 @@ impl PrDetailTab {
             Self::Overview => "Overview",
             Self::Description => "Description",
             Self::Conversation => "Conversation",
+        }
+    }
+
+    fn icon(self) -> LucideIcon {
+        match self {
+            Self::Overview => LucideIcon::ListChecks,
+            Self::Description => LucideIcon::BookMarked,
+            Self::Conversation => LucideIcon::MessageSquare,
+        }
+    }
+
+    fn icon_id(self) -> &'static str {
+        match self {
+            Self::Overview => "pr-tab-overview-icon",
+            Self::Description => "pr-tab-description-icon",
+            Self::Conversation => "pr-tab-conversation-icon",
         }
     }
 
@@ -428,6 +448,8 @@ pub struct PullRequestsSurface {
     _detail_fetch_task: Option<Task<()>>,
     candidates: Option<Arc<PullRequestCandidates>>,
     detail_tab: PrDetailTab,
+    /// The tab strip is too narrow for the icons, as measured on the last frame.
+    detail_tabs_compact: bool,
     checks_open: bool,
     /// Progress of the job list height transition, 0 (closed) to 1 (open).
     checks_anim: f32,
@@ -668,6 +690,7 @@ impl PullRequestsSurface {
             _detail_fetch_task: None,
             candidates: None,
             detail_tab: PrDetailTab::Overview,
+            detail_tabs_compact: false,
             checks_open: false,
             checks_anim: 0.0,
             checks_anim_gen: 0,
@@ -2673,9 +2696,9 @@ impl Render for PullRequestsSurface {
                     .child(
                         h_flex()
                             .w_full()
-                            .min_h(px(42.0))
+                            .min_h(px(48.0))
                             .px_3()
-                            .py_1p5()
+                            .py_2()
                             .gap_2()
                             .items_center()
                             .bg(palette.surface)
@@ -2712,17 +2735,12 @@ impl Render for PullRequestsSurface {
                                             }
                                         },
                                     ))
-                                    .child(
-                                        Input::new(&self.search_input)
-                                            .id("prs-search")
-                                            .small()
-                                            .cleanable(true)
-                                            .prefix(
-                                                Icon::new(IconName::Search)
-                                                    .small()
-                                                    .text_color(palette.text_disabled),
-                                            ),
-                                    ),
+                                    .child(render_search_field_with_id(
+                                        "prs-search",
+                                        &self.search_input,
+                                        window,
+                                        cx,
+                                    )),
                             )
                             .when(self.loading && self.visible_pr_count() > 0, |row| {
                                 row.child(
@@ -2736,7 +2754,7 @@ impl Render for PullRequestsSurface {
                             .child(
                                 Button::new("prs-filter-mine")
                                     .outline()
-                                    .small()
+                                    .small().h_8().px_3()
                                     .selected(self.mine_filter)
                                     .label("Mine")
                                     .tooltip("Only pull requests you opened")
@@ -2749,7 +2767,7 @@ impl Render for PullRequestsSurface {
                                 div().id("prs-new-btn").test_support().child(
                                     Button::new("prs-new-btn-inner")
                                         .primary()
-                                        .small()
+                                        .small().h_8().px_3()
                                         .icon(LucideIcon::GitPullRequest)
                                         .label("New pull request")
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -2844,7 +2862,7 @@ impl Render for PullRequestsSurface {
                             {
                                 self.pr_list_synced_generation = self.pr_list_generation;
                                 self.pr_list_state
-                                    .reset_with_uniform_height(total_rows, px(136.0));
+                                    .reset_with_uniform_height(total_rows, px(120.0));
                             }
                             let list_state = self.pr_list_state.clone();
                             let surface = cx.entity();
@@ -2966,7 +2984,7 @@ impl PullRequestsSurface {
         };
         let badge = render_state_badge(badge_id.into(), phase, cx);
 
-        // Laid out like the detail header: state, author and age, then the title, then the branches.
+        // State, number, author and age, then the title, then the branches.
         let row_body = v_flex()
             .w_full()
             .p_3()
@@ -2980,6 +2998,15 @@ impl PullRequestsSurface {
                     .text_xs()
                     .text_color(palette.text_muted)
                     .child(badge)
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("pr-row-{number}-number")))
+                            .test_support()
+                            .flex_shrink_0()
+                            .font_family(mono_font)
+                            .text_color(palette.text_disabled)
+                            .child(format!("#{number}")),
+                    )
                     .child(
                         h_flex()
                             .flex_1()
@@ -3009,25 +3036,14 @@ impl PullRequestsSurface {
                     }),
             )
             .child(
-                v_flex()
+                div()
+                    .id(SharedString::from(format!("pr-row-{number}-title")))
+                    .test_support()
                     .w_full()
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("pr-row-{number}-title")))
-                            .test_support()
-                            .w_full()
-                            .text_base()
-                            .font_semibold()
-                            .text_color(palette.text_bright)
-                            .child(pr.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .font_family(mono_font)
-                            .text_xs()
-                            .text_color(palette.text_disabled)
-                            .child(format!("#{number}")),
-                    ),
+                    .text_base()
+                    .font_semibold()
+                    .text_color(palette.text_bright)
+                    .child(pr.title.clone()),
             )
             // Full names on one line, which scrolls sideways when it does not fit. A vertical
             // wheel over it still scrolls the list.
@@ -3429,6 +3445,62 @@ impl PullRequestsSurface {
             .position(|&tab| tab == self.detail_tab)
             .unwrap_or_default();
         let tabs_focused = self.detail_tabs_focus.is_focused(window);
+        let show_icons = !self.detail_tabs_compact;
+        let surface = cx.entity();
+
+        let tabs = TabBar::new("pr-detail-tabs-bar")
+            .underline()
+            .small()
+            .w_full()
+            .px_3()
+            .border_b_1()
+            .border_color(palette.border)
+            .selected_index(selected)
+            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                if let Some(&tab) = PrDetailTab::ALL.get(*ix) {
+                    this.set_detail_tab(tab, cx);
+                }
+            }))
+            .children(PrDetailTab::ALL.map(|tab| {
+                let name = if tab == PrDetailTab::Conversation && count > 0 {
+                    format!("{} ({count})", tab.label())
+                } else {
+                    tab.label().to_string()
+                };
+                Tab::new().aria_label(name).child(
+                    h_flex()
+                        .id(tab.id())
+                        .test_support()
+                        .gap_1p5()
+                        .items_center()
+                        .when(show_icons, |row| {
+                            row.child(
+                                div()
+                                    .id(tab.icon_id())
+                                    .test_support()
+                                    .child(Icon::new(tab.icon()).size_3p5()),
+                            )
+                        })
+                        .child(tab.label())
+                        .when(tab == PrDetailTab::Conversation && count > 0, |row| {
+                            row.child(
+                                div()
+                                    .id("pr-conversation-count")
+                                    .test_support()
+                                    .h(px(16.0))
+                                    .px(px(5.0))
+                                    .rounded_full()
+                                    .bg(palette.element)
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .font_medium()
+                                    .text_color(palette.text_muted)
+                                    .child(count.to_string()),
+                            )
+                        }),
+                )
+            }));
 
         div()
             .id("pr-detail-tabs")
@@ -3465,51 +3537,24 @@ impl PullRequestsSurface {
                 }
             }))
             .child(
-                TabBar::new("pr-detail-tabs-bar")
-                    .underline()
-                    .small()
+                div()
                     .w_full()
-                    .px_3()
-                    .border_b_1()
-                    .border_color(palette.border)
-                    .selected_index(selected)
-                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                        if let Some(&tab) = PrDetailTab::ALL.get(*ix) {
-                            this.set_detail_tab(tab, cx);
-                        }
-                    }))
-                    .children(PrDetailTab::ALL.map(|tab| {
-                        let name = if tab == PrDetailTab::Conversation && count > 0 {
-                            format!("{} ({count})", tab.label())
-                        } else {
-                            tab.label().to_string()
-                        };
-                        Tab::new().aria_label(name).child(
-                            h_flex()
-                                .id(tab.id())
-                                .test_support()
-                                .gap_1p5()
-                                .items_center()
-                                .child(tab.label())
-                                .when(tab == PrDetailTab::Conversation && count > 0, |row| {
-                                    row.child(
-                                        div()
-                                            .id("pr-conversation-count")
-                                            .test_support()
-                                            .h(px(16.0))
-                                            .px(px(5.0))
-                                            .rounded_full()
-                                            .bg(palette.element)
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(11.0))
-                                            .font_medium()
-                                            .text_color(palette.text_muted)
-                                            .child(count.to_string()),
-                                    )
-                                }),
-                        )
-                    })),
+                    .flex_shrink_0()
+                    .on_children_prepainted(move |bounds, window, cx| {
+                        let min = window.rem_size() * DETAIL_TAB_ICONS_MIN_REMS;
+                        let compact = bounds.first().is_some_and(|tabs| tabs.size.width < min);
+                        let surface = surface.clone();
+                        // A notify during prepaint schedules no frame, so apply it after the draw.
+                        cx.defer(move |cx| {
+                            surface.update(cx, |this, cx| {
+                                if this.detail_tabs_compact != compact {
+                                    this.detail_tabs_compact = compact;
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    })
+                    .child(tabs),
             )
             .into_any_element()
     }
@@ -5401,7 +5446,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn list_card_lays_out_like_the_detail_header(cx: &mut gpui_kit::TestAppContext) {
+    fn list_card_puts_state_and_number_above_the_title(cx: &mut gpui_kit::TestAppContext) {
         let (_temp, handle, surface) = setup_surface(cx);
         let mut pr = sample_pr(1, &"A very long pull request title ".repeat(4));
         pr.head = "dependabot/cargo/a-very-long-head-branch-name-".repeat(3);
@@ -5415,6 +5460,12 @@ mod tests {
             let state = window.find("pr-row-1-state").bounds();
             let title = window.find("pr-row-1-title").bounds();
             assert!(state.bottom() <= title.top(), "state sits above the title");
+            let number = window.find("pr-row-1-number").bounds();
+            assert!(number.left() >= state.right(), "number follows the state");
+            assert!(
+                number.top() < state.bottom() && number.bottom() > state.top(),
+                "number shares the state row"
+            );
             assert!(
                 title.size.width > card.size.width - px(40.),
                 "title uses the full card width"
@@ -5855,6 +5906,31 @@ mod tests {
             assert!(window.try_find("pr-desc-body").is_none());
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn pr_detail_tabs_drop_their_icons_when_the_panel_is_narrow(cx: &mut gpui_kit::TestAppContext) {
+        let (_temp, handle, surface) = setup_surface(cx);
+        cx.update_window(handle, |_, window, cx| {
+            open_cached_detail(&surface, sample_pr_detail(1, "PR One", "Body"), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        for (width, shown) in [(320., false), (480., true)] {
+            cx.simulate_window_resize(handle, gpui_kit::size(px(width), px(720.)));
+            // No forced frame: the surface has to ask for the redraw itself.
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, _| {
+                for id in [
+                    "pr-tab-overview-icon",
+                    "pr-tab-description-icon",
+                    "pr-tab-conversation-icon",
+                ] {
+                    assert_eq!(window.try_find(id).is_some(), shown, "{id} at {width}px");
+                }
+            })
+            .unwrap();
+        }
     }
 
     #[gpui_kit::test]

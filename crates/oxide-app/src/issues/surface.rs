@@ -51,6 +51,7 @@ use crate::shared::markdown::{
 use crate::shared::markdown_editor::{MarkdownEditorProps, render_markdown_editor};
 use crate::shared::people::{PeopleCardProps, render_people_card};
 use crate::shared::reactions::{render_reaction_bar, toggle_reaction_groups};
+use crate::shared::search_field::render_search_field;
 use crate::shared::split_button::{SplitButtonProps, render_split_button, render_split_menu_item};
 use crate::shared::timeline::{
     TimelineCallbacks, TimelineItemProps, render_timeline_item, render_timeline_truncated_row,
@@ -2293,9 +2294,9 @@ impl Render for IssuesSurface {
                     .child(
                         h_flex()
                             .w_full()
-                            .min_h(px(42.0))
+                            .min_h(px(48.0))
                             .px_3()
-                            .py_1p5()
+                            .py_2()
                             .gap_2()
                             .items_center()
                             .bg(palette.surface)
@@ -2334,14 +2335,7 @@ impl Render for IssuesSurface {
                                         },
                                     ))
                                     .child(
-                                        Input::new(&self.search_input)
-                                            .small()
-                                            .cleanable(true)
-                                            .prefix(
-                                                Icon::new(IconName::Search)
-                                                    .small()
-                                                    .text_color(palette.text_disabled),
-                                            ),
+                                        render_search_field(&self.search_input, window, cx),
                                     ),
                             )
                             .when(self.loading && !self.issues.is_empty(), |row| {
@@ -2366,9 +2360,9 @@ impl Render for IssuesSurface {
                                     .trigger(
                                         Button::new("issues-filter-trigger")
                                             .outline()
-                                            .small()
+                                            .small().h_8().px_3()
                                             .selected(closed_filter || mine_filter)
-                                            .icon(IconName::ChevronDown)
+                                            .dropdown_caret(true)
                                             .label(if closed_filter {
                                                 "Closed"
                                             } else if mine_filter {
@@ -2475,7 +2469,7 @@ impl Render for IssuesSurface {
                                 div().id("issues-new-btn").test_support().child(
                                     Button::new("issues-new-btn-inner")
                                         .primary()
-                                        .small()
+                                        .small().h_8().px_3()
                                         .icon(IconName::Plus)
                                         .label("New issue")
                                         .on_key_down(cx.listener(

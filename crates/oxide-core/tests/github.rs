@@ -1143,6 +1143,68 @@ fn list_shows_open_pull_requests_mine_or_all_and_searches_them() {
 }
 
 #[test]
+fn list_search_matches_the_title_or_number_ignoring_case() {
+    let f = fixture();
+    let mut unrelated = pr_json(12, "Complete keyboard navigation", "keyboard", "me");
+    unrelated["body"] = "CH".into();
+    install_gh(
+        &f,
+        &state_with_prs(&[
+            pr_json(11, "chore(ci): bump actions", "bump", "me"),
+            unrelated,
+        ]),
+    );
+    let found = |query: &str| {
+        numbers(
+            &f.core
+                .list_pull_requests(f.project.id, false, query)
+                .unwrap(),
+        )
+    };
+    assert_eq!(found("CH"), [11]);
+    assert_eq!(found("actions chore"), [11]);
+    assert_eq!(found("#12"), [12]);
+    assert!(found("chore keyboard").is_empty());
+    assert!(
+        f.gh_calls()
+            .iter()
+            .all(|call| !call.contains(&"--search".to_string())),
+        "a short list is filtered here"
+    );
+}
+
+#[test]
+fn list_search_sends_github_only_the_qualifiers() {
+    let f = fixture();
+    install_gh(
+        &f,
+        &state_with_prs(&[pr_json(11, "chore(ci): bump actions", "bump", "me")]),
+    );
+    // The fake filters titles by whatever `--search` carries, so only the call is of interest.
+    for query in [
+        "no:assignee CH",
+        "-label:\"good first issue\" CH",
+        "draft:false",
+    ] {
+        f.core
+            .list_pull_requests(f.project.id, false, query)
+            .unwrap();
+    }
+    let sent: Vec<String> = f
+        .gh_calls()
+        .iter()
+        .filter_map(|call| {
+            let at = call.iter().position(|arg| arg == "--search")?;
+            call.get(at + 1).cloned()
+        })
+        .collect();
+    assert_eq!(
+        sent,
+        ["no:assignee", "-label:\"good first issue\"", "draft:false"]
+    );
+}
+
+#[test]
 fn list_without_gh_explains_how_to_get_it() {
     let f = fixture();
     let err = f
@@ -2112,6 +2174,41 @@ fn list_and_search_issues_against_fake_gh() {
         .unwrap();
     assert_eq!(searched.len(), 1);
     assert_eq!(searched[0].number, 2);
+}
+
+#[test]
+fn a_search_finds_issues_past_the_listed_ones() {
+    let f = fixture();
+    let issues: Vec<_> = (1..=101)
+        .map(|number| {
+            let title = if number == 101 {
+                "Old parser bug"
+            } else {
+                "Filler"
+            };
+            serde_json::json!({"number": number, "title": title, "body": "", "state": "OPEN"})
+        })
+        .collect();
+    install_gh(
+        &f,
+        &serde_json::json!({"auth": "ok", "default_branch": "main", "issues": issues}),
+    );
+
+    let found = f
+        .core
+        .list_issues(f.project.id, false, false, "parser")
+        .unwrap();
+
+    assert_eq!(found.iter().map(|i| i.number).collect::<Vec<_>>(), [101]);
+    f.core
+        .list_issues(f.project.id, false, false, "#101")
+        .unwrap();
+    assert!(
+        f.gh_calls()
+            .iter()
+            .any(|call| call.contains(&"#101".to_string())),
+        "a number is asked of GitHub without `in:title`"
+    );
 }
 
 #[test]
