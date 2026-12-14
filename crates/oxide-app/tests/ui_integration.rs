@@ -13395,3 +13395,614 @@ fn code_workbench_popovers_and_unsaved_dialog_keyboard_flow(cx: &mut TestAppCont
         );
     });
 }
+
+#[gpui_kit::test]
+fn terminals_view_keyboard_navigation_folding_and_scroll_into_view(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1000., 420., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    let (proj_id, first_child_id, last_tab_id) = cx
+        .update_window(handle, |_, window, cx| {
+            let model = shell.read(cx).model().clone();
+            let ids = model.update(cx, |m, cx| {
+                m.projects = vec![oxide_core::ProjectSummary {
+                    id: 10,
+                    name: "alpha".into(),
+                    path: temp.path().display().to_string(),
+                    hidden: false,
+                    missing: false,
+                    last_used: None,
+                }];
+                m.open_terminal(Some(10), cx);
+                m.open_terminal(Some(10), cx);
+                for _ in 0..14 {
+                    m.open_terminal(None, cx);
+                }
+                let first_child = m
+                    .tabs
+                    .iter()
+                    .find(|t| t.project_id == Some(10))
+                    .expect("first child")
+                    .id;
+                let last_tab = m.tabs.last().expect("last tab").id;
+                m.select_terminal(first_child, cx);
+                (10u32, first_child, last_tab)
+            });
+            window.render_frame(cx);
+            let root_fh = shell.read(cx).focus_handle().clone();
+            root_fh.focus(window, cx);
+            window.render_frame(cx);
+            ids
+        })
+        .expect("setup");
+
+    let focus_terminals_key = if cfg!(target_os = "macos") {
+        "cmd-shift-u"
+    } else {
+        "ctrl-shift-u"
+    };
+    press_key(cx, handle, focus_terminals_key);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(("sidebar-terminal", first_child_id)).focused(),
+            Some(true),
+            "focusing Terminals view must highlight the active Terminal row"
+        );
+    })
+    .expect("terminals view focus");
+
+    // Left on child Terminal jumps to parent Project group header.
+    press_key(cx, handle, "left");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(("sidebar-group", proj_id)).focused(),
+            Some(true),
+            "Left on child Terminal must jump to parent Project group"
+        );
+    })
+    .expect("jump to parent group");
+
+    // Left on unfolded group folds it; Right unfolds it; Right again steps into first child.
+    press_key(cx, handle, "left");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            shell
+                .read(cx)
+                .model()
+                .read(cx)
+                .folded_projects
+                .contains(&proj_id),
+            "Left on unfolded group must fold it"
+        );
+        assert!(
+            window
+                .try_find(("sidebar-terminal", first_child_id))
+                .is_none()
+        );
+    })
+    .expect("fold group");
+
+    press_key(cx, handle, "right");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            !shell
+                .read(cx)
+                .model()
+                .read(cx)
+                .folded_projects
+                .contains(&proj_id),
+            "Right on folded group must unfold it"
+        );
+        assert_eq!(
+            window.find(("sidebar-group", proj_id)).focused(),
+            Some(true)
+        );
+    })
+    .expect("unfold group");
+
+    press_key(cx, handle, "right");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(("sidebar-terminal", first_child_id)).focused(),
+            Some(true),
+            "Right on unfolded group must step into first child Terminal"
+        );
+    })
+    .expect("step into first child");
+
+    // End jumps to the bottom row and scrolls it into view; Home jumps back to top.
+    press_key(cx, handle, "end");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(("sidebar-terminal", last_tab_id)).focused(),
+            Some(true),
+            "End must focus the last visible Terminal row"
+        );
+        let list_bounds = window.find("sidebar-terminals-list").bounds();
+        let row_bounds = window.find(("sidebar-terminal", last_tab_id)).bounds();
+        assert!(
+            row_bounds.bottom() <= list_bounds.bottom() + px(2.0),
+            "End must scroll the last row into view: row={row_bounds:?}, list={list_bounds:?}"
+        );
+    })
+    .expect("end and scroll into view");
+
+    press_key(cx, handle, "home");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(("sidebar-terminal", 1u32)).focused(),
+            Some(true),
+            "Home must focus the first visible row"
+        );
+    })
+    .expect("home");
+
+    // Down then Enter selects Terminal and focuses Terminal half.
+    press_key(cx, handle, "down");
+    press_key(cx, handle, "down");
+    press_key(cx, handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).model().read(cx).selected_tab_id,
+            Some(first_child_id)
+        );
+        let tv = shell.read(cx).active_terminal_view(cx).expect("active tv");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "Enter on Terminal row must focus its Terminal half"
+        );
+    })
+    .expect("enter selects and focuses terminal");
+}
+
+#[gpui_kit::test]
+fn terminals_view_f2_inline_rename_commit_cancel_and_blur(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    let target_id = cx
+        .update_window(handle, |_, window, cx| {
+            let model = shell.read(cx).model().clone();
+            let id = model.update(cx, |m, cx| {
+                m.rename_terminal(1, "Original", cx);
+                1u32
+            });
+            window.render_frame(cx);
+            id
+        })
+        .expect("setup");
+
+    let focus_terminals_key = if cfg!(target_os = "macos") {
+        "cmd-shift-u"
+    } else {
+        "ctrl-shift-u"
+    };
+    press_key(cx, handle, focus_terminals_key);
+    press_key(cx, handle, "f2");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("terminal-rename-input").is_some());
+    })
+    .expect("rename input open");
+
+    // Escape cancels and returns focus to the Terminal row without changing name.
+    cx.simulate_keystrokes(handle, "Cancelled");
+    press_key(cx, handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("terminal-rename-input").is_none());
+        let name = shell
+            .read(cx)
+            .model()
+            .read(cx)
+            .tabs
+            .iter()
+            .find(|t| t.id == target_id)
+            .expect("tab")
+            .name
+            .clone();
+        assert_eq!(name, "Original");
+        assert_eq!(
+            window.find(("sidebar-terminal", target_id)).focused(),
+            Some(true),
+            "Escape from inline rename must return focus to the Terminal row"
+        );
+    })
+    .expect("escape cancels rename");
+
+    // F2 -> type -> Enter commits new name.
+    press_key(cx, handle, "f2");
+    cx.simulate_keystrokes(handle, "alpha");
+    press_key(cx, handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("terminal-rename-input").is_none(),
+            "blur must close rename input"
+        );
+        let name = shell
+            .read(cx)
+            .model()
+            .read(cx)
+            .tabs
+            .iter()
+            .find(|t| t.id == target_id)
+            .expect("tab")
+            .name
+            .clone();
+        assert_eq!(name, "alpha");
+        assert_eq!(
+            window.find(("sidebar-terminal", target_id)).focused(),
+            Some(true)
+        );
+    })
+    .expect("enter commits rename");
+
+    // F2 -> type -> Blur (F6 to next region) commits new name.
+    press_key(cx, handle, "f2");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .expect("render rename input");
+    cx.simulate_keystrokes(handle, "beta");
+    cx.simulate_keystrokes(handle, "f6");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("files-view").focused(), Some(true));
+    })
+    .expect("render after blur");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("terminal-rename-input").is_none(),
+            "blur must close rename input"
+        );
+        let name = shell
+            .read(cx)
+            .model()
+            .read(cx)
+            .tabs
+            .iter()
+            .find(|t| t.id == target_id)
+            .expect("tab")
+            .name
+            .clone();
+        assert_eq!(name, "beta", "losing focus must commit typed rename");
+    })
+    .expect("blur commits rename");
+}
+
+#[gpui_kit::test]
+fn terminals_view_delete_close_and_alt_arrow_reordering_with_session_restore(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage.clone(), cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.projects = vec![oxide_core::ProjectSummary {
+                id: 10,
+                name: "alpha".into(),
+                path: temp.path().display().to_string(),
+                hidden: false,
+                missing: false,
+                last_used: None,
+            }];
+            // Tabs: 1 (standalone), 2 (proj 10), 3 (proj 10)
+            m.open_terminal(Some(10), cx);
+            m.open_terminal(Some(10), cx);
+            m.select_terminal(3, cx);
+        });
+        window.render_frame(cx);
+    })
+    .expect("setup");
+
+    // Focus row 3 (second child of proj 10) and Alt+Up to move before 2.
+    let focus_terminals_key = if cfg!(target_os = "macos") {
+        "cmd-shift-u"
+    } else {
+        "ctrl-shift-u"
+    };
+    press_key(cx, handle, focus_terminals_key);
+    press_key(cx, handle, "alt-up");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let ids: Vec<u32> = shell
+            .read(cx)
+            .model()
+            .read(cx)
+            .tabs
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids, vec![1, 3, 2]);
+        assert_eq!(
+            window.find(("sidebar-terminal", 3u32)).focused(),
+            Some(true)
+        );
+    })
+    .expect("alt-up reorders within group");
+
+    // Left to parent group header (proj 10), then Alt+Up to move group before standalone tab 1.
+    press_key(cx, handle, "left");
+    press_key(cx, handle, "alt-up");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let ids: Vec<u32> = shell
+            .read(cx)
+            .model()
+            .read(cx)
+            .tabs
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids, vec![3, 2, 1]);
+    })
+    .expect("alt-up reorders top-level group");
+
+    // Verify Session restore preserves the reordered sequence.
+    let restored = cx.new(WorkspaceModel::new);
+    cx.run_until_parked();
+    restored.read_with(cx, |m, _| {
+        let ids: Vec<u32> = m.tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![3, 2, 1]);
+    });
+
+    // Step onto tab 3 and press Delete -> closes tab 3 and keeps focus on neighboring row 2.
+    press_key(cx, handle, "right");
+    press_key(cx, handle, "delete");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let ids: Vec<u32> = shell
+            .read(cx)
+            .model()
+            .read(cx)
+            .tabs
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids, vec![2, 1]);
+        assert_eq!(
+            window.find(("sidebar-terminal", 2u32)).focused(),
+            Some(true)
+        );
+    })
+    .expect("delete closes focused terminal and preserves row focus");
+}
+
+#[gpui_kit::test]
+fn terminals_view_shift_f10_context_menu_and_new_terminal_buttons_reachable(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.projects = vec![oxide_core::ProjectSummary {
+                id: 10,
+                name: "alpha".into(),
+                path: temp.path().display().to_string(),
+                hidden: false,
+                missing: false,
+                last_used: None,
+            }];
+            m.open_terminal(Some(10), cx);
+            m.open_terminal(Some(10), cx);
+            m.select_terminal(1, cx);
+        });
+        window.render_frame(cx);
+    })
+    .expect("setup");
+
+    // Shift+F10 on Terminal row opens row context menu with keyboard focus inside.
+    let focus_terminals_key = if cfg!(target_os = "macos") {
+        "cmd-shift-u"
+    } else {
+        "ctrl-shift-u"
+    };
+    press_key(cx, handle, focus_terminals_key);
+    press_key(cx, handle, "shift-f10");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(("ctx-term-rename", 1u32)).is_some(),
+            "Shift+F10 on Terminal row must open its context menu"
+        );
+        assert_eq!(
+            window.find("popup-menu").focused(),
+            Some(true),
+            "context menu must take keyboard focus"
+        );
+    })
+    .expect("terminal context menu open");
+
+    press_key(cx, handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("ctx-term-rename", 1u32)).is_none());
+        assert_eq!(
+            window.find(("sidebar-terminal", 1u32)).focused(),
+            Some(true),
+            "Escape from context menu must restore focus to Terminal row"
+        );
+    })
+    .expect("escape restores terminal row focus");
+
+    // Down to Project group header, Shift+F10 opens group context menu.
+    press_key(cx, handle, "down");
+    press_key(cx, handle, "shift-f10");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(("ctx-proj-new", 10u32)).is_some(),
+            "Shift+F10 on Project group must open group context menu"
+        );
+    })
+    .expect("project context menu open");
+
+    press_key(cx, handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(("sidebar-group", 10u32)).focused(), Some(true));
+    })
+    .expect("escape restores group focus");
+
+    // Tab traversal from Project group header reaches group + button; Shift+Tab reaches top New terminal button.
+    let mut reached_group_plus = false;
+    for _ in 0..4 {
+        press_key(cx, handle, "tab");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            if window.find(("group-new", 10u32)).focused() == Some(true) {
+                reached_group_plus = true;
+            }
+        })
+        .expect("tab check");
+        if reached_group_plus {
+            break;
+        }
+    }
+    let mut reached_top = false;
+    for _ in 0..4 {
+        press_key(cx, handle, "shift-tab");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            if window.find("sidebar-new-terminal-btn").focused() == Some(true) {
+                reached_top = true;
+            }
+        })
+        .expect("shift-tab check");
+        if reached_top {
+            break;
+        }
+    }
+    assert!(
+        reached_top,
+        "Top New terminal button must be keyboard-reachable"
+    );
+    assert!(
+        reached_group_plus,
+        "Project group + button must be keyboard-reachable"
+    );
+}
+
+#[gpui_kit::test]
+fn terminals_view_direct_jump_and_attention_jump_shortcuts(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.projects = vec![oxide_core::ProjectSummary {
+                id: 10,
+                name: "alpha".into(),
+                path: temp.path().display().to_string(),
+                hidden: false,
+                missing: false,
+                last_used: None,
+            }];
+            // Sidebar order: [1 (Done), 2 (Failed, proj 10), 3 (NeedsInput, proj 10), 4 (None)]
+            m.open_terminal(Some(10), cx);
+            m.open_terminal(Some(10), cx);
+            m.open_terminal(None, cx);
+            m.tabs[0].status = Some(TerminalStatus::Done);
+            m.tabs[1].status = Some(TerminalStatus::Failed);
+            m.tabs[2].status = Some(TerminalStatus::NeedsInput);
+            m.folded_projects.insert(10);
+            m.select_terminal(4, cx);
+        });
+        window.render_frame(cx);
+        let root_fh = shell.read(cx).focus_handle().clone();
+        root_fh.focus(window, cx);
+        window.render_frame(cx);
+    })
+    .expect("setup");
+
+    // Mod+2 selects 2nd Terminal in sidebar order (id 2) and unfolds group 10.
+    let mod2 = if cfg!(target_os = "macos") {
+        "cmd-2"
+    } else {
+        "ctrl-2"
+    };
+    press_key(cx, handle, mod2);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let m = shell.read(cx).model().read(cx);
+        assert_eq!(m.selected_tab_id, Some(2));
+        assert!(!m.folded_projects.contains(&10));
+    })
+    .expect("direct jump Mod+2");
+
+    // Re-fold group 10 and jump to attention: selects NeedsInput (id 3) and unfolds group 10.
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.select_terminal(4, cx);
+            m.folded_projects.insert(10);
+            cx.notify();
+        });
+        window.render_frame(cx);
+    })
+    .expect("refold");
+
+    let attention_key = if cfg!(target_os = "macos") {
+        "cmd-shift-a"
+    } else {
+        "ctrl-shift-a"
+    };
+    press_key(cx, handle, attention_key);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let m = shell.read(cx).model().read(cx);
+        assert_eq!(m.selected_tab_id, Some(3));
+        assert!(!m.folded_projects.contains(&10));
+    })
+    .expect("attention jump selects NeedsInput and unfolds");
+}
