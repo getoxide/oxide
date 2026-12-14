@@ -2334,7 +2334,7 @@ impl Render for PullRequestsSurface {
                                 .id("prs-list-scroll")
                                 .flex_1()
                                 .min_h_0()
-                                .p_2p5()
+                                .p_3()
                                 .gap_2()
                                 .overflow_y_scrollbar()
                                 .when(show_skeleton, |col| {
@@ -4809,6 +4809,27 @@ mod tests {
             let base = window.find("pr-row-1-base").bounds();
             assert_eq!(head.top(), base.top(), "branches stay on one line");
             assert!(head.size.width > card.size.width, "branch name is not cut");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn list_skeleton_shares_the_cards_inset(cx: &mut gpui_kit::TestAppContext) {
+        let (_temp, handle, surface) = setup_surface(cx);
+
+        cx.update_window(handle, |_, window, cx| {
+            put_cached_list(vec![sample_pr(1, "PR One")], cx);
+            surface.update(cx, |s, cx| s.set_project(Some(1), cx));
+            window.render_frame(cx);
+            let card_left = window.find("pr-row-1").bounds().left();
+
+            surface.update(cx, |s, cx| {
+                s.prs.clear();
+                s.loading = true;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(window.find("prs-list-skeleton").bounds().left(), card_left);
         })
         .unwrap();
     }
