@@ -1159,8 +1159,70 @@ pub fn create_pull_request(gh: &Gh, cwd: &Path, input: &PullRequestInput) -> Res
     gh.pull_request(cwd, number)
 }
 
+/// Qualifiers that make a search GitHub's to answer rather than a title match.
+const SEARCH_QUALIFIERS: [&str; 10] = [
+    "assignee",
+    "author",
+    "base",
+    "head",
+    "involves",
+    "is",
+    "label",
+    "mentions",
+    "milestone",
+    "review",
+];
+
+fn has_qualifier(search: &str) -> bool {
+    search.split_whitespace().any(|word| {
+        word.split_once(':').is_some_and(|(key, value)| {
+            !value.is_empty() && SEARCH_QUALIFIERS.contains(&key.trim_start_matches('-'))
+        })
+    })
+}
+
+/// Every word of the search is part of the title or of `#number`, ignoring case.
+fn matches_search(row: &serde_json::Value, search: &str) -> bool {
+    let title = row["title"].as_str().unwrap_or_default().to_lowercase();
+    let number = format!("#{}", row["number"].as_u64().unwrap_or_default());
+    search
+        .to_lowercase()
+        .split_whitespace()
+        .all(|word| title.contains(word) || number.contains(word))
+}
+
+/// The rows of a `gh` list that answer `search`. GitHub's own search matches whole words in
+/// bodies and comments, so plain text is matched here against what a row shows. `list` takes
+/// the query handed to GitHub, if any.
+fn search_rows(
+    search: &str,
+    list: impl Fn(Option<&str>) -> Result<serde_json::Value>,
+) -> Result<Vec<serde_json::Value>> {
+    let rows = |query| -> Result<Vec<serde_json::Value>> {
+        Ok(list(query)?.as_array().cloned().unwrap_or_default())
+    };
+    let search = search.trim();
+    if search.is_empty() {
+        return rows(None);
+    }
+    if has_qualifier(search) {
+        return rows(Some(search));
+    }
+    let mut found = rows(None)?;
+    // A full list leaves older rows out: GitHub can still find those by whole title words.
+    if found.len().to_string() == MAX_LISTED {
+        for row in rows(Some(&format!("{search} in:title")))? {
+            if !found.iter().any(|known| known["number"] == row["number"]) {
+                found.push(row);
+            }
+        }
+    }
+    found.retain(|row| matches_search(row, search));
+    Ok(found)
+}
+
 /// Open pull requests of the repository, optionally only the user's own and
-/// narrowed by a GitHub search query.
+/// narrowed by a search (see [`search_rows`]).
 pub fn list_pull_requests(
     gh: &Gh,
     cwd: &Path,
@@ -1175,38 +1237,36 @@ pub fn list_pull_requests(
     if mine {
         args.extend(["--author", "@me"]);
     }
-    let search = search.trim();
-    if !search.is_empty() {
-        args.extend(["--search", search]);
-    }
-    // On a large repository GitHub can time out computing CI and conflicts for 100 pull
-    // requests; the list then comes without them rather than not at all.
-    let list = match gh.run(cwd, &args) {
-        Ok(out) => parse(&out)?,
-        Err(_) => {
-            let args = args
-                .iter()
-                .map(|a| if *a == fields { PR_FIELDS } else { a })
-                .collect::<Vec<_>>();
-            parse(&gh.run(cwd, &args)?)?
+    let list = search_rows(search, |query| {
+        let mut args = args.clone();
+        if let Some(query) = query {
+            args.extend(["--search", query]);
         }
-    };
+        // On a large repository GitHub can time out computing CI and conflicts for 100 pull
+        // requests; the list then comes without them rather than not at all.
+        match gh.run(cwd, &args) {
+            Ok(out) => parse(&out),
+            Err(_) => {
+                let args = args
+                    .iter()
+                    .map(|a| if *a == fields { PR_FIELDS } else { a })
+                    .collect::<Vec<_>>();
+                parse(&gh.run(cwd, &args)?)
+            }
+        }
+    })?;
     // The settings are cached per checkout; when they cannot be read the viewer counts as a non-admin.
     let viewer_is_admin = merge_settings(gh, cwd).is_ok_and(|s| s.viewer_is_admin);
     Ok(list
-        .as_array()
-        .map(|prs| {
-            prs.iter()
-                .map(|v| {
-                    let mut pr = pull_request_from(v);
-                    if let Some(status) = pr.status.as_mut() {
-                        status.viewer_is_admin = viewer_is_admin;
-                    }
-                    pr
-                })
-                .collect()
+        .iter()
+        .map(|v| {
+            let mut pr = pull_request_from(v);
+            if let Some(status) = pr.status.as_mut() {
+                status.viewer_is_admin = viewer_is_admin;
+            }
+            pr
         })
-        .unwrap_or_default())
+        .collect())
 }
 
 /// The value of a scoped thread, re-raising its panic on the caller.
@@ -2243,7 +2303,7 @@ pub fn issues_state(gh: &Gh, cwd: &Path) -> IssuesState {
 }
 
 /// Issues of the repository, open or closed, optionally only those the user opened and
-/// narrowed by a search query.
+/// narrowed by a search (see [`search_rows`]).
 pub fn list_issues(
     gh: &Gh,
     cwd: &Path,
@@ -2252,7 +2312,6 @@ pub fn list_issues(
     search: &str,
 ) -> Result<Vec<IssueSummary>> {
     gh.require_ready(cwd)?;
-    let search = search.trim();
     let mut args = vec![
         "issue",
         "list",
@@ -2266,14 +2325,14 @@ pub fn list_issues(
     if mine {
         args.extend(["--author", "@me"]);
     }
-    if !search.is_empty() {
-        args.extend(["--search", search]);
-    }
-    let list = parse(&gh.run(cwd, &args)?)?;
-    let mut summaries: Vec<IssueSummary> = list
-        .as_array()
-        .map(|issues| issues.iter().map(issue_summary_from).collect())
-        .unwrap_or_default();
+    let list = search_rows(search, |query| {
+        let mut args = args.clone();
+        if let Some(query) = query {
+            args.extend(["--search", query]);
+        }
+        parse(&gh.run(cwd, &args)?)
+    })?;
+    let mut summaries: Vec<IssueSummary> = list.iter().map(issue_summary_from).collect();
     enrich_issue_list_relationships(gh, cwd, &mut summaries);
     Ok(summaries)
 }

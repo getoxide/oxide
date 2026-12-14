@@ -1471,7 +1471,7 @@ impl Core {
     }
 
     /// Open or closed issues of the repository, optionally only the user's own and
-    /// narrowed by a search query.
+    /// narrowed by a search of titles and numbers, or by GitHub qualifiers such as `label:bug`.
     pub fn list_issues(
         &self,
         project_id: u32,
@@ -1620,7 +1620,8 @@ impl Core {
     }
 
     /// Open pull requests of the Project's repository: only the user's own, if
-    /// `mine`, and matching the GitHub search query, if not empty.
+    /// `mine`, and matching the search, if not empty: titles and numbers, or GitHub
+    /// qualifiers such as `label:bug`.
     pub fn list_pull_requests(
         &self,
         project_id: u32,
