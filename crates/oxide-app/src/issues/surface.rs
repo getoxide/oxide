@@ -37,6 +37,7 @@ use crate::assets::LucideIcon;
 use crate::bridge::run_core;
 use crate::shared::avatar::render_avatar;
 use crate::shared::github_cache::GithubProjectCache;
+use crate::shared::github_link_drag::{DraggedGithubLink, GithubLinkDragExt as _};
 use crate::shared::images::GithubImageCache;
 use crate::shared::loading::{
     ButtonLoadingExt as _, GithubListSkeletonKind, render_compact_spinner,
@@ -2159,6 +2160,11 @@ impl IssuesSurface {
                         this.issue_stack.clear();
                         this.open_detail(number, cx);
                     }))
+                    .draggable_github_link(DraggedGithubLink::issue(
+                        number,
+                        &issue.title,
+                        &issue.url,
+                    ))
                     .child(
                         div()
                             .pt(px(2.0))
@@ -4209,6 +4215,8 @@ impl IssuesSurface {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::github_link_drag::DraggedGithubLink;
+    use crate::shared::github_link_drag::test_support::drag_onto_probe;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{Bounds, WindowBounds, WindowOptions, size};
     use oxide_core::Core;
@@ -4304,6 +4312,44 @@ mod tests {
             std::task::Poll::Pending => panic!("open_window task did not finish"),
         };
         (temp, handle, surface)
+    }
+
+    #[gpui_kit::test]
+    fn dragging_an_issue_row_carries_its_url_without_opening_it(cx: &mut gpui_kit::TestAppContext) {
+        let (_temp, handle, surface) = setup_surface(cx);
+
+        cx.update_window(handle, |_, window, cx| {
+            GithubProjectCache::try_entity(cx)
+                .expect("cache global")
+                .update(cx, |cache, _| {
+                    cache.put_state(
+                        1,
+                        IssuesState {
+                            availability: GithubAvailability::Ready,
+                            guidance: None,
+                        },
+                    );
+                    cache.put_issues_list(
+                        1,
+                        (false, false, String::new()),
+                        vec![sample_summary(7, "Issue Seven")],
+                    );
+                });
+            surface.update(cx, |s, cx| s.set_project(Some(1), cx));
+
+            let dropped = drag_onto_probe(surface.clone(), "issue-row-7", window, cx);
+
+            assert_eq!(
+                dropped,
+                Some(DraggedGithubLink::issue(
+                    7,
+                    "Issue Seven",
+                    "https://github.com/org/repo/issues/7"
+                ))
+            );
+            assert!(window.try_find("issue-row-7").is_some());
+        })
+        .expect("update window");
     }
 
     #[gpui_kit::test]

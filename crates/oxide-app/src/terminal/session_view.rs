@@ -77,6 +77,7 @@ use super::status::{self, Report, Reports, TerminalStatus};
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, bridge_byte_channel_until_end, bridge_channel, run_core};
 use crate::editor::files_view::DraggedFilePath;
+use crate::shared::github_link_drag::DraggedGithubLink;
 use crate::shared::menu::context_menu_item;
 use crate::shared::smooth_scroll::SmoothPixelEase;
 use crate::shortcuts::{
@@ -3057,12 +3058,17 @@ impl TerminalSessionView {
         let Some(text) = format_dropped_paths_text(paths, cfg!(windows)) else {
             return;
         };
+        self.insert_dropped_text(&text, window, cx);
+    }
+
+    /// Types dropped text into the running program, or into the command line at the prompt.
+    fn insert_dropped_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.running || self.fullscreen_parser_active() {
-            self.paste_to_pty(&text, cx);
+            self.paste_to_pty(text, cx);
             self.focus_handle.focus(window, cx);
         } else {
             let current = self.composer.read(cx).value().to_string();
-            let next = merge_composer_dropped_text(&current, &text);
+            let next = merge_composer_dropped_text(&current, text);
             self.composer.update(cx, |input, cx| {
                 set_command_line(input, next, window, cx);
             });
@@ -3086,6 +3092,15 @@ impl TerminalSessionView {
         cx: &mut Context<Self>,
     ) {
         self.insert_dropped_paths(std::slice::from_ref(&dragged.full_path), window, cx);
+    }
+
+    fn on_drop_github_link(
+        &mut self,
+        link: &DraggedGithubLink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.insert_dropped_text(&format!("{} ", link.url()), window, cx);
     }
 
     fn paste_to_pty(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -4496,8 +4511,12 @@ impl Render for TerminalSessionView {
             .drag_over::<ExternalPaths>(|style, _, _, cx| {
                 style.border_2().border_color(cx.theme().primary)
             })
+            .drag_over::<DraggedGithubLink>(|style, _, _, cx| {
+                style.border_2().border_color(cx.theme().primary)
+            })
             .on_drop(cx.listener(Self::on_drop_paths))
             .on_drop(cx.listener(Self::on_drop_sidebar_file))
+            .on_drop(cx.listener(Self::on_drop_github_link))
             .size_full()
             .bg(terminal_bg)
             .when_some(self.error.as_ref(), |col, err| {
@@ -5689,6 +5708,7 @@ fn encode_pty_paste(text: &str, bracketed: bool) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::github_link_drag::GithubLinkDragExt as _;
 
     /// A view whose sidebar callback records the last running program it was told about.
     fn view_reporting_running(
@@ -8657,6 +8677,91 @@ mod tests {
             ssh_writes,
             "'/tmp/oxide-drops-1000/a.png' '/tmp/oxide-drops-1000/b name.txt' "
         );
+    }
+
+    /// A stand-in for an Issues or pull request row, beside the Terminal it is dropped on.
+    struct LinkRowBesideTerminal {
+        link: DraggedGithubLink,
+        terminal: Entity<TerminalSessionView>,
+    }
+
+    impl Render for LinkRowBesideTerminal {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            h_flex()
+                .size_full()
+                .items_start()
+                .child(
+                    div()
+                        .id("link-row")
+                        .test_support()
+                        .size(px(100.))
+                        .flex_none()
+                        .draggable_github_link(self.link.clone()),
+                )
+                .child(
+                    div()
+                        .id("terminal-host")
+                        .test_support()
+                        .flex_1()
+                        .h_full()
+                        .child(self.terminal.clone()),
+                )
+        }
+    }
+
+    fn drag_link_onto_terminal(
+        view: &Entity<TerminalSessionView>,
+        window: &mut gpui_kit::VisualTestContext,
+        url: &str,
+    ) {
+        use gpui_kit::test::TestWindowExt as _;
+
+        let link = DraggedGithubLink::issue(12, "Crash on start", url);
+        let terminal = view.clone();
+        window.update(|window, cx| {
+            window.replace_root(cx, move |_, _| LinkRowBesideTerminal { link, terminal });
+            window.drag_to("link-row", "terminal-host", cx);
+        });
+        window.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    async fn dropping_a_github_link_on_a_running_program_pastes_the_url(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+        view.update(window, |v, cx| start_block(v, "claude", cx));
+        feed(&view, window, "\x1b[?2004h");
+
+        drag_link_onto_terminal(&view, window, "https://github.com/o/r/issues/12");
+
+        assert_eq!(
+            String::from_utf8_lossy(&writes.lock_recover().concat()),
+            "\x1b[200~https://github.com/o/r/issues/12 \x1b[201~"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn dropping_a_github_link_at_the_prompt_adds_it_to_the_command_line(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        let writes = attach_write_sink(&view, window);
+        view.update_in(window, |v, window, cx| {
+            v.composer
+                .update(cx, |input, cx| set_command_line(input, "open", window, cx));
+        });
+
+        drag_link_onto_terminal(&view, window, "https://github.com/o/r/pull/12");
+
+        view.read_with(window, |v, cx| {
+            assert_eq!(
+                v.composer.read(cx).value().to_string(),
+                "open https://github.com/o/r/pull/12 "
+            );
+        });
+        assert!(writes.lock_recover().is_empty());
     }
 
     #[gpui_kit::test]
