@@ -8,13 +8,14 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, ThemeStyled as _, h_flex,
     scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
+    Anchor, AnyElement, App, ElementId, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _,
+    Styled as _, TestSupportExt as _, div, px,
 };
 use oxide_core::{PullRequestCandidates, PullRequestLabel, PullRequestReviewer, ReviewState};
 
@@ -414,10 +415,12 @@ fn render_user_picker_popover(
         .icon(LucideIcon::Settings)
         .tooltip(format!("Edit {}", title.to_lowercase()));
 
+    let filter_focus = filter_input.focus_handle(cx);
     Popover::new(SharedString::from(format!("{id_prefix}-popover")))
         .anchor(Anchor::TopRight)
+        .track_focus(&filter_focus)
         .trigger(trigger)
-        .content(move |_, _, cx| {
+        .content(move |_, window, cx| {
             let q = filter_input.read(cx).value().trim().to_ascii_lowercase();
             let users: Vec<String> = candidates
                 .users
@@ -440,6 +443,17 @@ fn render_user_picker_popover(
                 .w(px(240.0))
                 .max_h(px(280.0))
                 .gap_2()
+                .on_key_down(|ev, window, cx| match ev.keystroke.key.as_str() {
+                    "down" => {
+                        window.focus_next(cx);
+                        cx.stop_propagation();
+                    }
+                    "up" => {
+                        window.focus_prev(cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                })
                 .child(render_picker_header(title, busy, cx))
                 .child(Input::new(&filter_input).small().cleanable(true))
                 .child(if filtered.is_empty() {
@@ -460,8 +474,18 @@ fn render_user_picker_popover(
                             let is_on = selected.iter().any(|s| s == &user);
                             let uname = user.clone();
                             let cb = Rc::clone(&on_toggle);
+                            let opt_focus = window
+                                .use_keyed_state(
+                                    SharedString::from(format!("{id_prefix}-opt-focus-{idx}")),
+                                    cx,
+                                    |_, cx| cx.focus_handle().tab_stop(true),
+                                )
+                                .read(cx)
+                                .clone();
+                            let opt_focused = !busy && opt_focus.is_focused(window);
                             h_flex()
                                 .id(SharedString::from(format!("{id_prefix}-opt-{idx}")))
+                                .test_support()
                                 .w_full()
                                 .min_h(px(28.0))
                                 .px_1p5()
@@ -469,9 +493,14 @@ fn render_user_picker_popover(
                                 .items_center()
                                 .rounded(px(5.0))
                                 .when(!busy, |el| {
-                                    el.cursor_pointer()
+                                    el.track_focus(&opt_focus)
+                                        .cursor_pointer()
                                         .hover(|s| s.bg(palette.element_hover))
                                         .active(|s| s.bg(palette.element_active))
+                                        .when(opt_focused, |el| {
+                                            el.bg(palette.element_hover)
+                                                .focus_ring_style(window, cx)
+                                        })
                                         .on_click(move |_, _, cx| cb(uname.clone(), !is_on, cx))
                                 })
                                 .child(
@@ -522,10 +551,12 @@ fn render_label_picker_popover(
         .icon(LucideIcon::Settings)
         .tooltip("Edit labels");
 
+    let filter_focus = filter_input.focus_handle(cx);
     Popover::new(SharedString::from(format!("{id_prefix}-popover")))
         .anchor(Anchor::TopRight)
+        .track_focus(&filter_focus)
         .trigger(trigger)
-        .content(move |_, _, cx| {
+        .content(move |_, window, cx| {
             let q = filter_input.read(cx).value().trim().to_ascii_lowercase();
             let filtered: Vec<PullRequestLabel> = candidates
                 .labels
@@ -538,6 +569,17 @@ fn render_label_picker_popover(
                 .w(px(240.0))
                 .max_h(px(280.0))
                 .gap_2()
+                .on_key_down(|ev, window, cx| match ev.keystroke.key.as_str() {
+                    "down" => {
+                        window.focus_next(cx);
+                        cx.stop_propagation();
+                    }
+                    "up" => {
+                        window.focus_prev(cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                })
                 .child(render_picker_header("Apply labels", busy, cx))
                 .child(Input::new(&filter_input).small().cleanable(true))
                 .child(if filtered.is_empty() {
@@ -560,8 +602,18 @@ fn render_label_picker_popover(
                             let cb = Rc::clone(&on_toggle);
                             let swatch =
                                 parse_hex_label_color(&lbl.color).unwrap_or(palette.text_disabled);
+                            let opt_focus = window
+                                .use_keyed_state(
+                                    SharedString::from(format!("{id_prefix}-opt-focus-{idx}")),
+                                    cx,
+                                    |_, cx| cx.focus_handle().tab_stop(true),
+                                )
+                                .read(cx)
+                                .clone();
+                            let opt_focused = !busy && opt_focus.is_focused(window);
                             h_flex()
                                 .id(SharedString::from(format!("{id_prefix}-opt-{idx}")))
+                                .test_support()
                                 .w_full()
                                 .min_h(px(28.0))
                                 .px_1p5()
@@ -569,9 +621,14 @@ fn render_label_picker_popover(
                                 .items_center()
                                 .rounded(px(5.0))
                                 .when(!busy, |el| {
-                                    el.cursor_pointer()
+                                    el.track_focus(&opt_focus)
+                                        .cursor_pointer()
                                         .hover(|s| s.bg(palette.element_hover))
                                         .active(|s| s.bg(palette.element_active))
+                                        .when(opt_focused, |el| {
+                                            el.bg(palette.element_hover)
+                                                .focus_ring_style(window, cx)
+                                        })
                                         .on_click(move |_, _, cx| cb(lname.clone(), !is_on, cx))
                                 })
                                 .child(

@@ -11913,3 +11913,729 @@ fn middle_click_on_code_tab_closes_it(cx: &mut TestAppContext) {
         assert!(win.try_find(("code-tab", 1usize)).is_none());
     });
 }
+
+fn press_key(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle, key: &'static str) {
+    let keystroke = gpui_kit::Keystroke::parse(key).expect("parse keystroke");
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_event(
+            gpui_kit::PlatformInput::KeyDown(gpui_kit::KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui_kit::PlatformInput::KeyUp(gpui_kit::KeyUpEvent { keystroke }),
+            cx,
+        );
+    })
+    .expect("press key");
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn split_button_keyboard_operation(cx: &mut TestAppContext) {
+    use gpui_kit::InteractiveElement as _;
+    use gpui_kit::component::Root;
+    use oxide_app_lib::shared::split_button::{
+        SplitButtonProps, render_split_button, render_split_menu_item,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+    cx.update(|cx| init_app(&core, storage, cx));
+
+    struct SplitHost {
+        focus_handle: gpui_kit::FocusHandle,
+        primary_clicks: usize,
+        selected_option: Option<usize>,
+        menu_open: bool,
+    }
+
+    impl Render for SplitHost {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let entity = cx.entity();
+            let e_main = entity.clone();
+            let e_open = entity.clone();
+            let e_menu = entity.clone();
+
+            div()
+                .size_full()
+                .track_focus(&self.focus_handle)
+                .child(gpui_kit::component::button::Button::new("before-split").label("Before"))
+                .child(render_split_button(
+                    SplitButtonProps {
+                        id_prefix: "test-split".into(),
+                        label: "Merge".into(),
+                        icon: None,
+                        disabled: false,
+                        loading: false,
+                        menu_disabled: false,
+                        risky: false,
+                        tooltip: None,
+                        menu_open: Some(self.menu_open),
+                        on_menu_open_change: Some(Rc::new(move |open, _, cx| {
+                            e_open.update(cx, |this, cx| {
+                                this.menu_open = open;
+                                cx.notify();
+                            });
+                        })),
+                        on_click: Rc::new(move |_, cx| {
+                            e_main.update(cx, |this, cx| {
+                                this.primary_clicks += 1;
+                                cx.notify();
+                            });
+                        }),
+                        menu_content: Rc::new(move |window, cx| {
+                            let e0 = e_menu.clone();
+                            let e1 = e_menu.clone();
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(render_split_menu_item(
+                                    "test-split-opt-0",
+                                    "Squash and merge",
+                                    "Combine all commits",
+                                    true,
+                                    false,
+                                    false,
+                                    Rc::new(move |_, cx| {
+                                        e0.update(cx, |this, cx| {
+                                            this.selected_option = Some(0);
+                                            this.menu_open = false;
+                                            cx.notify();
+                                        });
+                                    }),
+                                    window,
+                                    cx,
+                                ))
+                                .child(render_split_menu_item(
+                                    "test-split-opt-1",
+                                    "Rebase and merge",
+                                    "Add all commits",
+                                    false,
+                                    false,
+                                    false,
+                                    Rc::new(move |_, cx| {
+                                        e1.update(cx, |this, cx| {
+                                            this.selected_option = Some(1);
+                                            this.menu_open = false;
+                                            cx.notify();
+                                        });
+                                    }),
+                                    window,
+                                    cx,
+                                ))
+                                .into_any_element()
+                        }),
+                    },
+                    window,
+                    cx,
+                ))
+        }
+    }
+
+    let view_slot: Rc<RefCell<Option<Entity<SplitHost>>>> = Rc::new(RefCell::new(None));
+    let view_slot_init = Rc::clone(&view_slot);
+    let (handle, _) = open_test_window(cx, 640., 480., move |window, cx| {
+        let view = cx.new(|cx| SplitHost {
+            focus_handle: cx.focus_handle(),
+            primary_clicks: 0,
+            selected_option: None,
+            menu_open: false,
+        });
+        *view_slot_init.borrow_mut() = Some(view.clone());
+        cx.new(|cx| Root::new(view, window, cx))
+    });
+    let view = view_slot.borrow().clone().expect("split host");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let fh = view.read(cx).focus_handle.clone();
+        fh.focus(window, cx);
+    })
+    .expect("init");
+
+    // Tab to "before-split", then Tab to "test-split-main".
+    cx.simulate_keystrokes(handle, "tab tab");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("test-split-main").focused(),
+            Some(true),
+            "Tab must focus SplitButton main action"
+        );
+    })
+    .expect("main focused");
+
+    // Enter and Space activate primary action.
+    press_key(cx, handle, "enter");
+    press_key(cx, handle, "space");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).primary_clicks, 2);
+    })
+    .expect("primary activated");
+
+    // Tab to chevron toggle, Enter opens strategy popover.
+    cx.simulate_keystrokes(handle, "tab");
+    press_key(cx, handle, "enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).menu_open, "Enter on toggle must open popover");
+        assert!(window.try_find("test-split-opt-0").is_some());
+    })
+    .expect("popover opened");
+
+    // Down/Tab navigates to second option, Enter selects it and closes popover.
+    cx.simulate_keystrokes(handle, "down down");
+    press_key(cx, handle, "enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).selected_option, Some(1));
+        assert!(!view.read(cx).menu_open);
+    })
+    .expect("option selected");
+
+    // Re-open with Space, then Escape dismisses and restores focus to toggle.
+    press_key(cx, handle, "space");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).menu_open);
+    })
+    .expect("reopened");
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!view.read(cx).menu_open);
+        assert_eq!(
+            window.find("test-split-toggle").focused(),
+            Some(true),
+            "Escape must restore focus to SplitButton toggle"
+        );
+    })
+    .expect("escape restored");
+}
+
+#[gpui_kit::test]
+fn popup_menu_keyboard_space_and_escape_restore(cx: &mut TestAppContext) {
+    use gpui_kit::component::Root;
+    use gpui_kit::component::button::Button;
+    use gpui_kit::component::menu::ContextMenuExt as _;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+    cx.update(|cx| init_app(&core, storage, cx));
+
+    struct MenuHost {
+        trigger_focus: gpui_kit::FocusHandle,
+        activated: Vec<&'static str>,
+    }
+
+    impl Render for MenuHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let entity = cx.entity();
+            div().size_full().child(
+                Button::new("menu-trigger")
+                    .label("Open Menu")
+                    .track_focus(&self.trigger_focus)
+                    .context_menu(move |menu, _, _| {
+                        let e1 = entity.clone();
+                        let e2 = entity.clone();
+                        menu.item(context_menu_item(
+                            "ctx-first",
+                            "First action",
+                            Some(IconName::Check),
+                            true,
+                            move |_, _, cx| {
+                                e1.update(cx, |this, _| this.activated.push("first"));
+                            },
+                        ))
+                        .item(context_menu_item(
+                            "ctx-second",
+                            "Second action",
+                            None,
+                            true,
+                            move |_, _, cx| {
+                                e2.update(cx, |this, _| this.activated.push("second"));
+                            },
+                        ))
+                    }),
+            )
+        }
+    }
+
+    let view_slot: Rc<RefCell<Option<Entity<MenuHost>>>> = Rc::new(RefCell::new(None));
+    let view_slot_init = Rc::clone(&view_slot);
+    let (handle, _) = open_test_window(cx, 640., 480., move |window, cx| {
+        let view = cx.new(|cx| MenuHost {
+            trigger_focus: cx.focus_handle().tab_stop(true),
+            activated: Vec::new(),
+        });
+        *view_slot_init.borrow_mut() = Some(view.clone());
+        cx.new(|cx| Root::new(view, window, cx))
+    });
+    let view = view_slot.borrow().clone().expect("menu host");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let fh = view.read(cx).trigger_focus.clone();
+        fh.focus(window, cx);
+        window.render_frame(cx);
+        // Open context menu via right-click at trigger center (no mouse click on menu items).
+        let center = window.find("menu-trigger").bounds().center();
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                position: center,
+                pressed_button: None,
+                modifiers: Default::default(),
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+                button: MouseButton::Right,
+                position: center,
+                click_count: 1,
+                modifiers: Default::default(),
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+                button: MouseButton::Right,
+                position: center,
+                click_count: 1,
+                modifiers: Default::default(),
+            }),
+            cx,
+        );
+    })
+    .expect("dispatch right click");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("popup-menu").is_some());
+        assert_eq!(
+            window.find("popup-menu").focused(),
+            Some(true),
+            "PopupMenu must receive focus on open"
+        );
+    })
+    .expect("menu opened");
+
+    // Down twice -> second item, Space activates it.
+    cx.simulate_keystrokes(handle, "down down space");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).activated, vec!["second"]);
+        assert!(window.try_find("popup-menu").is_none());
+        assert_eq!(
+            window.find("menu-trigger").focused(),
+            Some(true),
+            "Focus must restore to trigger after activation"
+        );
+    })
+    .expect("space activated");
+
+    // Re-open context menu and dismiss with Escape -> restores focus to trigger.
+    cx.update_window(handle, |_, window, cx| {
+        let center = window.find("menu-trigger").bounds().center();
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                position: center,
+                pressed_button: None,
+                modifiers: Default::default(),
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+                button: MouseButton::Right,
+                position: center,
+                click_count: 1,
+                modifiers: Default::default(),
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+                button: MouseButton::Right,
+                position: center,
+                click_count: 1,
+                modifiers: Default::default(),
+            }),
+            cx,
+        );
+    })
+    .expect("reopen dispatch");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("popup-menu").is_some());
+    })
+    .expect("reopened");
+
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("popup-menu").is_none());
+        assert_eq!(
+            window.find("menu-trigger").focused(),
+            Some(true),
+            "Escape must restore focus to trigger"
+        );
+    })
+    .expect("escape restored");
+}
+
+#[gpui_kit::test]
+fn popover_keyboard_navigation_and_escape_restore(cx: &mut TestAppContext) {
+    use gpui_kit::InteractiveElement as _;
+    use gpui_kit::component::Root;
+    use gpui_kit::component::button::Button;
+    use gpui_kit::component::popover::Popover;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+    cx.update(|cx| init_app(&core, storage, cx));
+
+    struct PopoverHost {
+        focus_handle: gpui_kit::FocusHandle,
+        popover_focus: gpui_kit::FocusHandle,
+        picked: Option<&'static str>,
+    }
+
+    impl Render for PopoverHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let entity = cx.entity();
+            let pop_focus = self.popover_focus.clone();
+            div().size_full().track_focus(&self.focus_handle).child(
+                Popover::new("test-popover")
+                    .track_focus(&self.popover_focus)
+                    .trigger(Button::new("pop-trigger").label("Filter"))
+                    .content(move |_, _, _| {
+                        let e1 = entity.clone();
+                        let e2 = entity.clone();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .track_focus(&pop_focus)
+                            .on_key_down(|ev, window, cx| match ev.keystroke.key.as_str() {
+                                "down" => {
+                                    window.focus_next(cx);
+                                    cx.stop_propagation();
+                                }
+                                "up" => {
+                                    window.focus_prev(cx);
+                                    cx.stop_propagation();
+                                }
+                                _ => {}
+                            })
+                            .child(Button::new("pop-opt-a").label("Alpha").on_click(
+                                move |_, _, cx| {
+                                    e1.update(cx, |this, _| this.picked = Some("alpha"));
+                                },
+                            ))
+                            .child(Button::new("pop-opt-b").label("Beta").on_click(
+                                move |_, _, cx| {
+                                    e2.update(cx, |this, _| this.picked = Some("beta"));
+                                },
+                            ))
+                    }),
+            )
+        }
+    }
+
+    let view_slot: Rc<RefCell<Option<Entity<PopoverHost>>>> = Rc::new(RefCell::new(None));
+    let view_slot_init = Rc::clone(&view_slot);
+    let (handle, _) = open_test_window(cx, 640., 480., move |window, cx| {
+        let view = cx.new(|cx| PopoverHost {
+            focus_handle: cx.focus_handle(),
+            popover_focus: cx.focus_handle(),
+            picked: None,
+        });
+        *view_slot_init.borrow_mut() = Some(view.clone());
+        cx.new(|cx| Root::new(view, window, cx))
+    });
+    let view = view_slot.borrow().clone().expect("popover host");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let fh = view.read(cx).focus_handle.clone();
+        fh.focus(window, cx);
+    })
+    .expect("init");
+
+    // Tab to trigger, Enter opens popover, Tab/Down navigates to second option, Enter activates.
+    cx.simulate_keystrokes(handle, "tab");
+    press_key(cx, handle, "enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("pop-opt-a").is_some());
+    })
+    .expect("popover opened");
+
+    cx.simulate_keystrokes(handle, "down down");
+    press_key(cx, handle, "enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).picked, Some("beta"));
+    })
+    .expect("option activated");
+
+    // Escape closes popover and restores focus to trigger.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("pop-opt-a").is_none());
+        assert_eq!(
+            window.find("pop-trigger").focused(),
+            Some(true),
+            "Escape must restore focus to Popover trigger"
+        );
+    })
+    .expect("escape restored");
+}
+
+#[gpui_kit::test]
+fn dialog_traps_tab_activates_enter_and_restores_focus_on_escape(cx: &mut TestAppContext) {
+    use gpui_kit::component::Root;
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::component::button::Button;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+    cx.update(|cx| init_app(&core, storage, cx));
+
+    struct DialogHost {
+        trigger_focus: gpui_kit::FocusHandle,
+        confirmed: usize,
+    }
+
+    impl Render for DialogHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let entity = cx.entity();
+            div()
+                .size_full()
+                .child(Button::new("outside-btn").label("Outside"))
+                .child(
+                    Button::new("open-dlg-btn")
+                        .label("Open Dialog")
+                        .track_focus(&self.trigger_focus)
+                        .on_click(move |_, window, cx| {
+                            let e_ok = entity.clone();
+                            window.open_alert_dialog(cx, move |alert, _, _| {
+                                let e_ok = e_ok.clone();
+                                alert
+                                    .title("Confirm action")
+                                    .description("Proceed?")
+                                    .confirm()
+                                    .ok_text("Confirm")
+                                    .on_ok(move |_, _, cx| {
+                                        e_ok.update(cx, |this, _| this.confirmed += 1);
+                                        true
+                                    })
+                            });
+                        }),
+                )
+        }
+    }
+
+    let view_slot: Rc<RefCell<Option<Entity<DialogHost>>>> = Rc::new(RefCell::new(None));
+    let view_slot_init = Rc::clone(&view_slot);
+    let (handle, _) = open_test_window(cx, 640., 480., move |window, cx| {
+        let view = cx.new(|cx| DialogHost {
+            trigger_focus: cx.focus_handle().tab_stop(true),
+            confirmed: 0,
+        });
+        *view_slot_init.borrow_mut() = Some(view.clone());
+        cx.new(|cx| Root::new(view, window, cx))
+    });
+    let view = view_slot.borrow().clone().expect("dialog host");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let fh = view.read(cx).trigger_focus.clone();
+        fh.focus(window, cx);
+        window.render_frame(cx);
+    })
+    .expect("init");
+
+    // Enter on open-dlg-btn opens dialog.
+    press_key(cx, handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+    })
+    .expect("dialog opened");
+
+    // Tab several times; focus must NEVER leave the dialog to outside-btn or open-dlg-btn.
+    for _ in 0..5 {
+        cx.simulate_keystrokes(handle, "tab");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_ne!(
+                window.find("outside-btn").focused(),
+                Some(true),
+                "Tab must be trapped inside dialog"
+            );
+            assert_ne!(
+                window.find("open-dlg-btn").focused(),
+                Some(true),
+                "Tab must not escape back to trigger while dialog is open"
+            );
+        })
+        .expect("tab trapped");
+    }
+
+    // Escape cancels dialog and restores focus to open-dlg-btn.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+        assert_eq!(
+            window.find("open-dlg-btn").focused(),
+            Some(true),
+            "Escape must restore focus to triggering button"
+        );
+    })
+    .expect("escape restored");
+
+    // Re-open with Space, press Enter to activate primary Confirm action.
+    press_key(cx, handle, "space");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+    })
+    .expect("reopened");
+
+    press_key(cx, handle, "enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+        assert_eq!(view.read(cx).confirmed, 1);
+        assert_eq!(window.find("open-dlg-btn").focused(), Some(true));
+    })
+    .expect("enter confirmed");
+}
+
+#[gpui_kit::test]
+fn code_workbench_popovers_and_unsaved_dialog_keyboard_flow(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+
+    // Make file dirty by typing into the focused editor, trigger request_close_tab -> Unsaved changes dialog.
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().expect("editor").clone();
+        editor.update(cx, |s, cx| s.focus(win, cx));
+        win.render_frame(cx);
+    });
+    window.simulate_input("x");
+    window.run_until_parked();
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.request_close_tab("main.rs", win, cx);
+        });
+        win.render_frame(cx);
+        assert!(win.has_active_dialog(cx));
+    });
+
+    // Tab stays trapped inside the Unsaved changes dialog (never reaches code-editor-view).
+    for _ in 0..4 {
+        window.simulate_keystrokes("tab");
+        window.update(|win, cx| {
+            win.render_frame(cx);
+            assert!(win.has_active_dialog(cx));
+        });
+    }
+
+    // Escape cancels the Unsaved changes dialog and keeps the tab open.
+    window.simulate_keystrokes("escape");
+    window
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    window.run_until_parked();
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(!win.has_active_dialog(cx));
+        assert!(win.try_find("code-editor-view").is_some());
+    });
+
+    // Re-open Unsaved changes dialog and press Enter -> activates Save & Close.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.request_close_tab("main.rs", win, cx);
+        });
+        win.render_frame(cx);
+        assert!(win.has_active_dialog(cx));
+    });
+
+    let enter = gpui_kit::Keystroke::parse("enter").expect("enter");
+    window.update(|win, cx| {
+        win.dispatch_event(
+            gpui_kit::PlatformInput::KeyDown(gpui_kit::KeyDownEvent {
+                keystroke: enter.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        win.dispatch_event(
+            gpui_kit::PlatformInput::KeyUp(gpui_kit::KeyUpEvent { keystroke: enter }),
+            cx,
+        );
+    });
+    window
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    window.run_until_parked();
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(!win.has_active_dialog(cx));
+        assert!(
+            win.try_find("code-editor-view").is_none(),
+            "Enter on Unsaved changes dialog must Save & Close"
+        );
+    });
+}

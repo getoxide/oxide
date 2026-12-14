@@ -25,7 +25,8 @@ use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, InteractiveElementExt as _,
-    Selectable as _, Sizable as _, Size, StyledExt as _, WindowExt as _, h_flex, v_flex,
+    Selectable as _, Sizable as _, Size, StyledExt as _, ThemeStyled as _, WindowExt as _, h_flex,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -3315,10 +3316,14 @@ impl CodeWorkbenchView {
 
         let dialog_id = Rc::new(Cell::new(None));
         let dialog_id_build = Rc::clone(&dialog_id);
+        let entity_ok = entity.clone();
+        let path_for_ok = path_for_save.clone();
         let opened_id = window.open_alert_dialog(cx, move |dialog, _, _| {
             let es = entity.clone();
             let ed = entity.clone();
+            let eok = entity_ok.clone();
             let ps = path_for_save.clone();
+            let pok = path_for_ok.clone();
             let pd = path_for_discard.clone();
             let id_cancel = Rc::clone(&dialog_id_build);
             let id_discard = Rc::clone(&dialog_id_build);
@@ -3328,6 +3333,12 @@ impl CodeWorkbenchView {
                 .description(format!(
                     "\"{file_name}\" has unsaved changes. Save before closing?"
                 ))
+                .on_ok(move |_, window, cx| {
+                    eok.update(cx, |this, cx| {
+                        this.save_file(&pok, true, window, cx);
+                    });
+                    true
+                })
                 .footer(
                     h_flex()
                         .gap(px(8.0))
@@ -6595,6 +6606,16 @@ impl Render for CodeWorkbenchView {
             ),
             _ => (None, None),
         };
+        let indent_popover_focus = window
+            .use_keyed_state("code-indentation-popover-focus", cx, |_, cx| {
+                cx.focus_handle()
+            })
+            .read(cx)
+            .clone();
+        let lang_popover_focus = window
+            .use_keyed_state("code-language-popover-focus", cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone();
         let theme = cx.theme();
         let palette = OxideTheme::read(cx).palette;
         let active_tab = self.active_tab();
@@ -7770,8 +7791,10 @@ impl Render for CodeWorkbenchView {
                             })
                             .when(active_shows_editor, |el| {
                                 el.child(
-                                div().flex_none().child(
+                                div().flex_none().child({
+                                    let indent_popover_focus_content = indent_popover_focus.clone();
                                     Popover::new("code-indentation-popover")
+                                        .track_focus(&indent_popover_focus)
                                         .open(self.indentation_popover_open)
                                         .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                                             this.indentation_popover_open = *open;
@@ -7789,6 +7812,20 @@ impl Render for CodeWorkbenchView {
                                             v_flex()
                                                 .w(px(210.))
                                                 .gap_2()
+                                                .track_focus(&indent_popover_focus_content)
+                                                .on_key_down(|ev, window, cx| {
+                                                    match ev.keystroke.key.as_str() {
+                                                        "down" | "right" => {
+                                                            window.focus_next(cx);
+                                                            cx.stop_propagation();
+                                                        }
+                                                        "up" | "left" => {
+                                                            window.focus_prev(cx);
+                                                            cx.stop_propagation();
+                                                        }
+                                                        _ => {}
+                                                    }
+                                                })
                                                 .child(
                                                     div()
                                                         .text_xs()
@@ -7868,8 +7905,8 @@ impl Render for CodeWorkbenchView {
                                                         }),
                                                     ),
                                                 )
-                                        }),
-                                ),
+                                        })
+                                }),
                                 )
                             })
                             .when_some(active_line_ending, |el, ending| {
@@ -7896,7 +7933,9 @@ impl Render for CodeWorkbenchView {
                     .right(
                         h_flex().flex_none().items_center().when(!active_is_raster, |row| row.child({
                             let installing = self.installing_language.is_some();
+                            let lang_popover_focus_content = lang_popover_focus.clone();
                             Popover::new("code-language-popover")
+                                    .track_focus(&lang_popover_focus)
                                     .open(self.language_popover_open)
                                     .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                                         this.language_popover_open = *open;
@@ -7911,7 +7950,7 @@ impl Render for CodeWorkbenchView {
                                             .icon(LucideIcon::Code)
                                             .label(lang_btn_text),
                                     )
-                                    .content(move |_, _, cx| {
+                                    .content(move |_, window, cx| {
                                         let palette = OxideTheme::read(cx).palette;
                                         let mono_font = cx.theme().mono_font_family.clone();
                                         let srv_snap = srv_state_snapshot.clone();
@@ -7945,12 +7984,41 @@ impl Render for CodeWorkbenchView {
                                                             .max_h(px(208.))
                                                             .overflow_y_scrollbar()
                                                             .gap(px(2.))
+                                                            .track_focus(&lang_popover_focus_content)
+                                                            .on_key_down(|ev, window, cx| {
+                                                                match ev.keystroke.key.as_str() {
+                                                                    "down" => {
+                                                                        window.focus_next(cx);
+                                                                        cx.stop_propagation();
+                                                                    }
+                                                                    "up" => {
+                                                                        window.focus_prev(cx);
+                                                                        cx.stop_propagation();
+                                                                    }
+                                                                    _ => {}
+                                                                }
+                                                            })
                                                             .children(ALL_EDITOR_LANGUAGES.iter().enumerate().map(
                                                                 |(idx, &lang)| {
                                                                     let is_cur = lang == cur_l;
                                                                     let v_set = v_lang.clone();
+                                                                    let lang_focus = window
+                                                                        .use_keyed_state(
+                                                                            ("lang-mode-focus", idx),
+                                                                            cx,
+                                                                            |_, cx| {
+                                                                                cx.focus_handle()
+                                                                                    .tab_stop(true)
+                                                                            },
+                                                                        )
+                                                                        .read(cx)
+                                                                        .clone();
+                                                                    let lang_focused =
+                                                                        lang_focus.is_focused(window);
                                                                     h_flex()
                                                                         .id(("lang-mode", idx))
+                                                                        .test_support()
+                                                                        .track_focus(&lang_focus)
                                                                         .w_full()
                                                                         .h(px(28.))
                                                                         .px(px(8.))
@@ -7975,6 +8043,10 @@ impl Render for CodeWorkbenchView {
                                                                                     s.bg(palette.element_active)
                                                                                         .text_color(palette.text_bright)
                                                                                 })
+                                                                        })
+                                                                        .when(lang_focused, |el| {
+                                                                            el.bg(palette.element_hover)
+                                                                                .focus_ring_style(window, cx)
                                                                         })
                                                                         .child(language_display_label(lang))
                                                                         .when(is_cur, |el| {

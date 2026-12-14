@@ -1012,6 +1012,21 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         }
     }
 
+    // `gpui-kit` binds `enter` on `PopupMenu` to `Confirm`; also allow `space` to activate items.
+    let popup_menu = KeyBindingContextPredicate::parse("PopupMenu")
+        .ok()
+        .map(Rc::new);
+    if let Ok(binding) = KeyBinding::load(
+        "space",
+        Box::new(gpui_kit::base::actions::Confirm { secondary: false }),
+        popup_menu,
+        false,
+        None,
+        cx,
+    ) {
+        bindings.push(binding);
+    }
+
     for spec in SHORTCUT_SPECS {
         let raw = shortcuts.binding(spec.id);
         let Some(parsed) = ParsedShortcut::parse(raw) else {
