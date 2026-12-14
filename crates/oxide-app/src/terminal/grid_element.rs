@@ -2552,10 +2552,7 @@ pub fn url_at_cell(screen: &mut vt100::Screen, row: u32, col: u16) -> Option<Str
         let raw_end = start + url_end_offset(&joined[start..]);
         let candidate = trim_trailing_url_punctuation(&joined[start..raw_end]);
         let end = start + candidate.len();
-        if target >= start
-            && target < end
-            && (candidate.starts_with("https://") || candidate.starts_with("http://"))
-        {
+        if target >= start && target < end && oxide_core::validate_terminal_url(candidate).is_ok() {
             return Some(candidate.to_string());
         }
         search_from = raw_end.max(start + 1);
@@ -2586,7 +2583,7 @@ pub fn file_path_at_cell(screen: &mut vt100::Screen, row: u32, col: u16) -> Opti
     let trimmed = raw
         .trim_end_matches([',', ';', '.', ':'])
         .trim_matches(['"', '\'', '`', '(', ')', '[', ']', '<', '>']);
-    if trimmed.is_empty() || trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    if trimmed.is_empty() || trimmed.contains("://") {
         return None;
     }
     let stripped = strip_line_col_suffix(trimmed);
@@ -3587,6 +3584,7 @@ mod tests {
         let mut parser = vt100::Parser::new(nz(6), nz(60), 0);
         parser.process(b"error at ./src/main.rs:42:10 in \"crates/app/lib.rs\",\r\n");
         parser.process(b"see https://oxide.dev or just hello\r\n");
+        parser.process(b"empty https:// http:// file:// ftp://example.com\r\n");
         let mut screen = parser.screen().clone();
 
         assert_eq!(
@@ -3599,6 +3597,13 @@ mod tests {
         );
         assert_eq!(file_path_at_cell(&mut screen, 1, 8), None);
         assert_eq!(file_path_at_cell(&mut screen, 1, 31), None);
+        assert_eq!(file_path_at_cell(&mut screen, 2, 8), None);
+        assert_eq!(file_path_at_cell(&mut screen, 2, 17), None);
+        assert_eq!(file_path_at_cell(&mut screen, 2, 25), None);
+        assert_eq!(file_path_at_cell(&mut screen, 2, 34), None);
+        assert_eq!(url_at_cell(&mut screen, 2, 8), None);
+        assert_eq!(url_at_cell(&mut screen, 2, 17), None);
+        assert_eq!(url_at_cell(&mut screen, 2, 25), None);
     }
 
     #[test]
