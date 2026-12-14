@@ -69,8 +69,8 @@ use super::grid_element::{
 use super::history_modal::{TerminalHistoryModal, deduplicate_history};
 use super::sidebar_entries::readable_path;
 use super::ssh::{
-    SSH_TARGET_LIMIT, SshClassification, classify_ssh_command, is_ssh_process, sanitize_ssh_label,
-    sanitize_ssh_title,
+    SSH_TARGET_LIMIT, SshClassification, classify_ssh_command, is_interactive_ssh_programs,
+    sanitize_ssh_label, sanitize_ssh_title,
 };
 use super::status::{self, Report, Reports, TerminalStatus};
 use crate::assets::LucideIcon;
@@ -1935,7 +1935,7 @@ impl TerminalSessionView {
                 classify_ssh_command(&self.running_command),
                 SshClassification::NotSsh
             )
-            && programs.iter().any(|program| is_ssh_process(program))
+            && is_interactive_ssh_programs(programs)
         {
             let target = sanitize_ssh_label(&self.running_command, SSH_TARGET_LIMIT);
             let target = if target.is_empty() {
@@ -7688,6 +7688,8 @@ mod tests {
             "ssh -N -L 8080:localhost:80 host",
             "ssh -G host",
             "ssh -V",
+            "scp local.txt user@host:/tmp/",
+            "rsync -avz src/ user@host:/dst/",
         ] {
             view.update(window, |v, cx| start_block(v, cmd, cx));
             window.run_until_parked();
@@ -7697,6 +7699,23 @@ mod tests {
             });
             end_block(&view, window, cmd, 0);
         }
+    }
+
+    #[gpui_kit::test]
+    async fn scp_foreground_process_with_ssh_child_stays_inline(cx: &mut gpui_kit::TestAppContext) {
+        let (view, window, _) = view_reporting_running(cx);
+        view.update(window, |v, cx| start_block(v, "mycp", cx));
+        feed(&view, window, "local.txt 100% 128KB\r\n");
+
+        view.update(window, |v, cx| {
+            v.learn_foreground_programs("blk-mycp", &["scp".to_string(), "ssh".to_string()], cx);
+        });
+        window.run_until_parked();
+
+        view.read_with(window, |v, _| {
+            assert!(!v.is_fullscreen_viewport());
+            assert!(v.ssh_session.is_none());
+        });
     }
 
     #[gpui_kit::test]
