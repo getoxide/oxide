@@ -2505,7 +2505,7 @@ impl PullRequestsSurface {
         };
         let badge = render_state_badge(badge_id.into(), phase, cx);
 
-        // Laid out like the detail header: state, author and age, then the title, then the branches.
+        // State, number, author and age, then the title, then the branches.
         let row_body = v_flex()
             .w_full()
             .p_3()
@@ -2519,6 +2519,15 @@ impl PullRequestsSurface {
                     .text_xs()
                     .text_color(palette.text_muted)
                     .child(badge)
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("pr-row-{number}-number")))
+                            .test_support()
+                            .flex_shrink_0()
+                            .font_family(mono_font)
+                            .text_color(palette.text_disabled)
+                            .child(format!("#{number}")),
+                    )
                     .child(
                         h_flex()
                             .flex_1()
@@ -2548,25 +2557,14 @@ impl PullRequestsSurface {
                     }),
             )
             .child(
-                v_flex()
+                div()
+                    .id(SharedString::from(format!("pr-row-{number}-title")))
+                    .test_support()
                     .w_full()
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("pr-row-{number}-title")))
-                            .test_support()
-                            .w_full()
-                            .text_base()
-                            .font_semibold()
-                            .text_color(palette.text_bright)
-                            .child(pr.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .font_family(mono_font)
-                            .text_xs()
-                            .text_color(palette.text_disabled)
-                            .child(format!("#{number}")),
-                    ),
+                    .text_base()
+                    .font_semibold()
+                    .text_color(palette.text_bright)
+                    .child(pr.title.clone()),
             )
             // Full names on one line, which scrolls sideways when it does not fit. A vertical
             // wheel over it still scrolls the list.
@@ -4838,6 +4836,12 @@ mod tests {
             let state = window.find("pr-row-1-state").bounds();
             let title = window.find("pr-row-1-title").bounds();
             assert!(state.bottom() <= title.top(), "state sits above the title");
+            let number = window.find("pr-row-1-number").bounds();
+            assert!(number.left() >= state.right(), "number follows the state");
+            assert!(
+                number.bottom() <= title.top(),
+                "number shares the state row"
+            );
             assert!(
                 title.size.width > card.size.width - px(40.),
                 "title uses the full card width"
