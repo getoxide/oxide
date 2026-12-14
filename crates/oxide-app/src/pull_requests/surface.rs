@@ -45,6 +45,7 @@ use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core};
 use crate::shared::avatar::render_avatar;
 use crate::shared::github_cache::GithubProjectCache;
+use crate::shared::github_link_drag::{DraggedGithubLink, GithubLinkDragExt as _};
 use crate::shared::images::GithubImageCache;
 use crate::shared::loading::{
     ButtonLoadingExt as _, GithubListSkeletonKind, MaterialSpinner, render_compact_spinner,
@@ -2610,6 +2611,9 @@ impl PullRequestsSurface {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_detail(number, cx);
                     }))
+                    .draggable_github_link(DraggedGithubLink::pull_request(
+                        number, &pr.title, &pr.url,
+                    ))
                     .child(row_body)
                     .when_some(merged_info, |card, (merged_at, duration)| {
                         card.child(render_merged_countdown_bar(
@@ -4318,6 +4322,8 @@ impl PullRequestsSurface {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::github_link_drag::DraggedGithubLink;
+    use crate::shared::github_link_drag::test_support::drag_onto_probe;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{Bounds, WindowBounds, WindowOptions, size};
     use oxide_core::Core;
@@ -4404,6 +4410,44 @@ mod tests {
             std::task::Poll::Pending => panic!("open_window task did not finish"),
         };
         (temp, handle, surface)
+    }
+
+    #[gpui_kit::test]
+    fn dragging_a_pull_request_row_carries_its_url_without_opening_it(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (_temp, handle, surface) = setup_surface(cx);
+
+        cx.update_window(handle, |_, window, cx| {
+            let mut pr = sample_pr(10, "PR Ten");
+            pr.url = "https://github.com/org/repo/pull/10".to_string();
+            GithubProjectCache::try_entity(cx)
+                .expect("cache global")
+                .update(cx, |cache, _| {
+                    cache.put_state(
+                        1,
+                        IssuesState {
+                            availability: GithubAvailability::Ready,
+                            guidance: None,
+                        },
+                    );
+                    cache.put_prs_list(1, (false, String::new()), vec![pr]);
+                });
+            surface.update(cx, |s, cx| s.set_project(Some(1), cx));
+
+            let dropped = drag_onto_probe(surface.clone(), "pr-row-10", window, cx);
+
+            assert_eq!(
+                dropped,
+                Some(DraggedGithubLink::pull_request(
+                    10,
+                    "PR Ten",
+                    "https://github.com/org/repo/pull/10"
+                ))
+            );
+            assert!(window.try_find("pr-row-10").is_some());
+        })
+        .expect("update window");
     }
 
     #[gpui_kit::test]
