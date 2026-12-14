@@ -186,10 +186,15 @@ impl WorkspaceShell {
                     cv.update(cx, |v, cx| v.focus(window, cx));
                 }
             }
-            FocusLandmark::RightDock => match self.model.read(cx).active_tool {
-                RightTool::Issues => self.issues_view.update(cx, |iv, cx| iv.focus(window, cx)),
-                RightTool::PullRequests => self.prs_view.update(cx, |pv, cx| pv.focus(window, cx)),
-            },
+            FocusLandmark::RightDock => {
+                self.right_dock_keyboard_focus_visible = true;
+                match self.model.read(cx).active_tool {
+                    RightTool::Issues => self.issues_view.update(cx, |iv, cx| iv.focus(window, cx)),
+                    RightTool::PullRequests => {
+                        self.prs_view.update(cx, |pv, cx| pv.focus(window, cx))
+                    }
+                }
+            }
             FocusLandmark::Settings => {
                 self.settings_view.update(cx, |sv, cx| sv.focus(window, cx));
             }
@@ -245,6 +250,7 @@ impl WorkspaceShell {
     ) {
         self.model
             .update(cx, |m, cx| m.select_tool(RightTool::Issues, cx));
+        self.right_dock_keyboard_focus_visible = true;
         self.issues_view.update(cx, |iv, cx| iv.focus(window, cx));
     }
 
@@ -256,6 +262,7 @@ impl WorkspaceShell {
     ) {
         self.model
             .update(cx, |m, cx| m.select_tool(RightTool::PullRequests, cx));
+        self.right_dock_keyboard_focus_visible = true;
         self.prs_view.update(cx, |pv, cx| pv.focus(window, cx));
     }
 

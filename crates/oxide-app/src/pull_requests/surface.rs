@@ -4313,8 +4313,8 @@ impl PullRequestsSurface {
                                 }
                             }))
                             .on_click(cx.listener(|this, ev: &gpui_kit::ClickEvent, window, cx| {
-                                this.toggle_checks(window, cx);
                                 if matches!(ev, gpui_kit::ClickEvent::Mouse(_)) {
+                                    this.toggle_checks(window, cx);
                                     this.focus_handle.focus(window, cx);
                                 }
                             }))
@@ -4950,9 +4950,9 @@ impl PullRequestsSurface {
                     }))
                     .on_click(
                         cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.copy_branch(id_for_click.clone(), &branch_owned, cx);
                             if matches!(ev, gpui_kit::ClickEvent::Mouse(_)) {
+                                cx.stop_propagation();
+                                this.copy_branch(id_for_click.clone(), &branch_owned, cx);
                                 this.focus_handle.focus(window, cx);
                             }
                         }),

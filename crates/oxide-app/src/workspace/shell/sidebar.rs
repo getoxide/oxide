@@ -308,7 +308,14 @@ impl WorkspaceShell {
             && !visible.is_empty()
             && self.renaming_tab.is_none()
         {
-            self.focus_terminals_view_row(window, cx);
+            if std::mem::take(&mut self.sidebar_mouse_clicked) {
+                self.sidebar_keyboard_focus_visible = false;
+                self.focus_active_terminal(window, cx);
+            } else {
+                self.focus_terminals_view_row(window, cx);
+            }
+        } else {
+            self.sidebar_mouse_clicked = false;
         }
     }
 
@@ -1562,6 +1569,16 @@ impl WorkspaceShell {
                     .id("sidebar-terminals")
                     .test_support()
                     .track_focus(&self.terminals_focus_handle)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.sidebar_mouse_clicked = true;
+                            if this.sidebar_keyboard_focus_visible {
+                                this.sidebar_keyboard_focus_visible = false;
+                                cx.notify();
+                            }
+                        }),
+                    )
                     .on_key_down(cx.listener(Self::on_terminals_view_key_down))
                     .w_full()
                     .flex_1()

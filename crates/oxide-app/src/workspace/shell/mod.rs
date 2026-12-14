@@ -130,6 +130,8 @@ pub struct WorkspaceShell {
     terminals_scroll_handle: ScrollHandle,
     sidebar_focused_item: Option<SidebarFocusItem>,
     sidebar_keyboard_focus_visible: bool,
+    sidebar_mouse_clicked: bool,
+    right_dock_keyboard_focus_visible: bool,
     sidebar_row_focus_handles: HashMap<SidebarFocusItem, FocusHandle>,
     group_new_focus_handles: HashMap<u32, FocusHandle>,
     pending_sidebar_scroll: Option<SidebarFocusItem>,
@@ -337,6 +339,8 @@ impl WorkspaceShell {
             terminals_scroll_handle: ScrollHandle::new(),
             sidebar_focused_item: None,
             sidebar_keyboard_focus_visible: false,
+            sidebar_mouse_clicked: false,
+            right_dock_keyboard_focus_visible: false,
             sidebar_row_focus_handles: HashMap::new(),
             group_new_focus_handles: HashMap::new(),
             pending_sidebar_scroll: None,
@@ -1484,6 +1488,11 @@ impl WorkspaceShell {
         let prs_tab_focused = self.prs_tab_focus_handle.is_focused(window);
         let issues_tab_fh_for_prs = self.issues_tab_focus_handle.clone();
         let prs_tab_fh_for_issues = self.prs_tab_focus_handle.clone();
+        let show_right_dock_ring = self.right_dock_keyboard_focus_visible
+            && match active_tool {
+                RightTool::Issues => self.issues_view.read(cx).focus_handle().is_focused(window),
+                RightTool::PullRequests => self.prs_view.read(cx).focus_handle().is_focused(window),
+            };
 
         v_flex()
             .id("workspace-tools-dock")
@@ -1493,6 +1502,21 @@ impl WorkspaceShell {
             .h_full()
             .flex_shrink_0()
             .bg(cx.theme().background)
+            .border_1()
+            .border_color(if show_right_dock_ring {
+                palette.focus_ring
+            } else {
+                cx.theme().transparent
+            })
+            .on_mouse_down(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.right_dock_keyboard_focus_visible {
+                        this.right_dock_keyboard_focus_visible = false;
+                        cx.notify();
+                    }
+                }),
+            )
             .child(
                 h_flex()
                     .w_full()
