@@ -318,6 +318,14 @@ impl PrDetailTab {
         }
     }
 
+    fn icon(self) -> LucideIcon {
+        match self {
+            Self::Overview => LucideIcon::ListChecks,
+            Self::Description => LucideIcon::BookMarked,
+            Self::Conversation => LucideIcon::MessageSquare,
+        }
+    }
+
     fn id(self) -> &'static str {
         match self {
             Self::Overview => "pr-tab-overview",
@@ -2971,6 +2979,7 @@ impl PullRequestsSurface {
                         .test_support()
                         .gap_1p5()
                         .items_center()
+                        .child(Icon::new(tab.icon()).size(px(14.0)))
                         .child(tab.label())
                         .when(tab == PrDetailTab::Conversation && count > 0, |row| {
                             row.child(
