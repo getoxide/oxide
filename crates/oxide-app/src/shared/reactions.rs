@@ -148,10 +148,16 @@ pub fn render_reaction_bar(
         row = row.child(
             Popover::new(pop_id)
                 .trigger(
+                    // GitHub's round, outlined "add reaction" button.
                     Button::new(trigger_id)
                         .ghost()
                         .xsmall()
+                        .size(px(26.0))
                         .rounded_full()
+                        .border_1()
+                        .border_color(palette.element_border)
+                        .bg(palette.surface)
+                        .text_color(palette.text_muted)
                         .icon(LucideIcon::FaceSlightlySmiling)
                         .tooltip("Add reaction"),
                 )
