@@ -23,6 +23,8 @@ actions!(
         ToggleSidebar,
         ToggleTools,
         NewTerminalPicker,
+        PickerGithubHome,
+        PickerGithubEnd,
         NewTerminal,
         CloseTerminal,
         PreviousTerminal,
@@ -1127,6 +1129,9 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
             bindings.push(binding);
         }
     }
+
+    bindings.push(KeyBinding::new("home", PickerGithubHome, Some("Input")));
+    bindings.push(KeyBinding::new("end", PickerGithubEnd, Some("Input")));
 
     let quit_predicate = if cfg!(target_os = "macos") {
         None

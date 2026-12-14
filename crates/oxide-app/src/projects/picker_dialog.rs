@@ -6,11 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dialog::DialogId;
+use gpui_kit::component::dialog::{Cancel, Confirm, DialogId};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, Size, StyledExt as _, WindowExt as _, h_flex,
-    scroll::ScrollableElement as _, v_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, Size, StyledExt as _, ThemeStyled as _,
+    WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::{
     App, AppContext as _, AsyncApp, Context, Entity, FocusHandle, Focusable as _,
@@ -24,8 +24,9 @@ use super::picker_search::{
     PaletteActionId, PickerRow, initial_highlight, match_actions, move_highlight, picker_rows,
 };
 use crate::assets::LucideIcon;
-use crate::bridge::{CoreGlobal, run_core};
+use crate::bridge::{CoreGlobal, run_core, run_core_in};
 use crate::shared::loading::{ButtonLoadingExt as _, MaterialSpinner};
+use crate::shortcuts::{PickerGithubEnd, PickerGithubHome};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PickerStep {
@@ -55,6 +56,7 @@ pub struct NewTerminalPicker {
     step: PickerStep,
     highlight_ix: usize,
     scroll_handle: ScrollHandle,
+    browse_row_focus: Vec<FocusHandle>,
     busy: bool,
     error: Option<String>,
     parent_dir: String,
@@ -63,6 +65,8 @@ pub struct NewTerminalPicker {
     url_input: Entity<InputState>,
     github_query_input: Entity<InputState>,
     github_repos: Vec<GithubRepository>,
+    github_highlight_ix: usize,
+    github_scroll_handle: ScrollHandle,
     github_loading: bool,
     github_search_gen: u64,
     github_search_debounce: Option<Task<()>>,
@@ -96,12 +100,17 @@ impl NewTerminalPicker {
         let github_query_input = cx
             .new(|cx| InputState::new(window, cx).placeholder("Search your GitHub repositories…"));
 
-        let default_parent = if cfg!(windows) {
-            std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"))
-        } else {
-            std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"))
-        }
-        .unwrap_or_default();
+        let default_parent = cx
+            .try_global::<CoreGlobal>()
+            .map(|g| g.core.user_home().to_string_lossy().to_string())
+            .unwrap_or_else(|| {
+                if cfg!(windows) {
+                    std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME"))
+                } else {
+                    std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"))
+                }
+                .unwrap_or_default()
+            });
 
         let _subscriptions = vec![
             cx.subscribe_in(
@@ -140,11 +149,15 @@ impl NewTerminalPicker {
             cx.subscribe_in(
                 &github_query_input,
                 window,
-                |this, state, event, _, cx| match event {
+                |this, state, event, window, cx| match event {
                     InputEvent::PressEnter { .. } => {
                         this.github_search_debounce = None;
-                        let query = state.read(cx).value().to_string();
-                        this.search_github(query, cx);
+                        if !this.github_repos.is_empty() && !this.busy {
+                            this.clone_highlighted_github_repo(window, cx);
+                        } else {
+                            let query = state.read(cx).value().to_string();
+                            this.search_github(query, cx);
+                        }
                     }
                     InputEvent::Change => {
                         let query = state.read(cx).value().to_string();
@@ -172,6 +185,7 @@ impl NewTerminalPicker {
             step: PickerStep::Browse,
             highlight_ix,
             scroll_handle,
+            browse_row_focus: Vec::new(),
             busy: false,
             error: None,
             parent_dir: default_parent,
@@ -180,6 +194,8 @@ impl NewTerminalPicker {
             url_input,
             github_query_input,
             github_repos: Vec::new(),
+            github_highlight_ix: 0,
+            github_scroll_handle: ScrollHandle::new(),
             github_loading: false,
             github_search_gen: 0,
             github_search_debounce: None,
@@ -360,6 +376,10 @@ impl NewTerminalPicker {
             cx,
             move |core| core.create_project(&parent, &name),
             move |this, result, cx| {
+                eprintln!(
+                    "clone_github_repo result: {:?}",
+                    result.as_ref().map(|p| &p.name)
+                );
                 this.busy = false;
                 match result {
                     Ok(project) => {
@@ -396,6 +416,10 @@ impl NewTerminalPicker {
             cx,
             move |core| core.clone_project(&url, &parent),
             move |this, result, cx| {
+                eprintln!(
+                    "clone_github_repo result: {:?}",
+                    result.as_ref().map(|p| &p.name)
+                );
                 this.busy = false;
                 match result {
                     Ok(project) => {
@@ -431,13 +455,35 @@ impl NewTerminalPicker {
                 }
                 this.github_loading = false;
                 match result {
-                    Ok(repos) => this.github_repos = repos,
+                    Ok(repos) => {
+                        this.github_repos = repos;
+                        this.github_highlight_ix = 0;
+                        this.scroll_to_github_highlighted();
+                    }
                     Err(err) => this.error = Some(err.to_string()),
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn scroll_to_github_highlighted(&self) {
+        if self.github_repos.is_empty() {
+            return;
+        }
+        let offset = usize::from(self.busy) + usize::from(self.github_loading);
+        let ix = self.github_highlight_ix.min(self.github_repos.len() - 1);
+        self.github_scroll_handle.scroll_to_item(offset + ix);
+    }
+
+    fn clone_highlighted_github_repo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || self.github_repos.is_empty() {
+            return;
+        }
+        let ix = self.github_highlight_ix.min(self.github_repos.len() - 1);
+        let full_name = self.github_repos[ix].name_with_owner.clone();
+        self.clone_github_repo(full_name, window, cx);
     }
 
     fn clone_github_repo(
@@ -456,19 +502,17 @@ impl NewTerminalPicker {
         self.error = None;
         cx.notify();
         let cb = Arc::clone(&self.callbacks.on_open_project);
-        let window_handle = window.window_handle();
         let dialog_id = Rc::clone(&self.dialog_id);
-        run_core(
+        run_core_in(
+            window,
             cx,
             move |core| core.clone_github_repository(&name_with_owner, &parent),
-            move |this, result, cx| {
+            move |this, result, window, cx| {
                 this.busy = false;
                 match result {
                     Ok(project) => {
-                        let _updated = window_handle.update(cx, |_, window, cx| {
-                            close_dialog_slot(&dialog_id, window, cx);
-                            cb(project, window, cx);
-                        });
+                        close_dialog_slot(&dialog_id, window, cx);
+                        cb(project, window, cx);
                     }
                     Err(err) => {
                         this.error = Some(err.to_string());
@@ -480,34 +524,108 @@ impl NewTerminalPicker {
         .detach();
     }
 
+    fn on_github_home(&mut self, _: &PickerGithubHome, _: &mut Window, cx: &mut Context<Self>) {
+        if self.step == PickerStep::CloneGithub && !self.github_repos.is_empty() {
+            self.github_highlight_ix = 0;
+            self.scroll_to_github_highlighted();
+            cx.notify();
+        } else {
+            cx.propagate();
+        }
+    }
+
+    fn on_github_end(&mut self, _: &PickerGithubEnd, _: &mut Window, cx: &mut Context<Self>) {
+        if self.step == PickerStep::CloneGithub && !self.github_repos.is_empty() {
+            self.github_highlight_ix = self.github_repos.len() - 1;
+            self.scroll_to_github_highlighted();
+            cx.notify();
+        } else {
+            cx.propagate();
+        }
+    }
+
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.step == PickerStep::CloneGithub {
+            let count = self.github_repos.len();
+            match event.keystroke.key.as_str() {
+                "down" => {
+                    self.github_highlight_ix = move_highlight(self.github_highlight_ix, count, 1);
+                    self.scroll_to_github_highlighted();
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                "up" => {
+                    self.github_highlight_ix = move_highlight(self.github_highlight_ix, count, -1);
+                    self.scroll_to_github_highlighted();
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                "home" if count > 0 => {
+                    self.github_highlight_ix = 0;
+                    self.scroll_to_github_highlighted();
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                "end" if count > 0 => {
+                    self.github_highlight_ix = count - 1;
+                    self.scroll_to_github_highlighted();
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                "escape" => {
+                    self.return_to_browse(window, cx);
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
+            return;
+        }
+
         if self.step != PickerStep::Browse {
             if event.keystroke.key == "escape" {
-                self.step = PickerStep::Browse;
-                self.search_input
-                    .read(cx)
-                    .focus_handle(cx)
-                    .focus(window, cx);
-                cx.notify();
+                self.return_to_browse(window, cx);
                 cx.stop_propagation();
             }
             return;
         }
 
+        let focused_row_ix = self
+            .browse_row_focus
+            .iter()
+            .position(|fh| fh.is_focused(window));
+        let search_focused = self
+            .search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
         let total =
             self.current_rows(cx).len() + match_actions(&self.search_input.read(cx).value()).len();
+        let current_ix = focused_row_ix.unwrap_or(self.highlight_ix);
         match event.keystroke.key.as_str() {
             "down" => {
-                self.highlight_ix = move_highlight(self.highlight_ix, total, 1);
+                self.highlight_ix = move_highlight(current_ix, total, 1);
                 self.scroll_to_highlighted(cx);
+                if !search_focused && let Some(fh) = self.browse_row_focus.get(self.highlight_ix) {
+                    fh.focus(window, cx);
+                }
                 cx.notify();
                 cx.stop_propagation();
             }
             "up" => {
-                self.highlight_ix = move_highlight(self.highlight_ix, total, -1);
+                self.highlight_ix = move_highlight(current_ix, total, -1);
                 self.scroll_to_highlighted(cx);
+                if !search_focused && let Some(fh) = self.browse_row_focus.get(self.highlight_ix) {
+                    fh.focus(window, cx);
+                }
                 cx.notify();
                 cx.stop_propagation();
+            }
+            "enter" | "space" if !search_focused => {
+                if let Some(ix) = focused_row_ix {
+                    self.highlight_ix = ix;
+                    self.activate_highlighted(window, cx);
+                    cx.stop_propagation();
+                }
             }
             "escape" => {
                 self.cancel(window, cx);
@@ -516,15 +634,92 @@ impl NewTerminalPicker {
             _ => {}
         }
     }
+
+    fn return_to_browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.step = PickerStep::Browse;
+        self.error = None;
+        self.search_input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+        cx.notify();
+    }
+
+    fn on_cancel_action(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        if self.step != PickerStep::Browse {
+            self.return_to_browse(window, cx);
+        } else {
+            self.cancel(window, cx);
+        }
+    }
+
+    fn on_confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        if self.step == PickerStep::CloneGithub {
+            self.clone_highlighted_github_repo(window, cx);
+            return;
+        }
+        if self.step != PickerStep::Browse {
+            cx.propagate();
+            return;
+        }
+        if let Some(ix) = self
+            .browse_row_focus
+            .iter()
+            .position(|fh| fh.is_focused(window))
+        {
+            self.highlight_ix = ix;
+        }
+        self.activate_highlighted(window, cx);
+    }
 }
 
 impl Render for NewTerminalPicker {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.search_input.read(cx).value();
         let rows = picker_rows(&self.projects, &query);
         let actions = match_actions(&query);
         let total = rows.len() + actions.len();
-        let highlight = if total == 0 {
+
+        let row_focus_handles: Vec<FocusHandle> = if self.step == PickerStep::Browse {
+            let mut handles = Vec::with_capacity(total);
+            for row in &rows {
+                let fh = match row {
+                    PickerRow::Home => window
+                        .use_keyed_state("picker-focus-home", cx, |_, cx| {
+                            cx.focus_handle().tab_stop(true)
+                        })
+                        .read(cx)
+                        .clone(),
+                    PickerRow::Project(p) => window
+                        .use_keyed_state(("picker-focus-proj", p.id), cx, |_, cx| {
+                            cx.focus_handle().tab_stop(true)
+                        })
+                        .read(cx)
+                        .clone(),
+                };
+                handles.push(fh);
+            }
+            for action in &actions {
+                let fh = window
+                    .use_keyed_state(("picker-focus-action", action.id as usize), cx, |_, cx| {
+                        cx.focus_handle().tab_stop(true)
+                    })
+                    .read(cx)
+                    .clone();
+                handles.push(fh);
+            }
+            handles
+        } else {
+            Vec::new()
+        };
+        self.browse_row_focus = row_focus_handles.clone();
+        let focused_row_ix = row_focus_handles
+            .iter()
+            .position(|fh| fh.is_focused(window));
+
+        let highlight = if let Some(ix) = focused_row_ix {
+            ix
+        } else if total == 0 {
             0
         } else {
             self.highlight_ix.min(total - 1)
@@ -534,6 +729,10 @@ impl Render for NewTerminalPicker {
             .id("new-terminal-picker")
             .test_support()
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::on_github_home))
+            .on_action(cx.listener(Self::on_github_end))
+            .on_action(cx.listener(Self::on_confirm))
+            .on_action(cx.listener(Self::on_cancel_action))
             .on_key_down(cx.listener(Self::on_key_down))
             .w_full()
             .gap_3()
@@ -576,10 +775,13 @@ impl Render for NewTerminalPicker {
                             .gap_1()
                             .children(rows.iter().enumerate().map(|(ix, row)| {
                                 let selected = ix == highlight;
+                                let row_focus = &row_focus_handles[ix];
+                                let row_focused = row_focus.is_focused(window);
                                 match row {
                                     PickerRow::Home => h_flex()
                                         .id("picker-row-home")
                                         .test_support()
+                                        .track_focus(row_focus)
                                         .w_full()
                                         .px_2()
                                         .py_1()
@@ -590,6 +792,7 @@ impl Render for NewTerminalPicker {
                                         .when(!selected, |el| {
                                             el.hover(|s| s.bg(cx.theme().list_hover))
                                         })
+                                        .when(row_focused, |el| el.focus_ring_style(window, cx))
                                         .active(|s| s.bg(cx.theme().list_active))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             let cb = Arc::clone(&this.callbacks.on_open_home);
@@ -618,6 +821,7 @@ impl Render for NewTerminalPicker {
                                         h_flex()
                                             .id(("picker-row-project", project.id))
                                             .test_support()
+                                            .track_focus(row_focus)
                                             .w_full()
                                             .px_2()
                                             .py_1()
@@ -629,6 +833,7 @@ impl Render for NewTerminalPicker {
                                             .when(!selected, |el| {
                                                 el.hover(|s| s.bg(cx.theme().list_hover))
                                             })
+                                            .when(row_focused, |el| el.focus_ring_style(window, cx))
                                             .active(|s| s.bg(cx.theme().list_active))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 let cb =
@@ -671,9 +876,12 @@ impl Render for NewTerminalPicker {
                             .children(actions.iter().enumerate().map(|(ix, action)| {
                                 let row_ix = rows.len() + ix;
                                 let selected = row_ix == highlight;
+                                let row_focus = &row_focus_handles[row_ix];
+                                let row_focused = row_focus.is_focused(window);
                                 let action_id = action.id;
                                 h_flex()
                                     .id(("picker-action", ix))
+                                    .test_support()
                                     .w_full()
                                     .px_2()
                                     .py_1()
@@ -681,11 +889,13 @@ impl Render for NewTerminalPicker {
                                     .gap_2()
                                     .when(self.busy, |el| el.opacity(0.55))
                                     .when(!self.busy, |el| {
-                                        el.cursor_pointer()
+                                        el.track_focus(row_focus)
+                                            .cursor_pointer()
                                             .when(selected, |el| el.bg(cx.theme().list_active))
                                             .when(!selected, |el| {
                                                 el.hover(|s| s.bg(cx.theme().list_hover))
                                             })
+                                            .when(row_focused, |el| el.focus_ring_style(window, cx))
                                             .active(|s| s.bg(cx.theme().list_active))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.trigger_action(action_id, window, cx);
@@ -838,6 +1048,7 @@ impl Render for NewTerminalPicker {
                     )
                     .into_any_element(),
                 PickerStep::CloneGithub => v_flex()
+                    .key_context("OxidePickerCloneGithub")
                     .gap_2()
                     .child(
                         h_flex()
@@ -894,8 +1105,11 @@ impl Render for NewTerminalPicker {
                     )
                     .child(
                         v_flex()
+                            .id("picker-gh-repo-list")
+                            .test_support()
                             .max_h(px(220.))
-                            .overflow_y_scrollbar()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.github_scroll_handle)
                             .gap_1()
                             .when(self.busy, |col| {
                                 col.child(
@@ -935,17 +1149,26 @@ impl Render for NewTerminalPicker {
                             })
                             .children(self.github_repos.iter().enumerate().map(|(ix, repo)| {
                                 let full_name = repo.name_with_owner.clone();
+                                let selected = !self.github_repos.is_empty()
+                                    && ix
+                                        == self
+                                            .github_highlight_ix
+                                            .min(self.github_repos.len() - 1);
                                 h_flex()
                                     .id(("picker-gh-repo", ix))
+                                    .test_support()
                                     .w_full()
                                     .px_2()
                                     .py_1()
                                     .rounded(cx.theme().radius)
                                     .justify_between()
                                     .when(self.busy, |el| el.opacity(0.55))
+                                    .when(selected, |el| el.bg(cx.theme().list_active))
                                     .when(!self.busy, |el| {
                                         el.cursor_pointer()
-                                            .hover(|s| s.bg(cx.theme().list_hover))
+                                            .when(!selected, |el| {
+                                                el.hover(|s| s.bg(cx.theme().list_hover))
+                                            })
                                             .active(|s| s.bg(cx.theme().list_active))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.clone_github_repo(
