@@ -13402,7 +13402,7 @@ fn setup_issues_keyboard_window(
 ) -> (
     tempfile::TempDir,
     gpui_kit::AnyWindowHandle,
-    gpui_kit::Entity<WorkspaceShell>,
+    Entity<WorkspaceShell>,
     std::path::PathBuf,
 ) {
     use std::path::Path;
@@ -13426,7 +13426,9 @@ fn setup_issues_keyboard_window(
     for i in 1..=20u32 {
         let body = if i == 1 {
             (1..=35)
-                .map(|p| format!("Paragraph {p}: detailed issue description line for scroll testing."))
+                .map(|p| {
+                    format!("Paragraph {p}: detailed issue description line for scroll testing.")
+                })
                 .collect::<Vec<_>>()
                 .join("\n\n")
         } else {
@@ -13538,7 +13540,7 @@ if len(args) >= 2 and args[0] == "api" and ".github/ISSUE_TEMPLATE" in args[1]:
         sys.exit(0)
     if args[1].endswith("bug_report.yml"):
         tpl = "name: Bug report\ndescription: File a bug\ntitle: \"[Bug]: \"\nbody:\n  - type: input\n    id: repro\n    attributes:\n      label: Reproduction\n    validations:\n      required: false\n"
-        print(json.dumps({{"content": base64.b64encode(tpl.encode()).decode(), "encoding": "base64"}}))
+        print(tpl)
         sys.exit(0)
 if args[:2] == ["label", "list"]:
     print(json.dumps([{{"name": "bug", "color": "d73a4a"}}, {{"name": "ux", "color": "0e8a16"}}]))
@@ -13552,7 +13554,7 @@ if args[:2] == ["issue", "list"]:
         if args[i] == "--state" and i + 1 < len(args):
             wanted_state = args[i + 1].lower()
             i += 2
-        elif args[i] == "--assignee" and i + 1 < len(args):
+        elif args[i] == "--author" and i + 1 < len(args):
             assignee = args[i + 1]
             i += 2
         elif args[i] == "--search" and i + 1 < len(args):
@@ -13659,6 +13661,8 @@ sys.exit(0)
     let project = core
         .add_project(repo_dir.to_str().expect("utf8 path"))
         .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
     let storage = UiStorage::in_memory();
 
     cx.update(|cx| init_app(&core, storage, cx));
@@ -13673,6 +13677,9 @@ sys.exit(0)
             m.open_terminal(Some(project.id), cx);
         });
         window.render_frame(cx);
+        let fh = shell.read(cx).focus_handle().clone();
+        fh.focus(window, cx);
+        window.render_frame(cx);
     })
     .expect("setup project terminal");
 
@@ -13680,6 +13687,10 @@ sys.exit(0)
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(200));
     cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+    })
+    .unwrap();
 
     (temp, handle, shell, log_file)
 }
@@ -13687,53 +13698,62 @@ sys.exit(0)
 #[gpui_kit::test]
 fn issues_surface_focus_on_open_and_list_keyboard_navigation(cx: &mut TestAppContext) {
     let (_temp, handle, shell, _log_file) = setup_issues_keyboard_window(cx, false);
-    let mut window = cx.window(handle);
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
 
     // 1. Mod+Shift+I (OpenIssues) opens right dock and focuses IssuesSurface.
-    window.simulate_keystrokes("shift-secondary-i");
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-u"));
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-i"));
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(150));
-    window.run_until_parked();
-    window.update(|win, cx| {
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
-        assert!(shell.read(cx).model().read(cx).tools_visible);
+        assert!(shell.read(cx).model().read(cx).show_tools());
+        assert!(win.try_find("issues-surface").is_some());
         assert_eq!(
             shell.read(cx).model().read(cx).active_tool,
             RightTool::Issues
         );
         assert_eq!(win.find("issues-surface").focused(), Some(true));
         assert!(win.try_find("issue-row-1").is_some());
-    });
+    })
+    .unwrap();
 
     // 2. `/` focuses search input; typing filters; first Escape clears query; second Escape returns focus to list.
-    window.simulate_keystrokes("/");
-    window.update(|win, cx| {
+    cx.simulate_keystrokes(handle, "/");
+    cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         let issues_view = shell.read(cx).issues_view().clone();
         assert!(
             issues_view.read(cx).is_search_focused(win, cx),
             "`/` must focus issues search input"
         );
-    });
+    })
+    .unwrap();
 
-    window.simulate_keystrokes("a l p h a");
+    cx.simulate_keystrokes(handle, "a l p h a");
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(450));
-    window.run_until_parked();
-    window.update(|win, cx| {
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         let issues_view = shell.read(cx).issues_view().clone();
         assert_eq!(issues_view.read(cx).search_query(cx), "alpha");
         assert!(win.try_find("issue-row-1").is_some());
         assert!(win.try_find("issue-row-2").is_none());
-    });
+    })
+    .unwrap();
 
     // First Escape clears search query while keeping search input focused.
-    window.simulate_keystrokes("escape");
+    cx.simulate_keystrokes(handle, "escape");
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(100));
-    window.run_until_parked();
-    window.update(|win, cx| {
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         let issues_view = shell.read(cx).issues_view().clone();
         assert_eq!(issues_view.read(cx).search_query(cx), "");
@@ -13741,11 +13761,12 @@ fn issues_surface_focus_on_open_and_list_keyboard_navigation(cx: &mut TestAppCon
             issues_view.read(cx).is_search_focused(win, cx),
             "first Escape should clear query and stay in search input"
         );
-    });
+    })
+    .unwrap();
 
     // Second Escape returns focus to the list.
-    window.simulate_keystrokes("escape");
-    window.update(|win, cx| {
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         let issues_view = shell.read(cx).issues_view().clone();
         assert!(
@@ -13753,21 +13774,23 @@ fn issues_surface_focus_on_open_and_list_keyboard_navigation(cx: &mut TestAppCon
             "second Escape must return focus from search to list"
         );
         assert_eq!(win.find("issues-surface").focused(), Some(true));
-    });
+    })
+    .unwrap();
 
     // 3. Mod+F focuses search input, and Down from search moves focus into the first row.
-    window.simulate_keystrokes("secondary-f");
-    window.update(|win, cx| {
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-f"));
+    cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         let issues_view = shell.read(cx).issues_view().clone();
         assert!(
             issues_view.read(cx).is_search_focused(win, cx),
             "Mod+F must focus issues search input"
         );
-    });
+    })
+    .unwrap();
 
-    window.simulate_keystrokes("down");
-    window.update(|win, cx| {
+    cx.simulate_keystrokes(handle, "down");
+    cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         let issues_view = shell.read(cx).issues_view().clone();
         assert!(!issues_view.read(cx).is_search_focused(win, cx));
@@ -13776,11 +13799,12 @@ fn issues_surface_focus_on_open_and_list_keyboard_navigation(cx: &mut TestAppCon
             Some(1),
             "Down from search must highlight first issue"
         );
-    });
+    })
+    .unwrap();
 
     // 4. Down / j / k / Up / End / Home / PageDown / PageUp move selection & scroll into view.
-    window.simulate_keystrokes("down");
-    window.update(|win, cx| {
+    cx.simulate_keystrokes(handle, "down");
+    cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         assert_eq!(
             shell
@@ -13790,10 +13814,11 @@ fn issues_surface_focus_on_open_and_list_keyboard_navigation(cx: &mut TestAppCon
                 .highlighted_issue_number(),
             Some(2)
         );
-    });
+    })
+    .unwrap();
 
-    window.simulate_keystrokes("j");
-    window.update(|win, cx| {
+    cx.simulate_keystrokes(handle, "j");
+    cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         assert_eq!(
             shell
@@ -13803,10 +13828,11 @@ fn issues_surface_focus_on_open_and_list_keyboard_navigation(cx: &mut TestAppCon
                 .highlighted_issue_number(),
             Some(3)
         );
-    });
+    })
+    .unwrap();
 
-    window.simulate_keystrokes("k");
-    window.update(|win, cx| {
+    cx.simulate_keystrokes(handle, "k");
+    cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         assert_eq!(
             shell
@@ -13816,10 +13842,11 @@ fn issues_surface_focus_on_open_and_list_keyboard_navigation(cx: &mut TestAppCon
                 .highlighted_issue_number(),
             Some(2)
         );
-    });
+    })
+    .unwrap();
 
-    window.simulate_keystrokes("up");
-    window.update(|win, cx| {
+    cx.simulate_keystrokes(handle, "up");
+    cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         assert_eq!(
             shell
@@ -13829,10 +13856,11 @@ fn issues_surface_focus_on_open_and_list_keyboard_navigation(cx: &mut TestAppCon
                 .highlighted_issue_number(),
             Some(1)
         );
-    });
+    })
+    .unwrap();
 
-    window.simulate_keystrokes("end");
-    window.update(|win, cx| {
+    cx.simulate_keystrokes(handle, "end");
+    cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         assert_eq!(
             shell
@@ -13846,10 +13874,11 @@ fn issues_surface_focus_on_open_and_list_keyboard_navigation(cx: &mut TestAppCon
             win.try_find("issue-row-20").is_some(),
             "End must scroll issue #20 into view"
         );
-    });
+    })
+    .unwrap();
 
-    window.simulate_keystrokes("pageup");
-    window.update(|win, cx| {
+    cx.simulate_keystrokes(handle, "pageup");
+    cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         let num = shell
             .read(cx)
@@ -13858,10 +13887,11 @@ fn issues_surface_focus_on_open_and_list_keyboard_navigation(cx: &mut TestAppCon
             .highlighted_issue_number()
             .expect("highlighted issue");
         assert!(num < 20, "PageUp must move selection up from 20, got {num}");
-    });
+    })
+    .unwrap();
 
-    window.simulate_keystrokes("home");
-    window.update(|win, cx| {
+    cx.simulate_keystrokes(handle, "home");
+    cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         assert_eq!(
             shell
@@ -13872,10 +13902,11 @@ fn issues_surface_focus_on_open_and_list_keyboard_navigation(cx: &mut TestAppCon
             Some(1)
         );
         assert!(win.try_find("issue-row-1").is_some());
-    });
+    })
+    .unwrap();
 
-    window.simulate_keystrokes("pagedown");
-    window.update(|win, cx| {
+    cx.simulate_keystrokes(handle, "pagedown");
+    cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         let num = shell
             .read(cx)
@@ -13883,23 +13914,29 @@ fn issues_surface_focus_on_open_and_list_keyboard_navigation(cx: &mut TestAppCon
             .read(cx)
             .highlighted_issue_number()
             .expect("highlighted issue");
-        assert!(num > 1, "PageDown must move selection down from 1, got {num}");
-    });
+        assert!(
+            num > 1,
+            "PageDown must move selection down from 1, got {num}"
+        );
+    })
+    .unwrap();
 
     // 5. Enter opens the highlighted issue detail.
-    let expected_num = window.update(|_, cx| {
-        shell
-            .read(cx)
-            .issues_view()
-            .read(cx)
-            .highlighted_issue_number()
-            .expect("highlighted issue")
-    });
-    window.simulate_keystrokes("enter");
+    let expected_num = cx
+        .update_window(handle, |_, _, cx| {
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .highlighted_issue_number()
+                .expect("highlighted issue")
+        })
+        .unwrap();
+    cx.simulate_keystrokes(handle, "enter");
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(150));
-    window.run_until_parked();
-    window.update(|win, cx| {
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
         win.render_frame(cx);
         assert_eq!(
             shell.read(cx).issues_view().read(cx).active_detail_number(),
@@ -13907,5 +13944,515 @@ fn issues_surface_focus_on_open_and_list_keyboard_navigation(cx: &mut TestAppCon
             "Enter must open the highlighted issue detail"
         );
         assert!(win.try_find("issue-detail-loaded").is_some());
-    });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issues_surface_filter_popover_and_new_issue_button_keyboard(cx: &mut TestAppContext) {
+    let (_temp, handle, shell, _log_file) = setup_issues_keyboard_window(cx, false);
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-u"));
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-i"));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+
+    // Tab from search input reaches issues-filter-trigger.
+    cx.simulate_keystrokes(handle, "/");
+    cx.simulate_keystrokes(handle, "tab");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            win.find("issues-filter-trigger").focused(),
+            Some(true),
+            "Tab from search must focus filter trigger"
+        );
+    })
+    .unwrap();
+
+    // Enter opens filter popover; Down navigates to Closed; Enter selects Closed.
+    cx.simulate_keystrokes(handle, "space");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            win.try_find("issues-filter-open-btn").is_some(),
+            "Enter on filter trigger must open filter popover"
+        );
+    })
+    .unwrap();
+
+    // Down -> Open, Down -> Closed, Enter -> Closed filter active.
+    cx.simulate_keystrokes(handle, "down down");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            win.find("issues-filter-closed-btn").focused(),
+            Some(true),
+            "second Down must focus Closed button (open={:?}, mine={:?})",
+            win.find("issues-filter-open-btn").focused(),
+            win.find("issues-filter-mine").focused()
+        );
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "space");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            shell.read(cx).issues_view().read(cx).is_closed_filter(),
+            "Enter on Closed button must enable closed_filter"
+        );
+        assert!(
+            win.try_find("issue-row-21").is_some(),
+            "Closed filter must load closed issue #21"
+        );
+        assert!(win.try_find("issue-row-1").is_none());
+    })
+    .unwrap();
+
+    // Escape closes filter popover if still open and returns focus to trigger.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(win.try_find("issues-filter-open-btn").is_none());
+        assert_eq!(
+            win.find("issues-filter-trigger").focused(),
+            Some(true),
+            "Escape from filter popover must restore focus to trigger"
+        );
+    })
+    .unwrap();
+
+    // Tab from filter trigger reaches New issue button; Enter opens Create mode.
+    cx.simulate_keystrokes(handle, "tab");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            win.find("issues-new-btn-inner").focused(),
+            Some(true),
+            "Tab from filter trigger must focus New issue button"
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            shell.read(cx).issues_view().read(cx).is_create_mode(),
+            "Enter on New issue button must enter Create mode"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issues_surface_detail_keyboard_scroll_actions_and_comment_composer(cx: &mut TestAppContext) {
+    let (_temp, handle, shell, log_file) = setup_issues_keyboard_window(cx, false);
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-u"));
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-i"));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+
+    // Highlight issue #1 and open it with Enter.
+    cx.simulate_keystrokes(handle, "down enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    let initial_header_y = cx
+        .update_window(handle, |_, win, cx| {
+            win.render_frame(cx);
+            assert_eq!(
+                shell.read(cx).issues_view().read(cx).active_detail_number(),
+                Some(1)
+            );
+            assert_eq!(
+                win.find("issues-surface").focused(),
+                Some(true),
+                "opening detail must keep focus on issues-surface"
+            );
+            win.find("issue-detail-header-meta").bounds().top()
+        })
+        .unwrap();
+
+    // 1. Keyboard scrolling: Down, PageDown, End, PageUp, Up, Home.
+    cx.simulate_keystrokes(handle, "down pagedown");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let top_after = win
+            .try_find("issue-detail-header-meta")
+            .map(|el| el.bounds().top());
+        assert!(
+            top_after.is_none_or(|y| y < initial_header_y),
+            "Down/PageDown must scroll detail down (initial={initial_header_y:?}, after={top_after:?})"
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "end");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            win.try_find("issue-comment-submit").is_some(),
+            "End must scroll comment composer into view"
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "home");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            win.find("issue-detail-header-meta").bounds().top(),
+            initial_header_y,
+            "Home must scroll detail back to top"
+        );
+    })
+    .unwrap();
+
+    // 2. Pressing `c` focuses comment composer; Mod+Enter submits comment.
+    cx.simulate_keystrokes(handle, "c");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .is_comment_focused(win, cx),
+            "`c` must focus comment composer"
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "H i");
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-enter"));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    let log = std::fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        log.contains("issue comment 1 --body Hi"),
+        "Mod+Enter must submit comment via gh, log was:\n{log}"
+    );
+
+    // 3. Escape from comment composer returns focus to detail surface.
+    cx.simulate_keystrokes(handle, "c");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .is_comment_focused(win, cx)
+        );
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            !shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .is_comment_focused(win, cx)
+        );
+        assert_eq!(
+            win.find("issues-surface").focused(),
+            Some(true),
+            "Escape from comment composer must restore detail focus"
+        );
+    })
+    .unwrap();
+
+    // 4. Tab from comment composer reaches Submit and Close split button, and Enter closes the issue.
+    cx.simulate_keystrokes(handle, "c");
+    let mut reached_close = false;
+    for _ in 0..8 {
+        cx.simulate_keystrokes(handle, "tab");
+        let focused = cx
+            .update_window(handle, |_, win, cx| {
+                win.render_frame(cx);
+                win.find("issue-close-split-main").focused() == Some(true)
+            })
+            .unwrap();
+        if focused {
+            reached_close = true;
+            break;
+        }
+    }
+    assert!(
+        reached_close,
+        "Tab from comment composer must reach Close split button"
+    );
+    cx.simulate_keystrokes(handle, "enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            win.try_find("issue-reopen-btn").is_some(),
+            "Enter on Close split button must close issue and show Reopen button"
+        );
+    })
+    .unwrap();
+
+    // Reopen issue via keyboard so issue #1 stays open in list.
+    cx.simulate_keystrokes(handle, "c");
+    let mut reached_reopen = false;
+    for _ in 0..8 {
+        cx.simulate_keystrokes(handle, "tab");
+        let focused = cx
+            .update_window(handle, |_, win, cx| {
+                win.render_frame(cx);
+                win.find("issue-reopen-btn").focused() == Some(true)
+            })
+            .unwrap();
+        if focused {
+            reached_reopen = true;
+            break;
+        }
+    }
+    assert!(reached_reopen, "Tab from composer must reach Reopen button");
+    cx.simulate_keystrokes(handle, "enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(win.try_find("issue-close-split-main").is_some());
+    })
+    .unwrap();
+
+    // 5. Escape from detail returns to list with issue #1 highlighted and focused.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let iv = shell.read(cx).issues_view().read(cx);
+        assert_eq!(iv.active_detail_number(), None);
+        assert_eq!(
+            iv.highlighted_issue_number(),
+            Some(1),
+            "Escape from detail must preserve highlight on #1"
+        );
+        assert_eq!(
+            win.find("issues-surface").focused(),
+            Some(true),
+            "Escape from detail must restore focus to list"
+        );
+    })
+    .unwrap();
+
+    // 6. Open #2 and return with Alt+Left -> preserves highlight on #2.
+    cx.simulate_keystrokes(handle, "down enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).issues_view().read(cx).active_detail_number(),
+            Some(2)
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "alt-left");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let iv = shell.read(cx).issues_view().read(cx);
+        assert_eq!(iv.active_detail_number(), None);
+        assert_eq!(
+            iv.highlighted_issue_number(),
+            Some(2),
+            "Alt+Left from detail must preserve highlight on #2"
+        );
+        assert_eq!(win.find("issues-surface").focused(), Some(true));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issues_surface_create_mode_without_templates_focus_tab_submit_and_escape(
+    cx: &mut TestAppContext,
+) {
+    let (_temp, handle, shell, log_file) = setup_issues_keyboard_window(cx, false);
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-u"));
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-i"));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+
+    // Open Create mode via keyboard: `/` -> `tab` -> `tab` -> `enter`.
+    cx.simulate_keystrokes(handle, "/ tab tab enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let iv = shell.read(cx).issues_view().read(cx);
+        assert!(iv.is_create_mode());
+        assert!(
+            iv.is_create_title_focused(win, cx),
+            "Create mode without templates must auto-focus title input"
+        );
+    })
+    .unwrap();
+
+    // Escape cancels back to list with focus restored.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(!shell.read(cx).issues_view().read(cx).is_create_mode());
+        assert_eq!(
+            win.find("issues-surface").focused(),
+            Some(true),
+            "Escape from Create mode must restore focus to list"
+        );
+    })
+    .unwrap();
+
+    // Re-open Create mode, type title, Tab to Create issue button, then Mod+Enter to submit.
+    cx.simulate_keystrokes(handle, "/ tab tab enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes(handle, "K e y b o a r d");
+    let mut reached_submit = false;
+    for _ in 0..24 {
+        cx.simulate_keystrokes(handle, "tab");
+        let focused = cx
+            .update_window(handle, |_, win, cx| {
+                win.render_frame(cx);
+                win.find("issue-create-submit").focused() == Some(true)
+            })
+            .unwrap();
+        if focused {
+            reached_submit = true;
+            break;
+        }
+    }
+    assert!(
+        reached_submit,
+        "Tab in Create mode must reach issue-create-submit"
+    );
+
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-enter"));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    let log = std::fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        log.contains("issue create --title Keyboard"),
+        "Mod+Enter in Create mode must submit issue, log was:\n{log}"
+    );
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).issues_view().read(cx).active_detail_number(),
+            Some(22),
+            "Mod+Enter submit must open the newly created issue detail"
+        );
+        assert_eq!(win.find("issues-surface").focused(), Some(true));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issues_surface_create_mode_with_templates_picker_and_form_keyboard(cx: &mut TestAppContext) {
+    let (_temp, handle, shell, _log_file) = setup_issues_keyboard_window(cx, true);
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-u"));
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-i"));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+
+    // Open Create mode via keyboard.
+    cx.simulate_keystrokes(handle, "/ tab tab enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let iv = shell.read(cx).issues_view().read(cx);
+        assert!(iv.is_create_mode());
+        assert!(win.try_find("issue-tpl-0").is_some());
+        assert_eq!(
+            win.find("issue-tpl-0").focused(),
+            Some(true),
+            "Create mode with templates must auto-focus first template"
+        );
+    })
+    .unwrap();
+
+    // Down moves to Blank issue, Up moves back to first template, Enter selects it & focuses title.
+    cx.simulate_keystrokes(handle, "down");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(win.find("issue-tpl-blank").focused(), Some(true));
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "up enter");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .is_create_title_focused(win, cx),
+            "Selecting a template with Enter must focus title input"
+        );
+    })
+    .unwrap();
+
+    // Escape cancels back to list with focus restored.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(!shell.read(cx).issues_view().read(cx).is_create_mode());
+        assert_eq!(win.find("issues-surface").focused(), Some(true));
+    })
+    .unwrap();
 }
