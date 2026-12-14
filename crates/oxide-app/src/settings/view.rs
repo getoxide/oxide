@@ -8,14 +8,15 @@ use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::{
-    Icon, IconName, IndexPath, Sizable as _, h_flex, scroll::ScrollableElement as _, v_flex,
+    Icon, IconName, IndexPath, Sizable as _, ThemeStyled as _, h_flex,
+    scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, FocusHandle,
-    FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
-    PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, TestSupportExt as _, Window, div, px, relative,
+    Focusable as _, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
+    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, TestSupportExt as _, Window, div, px, relative,
 };
 use oxide_core::{
     AvailableShell, DEFAULT_SSH_UPLOAD_MAX_MB, GithubAccountStatus, InstallChannel,
@@ -26,8 +27,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::components::{
-    ButtonKind, ClickHandler, PillKind, block, button, card, controls, error_text, group_title,
-    label, note_text, pill, row, switch,
+    ButtonKind, ClickHandler, PillKind, block, button, button_focus_handle, card, controls,
+    error_text, group_title, keyed_focus_handle, label, note_text, pill, row, switch,
+    switch_focus_handle,
 };
 use crate::assets::LucideIcon;
 use crate::bridge::{CoreGlobal, run_core};
@@ -40,8 +42,9 @@ use crate::pull_requests::{
 };
 use crate::shared::loading::MaterialSpinner;
 use crate::shortcuts::{
-    ParsedShortcut, SHORTCUT_SPECS, ShortcutActionId, ShortcutCategory, ShortcutScope,
-    ShortcutsGlobal, format_shortcut, format_shortcut_parts,
+    ParsedShortcut, SETTINGS_CONTEXT, SHORTCUT_RECORDER_CONTEXT, SHORTCUT_SPECS, SettingsTab,
+    SettingsTabPrev, ShortcutActionId, ShortcutCategory, ShortcutScope, ShortcutsGlobal,
+    format_shortcut, format_shortcut_parts,
 };
 use crate::theme::{
     Appearance, FontRole, OxidePalette, OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT,
@@ -315,6 +318,9 @@ pub struct SettingsView {
 
     focus_handle: FocusHandle,
     record_focus: FocusHandle,
+    recording_return_focus: Option<FocusHandle>,
+    theme_focus: [FocusHandle; 3],
+    section_entry_focus: Option<FocusHandle>,
     on_close: SettingsCallback,
     on_code_settings_changed: SettingsCallback,
     _subscriptions: Vec<Subscription>,
@@ -806,6 +812,13 @@ impl SettingsView {
             _copy_reset_task: None,
             focus_handle: cx.focus_handle(),
             record_focus: cx.focus_handle(),
+            recording_return_focus: None,
+            theme_focus: [
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
+                cx.focus_handle().tab_stop(true),
+            ],
+            section_entry_focus: None,
             on_close,
             on_code_settings_changed,
             _subscriptions: subscriptions,
@@ -830,6 +843,43 @@ impl SettingsView {
                 }
             },
         ));
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.focus_handle.focus(window, cx);
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
+    }
+
+    fn step_section(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let all = SettingsSectionId::ALL;
+        let current = all
+            .iter()
+            .position(|&s| s == self.active_section)
+            .unwrap_or(0) as isize;
+        let next = (current + delta).clamp(0, all.len() as isize - 1) as usize;
+        if all[next] != self.active_section {
+            self.select_section(all[next], window, cx);
+        }
+    }
+
+    fn focus_section_content(&self, window: &mut Window, cx: &mut App) {
+        if let Some(handle) = &self.section_entry_focus {
+            handle.focus(window, cx);
+        }
+    }
+
+    fn any_input_focused(&self, window: &Window, cx: &App) -> bool {
+        [
+            &self.ssh_upload_max_mb_input,
+            &self.custom_lsp_language,
+            &self.custom_lsp_path,
+            &self.shortcut_search,
+        ]
+        .into_iter()
+        .any(|input| input.read(cx).focus_handle(cx).is_focused(window))
     }
 
     pub fn select_section(
@@ -1236,7 +1286,21 @@ impl SettingsView {
         );
     }
 
-    fn capture_shortcut_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn finish_shortcut_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.recording_shortcut = None;
+        self.shortcut_error = None;
+        if let Some(return_focus) = self.recording_return_focus.take() {
+            return_focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn capture_shortcut_key(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(target_id) = self.recording_shortcut else {
             return;
         };
@@ -1246,9 +1310,7 @@ impl SettingsView {
             && !ev.keystroke.modifiers.alt
             && !ev.keystroke.modifiers.shift;
         if key == "escape" && no_mods {
-            self.recording_shortcut = None;
-            self.shortcut_error = None;
-            cx.notify();
+            self.finish_shortcut_recording(window, cx);
             return;
         }
         if (key == "backspace" || key == "delete") && no_mods {
@@ -1256,9 +1318,7 @@ impl SettingsView {
             overrides.insert(target_id, String::new());
             let storage = CoreGlobal::read(cx).storage.clone();
             ShortcutsGlobal::save_and_apply(overrides, &storage, cx);
-            self.recording_shortcut = None;
-            self.shortcut_error = None;
-            cx.notify();
+            self.finish_shortcut_recording(window, cx);
             return;
         }
         if matches!(
@@ -1322,9 +1382,7 @@ impl SettingsView {
         overrides.insert(target_id, candidate);
         let storage = CoreGlobal::read(cx).storage.clone();
         ShortcutsGlobal::save_and_apply(overrides, &storage, cx);
-        self.recording_shortcut = None;
-        self.shortcut_error = None;
-        cx.notify();
+        self.finish_shortcut_recording(window, cx);
     }
 }
 
@@ -1388,6 +1446,7 @@ impl SettingsView {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn code_toggle(
         p: OxidePalette,
         id: &'static str,
@@ -1395,6 +1454,7 @@ impl SettingsView {
         note: Option<&'static str>,
         checked: bool,
         set: fn(&mut CodeEditorSettings, bool),
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let on_toggle = Self::toggle(cx, move |this, value, window, cx| {
@@ -1402,7 +1462,7 @@ impl SettingsView {
         });
         row(
             label(p, title, note.map(SharedString::from), TOGGLE_NOTE_WIDTH),
-            controls().child(switch(p, id, checked, on_toggle)),
+            controls().child(switch(p, id, checked, on_toggle, window, cx)),
         )
     }
 
@@ -1474,19 +1534,25 @@ impl SettingsView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn theme_choice(
         &self,
         p: OxidePalette,
+        index: usize,
         id: &'static str,
         name: &'static str,
         mode: Option<bool>,
         selected: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme_name = name.to_string();
+        let focus = &self.theme_focus[index];
+        let focused = focus.is_focused(window);
         div()
             .id(id)
             .test_support()
+            .track_focus(focus)
             .flex_1()
             .min_w_0()
             .flex()
@@ -1504,6 +1570,38 @@ impl SettingsView {
                     .hover(move |s| s.bg(p.elevated).border_color(p.element_border))
                     .active(move |s| s.bg(p.element_active).border_color(p.element_border))
             })
+            .when(focused, |el| el.focus_ring_style(window, cx))
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                let no_mods = !ev.keystroke.modifiers.control
+                    && !ev.keystroke.modifiers.platform
+                    && !ev.keystroke.modifiers.alt
+                    && !ev.keystroke.modifiers.shift;
+                if !no_mods {
+                    return;
+                }
+                match ev.keystroke.key.as_str() {
+                    "enter" | "space" => {
+                        let name = name.to_string();
+                        this.update_appearance(move |a| a.theme_name = name, cx);
+                        cx.stop_propagation();
+                    }
+                    "right" => {
+                        if index + 1 < this.theme_focus.len() {
+                            this.theme_focus[index + 1].focus(window, cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    "left" => {
+                        if index > 0 {
+                            this.theme_focus[index - 1].focus(window, cx);
+                        } else {
+                            this.focus_handle.focus(window, cx);
+                        }
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 let name = theme_name.clone();
                 this.update_appearance(move |a| a.theme_name = name, cx);
@@ -1532,7 +1630,13 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn render_appearance(&mut self, p: OxidePalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_appearance(
+        &mut self,
+        p: OxidePalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.section_entry_focus = Some(self.theme_focus[0].clone());
         let appearance = OxideTheme::read(cx).appearance.clone();
         let is_default = appearance == Appearance::default();
         let current = appearance.theme_name.as_str();
@@ -1553,26 +1657,32 @@ impl SettingsView {
                         .gap(px(12.0))
                         .child(self.theme_choice(
                             p,
+                            0,
                             "theme-system",
                             THEME_SYSTEM,
                             None,
                             current == THEME_SYSTEM,
+                            window,
                             cx,
                         ))
                         .child(self.theme_choice(
                             p,
+                            1,
                             "theme-oxide-dark",
                             THEME_OXIDE_DARK,
                             Some(true),
                             current == THEME_OXIDE_DARK,
+                            window,
                             cx,
                         ))
                         .child(self.theme_choice(
                             p,
+                            2,
                             "theme-oxide-light",
                             THEME_OXIDE_LIGHT,
                             Some(false),
                             current == THEME_OXIDE_LIGHT,
+                            window,
                             cx,
                         )),
                 ),
@@ -1603,6 +1713,8 @@ impl SettingsView {
                             ButtonKind::Normal,
                             self.system_fonts_loading,
                             Self::click(cx, |this, window, cx| this.load_system_fonts(window, cx)),
+                            window,
+                            cx,
                         ))
                 })
                 .child(switch(
@@ -1618,6 +1730,8 @@ impl SettingsView {
                             cx.notify();
                         }
                     }),
+                    window,
+                    cx,
                 )),
         );
 
@@ -1683,6 +1797,8 @@ impl SettingsView {
                     this.update_appearance(|a| *a = Appearance::default(), cx);
                     this.sync_font_selects(window, cx);
                 }),
+                window,
+                cx,
             ));
         div()
             .id("appearance-restore-defaults")
@@ -1696,7 +1812,17 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn render_projects(&mut self, p: OxidePalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_projects(
+        &mut self,
+        p: OxidePalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.section_entry_focus = Some(if self.project_scan_roots.is_empty() {
+            button_focus_handle("settings-add-scan-root", window, cx)
+        } else {
+            button_focus_handle(("settings-remove-scan-root", 0usize), window, cx)
+        });
         let mut rows: Vec<AnyElement> = Vec::new();
         if self.projects_loading && self.project_scan_roots.is_empty() {
             rows.push(block(note_text(
@@ -1746,6 +1872,8 @@ impl SettingsView {
                                 .collect();
                             this.save_project_scan_roots(next, false, cx);
                         })),
+                        window,
+                        cx,
                     )),
                 ));
             }
@@ -1776,6 +1904,8 @@ impl SettingsView {
                     Box::new(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.pick_scan_root(window, cx);
                     })),
+                    window,
+                    cx,
                 ))
                 .child(button(
                     p,
@@ -1786,6 +1916,8 @@ impl SettingsView {
                     Box::new(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.rescan_projects_now(cx);
                     })),
+                    window,
+                    cx,
                 ))
                 .child(button(
                     p,
@@ -1796,6 +1928,8 @@ impl SettingsView {
                     Box::new(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.reset_project_scan_roots(cx);
                     })),
+                    window,
+                    cx,
                 )),
         ));
 
@@ -1808,7 +1942,13 @@ impl SettingsView {
         card(p, rows)
     }
 
-    fn render_terminal(&mut self, p: OxidePalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_terminal(
+        &mut self,
+        p: OxidePalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.section_entry_focus = Some(self.shell_select.read(cx).focus_handle(cx));
         let current = self.terminal_settings;
         let mut rows = vec![
             row(
@@ -1844,6 +1984,8 @@ impl SettingsView {
                         next.load_user_config = value;
                         this.save_terminal_settings(next, cx);
                     }),
+                    window,
+                    cx,
                 )),
             ),
             row(
@@ -1874,7 +2016,13 @@ impl SettingsView {
         card(p, rows)
     }
 
-    fn render_code(&mut self, p: OxidePalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_code(
+        &mut self,
+        p: OxidePalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.section_entry_focus = Some(self.code_selects.tab_size.read(cx).focus_handle(cx));
         let s = self.code_settings.clone();
         let sel = &self.code_selects;
 
@@ -1895,6 +2043,7 @@ impl SettingsView {
                     Some("Insert spaces instead of tab characters when pressing Tab."),
                     s.insert_spaces,
                     |c, v| c.insert_spaces = v,
+                    window,
                     cx,
                 ),
             ],
@@ -1918,6 +2067,7 @@ impl SettingsView {
                     None,
                     s.bracket_pair_colorization,
                     |c, v| c.bracket_pair_colorization = v,
+                    window,
                     cx,
                 ),
                 Self::code_toggle(
@@ -1927,6 +2077,7 @@ impl SettingsView {
                     Some("Show vertical indentation guides in the editor."),
                     s.indent_guides,
                     |c, v| c.indent_guides = v,
+                    window,
                     cx,
                 ),
                 Self::select_row(p, "Line height", None, &sel.line_height, 120.0),
@@ -1943,6 +2094,7 @@ impl SettingsView {
                     None,
                     s.auto_closing_brackets,
                     |c, v| c.auto_closing_brackets = v,
+                    window,
                     cx,
                 ),
                 Self::code_toggle(
@@ -1952,6 +2104,7 @@ impl SettingsView {
                     None,
                     s.auto_closing_quotes,
                     |c, v| c.auto_closing_quotes = v,
+                    window,
                     cx,
                 ),
                 Self::code_toggle(
@@ -1961,6 +2114,7 @@ impl SettingsView {
                     None,
                     s.format_on_paste,
                     |c, v| c.format_on_paste = v,
+                    window,
                     cx,
                 ),
                 Self::code_toggle(
@@ -1970,6 +2124,7 @@ impl SettingsView {
                     None,
                     s.format_on_save,
                     |c, v| c.format_on_save = v,
+                    window,
                     cx,
                 ),
                 Self::code_toggle(
@@ -1979,6 +2134,7 @@ impl SettingsView {
                     None,
                     s.scroll_beyond_last_line,
                     |c, v| c.scroll_beyond_last_line = v,
+                    window,
                     cx,
                 ),
             ],
@@ -2022,6 +2178,8 @@ impl SettingsView {
                             Self::click(cx, move |this, window, cx| {
                                 this.remove_language_server(&lang_remove, window, cx);
                             }),
+                            window,
+                            cx,
                         ))
                     });
                 row(
@@ -2079,6 +2237,8 @@ impl SettingsView {
                             Self::click(cx, |this, window, cx| {
                                 this.save_custom_language_server(window, cx);
                             }),
+                            window,
+                            cx,
                         )),
                 )
                 .when_some(self.lsp_error.clone(), |col, msg| {
@@ -2124,6 +2284,8 @@ impl SettingsView {
                             );
                             this.sync_code_selects(window, cx);
                         }),
+                        window,
+                        cx,
                     ))),
             )
             .into_any_element()
@@ -2187,7 +2349,17 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn render_session(&mut self, p: OxidePalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_session(
+        &mut self,
+        p: OxidePalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.section_entry_focus = Some(switch_focus_handle(
+            "settings-restore-session-switch",
+            window,
+            cx,
+        ));
         let toggle = Self::toggle(cx, |this, value, _, cx| {
             let storage = CoreGlobal::read(cx).storage.clone();
             set_restore_session(&storage, value);
@@ -2210,12 +2382,25 @@ impl SettingsView {
                     .id("settings-restore-session")
                     .test_support()
                     .flex_none()
-                    .child(switch(p, "settings-restore-session-switch", self.restore_session, toggle)),
+                    .child(switch(
+                        p,
+                        "settings-restore-session-switch",
+                        self.restore_session,
+                        toggle,
+                        window,
+                        cx,
+                    )),
             )],
         )
     }
 
-    fn render_shortcuts(&mut self, p: OxidePalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_shortcuts(
+        &mut self,
+        p: OxidePalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.section_entry_focus = Some(self.shortcut_search.read(cx).focus_handle(cx));
         let is_mac = cfg!(target_os = "macos");
         let shortcuts = cx.global::<ShortcutsGlobal>().clone();
         let raw_query = self.shortcut_search.read(cx).value().trim().to_string();
@@ -2248,9 +2433,13 @@ impl SettingsView {
                     this.shortcut_error = None;
                     cx.notify();
                 }),
+                window,
+                cx,
             ));
 
-        let mut groups: Vec<AnyElement> = Vec::new();
+        let mut visible_by_cat: Vec<(ShortcutCategory, Vec<&crate::shortcuts::ShortcutSpec>)> =
+            Vec::new();
+        let mut flat_focuses: Vec<FocusHandle> = Vec::new();
         for category in ShortcutCategory::ALL {
             let specs: Vec<_> = SHORTCUT_SPECS
                 .iter()
@@ -2264,12 +2453,35 @@ impl SettingsView {
                                 .contains(&query))
                 })
                 .collect();
-            if specs.is_empty() {
-                continue;
+            if !specs.is_empty() {
+                for spec in &specs {
+                    flat_focuses.push(keyed_focus_handle(
+                        SharedString::from(format!("sc-bind-focus-{:?}", spec.id)),
+                        window,
+                        cx,
+                    ));
+                }
+                visible_by_cat.push((category, specs));
             }
+        }
+
+        let mut flat_idx = 0usize;
+        let mut groups: Vec<AnyElement> = Vec::new();
+        for (category, specs) in visible_by_cat {
             let mut rows: Vec<AnyElement> = Vec::new();
             for (index, spec) in specs.into_iter().enumerate() {
                 let id = spec.id;
+                let bind_focus = flat_focuses[flat_idx].clone();
+                let prev_focus = flat_idx
+                    .checked_sub(1)
+                    .and_then(|i| flat_focuses.get(i))
+                    .cloned();
+                let next_focus = flat_focuses.get(flat_idx + 1).cloned();
+                flat_idx += 1;
+                let bind_focused = bind_focus.is_focused(window);
+                let bind_focus_click = bind_focus.clone();
+                let bind_focus_key = bind_focus.clone();
+                let bind_focus_reset = bind_focus.clone();
                 let binding = shortcuts.binding(id).to_string();
                 let recording = self.recording_shortcut == Some(id);
                 let parsed_binding = ParsedShortcut::parse(&binding);
@@ -2337,6 +2549,8 @@ impl SettingsView {
                                 .child(
                                     h_flex()
                                         .id(SharedString::from(format!("sc-bind-{cat}-{index}")))
+                                        .test_support()
+                                        .track_focus(&bind_focus)
                                         .min_w(px(112.0))
                                         .min_h(px(30.0))
                                         .px(px(8.0))
@@ -2359,6 +2573,7 @@ impl SettingsView {
                                         .active(move |s| {
                                             s.bg(p.element_active).border_color(p.text_accent)
                                         })
+                                        .when(bind_focused, |el| el.focus_ring_style(window, cx))
                                         .text_size(px(12.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(if parts.is_empty() && !recording {
@@ -2366,11 +2581,52 @@ impl SettingsView {
                                         } else {
                                             p.text_bright
                                         })
+                                        .on_key_down(cx.listener(
+                                            move |this, ev: &KeyDownEvent, window, cx| {
+                                                if this.recording_shortcut.is_some() {
+                                                    return;
+                                                }
+                                                let no_mods = !ev.keystroke.modifiers.control
+                                                    && !ev.keystroke.modifiers.platform
+                                                    && !ev.keystroke.modifiers.alt
+                                                    && !ev.keystroke.modifiers.shift;
+                                                if !no_mods {
+                                                    return;
+                                                }
+                                                match ev.keystroke.key.as_str() {
+                                                    "enter" | "space" => {
+                                                        this.recording_shortcut = Some(id);
+                                                        this.recording_return_focus =
+                                                            Some(bind_focus_key.clone());
+                                                        this.shortcut_error = None;
+                                                        this.record_focus.focus(window, cx);
+                                                        cx.notify();
+                                                        cx.stop_propagation();
+                                                    }
+                                                    "up" => {
+                                                        if let Some(prev) = &prev_focus {
+                                                            prev.focus(window, cx);
+                                                            cx.stop_propagation();
+                                                        }
+                                                    }
+                                                    "down" => {
+                                                        if let Some(next) = &next_focus {
+                                                            next.focus(window, cx);
+                                                            cx.stop_propagation();
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
+                                            },
+                                        ))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             if this.recording_shortcut == Some(id) {
                                                 this.recording_shortcut = None;
+                                                this.recording_return_focus = None;
                                             } else {
                                                 this.recording_shortcut = Some(id);
+                                                this.recording_return_focus =
+                                                    Some(bind_focus_click.clone());
                                                 this.record_focus.focus(window, cx);
                                             }
                                             this.shortcut_error = None;
@@ -2393,16 +2649,20 @@ impl SettingsView {
                                         "Reset",
                                         ButtonKind::Normal,
                                         false,
-                                        Self::click(cx, move |this, _, cx| {
+                                        Self::click(cx, move |this, window, cx| {
                                             let mut next =
                                                 cx.global::<ShortcutsGlobal>().overrides.clone();
                                             next.remove(&id);
                                             let storage = CoreGlobal::read(cx).storage.clone();
                                             ShortcutsGlobal::save_and_apply(next, &storage, cx);
                                             this.recording_shortcut = None;
+                                            this.recording_return_focus = None;
                                             this.shortcut_error = None;
+                                            bind_focus_reset.focus(window, cx);
                                             cx.notify();
                                         }),
+                                        window,
+                                        cx,
                                     ))
                                 }),
                         )
@@ -2427,9 +2687,12 @@ impl SettingsView {
 
         v_flex()
             .track_focus(&self.record_focus)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .when(self.recording_shortcut.is_some(), |el| {
+                el.key_context(SHORTCUT_RECORDER_CONTEXT)
+            })
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 if this.recording_shortcut.is_some() {
-                    this.capture_shortcut_key(ev, cx);
+                    this.capture_shortcut_key(ev, window, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -2451,7 +2714,12 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn render_github(&mut self, p: OxidePalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_github(
+        &mut self,
+        p: OxidePalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let tools = self.tools.clone();
         let gh_installed = tools
             .as_ref()
@@ -2489,6 +2757,13 @@ impl SettingsView {
             )
         };
         let needs_sign_in = gh_installed && account.as_ref().is_some_and(|s| !s.authenticated);
+        self.section_entry_focus = Some(if needs_sign_in {
+            button_focus_handle("github-copy-sign-in", window, cx)
+        } else if !busy {
+            button_focus_handle("settings-gh-recheck", window, cx)
+        } else {
+            self.merged_pr_linger_select.read(cx).focus_handle(cx)
+        });
 
         let account_row = row(
             h_flex()
@@ -2541,6 +2816,8 @@ impl SettingsView {
                             this.sign_in_copied = true;
                             cx.notify();
                         }),
+                        window,
+                        cx,
                     ))
                 })
                 .child(button(
@@ -2554,6 +2831,8 @@ impl SettingsView {
                     ButtonKind::Normal,
                     busy,
                     Self::click(cx, |this, _, cx| this.load_github(cx)),
+                    window,
+                    cx,
                 )),
         );
 
@@ -2593,6 +2872,8 @@ impl SettingsView {
                             ButtonKind::Normal,
                             busy,
                             Self::click(cx, move |this, _, cx| this.install_tool(id.clone(), cx)),
+                            window,
+                            cx,
                         )
                     } else {
                         button(
@@ -2602,6 +2883,8 @@ impl SettingsView {
                             ButtonKind::Normal,
                             self.installing_tool.is_some(),
                             Self::click(cx, move |this, _, cx| this.open_guide(guide.clone(), cx)),
+                            window,
+                            cx,
                         )
                     };
                     tool_rows.push(row(
@@ -2677,7 +2960,12 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn render_updates(&mut self, p: OxidePalette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_updates(
+        &mut self,
+        p: OxidePalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let state = UpdatesGlobal::read(cx).model.read(cx).state().clone();
         let development = state.channel == InstallChannel::Development;
         let busy = state.checking || !matches!(state.operation, UpdateOperation::Idle);
@@ -2724,6 +3012,11 @@ impl SettingsView {
                 col.child(note_text(p, text, SECTION_NOTE_WIDTH))
             }),
             controls().when(!development, |el| {
+                let check_disabled = busy || !state.channel.checks();
+                if !check_disabled {
+                    self.section_entry_focus =
+                        Some(button_focus_handle("updates-check-now", window, cx));
+                }
                 el.child(button(
                     p,
                     "updates-check-now",
@@ -2733,8 +3026,10 @@ impl SettingsView {
                         "Check for updates"
                     },
                     ButtonKind::Normal,
-                    busy || !state.channel.checks(),
+                    check_disabled,
                     Self::click(cx, |_, _, cx| updates::check_now(cx)),
+                    window,
+                    cx,
                 ))
             }),
         )];
@@ -2829,6 +3124,8 @@ impl SettingsView {
                                                 });
                                             }));
                                     }),
+                                    window,
+                                    cx,
                                 )),
                         )
                     })
@@ -2840,6 +3137,8 @@ impl SettingsView {
                             ButtonKind::Primary,
                             false,
                             Box::new(|_, _, cx| updates::install_now(cx)),
+                            window,
+                            cx,
                         )))
                     })
                     .when(installed, |col| {
@@ -2850,6 +3149,8 @@ impl SettingsView {
                             ButtonKind::Primary,
                             false,
                             Box::new(|_, _, cx| updates::restart_to_apply(cx)),
+                            window,
+                            cx,
                         )))
                     }),
             ));
@@ -2859,10 +3160,11 @@ impl SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = OxideTheme::read(cx).palette;
         let on_close = Rc::clone(&self.on_close);
         let section = self.active_section;
+        let rail_focused = self.focus_handle.is_focused(window);
 
         let nav = v_flex().w(px(180.0)).flex_none().gap(px(2.0)).children(
             SettingsSectionId::ALL.into_iter().map(|sec| {
@@ -2877,6 +3179,12 @@ impl Render for SettingsView {
                     .gap(px(8.0))
                     .items_center()
                     .rounded(px(6.0))
+                    .border_1()
+                    .border_color(if active && rail_focused {
+                        p.focus_ring
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
                     .text_size(px(13.0))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
@@ -2898,16 +3206,20 @@ impl Render for SettingsView {
             }),
         );
 
+        self.section_entry_focus = None;
         let body = match section {
-            SettingsSectionId::Appearance => self.render_appearance(p, cx),
-            SettingsSectionId::Projects => self.render_projects(p, cx),
-            SettingsSectionId::Terminal => self.render_terminal(p, cx),
-            SettingsSectionId::Code => self.render_code(p, cx),
-            SettingsSectionId::Session => self.render_session(p, cx),
-            SettingsSectionId::Shortcuts => self.render_shortcuts(p, cx),
-            SettingsSectionId::Github => self.render_github(p, cx),
-            SettingsSectionId::Updates => self.render_updates(p, cx),
+            SettingsSectionId::Appearance => self.render_appearance(p, window, cx),
+            SettingsSectionId::Projects => self.render_projects(p, window, cx),
+            SettingsSectionId::Terminal => self.render_terminal(p, window, cx),
+            SettingsSectionId::Code => self.render_code(p, window, cx),
+            SettingsSectionId::Session => self.render_session(p, window, cx),
+            SettingsSectionId::Shortcuts => self.render_shortcuts(p, window, cx),
+            SettingsSectionId::Github => self.render_github(p, window, cx),
+            SettingsSectionId::Updates => self.render_updates(p, window, cx),
         };
+        let close_focus = keyed_focus_handle("settings-close-focus", window, cx);
+        let close_focused = close_focus.is_focused(window);
+        let on_close_key = Rc::clone(&on_close);
 
         let content = v_flex()
             .id(("settings-active-section", section as usize))
@@ -2936,13 +3248,108 @@ impl Render for SettingsView {
         v_flex()
             .id("settings-view")
             .test_support()
+            .key_context(SETTINGS_CONTEXT)
             .track_focus(&self.focus_handle)
             .size_full()
             .bg(p.background)
             .px(px(24.0))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .on_action(
+                cx.listener(|this, _: &gpui_kit::component::input::Escape, window, cx| {
+                    if this.recording_shortcut.is_none() && this.any_input_focused(window, cx) {
+                        (this.on_close)(window, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .on_action(cx.listener(|this, _: &SettingsTab, window, cx| {
                 if this.recording_shortcut.is_some() {
-                    this.capture_shortcut_key(ev, cx);
+                    return;
+                }
+                if this.focus_handle.is_focused(window) {
+                    this.focus_section_content(window, cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|this, _: &SettingsTabPrev, window, cx| {
+                if this.recording_shortcut.is_some() {
+                    return;
+                }
+                if this
+                    .section_entry_focus
+                    .as_ref()
+                    .is_some_and(|h| h.is_focused(window))
+                {
+                    this.focus_handle.focus(window, cx);
+                } else {
+                    window.focus_prev(cx);
+                }
+                cx.stop_propagation();
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.recording_shortcut.is_some() {
+                    this.capture_shortcut_key(ev, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                let no_mods = !ev.keystroke.modifiers.control
+                    && !ev.keystroke.modifiers.platform
+                    && !ev.keystroke.modifiers.alt
+                    && !ev.keystroke.modifiers.shift;
+                if ev.keystroke.key == "escape" && no_mods {
+                    (this.on_close)(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.focus_handle.is_focused(window) {
+                    if no_mods {
+                        match ev.keystroke.key.as_str() {
+                            "up" => {
+                                this.step_section(-1, window, cx);
+                                cx.stop_propagation();
+                            }
+                            "down" => {
+                                this.step_section(1, window, cx);
+                                cx.stop_propagation();
+                            }
+                            "home" => {
+                                this.select_section(SettingsSectionId::ALL[0], window, cx);
+                                cx.stop_propagation();
+                            }
+                            "end" => {
+                                this.select_section(
+                                    SettingsSectionId::ALL[SettingsSectionId::ALL.len() - 1],
+                                    window,
+                                    cx,
+                                );
+                                cx.stop_propagation();
+                            }
+                            "right" | "enter" | "tab" => {
+                                this.focus_section_content(window, cx);
+                                cx.stop_propagation();
+                            }
+                            _ => {}
+                        }
+                    }
+                    return;
+                }
+                if ev.keystroke.key == "tab"
+                    && ev.keystroke.modifiers.shift
+                    && !ev.keystroke.modifiers.control
+                    && !ev.keystroke.modifiers.platform
+                    && !ev.keystroke.modifiers.alt
+                    && this
+                        .section_entry_focus
+                        .as_ref()
+                        .is_some_and(|h| h.is_focused(window))
+                {
+                    this.focus_handle.focus(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if ev.keystroke.key == "left" && no_mods && !this.any_input_focused(window, cx) {
+                    this.focus_handle.focus(window, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -2981,6 +3388,7 @@ impl Render for SettingsView {
                                 h_flex()
                                     .id("settings-close")
                                     .test_support()
+                                    .track_focus(&close_focus)
                                     .size(px(32.0))
                                     .items_center()
                                     .justify_center()
@@ -2988,6 +3396,22 @@ impl Render for SettingsView {
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(p.element_hover))
                                     .active(move |s| s.bg(p.element_active))
+                                    .when(close_focused, |el| el.focus_ring_style(window, cx))
+                                    .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                                        let no_mods = !ev.keystroke.modifiers.control
+                                            && !ev.keystroke.modifiers.platform
+                                            && !ev.keystroke.modifiers.alt
+                                            && !ev.keystroke.modifiers.shift;
+                                        if no_mods
+                                            && matches!(
+                                                ev.keystroke.key.as_str(),
+                                                "enter" | "space"
+                                            )
+                                        {
+                                            on_close_key(window, cx);
+                                            cx.stop_propagation();
+                                        }
+                                    })
                                     .on_click(move |_, window, cx| on_close(window, cx))
                                     .child(
                                         Icon::new(IconName::Close)

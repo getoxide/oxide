@@ -23,18 +23,59 @@ actions!(
         ToggleSidebar,
         ToggleTools,
         NewTerminalPicker,
+        PickerGithubHome,
+        PickerGithubEnd,
         NewTerminal,
         CloseTerminal,
         PreviousTerminal,
         NextTerminal,
+        NextAttentionTerminal,
+        SelectTerminal1,
+        SelectTerminal2,
+        SelectTerminal3,
+        SelectTerminal4,
+        SelectTerminal5,
+        SelectTerminal6,
+        SelectTerminal7,
+        SelectTerminal8,
+        SelectTerminal9,
         OpenFiles,
         OpenIssues,
         OpenPullRequests,
+        CommandPalette,
+        CommandPaletteUp,
+        CommandPaletteDown,
+        CommandPalettePageUp,
+        CommandPalettePageDown,
+        CommandPaletteHome,
+        CommandPaletteEnd,
+        FocusNextRegion,
+        FocusPreviousRegion,
+        FocusTerminalsView,
+        FocusTerminalHalf,
+        FocusCodeHalf,
+        ToggleCentreHalf,
         ToggleMaximizeHalf,
         SaveFile,
         SaveAllFiles,
+        CloseFileTab,
+        NextFileTab,
+        PreviousFileTab,
+        PinFileTab,
+        SelectFileTab1,
+        SelectFileTab2,
+        SelectFileTab3,
+        SelectFileTab4,
+        SelectFileTab5,
+        SelectFileTab6,
+        SelectFileTab7,
+        SelectFileTab8,
+        SelectFileTab9,
         TogglePreview,
         ToggleSplitPreview,
+        ToggleSplitFocus,
+        OpenLanguagePopover,
+        OpenIndentationPopover,
         QuickOpen,
         FindInFile,
         FindAndReplace,
@@ -72,15 +113,21 @@ actions!(
         Quit,
         TerminalTab,
         TerminalTabPrev,
+        SettingsTab,
+        SettingsTabPrev,
         TerminalZoomIn,
         TerminalZoomOut,
         TerminalZoomReset,
+        SwitchTerminalBranch,
     ]
 );
 
 pub const WORKSPACE_CONTEXT: &str = "OxideWorkspace";
 pub const TERMINAL_CONTEXT: &str = "OxideTerminal";
 pub const CODE_CONTEXT: &str = "OxideCode";
+pub const SETTINGS_CONTEXT: &str = "OxideSettings";
+pub const SHORTCUT_RECORDER_CONTEXT: &str = "OxideShortcutRecorder";
+pub const COMMAND_PALETTE_CONTEXT: &str = "OxideCommandPalette";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,14 +140,47 @@ pub enum ShortcutActionId {
     CloseTerminal,
     PreviousTerminal,
     NextTerminal,
+    NextAttentionTerminal,
+    SelectTerminal1,
+    SelectTerminal2,
+    SelectTerminal3,
+    SelectTerminal4,
+    SelectTerminal5,
+    SelectTerminal6,
+    SelectTerminal7,
+    SelectTerminal8,
+    SelectTerminal9,
     OpenFiles,
     OpenIssues,
     OpenPullRequests,
+    CommandPalette,
+    FocusNextRegion,
+    FocusPreviousRegion,
+    FocusTerminalsView,
+    FocusTerminalHalf,
+    FocusCodeHalf,
+    ToggleCentreHalf,
     ToggleMaximizeHalf,
     SaveFile,
     SaveAllFiles,
+    CloseFileTab,
+    NextFileTab,
+    PreviousFileTab,
+    PinFileTab,
+    SelectFileTab1,
+    SelectFileTab2,
+    SelectFileTab3,
+    SelectFileTab4,
+    SelectFileTab5,
+    SelectFileTab6,
+    SelectFileTab7,
+    SelectFileTab8,
+    SelectFileTab9,
     TogglePreview,
     ToggleSplitPreview,
+    ToggleSplitFocus,
+    OpenLanguagePopover,
+    OpenIndentationPopover,
     FindInFile,
     FindAndReplace,
     ToggleLineComment,
@@ -134,6 +214,7 @@ pub enum ShortcutActionId {
     TerminalZoomIn,
     TerminalZoomOut,
     TerminalZoomReset,
+    SwitchTerminalBranch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +268,55 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         scope: ShortcutScope::Global,
     },
     ShortcutSpec {
+        id: ShortcutActionId::CommandPalette,
+        category: ShortcutCategory::Navigation,
+        label: "Open Command Palette",
+        default_binding: "Mod+Shift+P",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FocusNextRegion,
+        category: ShortcutCategory::Navigation,
+        label: "Focus next region",
+        default_binding: "F6",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FocusPreviousRegion,
+        category: ShortcutCategory::Navigation,
+        label: "Focus previous region",
+        default_binding: "Shift+F6",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FocusTerminalsView,
+        category: ShortcutCategory::Navigation,
+        label: "Focus Terminals",
+        default_binding: "Mod+Shift+U",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FocusTerminalHalf,
+        category: ShortcutCategory::Navigation,
+        label: "Focus Terminal half",
+        default_binding: "Mod+Shift+J",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::FocusCodeHalf,
+        category: ShortcutCategory::Navigation,
+        label: "Focus Code half",
+        default_binding: "Mod+Shift+D",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::ToggleCentreHalf,
+        category: ShortcutCategory::Navigation,
+        label: "Switch between Terminal and Code halves",
+        default_binding: "Mod+Shift+R",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
         id: ShortcutActionId::ToggleSidebar,
         category: ShortcutCategory::Navigation,
         label: "Toggle sidebar",
@@ -236,6 +366,76 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         scope: ShortcutScope::Global,
     },
     ShortcutSpec {
+        id: ShortcutActionId::NextAttentionTerminal,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Next terminal needing attention",
+        default_binding: "Mod+Shift+A",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectTerminal1,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Select terminal 1",
+        default_binding: "Mod+1",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectTerminal2,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Select terminal 2",
+        default_binding: "Mod+2",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectTerminal3,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Select terminal 3",
+        default_binding: "Mod+3",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectTerminal4,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Select terminal 4",
+        default_binding: "Mod+4",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectTerminal5,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Select terminal 5",
+        default_binding: "Mod+5",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectTerminal6,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Select terminal 6",
+        default_binding: "Mod+6",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectTerminal7,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Select terminal 7",
+        default_binding: "Mod+7",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectTerminal8,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Select terminal 8",
+        default_binding: "Mod+8",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectTerminal9,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Select terminal 9",
+        default_binding: "Mod+9",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
         id: ShortcutActionId::TerminalZoomIn,
         category: ShortcutCategory::ProjectsAndTerminals,
         label: "Zoom in terminal",
@@ -255,6 +455,13 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         label: "Reset terminal zoom",
         default_binding: "Mod+0",
         scope: ShortcutScope::Terminal,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SwitchTerminalBranch,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Switch branch",
+        default_binding: "Mod+Alt+B",
+        scope: ShortcutScope::Global,
     },
     ShortcutSpec {
         id: ShortcutActionId::OpenFiles,
@@ -299,6 +506,97 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         scope: ShortcutScope::Code,
     },
     ShortcutSpec {
+        id: ShortcutActionId::CloseFileTab,
+        category: ShortcutCategory::Code,
+        label: "Close file tab",
+        default_binding: "Mod+W",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::NextFileTab,
+        category: ShortcutCategory::Code,
+        label: "Next file tab",
+        default_binding: "Ctrl+Tab",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::PreviousFileTab,
+        category: ShortcutCategory::Code,
+        label: "Previous file tab",
+        default_binding: "Ctrl+Shift+Tab",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::PinFileTab,
+        category: ShortcutCategory::Code,
+        label: "Pin file tab",
+        default_binding: "Mod+Alt+P",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectFileTab1,
+        category: ShortcutCategory::Code,
+        label: "Switch to file tab 1",
+        default_binding: "Mod+1",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectFileTab2,
+        category: ShortcutCategory::Code,
+        label: "Switch to file tab 2",
+        default_binding: "Mod+2",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectFileTab3,
+        category: ShortcutCategory::Code,
+        label: "Switch to file tab 3",
+        default_binding: "Mod+3",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectFileTab4,
+        category: ShortcutCategory::Code,
+        label: "Switch to file tab 4",
+        default_binding: "Mod+4",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectFileTab5,
+        category: ShortcutCategory::Code,
+        label: "Switch to file tab 5",
+        default_binding: "Mod+5",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectFileTab6,
+        category: ShortcutCategory::Code,
+        label: "Switch to file tab 6",
+        default_binding: "Mod+6",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectFileTab7,
+        category: ShortcutCategory::Code,
+        label: "Switch to file tab 7",
+        default_binding: "Mod+7",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectFileTab8,
+        category: ShortcutCategory::Code,
+        label: "Switch to file tab 8",
+        default_binding: "Mod+8",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectFileTab9,
+        category: ShortcutCategory::Code,
+        label: "Switch to file tab 9",
+        default_binding: "Mod+9",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
         id: ShortcutActionId::TogglePreview,
         category: ShortcutCategory::Code,
         label: "Toggle preview",
@@ -310,6 +608,27 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         category: ShortcutCategory::Code,
         label: "Toggle split preview",
         default_binding: "Mod+Alt+V",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::ToggleSplitFocus,
+        category: ShortcutCategory::Code,
+        label: "Switch focus between Code and Preview",
+        default_binding: "Mod+Alt+\\",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::OpenLanguagePopover,
+        category: ShortcutCategory::Code,
+        label: "Open language mode & LSP popover",
+        default_binding: "Mod+Alt+L",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::OpenIndentationPopover,
+        category: ShortcutCategory::Code,
+        label: "Open indentation popover",
+        default_binding: "Mod+Alt+E",
         scope: ShortcutScope::Code,
     },
     ShortcutSpec {
@@ -906,14 +1225,47 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
         ShortcutActionId::CloseTerminal => Box::new(CloseTerminal),
         ShortcutActionId::PreviousTerminal => Box::new(PreviousTerminal),
         ShortcutActionId::NextTerminal => Box::new(NextTerminal),
+        ShortcutActionId::NextAttentionTerminal => Box::new(NextAttentionTerminal),
+        ShortcutActionId::SelectTerminal1 => Box::new(SelectTerminal1),
+        ShortcutActionId::SelectTerminal2 => Box::new(SelectTerminal2),
+        ShortcutActionId::SelectTerminal3 => Box::new(SelectTerminal3),
+        ShortcutActionId::SelectTerminal4 => Box::new(SelectTerminal4),
+        ShortcutActionId::SelectTerminal5 => Box::new(SelectTerminal5),
+        ShortcutActionId::SelectTerminal6 => Box::new(SelectTerminal6),
+        ShortcutActionId::SelectTerminal7 => Box::new(SelectTerminal7),
+        ShortcutActionId::SelectTerminal8 => Box::new(SelectTerminal8),
+        ShortcutActionId::SelectTerminal9 => Box::new(SelectTerminal9),
         ShortcutActionId::OpenFiles => Box::new(OpenFiles),
         ShortcutActionId::OpenIssues => Box::new(OpenIssues),
         ShortcutActionId::OpenPullRequests => Box::new(OpenPullRequests),
+        ShortcutActionId::CommandPalette => Box::new(CommandPalette),
+        ShortcutActionId::FocusNextRegion => Box::new(FocusNextRegion),
+        ShortcutActionId::FocusPreviousRegion => Box::new(FocusPreviousRegion),
+        ShortcutActionId::FocusTerminalsView => Box::new(FocusTerminalsView),
+        ShortcutActionId::FocusTerminalHalf => Box::new(FocusTerminalHalf),
+        ShortcutActionId::FocusCodeHalf => Box::new(FocusCodeHalf),
+        ShortcutActionId::ToggleCentreHalf => Box::new(ToggleCentreHalf),
         ShortcutActionId::ToggleMaximizeHalf => Box::new(ToggleMaximizeHalf),
         ShortcutActionId::SaveFile => Box::new(SaveFile),
         ShortcutActionId::SaveAllFiles => Box::new(SaveAllFiles),
+        ShortcutActionId::CloseFileTab => Box::new(CloseFileTab),
+        ShortcutActionId::NextFileTab => Box::new(NextFileTab),
+        ShortcutActionId::PreviousFileTab => Box::new(PreviousFileTab),
+        ShortcutActionId::PinFileTab => Box::new(PinFileTab),
+        ShortcutActionId::SelectFileTab1 => Box::new(SelectFileTab1),
+        ShortcutActionId::SelectFileTab2 => Box::new(SelectFileTab2),
+        ShortcutActionId::SelectFileTab3 => Box::new(SelectFileTab3),
+        ShortcutActionId::SelectFileTab4 => Box::new(SelectFileTab4),
+        ShortcutActionId::SelectFileTab5 => Box::new(SelectFileTab5),
+        ShortcutActionId::SelectFileTab6 => Box::new(SelectFileTab6),
+        ShortcutActionId::SelectFileTab7 => Box::new(SelectFileTab7),
+        ShortcutActionId::SelectFileTab8 => Box::new(SelectFileTab8),
+        ShortcutActionId::SelectFileTab9 => Box::new(SelectFileTab9),
         ShortcutActionId::TogglePreview => Box::new(TogglePreview),
         ShortcutActionId::ToggleSplitPreview => Box::new(ToggleSplitPreview),
+        ShortcutActionId::ToggleSplitFocus => Box::new(ToggleSplitFocus),
+        ShortcutActionId::OpenLanguagePopover => Box::new(OpenLanguagePopover),
+        ShortcutActionId::OpenIndentationPopover => Box::new(OpenIndentationPopover),
         ShortcutActionId::FindInFile => Box::new(FindInFile),
         ShortcutActionId::FindAndReplace => Box::new(FindAndReplace),
         ShortcutActionId::ToggleLineComment => Box::new(ToggleLineComment),
@@ -947,6 +1299,7 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
         ShortcutActionId::TerminalZoomIn => Box::new(TerminalZoomIn),
         ShortcutActionId::TerminalZoomOut => Box::new(TerminalZoomOut),
         ShortcutActionId::TerminalZoomReset => Box::new(TerminalZoomReset),
+        ShortcutActionId::SwitchTerminalBranch => Box::new(SwitchTerminalBranch),
     }
 }
 
@@ -1012,6 +1365,54 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         }
     }
 
+    // Settings intercepts Tab / Shift+Tab so section rail entry and exit stay deterministic.
+    let settings_ctx = KeyBindingContextPredicate::parse(&format!(
+        "{SETTINGS_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}"
+    ))
+    .ok()
+    .map(Rc::new);
+    for (keystroke, action) in [
+        ("tab", Box::new(SettingsTab) as Box<dyn Action>),
+        ("shift-tab", Box::new(SettingsTabPrev)),
+    ] {
+        if let Ok(binding) =
+            KeyBinding::load(keystroke, action, settings_ctx.clone(), false, None, cx)
+        {
+            bindings.push(binding);
+        }
+    }
+
+    // `gpui-kit` binds `enter` on `PopupMenu` to `Confirm`; also allow `space` to activate items.
+    let popup_menu = KeyBindingContextPredicate::parse("PopupMenu")
+        .ok()
+        .map(Rc::new);
+    if let Ok(binding) = KeyBinding::load(
+        "space",
+        Box::new(gpui_kit::base::actions::Confirm { secondary: false }),
+        popup_menu,
+        false,
+        None,
+        cx,
+    ) {
+        bindings.push(binding);
+    }
+
+    // Inside a searchable `Select`, `Input` binds `escape` to `input::Escape`; route it to
+    // `Cancel` so Escape closes the dropdown and restores trigger focus.
+    let select_input = KeyBindingContextPredicate::parse("Select && Input")
+        .ok()
+        .map(Rc::new);
+    if let Ok(binding) = KeyBinding::load(
+        "escape",
+        Box::new(gpui_kit::base::actions::Cancel),
+        select_input,
+        false,
+        None,
+        cx,
+    ) {
+        bindings.push(binding);
+    }
+
     for spec in SHORTCUT_SPECS {
         let raw = shortcuts.binding(spec.id);
         let Some(parsed) = ParsedShortcut::parse(raw) else {
@@ -1025,9 +1426,11 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
                     && !shortcuts.is_explicit_override(spec.id)
                     && spec.id != ShortcutActionId::NewTerminalPicker
                 {
-                    format!("{WORKSPACE_CONTEXT} && !{TERMINAL_CONTEXT}")
+                    format!(
+                        "{WORKSPACE_CONTEXT} && !{TERMINAL_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}"
+                    )
                 } else {
-                    WORKSPACE_CONTEXT.to_string()
+                    format!("{WORKSPACE_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}")
                 }
             }
             ShortcutScope::Code => CODE_CONTEXT.to_string(),
@@ -1081,13 +1484,18 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         }
     }
 
-    let code_predicate = KeyBindingContextPredicate::parse(CODE_CONTEXT)
+    let quick_open_context = if cfg!(target_os = "macos") {
+        format!("{WORKSPACE_CONTEXT} || {CODE_CONTEXT}")
+    } else {
+        format!("({WORKSPACE_CONTEXT} || {CODE_CONTEXT}) && !{TERMINAL_CONTEXT}")
+    };
+    let quick_open_predicate = KeyBindingContextPredicate::parse(&quick_open_context)
         .ok()
         .map(Rc::new);
     if let Ok(binding) = KeyBinding::load(
         "secondary-p",
         Box::new(QuickOpen),
-        code_predicate,
+        quick_open_predicate,
         false,
         None,
         cx,
@@ -1109,6 +1517,44 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         if let Ok(binding) =
             KeyBinding::load(keystroke, action, input_predicate.clone(), false, None, cx)
         {
+            bindings.push(binding);
+        }
+    }
+
+    bindings.push(KeyBinding::new("home", PickerGithubHome, Some("Input")));
+    bindings.push(KeyBinding::new("end", PickerGithubEnd, Some("Input")));
+
+    let palette_input_ctx = format!("{COMMAND_PALETTE_CONTEXT} && Input");
+    for (keystroke, action) in [
+        ("up", Box::new(CommandPaletteUp) as Box<dyn Action>),
+        ("down", Box::new(CommandPaletteDown)),
+        ("pageup", Box::new(CommandPalettePageUp)),
+        ("pagedown", Box::new(CommandPalettePageDown)),
+        ("home", Box::new(CommandPaletteHome)),
+        ("end", Box::new(CommandPaletteEnd)),
+    ] {
+        if let Ok(binding) = KeyBinding::load(
+            keystroke,
+            action.boxed_clone(),
+            KeyBindingContextPredicate::parse(&palette_input_ctx)
+                .ok()
+                .map(Rc::new),
+            false,
+            None,
+            cx,
+        ) {
+            bindings.push(binding);
+        }
+        if let Ok(binding) = KeyBinding::load(
+            keystroke,
+            action,
+            KeyBindingContextPredicate::parse(COMMAND_PALETTE_CONTEXT)
+                .ok()
+                .map(Rc::new),
+            false,
+            None,
+            cx,
+        ) {
             bindings.push(binding);
         }
     }
@@ -1243,6 +1689,8 @@ fn build_menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Previous Terminal", PreviousTerminal),
                 MenuItem::action("Next Terminal", NextTerminal),
+                MenuItem::action("Next Terminal Needing Attention", NextAttentionTerminal),
+                MenuItem::action("Switch Branch…", SwitchTerminalBranch),
                 MenuItem::separator(),
                 MenuItem::action("Zoom In", TerminalZoomIn),
                 MenuItem::action("Zoom Out", TerminalZoomOut),
@@ -1253,13 +1701,22 @@ fn build_menus() -> Vec<Menu> {
         Menu {
             name: "View".into(),
             items: vec![
+                MenuItem::action("Command Palette…", CommandPalette),
+                MenuItem::separator(),
                 MenuItem::action("Toggle Sidebar", ToggleSidebar),
                 MenuItem::action("Toggle Right Dock", ToggleTools),
                 MenuItem::separator(),
+                MenuItem::action("Focus Next Region", FocusNextRegion),
+                MenuItem::action("Focus Previous Region", FocusPreviousRegion),
+                MenuItem::separator(),
+                MenuItem::action("Terminals", FocusTerminalsView),
                 MenuItem::action("Files", OpenFiles),
                 MenuItem::action("Issues", OpenIssues),
                 MenuItem::action("Pull Requests", OpenPullRequests),
                 MenuItem::separator(),
+                MenuItem::action("Focus Terminal Half", FocusTerminalHalf),
+                MenuItem::action("Focus Code Half", FocusCodeHalf),
+                MenuItem::action("Switch Terminal / Code Half", ToggleCentreHalf),
                 MenuItem::action("Maximize / Restore Half", ToggleMaximizeHalf),
             ],
             disabled: false,
@@ -1629,7 +2086,10 @@ mod tests {
             let predicate = new_terminal_binding
                 .predicate()
                 .expect("workspace predicate");
-            assert_eq!(predicate.to_string(), WORKSPACE_CONTEXT);
+            assert_eq!(
+                predicate.to_string(),
+                format!("{WORKSPACE_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}")
+            );
         });
     }
 
@@ -1679,5 +2139,365 @@ mod tests {
         let ctrl_h = ParsedShortcut::parse("Ctrl+H").expect("Ctrl+H");
         assert!(mod_h.same_on_os(&ctrl_h, false));
         assert!(!mod_h.same_on_os(&ctrl_h, true));
+    }
+
+    #[gpui_kit::test]
+    fn switch_terminal_branch_shortcut_is_terminal_priority_safe_and_in_menu(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let spec = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == ShortcutActionId::SwitchTerminalBranch)
+            .expect("SwitchTerminalBranch spec registered");
+        assert_eq!(spec.category, ShortcutCategory::ProjectsAndTerminals);
+        assert_eq!(spec.scope, ShortcutScope::Global);
+        let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid default binding");
+        assert!(!parsed.is_terminal_conflict(true));
+        assert!(!parsed.is_terminal_conflict(false));
+
+        let terminal_menu = build_menus()
+            .into_iter()
+            .find(|m| m.name.as_ref() == "Terminal")
+            .expect("Terminal menu");
+        assert!(terminal_menu.items.iter().any(|item| {
+            matches!(item, MenuItem::Action { action, .. } if action.name() == SwitchTerminalBranch.name())
+        }));
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(ShortcutsGlobal::from_overrides(BTreeMap::new()));
+            apply_keybindings_and_menus(cx);
+
+            let key_bindings_ref = cx.key_bindings();
+            let key_bindings = key_bindings_ref.borrow();
+            let binding = key_bindings
+                .bindings()
+                .find(|b| b.action().name() == SwitchTerminalBranch.name())
+                .expect("SwitchTerminalBranch keybinding registered");
+            let predicate = binding.predicate().expect("workspace predicate");
+            assert_eq!(
+                predicate.to_string(),
+                format!("{WORKSPACE_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}")
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn focus_navigation_shortcuts_are_registered_and_terminal_safe(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let expected = [
+            (
+                ShortcutActionId::FocusNextRegion,
+                "F6",
+                FocusNextRegion.name(),
+            ),
+            (
+                ShortcutActionId::FocusPreviousRegion,
+                "Shift+F6",
+                FocusPreviousRegion.name(),
+            ),
+            (
+                ShortcutActionId::FocusTerminalsView,
+                "Mod+Shift+U",
+                FocusTerminalsView.name(),
+            ),
+            (
+                ShortcutActionId::FocusTerminalHalf,
+                "Mod+Shift+J",
+                FocusTerminalHalf.name(),
+            ),
+            (
+                ShortcutActionId::FocusCodeHalf,
+                "Mod+Shift+D",
+                FocusCodeHalf.name(),
+            ),
+            (
+                ShortcutActionId::ToggleCentreHalf,
+                "Mod+Shift+R",
+                ToggleCentreHalf.name(),
+            ),
+        ];
+
+        let menus = build_menus();
+        for (id, binding, action_name) in expected {
+            let spec = SHORTCUT_SPECS
+                .iter()
+                .find(|s| s.id == id)
+                .expect("shortcut spec registered");
+            assert_eq!(spec.category, ShortcutCategory::Navigation);
+            assert_eq!(spec.scope, ShortcutScope::Global);
+            assert_eq!(spec.default_binding, binding);
+
+            let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid shortcut");
+            assert!(!parsed.is_terminal_conflict(true), "{id:?} macOS conflict");
+            assert!(
+                !parsed.is_terminal_conflict(false),
+                "{id:?} Linux/Windows conflict"
+            );
+            assert!(
+                menus
+                    .iter()
+                    .any(|m| menu_contains_action(&m.items, action_name)),
+                "{action_name} must be present in native menus"
+            );
+        }
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(ShortcutsGlobal::from_overrides(BTreeMap::new()));
+            apply_keybindings_and_menus(cx);
+
+            let key_bindings_ref = cx.key_bindings();
+            let key_bindings = key_bindings_ref.borrow();
+            for (_, _, action_name) in expected {
+                let binding = key_bindings
+                    .bindings()
+                    .find(|b| b.action().name() == action_name)
+                    .expect("navigation keybinding registered");
+                let predicate = binding.predicate().expect("workspace predicate");
+                assert_eq!(
+                    predicate.to_string(),
+                    format!("{WORKSPACE_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}")
+                );
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn code_workspace_navigation_shortcuts_are_registered_and_quick_open_is_global(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let expected = [
+            (ShortcutActionId::CloseFileTab, "Mod+W", CloseFileTab.name()),
+            (
+                ShortcutActionId::NextFileTab,
+                "Ctrl+Tab",
+                NextFileTab.name(),
+            ),
+            (
+                ShortcutActionId::PreviousFileTab,
+                "Ctrl+Shift+Tab",
+                PreviousFileTab.name(),
+            ),
+            (ShortcutActionId::PinFileTab, "Mod+Alt+P", PinFileTab.name()),
+            (
+                ShortcutActionId::SelectFileTab1,
+                "Mod+1",
+                SelectFileTab1.name(),
+            ),
+            (
+                ShortcutActionId::SelectFileTab9,
+                "Mod+9",
+                SelectFileTab9.name(),
+            ),
+            (
+                ShortcutActionId::ToggleSplitFocus,
+                "Mod+Alt+\\",
+                ToggleSplitFocus.name(),
+            ),
+            (
+                ShortcutActionId::OpenLanguagePopover,
+                "Mod+Alt+L",
+                OpenLanguagePopover.name(),
+            ),
+            (
+                ShortcutActionId::OpenIndentationPopover,
+                "Mod+Alt+E",
+                OpenIndentationPopover.name(),
+            ),
+        ];
+
+        for (id, binding, _action_name) in expected {
+            let spec = SHORTCUT_SPECS
+                .iter()
+                .find(|s| s.id == id)
+                .expect("code workspace shortcut spec registered");
+            assert_eq!(spec.category, ShortcutCategory::Code);
+            assert_eq!(spec.scope, ShortcutScope::Code);
+            assert_eq!(spec.default_binding, binding);
+            assert!(
+                ParsedShortcut::parse(spec.default_binding).is_some(),
+                "{id:?} default binding must parse"
+            );
+        }
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(ShortcutsGlobal::from_overrides(BTreeMap::new()));
+            apply_keybindings_and_menus(cx);
+
+            let key_bindings_ref = cx.key_bindings();
+            let key_bindings = key_bindings_ref.borrow();
+            for (_, _, action_name) in expected {
+                let binding = key_bindings
+                    .bindings()
+                    .find(|b| b.action().name() == action_name)
+                    .expect("code workspace keybinding registered");
+                let predicate = binding.predicate().expect("code predicate");
+                assert_eq!(predicate.to_string(), CODE_CONTEXT);
+            }
+
+            let quick_open = key_bindings
+                .bindings()
+                .find(|b| b.action().name() == QuickOpen.name())
+                .expect("QuickOpen keybinding registered");
+            let qo_predicate = quick_open.predicate().expect("QuickOpen predicate");
+            let expected_qo = if cfg!(target_os = "macos") {
+                format!("{WORKSPACE_CONTEXT} || {CODE_CONTEXT}")
+            } else {
+                format!("({WORKSPACE_CONTEXT} || {CODE_CONTEXT}) && !{TERMINAL_CONTEXT}")
+            };
+            assert_eq!(qo_predicate.to_string(), expected_qo);
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn terminal_jump_and_attention_shortcuts_are_registered_and_terminal_safe(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let expected = [
+            (
+                ShortcutActionId::NextAttentionTerminal,
+                "Mod+Shift+A",
+                NextAttentionTerminal.name(),
+            ),
+            (
+                ShortcutActionId::SelectTerminal1,
+                "Mod+1",
+                SelectTerminal1.name(),
+            ),
+            (
+                ShortcutActionId::SelectTerminal2,
+                "Mod+2",
+                SelectTerminal2.name(),
+            ),
+            (
+                ShortcutActionId::SelectTerminal3,
+                "Mod+3",
+                SelectTerminal3.name(),
+            ),
+            (
+                ShortcutActionId::SelectTerminal4,
+                "Mod+4",
+                SelectTerminal4.name(),
+            ),
+            (
+                ShortcutActionId::SelectTerminal5,
+                "Mod+5",
+                SelectTerminal5.name(),
+            ),
+            (
+                ShortcutActionId::SelectTerminal6,
+                "Mod+6",
+                SelectTerminal6.name(),
+            ),
+            (
+                ShortcutActionId::SelectTerminal7,
+                "Mod+7",
+                SelectTerminal7.name(),
+            ),
+            (
+                ShortcutActionId::SelectTerminal8,
+                "Mod+8",
+                SelectTerminal8.name(),
+            ),
+            (
+                ShortcutActionId::SelectTerminal9,
+                "Mod+9",
+                SelectTerminal9.name(),
+            ),
+        ];
+
+        let menus = build_menus();
+        assert!(
+            menus
+                .iter()
+                .any(|m| menu_contains_action(&m.items, NextAttentionTerminal.name())),
+            "NextAttentionTerminal must be present in native menus"
+        );
+
+        for (id, binding, _) in expected {
+            let spec = SHORTCUT_SPECS
+                .iter()
+                .find(|s| s.id == id)
+                .expect("shortcut spec registered");
+            assert_eq!(spec.category, ShortcutCategory::ProjectsAndTerminals);
+            assert_eq!(spec.scope, ShortcutScope::Global);
+            assert_eq!(spec.default_binding, binding);
+
+            let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid shortcut");
+            assert!(!parsed.is_terminal_conflict(true), "{id:?} macOS conflict");
+            assert!(
+                !parsed.is_terminal_conflict(false),
+                "{id:?} Linux/Windows conflict"
+            );
+        }
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(ShortcutsGlobal::from_overrides(BTreeMap::new()));
+            apply_keybindings_and_menus(cx);
+
+            let key_bindings_ref = cx.key_bindings();
+            let key_bindings = key_bindings_ref.borrow();
+            for (_, _, action_name) in expected {
+                let binding = key_bindings
+                    .bindings()
+                    .find(|b| b.action().name() == action_name)
+                    .expect("terminal jump keybinding registered");
+                let predicate = binding.predicate().expect("workspace predicate");
+                assert_eq!(
+                    predicate.to_string(),
+                    format!("{WORKSPACE_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}")
+                );
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn command_palette_shortcut_is_registered_terminal_safe_and_in_menu(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let spec = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == ShortcutActionId::CommandPalette)
+            .expect("CommandPalette shortcut spec registered");
+        assert_eq!(spec.category, ShortcutCategory::Navigation);
+        assert_eq!(spec.scope, ShortcutScope::Global);
+        assert_eq!(spec.default_binding, "Mod+Shift+P");
+
+        let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid shortcut");
+        assert!(!parsed.is_terminal_conflict(true), "macOS conflict");
+        assert!(
+            !parsed.is_terminal_conflict(false),
+            "Linux/Windows conflict"
+        );
+
+        let menus = build_menus();
+        assert!(
+            menus
+                .iter()
+                .any(|m| menu_contains_action(&m.items, CommandPalette.name())),
+            "CommandPalette must be present in native menus"
+        );
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(ShortcutsGlobal::from_overrides(BTreeMap::new()));
+            apply_keybindings_and_menus(cx);
+
+            let key_bindings_ref = cx.key_bindings();
+            let key_bindings = key_bindings_ref.borrow();
+            let binding = key_bindings
+                .bindings()
+                .find(|b| b.action().name() == CommandPalette.name())
+                .expect("CommandPalette keybinding registered");
+            let predicate = binding.predicate().expect("workspace predicate");
+            assert_eq!(
+                predicate.to_string(),
+                format!("{WORKSPACE_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}")
+            );
+        });
     }
 }

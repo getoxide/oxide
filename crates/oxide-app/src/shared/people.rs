@@ -13,8 +13,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
+    Anchor, AnyElement, App, ElementId, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement as _, ParentElement as _, SharedString, StatefulInteractiveElement as _,
+    Styled as _, TestSupportExt as _, div, px,
 };
 use oxide_core::{PullRequestCandidates, PullRequestLabel, PullRequestReviewer, ReviewState};
 
@@ -414,10 +415,12 @@ fn render_user_picker_popover(
         .icon(LucideIcon::Settings)
         .tooltip(format!("Edit {}", title.to_lowercase()));
 
+    let filter_focus = filter_input.focus_handle(cx);
     Popover::new(SharedString::from(format!("{id_prefix}-popover")))
         .anchor(Anchor::TopRight)
+        .track_focus(&filter_focus)
         .trigger(trigger)
-        .content(move |_, _, cx| {
+        .content(move |_, window, cx| {
             let q = filter_input.read(cx).value().trim().to_ascii_lowercase();
             let users: Vec<String> = candidates
                 .users
@@ -436,72 +439,75 @@ fn render_user_picker_popover(
                 .filter(|u| q.is_empty() || u.to_ascii_lowercase().contains(&q))
                 .collect();
 
-            v_flex()
-                .w(px(240.0))
-                .max_h(px(280.0))
-                .gap_2()
-                .child(render_picker_header(title, busy, cx))
-                .child(Input::new(&filter_input).small().cleanable(true))
-                .child(if filtered.is_empty() {
-                    div()
-                        .py_2()
-                        .text_xs()
-                        .text_color(palette.text_muted)
-                        .child("Nothing matches.")
-                        .into_any_element()
-                } else {
-                    v_flex()
-                        .id(SharedString::from(format!("{id_prefix}-list")))
-                        .max_h(px(200.0))
-                        .gap_0p5()
-                        .overflow_y_scrollbar()
-                        .when(busy, |el| el.opacity(0.45))
-                        .children(filtered.into_iter().enumerate().map(|(idx, user)| {
-                            let is_on = selected.iter().any(|s| s == &user);
-                            let uname = user.clone();
-                            let cb = Rc::clone(&on_toggle);
+            crate::shared::wire_vertical_arrow_focus_nav(
+                v_flex().w(px(240.0)).max_h(px(280.0)).gap_2(),
+            )
+            .child(render_picker_header(title, busy, cx))
+            .child(Input::new(&filter_input).small().cleanable(true))
+            .child(if filtered.is_empty() {
+                div()
+                    .py_2()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child("Nothing matches.")
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .id(SharedString::from(format!("{id_prefix}-list")))
+                    .max_h(px(200.0))
+                    .gap_0p5()
+                    .overflow_y_scrollbar()
+                    .when(busy, |el| el.opacity(0.45))
+                    .children(filtered.into_iter().enumerate().map(|(idx, user)| {
+                        let is_on = selected.iter().any(|s| s == &user);
+                        let uname = user.clone();
+                        let cb = Rc::clone(&on_toggle);
+                        crate::shared::wire_focusable_option_row(
                             h_flex()
                                 .id(SharedString::from(format!("{id_prefix}-opt-{idx}")))
+                                .test_support()
                                 .w_full()
                                 .min_h(px(28.0))
                                 .px_1p5()
                                 .gap_2()
                                 .items_center()
-                                .rounded(px(5.0))
-                                .when(!busy, |el| {
-                                    el.cursor_pointer()
-                                        .hover(|s| s.bg(palette.element_hover))
-                                        .active(|s| s.bg(palette.element_active))
-                                        .on_click(move |_, _, cx| cb(uname.clone(), !is_on, cx))
-                                })
-                                .child(
-                                    div()
-                                        .w(px(14.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .flex_shrink_0()
-                                        .when(is_on, |el| {
-                                            el.child(
-                                                Icon::new(IconName::Check)
-                                                    .xsmall()
-                                                    .text_color(palette.text_accent),
-                                            )
-                                        }),
-                                )
-                                .child(render_avatar(&user, 18.0, project_id, cx))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(palette.text)
-                                        .child(user),
-                                )
-                        }))
-                        .into_any_element()
-                })
+                                .rounded(px(5.0)),
+                            SharedString::from(format!("{id_prefix}-opt-focus-{idx}")),
+                            !busy,
+                            palette.element_hover,
+                            palette.element_active,
+                            Rc::new(move |_, cx| cb(uname.clone(), !is_on, cx)),
+                            window,
+                            cx,
+                        )
+                        .child(
+                            div()
+                                .w(px(14.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .when(is_on, |el| {
+                                    el.child(
+                                        Icon::new(IconName::Check)
+                                            .xsmall()
+                                            .text_color(palette.text_accent),
+                                    )
+                                }),
+                        )
+                        .child(render_avatar(&user, 18.0, project_id, cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(palette.text)
+                                .child(user),
+                        )
+                    }))
+                    .into_any_element()
+            })
         })
         .into_any_element()
 }
@@ -522,10 +528,12 @@ fn render_label_picker_popover(
         .icon(LucideIcon::Settings)
         .tooltip("Edit labels");
 
+    let filter_focus = filter_input.focus_handle(cx);
     Popover::new(SharedString::from(format!("{id_prefix}-popover")))
         .anchor(Anchor::TopRight)
+        .track_focus(&filter_focus)
         .trigger(trigger)
-        .content(move |_, _, cx| {
+        .content(move |_, window, cx| {
             let q = filter_input.read(cx).value().trim().to_ascii_lowercase();
             let filtered: Vec<PullRequestLabel> = candidates
                 .labels
@@ -534,80 +542,83 @@ fn render_label_picker_popover(
                 .cloned()
                 .collect();
 
-            v_flex()
-                .w(px(240.0))
-                .max_h(px(280.0))
-                .gap_2()
-                .child(render_picker_header("Apply labels", busy, cx))
-                .child(Input::new(&filter_input).small().cleanable(true))
-                .child(if filtered.is_empty() {
-                    div()
-                        .py_2()
-                        .text_xs()
-                        .text_color(palette.text_muted)
-                        .child("Nothing matches.")
-                        .into_any_element()
-                } else {
-                    v_flex()
-                        .id(SharedString::from(format!("{id_prefix}-list")))
-                        .max_h(px(200.0))
-                        .gap_0p5()
-                        .overflow_y_scrollbar()
-                        .when(busy, |el| el.opacity(0.45))
-                        .children(filtered.into_iter().enumerate().map(|(idx, lbl)| {
-                            let is_on = selected.iter().any(|s| s == &lbl.name);
-                            let lname = lbl.name.clone();
-                            let cb = Rc::clone(&on_toggle);
-                            let swatch =
-                                parse_hex_label_color(&lbl.color).unwrap_or(palette.text_disabled);
+            crate::shared::wire_vertical_arrow_focus_nav(
+                v_flex().w(px(240.0)).max_h(px(280.0)).gap_2(),
+            )
+            .child(render_picker_header("Apply labels", busy, cx))
+            .child(Input::new(&filter_input).small().cleanable(true))
+            .child(if filtered.is_empty() {
+                div()
+                    .py_2()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child("Nothing matches.")
+                    .into_any_element()
+            } else {
+                v_flex()
+                    .id(SharedString::from(format!("{id_prefix}-list")))
+                    .max_h(px(200.0))
+                    .gap_0p5()
+                    .overflow_y_scrollbar()
+                    .when(busy, |el| el.opacity(0.45))
+                    .children(filtered.into_iter().enumerate().map(|(idx, lbl)| {
+                        let is_on = selected.iter().any(|s| s == &lbl.name);
+                        let lname = lbl.name.clone();
+                        let cb = Rc::clone(&on_toggle);
+                        let swatch =
+                            parse_hex_label_color(&lbl.color).unwrap_or(palette.text_disabled);
+                        crate::shared::wire_focusable_option_row(
                             h_flex()
                                 .id(SharedString::from(format!("{id_prefix}-opt-{idx}")))
+                                .test_support()
                                 .w_full()
                                 .min_h(px(28.0))
                                 .px_1p5()
                                 .gap_2()
                                 .items_center()
-                                .rounded(px(5.0))
-                                .when(!busy, |el| {
-                                    el.cursor_pointer()
-                                        .hover(|s| s.bg(palette.element_hover))
-                                        .active(|s| s.bg(palette.element_active))
-                                        .on_click(move |_, _, cx| cb(lname.clone(), !is_on, cx))
-                                })
-                                .child(
-                                    div()
-                                        .w(px(14.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .flex_shrink_0()
-                                        .when(is_on, |el| {
-                                            el.child(
-                                                Icon::new(IconName::Check)
-                                                    .xsmall()
-                                                    .text_color(palette.text_accent),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .size(px(12.0))
-                                        .rounded_full()
-                                        .flex_shrink_0()
-                                        .bg(swatch),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(palette.text)
-                                        .child(lbl.name),
-                                )
-                        }))
-                        .into_any_element()
-                })
+                                .rounded(px(5.0)),
+                            SharedString::from(format!("{id_prefix}-opt-focus-{idx}")),
+                            !busy,
+                            palette.element_hover,
+                            palette.element_active,
+                            Rc::new(move |_, cx| cb(lname.clone(), !is_on, cx)),
+                            window,
+                            cx,
+                        )
+                        .child(
+                            div()
+                                .w(px(14.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .when(is_on, |el| {
+                                    el.child(
+                                        Icon::new(IconName::Check)
+                                            .xsmall()
+                                            .text_color(palette.text_accent),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .size(px(12.0))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(swatch),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(palette.text)
+                                .child(lbl.name),
+                        )
+                    }))
+                    .into_any_element()
+            })
         })
         .into_any_element()
 }

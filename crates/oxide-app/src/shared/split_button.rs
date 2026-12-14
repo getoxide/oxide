@@ -8,8 +8,8 @@ use gpui_kit::component::button::{
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex,
-    v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    ThemeStyled as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -43,8 +43,11 @@ pub struct SplitButtonProps {
 
 /// Renders an upstream-style split button: primary (or risky) main action on the left,
 /// 1px divider, and attached chevron popover menu on the right.
-pub fn render_split_button(props: SplitButtonProps, cx: &App) -> AnyElement {
-    let theme = cx.theme();
+pub fn render_split_button(
+    props: SplitButtonProps,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     let palette = OxideTheme::read(cx).palette;
     let prefix = props.id_prefix;
 
@@ -76,11 +79,30 @@ pub fn render_split_button(props: SplitButtonProps, cx: &App) -> AnyElement {
 
     let on_click = Rc::clone(&props.on_click);
     let menu_content = Rc::clone(&props.menu_content);
-    let inner_radius = (theme.radius - px(1.0)).max(px(0.0));
     let main_disabled = props.disabled || props.loading;
+    let main_focus = window
+        .use_keyed_state(
+            SharedString::from(format!("{prefix}-main-focus")),
+            cx,
+            |_, cx| cx.focus_handle().tab_stop(true),
+        )
+        .read(cx)
+        .clone();
+    let popover_focus = window
+        .use_keyed_state(
+            SharedString::from(format!("{prefix}-popover-focus")),
+            cx,
+            |_, cx| cx.focus_handle(),
+        )
+        .read(cx)
+        .clone();
+    let main_focused = !main_disabled && main_focus.is_focused(window);
+    let theme = cx.theme();
+    let inner_radius = (theme.radius - px(1.0)).max(px(0.0));
 
     let main_btn = h_flex()
         .id(SharedString::from(format!("{prefix}-main")))
+        .test_support()
         .w_full()
         .h(px(32.0))
         .px_2p5()
@@ -94,10 +116,14 @@ pub fn render_split_button(props: SplitButtonProps, cx: &App) -> AnyElement {
         .text_color(fg_col)
         .when(main_disabled, |el| el.opacity(0.55))
         .when(!main_disabled, |el| {
-            el.cursor_pointer()
-                .hover(move |s| s.bg(hover_col))
-                .active(move |s| s.bg(active_col))
-                .on_click(move |_, window, cx| on_click(window, cx))
+            crate::shared::wire_activatable(
+                el.track_focus(&main_focus)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover_col))
+                    .active(move |s| s.bg(active_col))
+                    .when(main_focused, |el| el.focus_ring_style(window, cx)),
+                Rc::clone(&on_click),
+            )
         })
         .when_some(props.tooltip, |el, tip| {
             el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
@@ -145,18 +171,23 @@ pub fn render_split_button(props: SplitButtonProps, cx: &App) -> AnyElement {
     let right_part = if props.menu_disabled {
         toggle_btn.into_any_element()
     } else {
+        let popover_focus_content = popover_focus.clone();
         Popover::new(SharedString::from(format!("{prefix}-popover")))
             .anchor(Anchor::BottomRight)
+            .track_focus(&popover_focus)
             .when_some(props.menu_open, |p, open| p.open(open))
             .when_some(props.on_menu_open_change, |p, cb| {
                 p.on_open_change(move |open, window, cx| cb(*open, window, cx))
             })
             .trigger(toggle_btn)
             .content(move |_, window, cx| {
-                v_flex()
-                    .w(px(300.0))
-                    .gap_1()
-                    .child(menu_content(window, cx))
+                crate::shared::wire_vertical_arrow_focus_nav(
+                    v_flex()
+                        .w(px(300.0))
+                        .gap_1()
+                        .track_focus(&popover_focus_content),
+                )
+                .child(menu_content(window, cx))
             })
             .into_any_element()
     };
@@ -186,73 +217,79 @@ pub fn render_split_menu_item(
     disabled: bool,
     risky: bool,
     on_select: SplitButtonAction,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
-    let theme = cx.theme();
     let palette = OxideTheme::read(cx).palette;
+    let id_str: SharedString = id.into();
     let title_str: SharedString = title.into();
     let help_str: SharedString = help.into();
+    let radius = cx.theme().radius;
+    let hover_bg = if risky {
+        palette.tint(palette.danger, 0.12)
+    } else {
+        palette.element_hover
+    };
+    let active_bg = if risky {
+        palette.tint(palette.danger, 0.22)
+    } else {
+        palette.element_active
+    };
 
-    h_flex()
-        .id(id.into())
-        .w_full()
-        .p_2()
-        .gap_2()
-        .items_start()
-        .rounded(theme.radius)
-        .when(checked, |el| el.bg(palette.tint(palette.accent, 0.12)))
-        .when(disabled, |el| el.opacity(0.55))
-        .when(!disabled, |el| {
-            let hover_bg = if risky {
-                palette.tint(palette.danger, 0.12)
-            } else {
-                palette.element_hover
-            };
-            let active_bg = if risky {
-                palette.tint(palette.danger, 0.22)
-            } else {
-                palette.element_active
-            };
-            el.cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .active(move |s| s.bg(active_bg))
-                .on_click(move |_, window, cx| on_select(window, cx))
-        })
-        .child(
-            div()
-                .w(px(14.0))
-                .pt(px(2.0))
-                .flex_shrink_0()
-                .when(checked, |el| {
-                    el.child(
-                        Icon::new(IconName::Check)
-                            .xsmall()
-                            .text_color(palette.text_accent),
-                    )
-                }),
-        )
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(if risky && !disabled {
-                            palette.error
-                        } else {
-                            palette.text_bright
-                        })
-                        .child(title_str),
+    crate::shared::wire_focusable_option_row(
+        h_flex()
+            .id(id_str.clone())
+            .test_support()
+            .w_full()
+            .p_2()
+            .gap_2()
+            .items_start()
+            .rounded(radius)
+            .when(checked, |el| el.bg(palette.tint(palette.accent, 0.12)))
+            .when(disabled, |el| el.opacity(0.55)),
+        SharedString::from(format!("{id_str}-focus")),
+        !disabled,
+        hover_bg,
+        active_bg,
+        on_select,
+        window,
+        cx,
+    )
+    .child(
+        div()
+            .w(px(14.0))
+            .pt(px(2.0))
+            .flex_shrink_0()
+            .when(checked, |el| {
+                el.child(
+                    Icon::new(IconName::Check)
+                        .xsmall()
+                        .text_color(palette.text_accent),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.text_muted)
-                        .child(help_str),
-                ),
-        )
-        .into_any_element()
+            }),
+    )
+    .child(
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(if risky && !disabled {
+                        palette.error
+                    } else {
+                        palette.text_bright
+                    })
+                    .child(title_str),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child(help_str),
+            ),
+    )
+    .into_any_element()
 }

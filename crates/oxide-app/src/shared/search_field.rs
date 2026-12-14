@@ -17,6 +17,25 @@ pub fn render_search_field(
     window: &Window,
     cx: &App,
 ) -> impl IntoElement {
+    render_search_field_impl(None, input, window, cx)
+}
+
+/// Like [`render_search_field`], attaching an explicit element ID to the underlying [`Input`].
+pub fn render_search_field_with_id(
+    id: impl Into<gpui_kit::ElementId>,
+    input: &Entity<InputState>,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement {
+    render_search_field_impl(Some(id.into()), input, window, cx)
+}
+
+fn render_search_field_impl(
+    id: Option<gpui_kit::ElementId>,
+    input: &Entity<InputState>,
+    window: &Window,
+    cx: &App,
+) -> impl IntoElement {
     let palette = OxideTheme::read(cx).palette;
     let focused = input.read(cx).focus_handle(cx).is_focused(window);
 
@@ -38,15 +57,18 @@ pub fn render_search_field(
             }
         })
         .child(
-            Input::new(input)
-                .small()
-                .h_full()
-                .appearance(false)
-                .cleanable(true)
-                .prefix(
-                    Icon::new(IconName::Search)
-                        .small()
-                        .text_color(palette.text_muted),
-                ),
+            match id {
+                Some(id) => Input::new(input).id(id),
+                None => Input::new(input),
+            }
+            .small()
+            .h_full()
+            .appearance(false)
+            .cleanable(true)
+            .prefix(
+                Icon::new(IconName::Search)
+                    .small()
+                    .text_color(palette.text_muted),
+            ),
         )
 }

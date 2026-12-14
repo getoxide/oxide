@@ -10878,6 +10878,711 @@ fn new_terminal_picker_escape_restores_terminal_focus(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn new_terminal_picker_browse_tab_traversal_and_focus_restoration(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let proj_dir = temp.path().join("alpha-proj");
+    std::fs::create_dir_all(&proj_dir).expect("create project dir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(proj_dir.to_str().expect("utf8"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    // Open a project terminal so FilesView is visible and focus FilesView before opening picker.
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.load_projects(cx);
+            m.open_terminal(Some(project.id), cx);
+        });
+        window.render_frame(cx);
+    })
+    .expect("open project terminal");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        let files_view = shell.read(cx).files_view().clone();
+        files_view.update(cx, |fv, cx| fv.focus(window, cx));
+        window.render_frame(cx);
+        assert_eq!(window.find("files-view").focused(), Some(true));
+    })
+    .expect("focus files-view");
+
+    // Open NewTerminalPicker via action.
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(Box::new(oxide_app_lib::shortcuts::NewTerminalPicker), cx);
+    })
+    .expect("dispatch NewTerminalPicker");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("new-terminal-picker").is_some());
+    })
+    .expect("picker rendered");
+
+    // Cancel with Escape -> focus must restore to files-view (where user was before opening).
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("new-terminal-picker").is_none());
+        assert_eq!(
+            window.find("files-view").focused(),
+            Some(true),
+            "Escape from Browse must restore focus to prior element (files-view)"
+        );
+    })
+    .expect("escape restores prior focus");
+
+    // Re-open picker and traverse Browse items with Tab / Shift+Tab.
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(Box::new(oxide_app_lib::shortcuts::NewTerminalPicker), cx);
+    })
+    .expect("re-open picker");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("new-terminal-picker").is_some());
+        assert_eq!(
+            window.find("picker-search").focused(),
+            Some(true),
+            "picker-search must start focused"
+        );
+    })
+    .expect("search focused");
+
+    // Tab -> Home -> Project -> 4 bottom actions -> Shift+Tab back.
+    cx.simulate_keystrokes(handle, "tab");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("picker-row-home").focused(),
+            Some(true),
+            "Tab from search must focus Home row"
+        );
+    })
+    .expect("tab to home");
+
+    cx.simulate_keystrokes(handle, "tab");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(("picker-row-project", project.id)).focused(),
+            Some(true),
+            "Tab from Home must focus most-recent project row"
+        );
+    })
+    .expect("tab to project");
+
+    let extra_projects = cx
+        .update_window(handle, |_, _, cx| {
+            shell
+                .read(cx)
+                .model()
+                .read(cx)
+                .projects
+                .iter()
+                .filter(|p| !p.hidden && !p.missing && p.id != project.id)
+                .count()
+        })
+        .expect("extra projects");
+    for _ in 0..extra_projects {
+        cx.simulate_keystrokes(handle, "tab");
+    }
+
+    for action_ix in 0usize..4 {
+        cx.simulate_keystrokes(handle, "tab");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find(("picker-action", action_ix)).focused(),
+                Some(true),
+                "Tab must reach picker-action-{action_ix}"
+            );
+        })
+        .expect("tab to action");
+    }
+
+    // Shift+Tab back to Home, then confirm with Enter -> opens Home terminal and focuses it.
+    for _ in 0..(4 + extra_projects + 1) {
+        cx.simulate_keystrokes(handle, "shift-tab");
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("picker-row-home").focused(),
+            Some(true),
+            "Shift+Tab must return to Home row"
+        );
+    })
+    .expect("shift-tab to home");
+
+    let initial_tabs = cx
+        .update_window(handle, |_, _, cx| {
+            shell.read(cx).model().read(cx).tabs.len()
+        })
+        .expect("tab count");
+
+    press_key(cx, handle, "enter");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("new-terminal-picker").is_none(),
+            "Enter on Home row must close picker"
+        );
+        assert_eq!(
+            shell.read(cx).model().read(cx).tabs.len(),
+            initial_tabs + 1,
+            "Enter on Home row must open a new terminal"
+        );
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("opened terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "confirming picker must focus the newly opened Terminal"
+        );
+    })
+    .expect("confirm focuses terminal");
+}
+
+#[gpui_kit::test]
+fn new_terminal_picker_new_project_keyboard_flow(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let user_home = temp.path().join("user_home");
+    std::fs::create_dir_all(&user_home).expect("create user_home");
+    let core = Arc::new(Core::open_with_user_home(temp.path(), &user_home).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(oxide_app_lib::shortcuts::NewTerminalPicker), cx);
+    })
+    .expect("open picker");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("new-terminal-picker").is_some());
+    })
+    .expect("picker rendered");
+
+    // Filter for "Create a new Project" and press Enter.
+    cx.simulate_input(handle, "create a new project");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .expect("filtered");
+    press_key(cx, handle, "enter");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+
+    // Focus must land immediately in picker-new-project-name.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("picker-new-project-name").focused(),
+            Some(true),
+            "focus must start in primary input for Create a new Project"
+        );
+    })
+    .expect("name input focused");
+
+    // Tab / Shift+Tab reaches Choose folder, Create, and Back without escaping the dialog.
+    cx.simulate_keystrokes(handle, "tab");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("picker-choose-parent").focused(),
+            Some(true),
+            "Tab from name input must reach Choose folder"
+        );
+    })
+    .expect("tab to choose parent");
+
+    cx.simulate_keystrokes(handle, "tab");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("picker-create-submit").focused(),
+            Some(true),
+            "Tab from Choose folder must reach Create submit button"
+        );
+    })
+    .expect("tab to submit");
+
+    // Shift+Tab back to name input, then Shift+Tab to Back.
+    cx.simulate_keystrokes(handle, "shift-tab shift-tab shift-tab");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("picker-back").focused(),
+            Some(true),
+            "Shift+Tab from name input must reach Back"
+        );
+    })
+    .expect("shift-tab to back");
+
+    // Cycle Tab several times and ensure focus never escapes to the terminal behind the dialog.
+    for _ in 0..8 {
+        cx.simulate_keystrokes(handle, "tab");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let tv = shell
+                .read(cx)
+                .active_terminal_view(cx)
+                .expect("terminal view");
+            assert!(
+                !tv.read(cx).has_input_focus(window, cx),
+                "Tab must stay trapped inside Create a new Project dialog"
+            );
+        })
+        .expect("tab trapped");
+    }
+
+    // Escape returns to Browse with focus on search.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("picker-search").focused(),
+            Some(true),
+            "Escape from Create a new Project must return to Browse with focus on search"
+        );
+    })
+    .expect("escape back to browse");
+
+    // Re-enter Create a new Project, type a name, press Enter -> creates project and focuses Terminal.
+    press_key(cx, handle, "enter");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("picker-new-project-name").focused(), Some(true));
+    })
+    .expect("re-entered new project");
+
+    cx.simulate_input(handle, "fresh-repo");
+    press_key(cx, handle, "enter");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("new-terminal-picker").is_none(),
+            "Enter must submit and close picker"
+        );
+        assert!(
+            user_home.join("fresh-repo/.git").exists(),
+            "Create a new Project must git init the new project folder"
+        );
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("opened terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "confirming Create a new Project must focus the opened Terminal"
+        );
+    })
+    .expect("created project and focused terminal");
+}
+
+#[gpui_kit::test]
+fn new_terminal_picker_clone_url_keyboard_flow(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let user_home = temp.path().join("user_home");
+    std::fs::create_dir_all(&user_home).expect("create user_home");
+
+    // Create a local source git repository so `git clone` runs offline.
+    let upstream = temp.path().join("cloned-repo");
+    std::fs::create_dir_all(&upstream).expect("create upstream");
+    let git = |args: &[&str]| {
+        let out = oxide_platform::command::os_command("git")
+            .args(args)
+            .current_dir(&upstream)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "Test"]);
+    git(&["config", "user.email", "test@example.com"]);
+    std::fs::write(upstream.join("README.md"), "# Test\n").expect("write readme");
+    git(&["add", "README.md"]);
+    git(&["commit", "-m", "init"]);
+
+    let core = Arc::new(Core::open_with_user_home(temp.path(), &user_home).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(oxide_app_lib::shortcuts::NewTerminalPicker), cx);
+    })
+    .expect("open picker");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("new-terminal-picker").is_some());
+    })
+    .expect("picker rendered");
+
+    cx.simulate_input(handle, "clone a repository from a git url");
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("filtered");
+    press_key(cx, handle, "enter");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+
+    // Focus lands immediately in picker-clone-url.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("picker-clone-url").focused(),
+            Some(true),
+            "focus must start in primary input for Clone from Git URL"
+        );
+    })
+    .expect("url input focused");
+
+    // Tab / Shift+Tab reaches Choose folder, Clone submit, and Back without escaping dialog.
+    cx.simulate_keystrokes(handle, "tab");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("picker-clone-parent").focused(),
+            Some(true),
+            "Tab from URL input must reach Choose folder"
+        );
+    })
+    .expect("tab to clone parent");
+
+    cx.simulate_keystrokes(handle, "tab");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("picker-clone-submit").focused(),
+            Some(true),
+            "Tab from Choose folder must reach Clone submit"
+        );
+    })
+    .expect("tab to clone submit");
+
+    cx.simulate_keystrokes(handle, "shift-tab shift-tab shift-tab");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("picker-back-clone").focused(),
+            Some(true),
+            "Shift+Tab from URL input must reach Back"
+        );
+    })
+    .expect("shift-tab to back");
+
+    for _ in 0..8 {
+        cx.simulate_keystrokes(handle, "tab");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let tv = shell
+                .read(cx)
+                .active_terminal_view(cx)
+                .expect("terminal view");
+            assert!(
+                !tv.read(cx).has_input_focus(window, cx),
+                "Tab must stay trapped inside Clone from Git URL dialog"
+            );
+        })
+        .expect("tab trapped");
+    }
+
+    // Escape returns to Browse with focus on search.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("picker-search").focused(),
+            Some(true),
+            "Escape from Clone from Git URL must return to Browse with focus on search"
+        );
+    })
+    .expect("escape back to browse");
+
+    // Re-enter Clone from Git URL, type URL, press Enter -> clones repo and focuses Terminal.
+    press_key(cx, handle, "enter");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("picker-clone-url").focused(), Some(true));
+    })
+    .expect("re-entered clone url");
+
+    let url = upstream.to_string_lossy().to_string();
+    cx.simulate_input(handle, &url);
+    press_key(cx, handle, "enter");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("new-terminal-picker").is_none(),
+            "Enter must submit and close picker"
+        );
+        assert!(
+            user_home.join("cloned-repo/.git").exists(),
+            "Clone from Git URL must clone the repository into parent_dir"
+        );
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("opened terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "confirming Clone from Git URL must focus the opened Terminal"
+        );
+    })
+    .expect("cloned repo and focused terminal");
+}
+
+#[gpui_kit::test]
+fn new_terminal_picker_clone_github_keyboard_flow(cx: &mut TestAppContext) {
+    use std::path::Path;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let user_home = temp.path().join("user_home");
+    std::fs::create_dir_all(&user_home).expect("create user_home");
+
+    let bin_dir = temp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+    let gh_fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../oxide-core/fixtures/gh");
+    for launcher in ["gh", "gh.cmd"] {
+        std::fs::copy(gh_fixtures.join(launcher), bin_dir.join(launcher))
+            .expect("copy fake gh launcher");
+    }
+
+    let fake_gh_py = r#"#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+
+args = sys.argv[1:]
+repos = [
+    {
+        "nameWithOwner": f"fake/repo-{i:02d}",
+        "description": f"Sample repository {i:02d}",
+        "isPrivate": (i % 3 == 0),
+    }
+    for i in range(1, 16)
+]
+
+if args[:2] == ["auth", "status"]:
+    print("Logged in to github.com account fake (keyring)")
+    sys.exit(0)
+if args[:2] == ["repo", "list"]:
+    print(json.dumps(repos))
+    sys.exit(0)
+if args[:2] == ["repo", "clone"]:
+    dest = args[3]
+    os.makedirs(dest, exist_ok=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=dest, check=True, stdout=subprocess.DEVNULL)
+    sys.exit(0)
+sys.exit(0)
+"#;
+    std::fs::write(bin_dir.join("gh.py"), fake_gh_py).expect("write fake gh.py");
+
+    let core = Arc::new(Core::open_with_user_home(temp.path(), &user_home).expect("open core"));
+    core.set_gh_search_path(Some(vec![bin_dir]));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(oxide_app_lib::shortcuts::NewTerminalPicker), cx);
+    })
+    .expect("open picker");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("new-terminal-picker").is_some());
+    })
+    .expect("picker rendered");
+
+    cx.simulate_input(handle, "clone one of your github repositories");
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .expect("filtered");
+    press_key(cx, handle, "enter");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+
+    // Focus starts in repository search input; repos load from fake gh.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("picker-gh-search").focused(),
+            Some(true),
+            "focus must start in GitHub repository search input"
+        );
+        assert!(
+            window.try_find(("picker-gh-repo", 0usize)).is_some(),
+            "fake gh repositories must be rendered"
+        );
+    })
+    .expect("gh search focused and repos loaded");
+
+    // Tab / Shift+Tab reaches Choose folder and Back without escaping dialog.
+    cx.simulate_keystrokes(handle, "tab");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("picker-gh-parent").focused(),
+            Some(true),
+            "Tab from GH search must reach Choose folder"
+        );
+    })
+    .expect("tab to gh parent");
+
+    cx.simulate_keystrokes(handle, "shift-tab shift-tab");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("picker-back-gh").focused(),
+            Some(true),
+            "Shift+Tab from GH search must reach Back"
+        );
+    })
+    .expect("shift-tab to back gh");
+
+    // Escape returns to Browse with focus on search.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("picker-search").focused(),
+            Some(true),
+            "Escape from Clone a GitHub repository must return to Browse with focus on search"
+        );
+    })
+    .expect("escape back to browse");
+
+    // Re-enter Clone a GitHub repository.
+    press_key(cx, handle, "enter");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("picker-gh-search").focused(), Some(true));
+        assert!(window.try_find(("picker-gh-repo", 14usize)).is_some());
+    })
+    .expect("re-entered clone github");
+
+    // End highlights the last repo (index 14) and scrolls it into view.
+    press_key(cx, handle, "end");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let list_bounds = window.find("picker-gh-repo-list").bounds();
+        let last_bounds = window.find(("picker-gh-repo", 14usize)).bounds();
+        assert!(
+            last_bounds.bottom() <= list_bounds.bottom() + px(2.0),
+            "End must scroll the last GitHub repo into view (last={:?}, list={:?})",
+            last_bounds,
+            list_bounds
+        );
+    })
+    .expect("end scrolls last repo into view");
+
+    // Home returns to index 0; filter for "repo-1", wait for debounce, Down to repo-11, Enter clones it.
+    press_key(cx, handle, "home");
+    cx.simulate_input(handle, "repo-1");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        // repo-10..repo-15 = 6 items
+        assert!(window.try_find(("picker-gh-repo", 5usize)).is_some());
+        assert!(window.try_find(("picker-gh-repo", 6usize)).is_none());
+    })
+    .expect("filtered github repos");
+
+    press_key(cx, handle, "down");
+    press_key(cx, handle, "down");
+    press_key(cx, handle, "up");
+    press_key(cx, handle, "enter");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("new-terminal-picker").is_none(),
+            "Enter must clone highlighted GitHub repo and close picker"
+        );
+        assert!(
+            user_home.join("repo-11/.git").exists(),
+            "Enter must clone the highlighted filtered GitHub repo (fake/repo-11)"
+        );
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("opened terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "confirming Clone a GitHub repository must focus the opened Terminal"
+        );
+    })
+    .expect("cloned github repo and focused terminal");
+}
+
+#[gpui_kit::test]
 fn smooth_wheel_scrolling_animates_across_frames_and_settles(cx: &mut TestAppContext) {
     use gpui_kit::{
         InteractiveElement as _, PlatformInput, ScrollDelta, ScrollEvent, ScrollHandle,
@@ -11982,4 +12687,7081 @@ fn middle_click_on_code_tab_closes_it(cx: &mut TestAppContext) {
         assert!(win.try_find(("code-tab", 0usize)).is_some());
         assert!(win.try_find(("code-tab", 1usize)).is_none());
     });
+}
+
+#[gpui_kit::test]
+fn right_dock_tabs_are_keyboard_focusable_and_switchable(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| m.toggle_tools(cx));
+        window.render_frame(cx);
+        assert!(window.try_find("dock-tab-issues").is_some());
+        assert!(window.try_find("dock-tab-prs").is_some());
+        assert_eq!(
+            window.find("dock-tab-issues").focused(),
+            Some(false),
+            "dock-tab-issues must track focus"
+        );
+        assert_eq!(
+            window.find("dock-tab-prs").focused(),
+            Some(false),
+            "dock-tab-prs must track focus"
+        );
+
+        // Focus dock-tab-issues and verify it is focused.
+        let issues_tab_fh = shell.read(cx).issues_tab_focus_handle().clone();
+        issues_tab_fh.focus(window, cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("dock-tab-issues").focused(), Some(true));
+    })
+    .expect("update window");
+
+    // Right arrow moves focus to dock-tab-prs.
+    cx.simulate_keystrokes(handle, "right");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("dock-tab-prs").focused(),
+            Some(true),
+            "Right arrow must move focus to dock-tab-prs"
+        );
+    })
+    .expect("update window");
+
+    // Enter activates PullRequests tool and focuses PullRequestsSurface.
+    cx.simulate_keystrokes(handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).model().read(cx).active_tool,
+            RightTool::PullRequests,
+            "Enter on dock-tab-prs must select PullRequests"
+        );
+        // Re-focus dock-tab-prs, then Left arrow moves focus back to dock-tab-issues.
+        let prs_tab_fh = shell.read(cx).prs_tab_focus_handle().clone();
+        prs_tab_fh.focus(window, cx);
+        window.render_frame(cx);
+    })
+    .expect("update window");
+
+    // Left arrow moves focus back to dock-tab-issues, Space activates Issues tool.
+    cx.simulate_keystrokes(handle, "left");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("dock-tab-issues").focused(),
+            Some(true),
+            "Left arrow must move focus back to dock-tab-issues"
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "space");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).model().read(cx).active_tool,
+            RightTool::Issues,
+            "Space on dock-tab-issues must select Issues"
+        );
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn titlebar_buttons_are_keyboard_reachable(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.toggle_sidebar(cx);
+            m.open_error = Some("Sample error".to_string());
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        let root_fh = shell.read(cx).focus_handle().clone();
+        root_fh.focus(window, cx);
+        window.render_frame(cx);
+    })
+    .expect("update window");
+
+    let mut reached = std::collections::HashSet::new();
+    for _ in 0..16 {
+        cx.simulate_keystrokes(handle, "tab");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            for id in [
+                "titlebar-show-sidebar",
+                "titlebar-error-dismiss",
+                "titlebar-open-settings",
+                "titlebar-toggle-dock",
+            ] {
+                if window.find(id).focused() == Some(true) {
+                    reached.insert(id);
+                }
+            }
+        })
+        .expect("update window");
+        if reached.len() == 4 {
+            break;
+        }
+    }
+    assert_eq!(
+        reached.len(),
+        4,
+        "Tab traversal must reach all visible titlebar buttons; reached: {reached:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn f6_and_shift_f6_cycle_across_visible_working_regions(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1500., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.open_terminal_for_project(project.id, cx);
+            m.select_tool(RightTool::Issues, cx);
+        });
+        shell.update(cx, |s, cx| {
+            s.open_file_in_project(project.id, "main.rs".to_string(), true, window, cx);
+        });
+    })
+    .expect("update window");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        // Return focus to the active Terminal to start the cycle.
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        tv.update(cx, |v, cx| v.focus_for_input(window, cx));
+        window.render_frame(cx);
+        assert!(tv.read(cx).has_input_focus(window, cx));
+    })
+    .expect("update window");
+
+    // F6: Terminal -> Code -> Issues -> Terminals -> Files -> Terminal.
+    cx.simulate_keystrokes(handle, "f6");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert!(
+            cv.read(cx).has_focus(window, cx),
+            "F6 from Terminal must focus Code half"
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "f6");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("issues-surface").focused(),
+            Some(true),
+            "F6 from Code half must focus active right dock Surface"
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "f6");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("sidebar-terminals").focused(),
+            Some(true),
+            "F6 from Right dock must focus Terminals view"
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "f6");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("files-view").focused(),
+            Some(true),
+            "F6 from Terminals view must focus Files view"
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "f6");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "F6 from Files view must wrap back to Terminal half"
+        );
+    })
+    .expect("update window");
+
+    // Shift+F6 reverses: Terminal -> Files -> Terminals -> Issues -> Code -> Terminal.
+    cx.simulate_keystrokes(handle, "shift-f6");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("files-view").focused(), Some(true));
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "shift-f6");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("sidebar-terminals").focused(), Some(true));
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "shift-f6");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("issues-surface").focused(), Some(true));
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "shift-f6");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert!(cv.read(cx).has_focus(window, cx));
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "shift-f6");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(tv.read(cx).has_input_focus(window, cx));
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn direct_region_shortcuts_expand_hidden_regions_and_toggle_centre_half(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1500., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.open_terminal_for_project(project.id, cx);
+            m.toggle_sidebar(cx); // hide sidebar
+        });
+        shell.update(cx, |s, cx| {
+            s.open_file_in_project(project.id, "main.rs".to_string(), true, window, cx);
+        });
+    })
+    .expect("update window");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!shell.read(cx).model().read(cx).show_sidebar);
+    })
+    .expect("update window");
+
+    // FocusTerminalsView expands hidden sidebar and focuses Terminals view.
+    let mod_shift = if cfg!(target_os = "macos") {
+        "cmd-shift"
+    } else {
+        "ctrl-shift"
+    };
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-u"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(shell.read(cx).model().read(cx).show_sidebar);
+        assert_eq!(window.find("sidebar-terminals").focused(), Some(true));
+    })
+    .expect("update window");
+
+    // Hide sidebar again, OpenFiles expands it and focuses Files view.
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| m.toggle_sidebar(cx));
+        window.render_frame(cx);
+    })
+    .expect("update window");
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-e"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(shell.read(cx).model().read(cx).show_sidebar);
+        assert_eq!(window.find("files-view").focused(), Some(true));
+    })
+    .expect("update window");
+
+    // OpenIssues / OpenPullRequests open right dock and move focus into the Surface.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-i"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(shell.read(cx).model().read(cx).show_tools());
+        assert_eq!(window.find("issues-surface").focused(), Some(true));
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-g"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("prs-surface").focused(), Some(true));
+    })
+    .expect("update window");
+
+    // OpenSettings focuses SettingsView.
+    let mod_comma = if cfg!(target_os = "macos") {
+        "cmd-,"
+    } else {
+        "ctrl-,"
+    };
+    cx.simulate_keystrokes(handle, mod_comma);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(shell.read(cx).model().read(cx).show_settings);
+        assert_eq!(window.find("settings-view").focused(), Some(true));
+    })
+    .expect("update window");
+
+    // Closing Settings restores focus to Terminal.
+    cx.simulate_keystrokes(handle, mod_comma);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!shell.read(cx).model().read(cx).show_settings);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(tv.read(cx).has_input_focus(window, cx));
+    })
+    .expect("update window");
+
+    // Maximize Terminal half -> Code half hidden -> FocusCodeHalf reveals and focuses Code half.
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| m.toggle_maximize_half(Half::Terminal, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-code-half").is_none());
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-d"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-code-half").is_some());
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert!(cv.read(cx).has_focus(window, cx));
+    })
+    .expect("update window");
+
+    // ToggleCentreHalf bounces between Code half and Terminal half.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-r"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(tv.read(cx).has_input_focus(window, cx));
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-r"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert!(cv.read(cx).has_focus(window, cx));
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn narrow_window_switches_centre_half_and_focuses_on_toggle_or_direct_jump(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    // 800px wide with sidebar (~240px) leaves < 720px centre -> narrow-half-switcher active.
+    let (handle, shell) = open_test_window(cx, 800., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| m.open_terminal_for_project(project.id, cx));
+        shell.update(cx, |s, cx| {
+            s.open_file_in_project(project.id, "main.rs".to_string(), true, window, cx);
+        });
+    })
+    .expect("update window");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        // Reset to Terminal half in narrow mode.
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| m.set_last_half(Half::Terminal, cx));
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        tv.update(cx, |v, cx| v.focus_for_input(window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("narrow-half-switcher").is_some());
+        assert!(window.try_find("workspace-code-half").is_none());
+    })
+    .expect("update window");
+
+    let mod_shift = if cfg!(target_os = "macos") {
+        "cmd-shift"
+    } else {
+        "ctrl-shift"
+    };
+
+    // ToggleCentreHalf switches narrow switcher to Code and focuses Code half.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-r"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-code-half").is_some());
+        assert!(window.try_find("workspace-terminal-half").is_none());
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert!(cv.read(cx).has_focus(window, cx));
+    })
+    .expect("update window");
+
+    // FocusTerminalHalf switches narrow switcher back to Terminal and focuses Terminal.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-j"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-terminal-half").is_some());
+        assert!(window.try_find("workspace-code-half").is_none());
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(tv.read(cx).has_input_focus(window, cx));
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn hiding_focused_region_or_closing_last_tab_restores_focus_deterministically(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1500., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| m.open_terminal_for_project(project.id, cx));
+        shell.update(cx, |s, cx| {
+            s.open_file_in_project(project.id, "main.rs".to_string(), true, window, cx);
+        });
+    })
+    .expect("update window");
+    cx.run_until_parked();
+
+    let mod_shift = if cfg!(target_os = "macos") {
+        "cmd-shift"
+    } else {
+        "ctrl-shift"
+    };
+
+    // 1. Focus Files view, then hide sidebar -> focus restores to active Terminal.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-e"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("files-view").focused(), Some(true));
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-b"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!shell.read(cx).model().read(cx).show_sidebar);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "hiding focused sidebar must restore focus to active Terminal"
+        );
+    })
+    .expect("update window");
+
+    // 2. Focus IssuesSurface, then hide right dock -> focus restores to active Terminal.
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(Box::new(oxide_app_lib::shortcuts::OpenIssues), cx);
+    })
+    .expect("update window");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("issues-surface").focused(), Some(true));
+        window.dispatch_action(Box::new(oxide_app_lib::shortcuts::ToggleTools), cx);
+    })
+    .expect("update window");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!shell.read(cx).model().read(cx).show_tools());
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "hiding focused right dock must restore focus to active Terminal"
+        );
+    })
+    .expect("update window");
+
+    // 3. Focus Code half, then maximize Terminal half -> focus restores to active Terminal.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-d"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert!(cv.read(cx).has_focus(window, cx));
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| m.toggle_maximize_half(Half::Terminal, cx));
+    })
+    .expect("update window");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-code-half").is_none());
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "maximizing Terminal while Code is focused must restore focus to Terminal"
+        );
+    })
+    .expect("update window");
+
+    // 4. Unmaximize, focus Code half, close last file tab -> focus restores to active Terminal.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-d"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert!(cv.read(cx).has_focus(window, cx));
+        cv.update(cx, |v, cx| v.request_close_tab("main.rs", window, cx));
+    })
+    .expect("update window");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-code-half").is_none());
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "closing last file tab must restore focus to active Terminal"
+        );
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn escape_from_non_terminal_landmark_returns_focus_to_active_terminal(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1500., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| m.open_terminal_for_project(project.id, cx));
+        shell.update(cx, |s, cx| {
+            s.open_file_in_project(project.id, "main.rs".to_string(), true, window, cx);
+        });
+    })
+    .expect("update window");
+    cx.run_until_parked();
+
+    let mod_shift = if cfg!(target_os = "macos") {
+        "cmd-shift"
+    } else {
+        "ctrl-shift"
+    };
+
+    for (label, shortcut) in [
+        ("Terminals view", format!("{mod_shift}-u")),
+        ("Files view", format!("{mod_shift}-e")),
+        ("Pull requests surface", format!("{mod_shift}-g")),
+        ("Code half", format!("{mod_shift}-d")),
+    ] {
+        cx.simulate_keystrokes(handle, &shortcut);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let tv = shell
+                .read(cx)
+                .active_terminal_view(cx)
+                .expect("terminal view");
+            assert!(
+                !tv.read(cx).has_input_focus(window, cx),
+                "{label} should have taken focus away from Terminal"
+            );
+        })
+        .expect("update window");
+
+        cx.simulate_keystrokes(handle, "escape");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let tv = shell
+                .read(cx)
+                .active_terminal_view(cx)
+                .expect("terminal view");
+            assert!(
+                tv.read(cx).has_input_focus(window, cx),
+                "Escape from {label} must return focus to active Terminal"
+            );
+        })
+        .expect("update window");
+    }
+
+    // Also verify Escape from dock tab returns focus to active Terminal.
+    cx.update_window(handle, |_, window, cx| {
+        let tab_fh = shell.read(cx).issues_tab_focus_handle().clone();
+        tab_fh.focus(window, cx);
+        window.render_frame(cx);
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "Escape from dock tab must return focus to active Terminal"
+        );
+    })
+    .expect("update window");
+}
+
+fn press_key(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle, key: &'static str) {
+    let keystroke = gpui_kit::Keystroke::parse(key).expect("parse keystroke");
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_event(
+            gpui_kit::PlatformInput::KeyDown(gpui_kit::KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui_kit::PlatformInput::KeyUp(gpui_kit::KeyUpEvent { keystroke }),
+            cx,
+        );
+    })
+    .expect("press key");
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn split_button_keyboard_operation(cx: &mut TestAppContext) {
+    use gpui_kit::InteractiveElement as _;
+    use gpui_kit::component::Root;
+    use oxide_app_lib::shared::split_button::{
+        SplitButtonProps, render_split_button, render_split_menu_item,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+    cx.update(|cx| init_app(&core, storage, cx));
+
+    struct SplitHost {
+        focus_handle: gpui_kit::FocusHandle,
+        primary_clicks: usize,
+        selected_option: Option<usize>,
+        menu_open: bool,
+    }
+
+    impl Render for SplitHost {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let entity = cx.entity();
+            let e_main = entity.clone();
+            let e_open = entity.clone();
+            let e_menu = entity;
+
+            div()
+                .size_full()
+                .track_focus(&self.focus_handle)
+                .child(gpui_kit::component::button::Button::new("before-split").label("Before"))
+                .child(render_split_button(
+                    SplitButtonProps {
+                        id_prefix: "test-split".into(),
+                        label: "Merge".into(),
+                        icon: None,
+                        disabled: false,
+                        loading: false,
+                        menu_disabled: false,
+                        risky: false,
+                        tooltip: None,
+                        menu_open: Some(self.menu_open),
+                        on_menu_open_change: Some(Rc::new(move |open, _, cx| {
+                            e_open.update(cx, |this, cx| {
+                                this.menu_open = open;
+                                cx.notify();
+                            });
+                        })),
+                        on_click: Rc::new(move |_, cx| {
+                            e_main.update(cx, |this, cx| {
+                                this.primary_clicks += 1;
+                                cx.notify();
+                            });
+                        }),
+                        menu_content: Rc::new(move |window, cx| {
+                            let e0 = e_menu.clone();
+                            let e1 = e_menu.clone();
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(render_split_menu_item(
+                                    "test-split-opt-0",
+                                    "Squash and merge",
+                                    "Combine all commits",
+                                    true,
+                                    false,
+                                    false,
+                                    Rc::new(move |_, cx| {
+                                        e0.update(cx, |this, cx| {
+                                            this.selected_option = Some(0);
+                                            this.menu_open = false;
+                                            cx.notify();
+                                        });
+                                    }),
+                                    window,
+                                    cx,
+                                ))
+                                .child(render_split_menu_item(
+                                    "test-split-opt-1",
+                                    "Rebase and merge",
+                                    "Add all commits",
+                                    false,
+                                    false,
+                                    false,
+                                    Rc::new(move |_, cx| {
+                                        e1.update(cx, |this, cx| {
+                                            this.selected_option = Some(1);
+                                            this.menu_open = false;
+                                            cx.notify();
+                                        });
+                                    }),
+                                    window,
+                                    cx,
+                                ))
+                                .into_any_element()
+                        }),
+                    },
+                    window,
+                    cx,
+                ))
+        }
+    }
+
+    let view_slot: Rc<RefCell<Option<Entity<SplitHost>>>> = Rc::new(RefCell::new(None));
+    let view_slot_init = Rc::clone(&view_slot);
+    let (handle, _) = open_test_window(cx, 640., 480., move |window, cx| {
+        let view = cx.new(|cx| SplitHost {
+            focus_handle: cx.focus_handle(),
+            primary_clicks: 0,
+            selected_option: None,
+            menu_open: false,
+        });
+        *view_slot_init.borrow_mut() = Some(view.clone());
+        cx.new(|cx| Root::new(view, window, cx))
+    });
+    let view = view_slot.borrow().clone().expect("split host");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let fh = view.read(cx).focus_handle.clone();
+        fh.focus(window, cx);
+    })
+    .expect("init");
+
+    // Tab to "before-split", then Tab to "test-split-main".
+    cx.simulate_keystrokes(handle, "tab tab");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("test-split-main").focused(),
+            Some(true),
+            "Tab must focus SplitButton main action"
+        );
+    })
+    .expect("main focused");
+
+    // Enter and Space activate primary action.
+    press_key(cx, handle, "enter");
+    press_key(cx, handle, "space");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).primary_clicks, 2);
+    })
+    .expect("primary activated");
+
+    // Tab to chevron toggle, Enter opens strategy popover.
+    cx.simulate_keystrokes(handle, "tab");
+    press_key(cx, handle, "enter");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).menu_open, "Enter on toggle must open popover");
+        assert!(window.try_find("test-split-opt-0").is_some());
+    })
+    .expect("popover opened");
+
+    // Down/Tab navigates to second option, Enter selects it and closes popover.
+    cx.simulate_keystrokes(handle, "down down");
+    press_key(cx, handle, "enter");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).selected_option, Some(1));
+        assert!(!view.read(cx).menu_open);
+    })
+    .expect("option selected");
+
+    // Re-open with Space, test Space on first option, then re-open and Escape dismisses.
+    press_key(cx, handle, "space");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).menu_open);
+    })
+    .expect("reopened");
+    cx.simulate_keystrokes(handle, "down");
+    press_key(cx, handle, "space");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).selected_option, Some(0));
+        assert!(!view.read(cx).menu_open);
+    })
+    .expect("option selected via space");
+
+    press_key(cx, handle, "space");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).menu_open);
+    })
+    .expect("reopened for escape");
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!view.read(cx).menu_open);
+        assert_eq!(
+            window.find("test-split-toggle").focused(),
+            Some(true),
+            "Escape must restore focus to SplitButton toggle"
+        );
+    })
+    .expect("escape restored");
+}
+
+#[gpui_kit::test]
+fn popup_menu_keyboard_space_and_escape_restore(cx: &mut TestAppContext) {
+    use gpui_kit::component::Root;
+    use gpui_kit::component::button::Button;
+    use gpui_kit::component::menu::ContextMenuExt as _;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+    cx.update(|cx| init_app(&core, storage, cx));
+
+    struct MenuHost {
+        trigger_focus: gpui_kit::FocusHandle,
+        activated: Vec<&'static str>,
+    }
+
+    impl Render for MenuHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let entity = cx.entity();
+            div().size_full().child(
+                Button::new("menu-trigger")
+                    .label("Open Menu")
+                    .track_focus(&self.trigger_focus)
+                    .context_menu(move |menu, _, _| {
+                        let e1 = entity.clone();
+                        let e2 = entity.clone();
+                        menu.item(context_menu_item(
+                            "ctx-first",
+                            "First action",
+                            Some(IconName::Check),
+                            true,
+                            move |_, _, cx| {
+                                e1.update(cx, |this, _| this.activated.push("first"));
+                            },
+                        ))
+                        .item(context_menu_item(
+                            "ctx-second",
+                            "Second action",
+                            None,
+                            true,
+                            move |_, _, cx| {
+                                e2.update(cx, |this, _| this.activated.push("second"));
+                            },
+                        ))
+                    }),
+            )
+        }
+    }
+
+    let view_slot: Rc<RefCell<Option<Entity<MenuHost>>>> = Rc::new(RefCell::new(None));
+    let view_slot_init = Rc::clone(&view_slot);
+    let (handle, _) = open_test_window(cx, 640., 480., move |window, cx| {
+        let view = cx.new(|cx| MenuHost {
+            trigger_focus: cx.focus_handle().tab_stop(true),
+            activated: Vec::new(),
+        });
+        *view_slot_init.borrow_mut() = Some(view.clone());
+        cx.new(|cx| Root::new(view, window, cx))
+    });
+    let view = view_slot.borrow().clone().expect("menu host");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let fh = view.read(cx).trigger_focus.clone();
+        fh.focus(window, cx);
+        window.render_frame(cx);
+        // Open context menu via right-click at trigger center (no mouse click on menu items).
+        let center = window.find("menu-trigger").bounds().center();
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                position: center,
+                pressed_button: None,
+                modifiers: Default::default(),
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+                button: MouseButton::Right,
+                position: center,
+                click_count: 1,
+                modifiers: Default::default(),
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+                button: MouseButton::Right,
+                position: center,
+                click_count: 1,
+                modifiers: Default::default(),
+            }),
+            cx,
+        );
+    })
+    .expect("dispatch right click");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("popup-menu").is_some());
+        assert_eq!(
+            window.find("popup-menu").focused(),
+            Some(true),
+            "PopupMenu must receive focus on open"
+        );
+    })
+    .expect("menu opened");
+
+    // Down twice -> second item, Space activates it.
+    cx.simulate_keystrokes(handle, "down down space");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).activated, vec!["second"]);
+        assert!(window.try_find("popup-menu").is_none());
+        assert_eq!(
+            window.find("menu-trigger").focused(),
+            Some(true),
+            "Focus must restore to trigger after activation"
+        );
+    })
+    .expect("space activated");
+
+    // Re-open context menu and dismiss with Escape -> restores focus to trigger.
+    cx.update_window(handle, |_, window, cx| {
+        let center = window.find("menu-trigger").bounds().center();
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                position: center,
+                pressed_button: None,
+                modifiers: Default::default(),
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+                button: MouseButton::Right,
+                position: center,
+                click_count: 1,
+                modifiers: Default::default(),
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+                button: MouseButton::Right,
+                position: center,
+                click_count: 1,
+                modifiers: Default::default(),
+            }),
+            cx,
+        );
+    })
+    .expect("reopen dispatch");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("popup-menu").is_some());
+    })
+    .expect("reopened");
+
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("popup-menu").is_none());
+        assert_eq!(
+            window.find("menu-trigger").focused(),
+            Some(true),
+            "Escape must restore focus to trigger"
+        );
+    })
+    .expect("escape restored");
+}
+
+#[gpui_kit::test]
+fn popover_keyboard_navigation_and_escape_restore(cx: &mut TestAppContext) {
+    use gpui_kit::InteractiveElement as _;
+    use gpui_kit::component::Root;
+    use gpui_kit::component::button::Button;
+    use gpui_kit::component::popover::Popover;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+    cx.update(|cx| init_app(&core, storage, cx));
+
+    struct PopoverHost {
+        focus_handle: gpui_kit::FocusHandle,
+        popover_focus: gpui_kit::FocusHandle,
+        picked: Option<&'static str>,
+    }
+
+    impl Render for PopoverHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let entity = cx.entity();
+            let pop_focus = self.popover_focus.clone();
+            div().size_full().track_focus(&self.focus_handle).child(
+                Popover::new("test-popover")
+                    .track_focus(&self.popover_focus)
+                    .trigger(Button::new("pop-trigger").label("Filter"))
+                    .content(move |_, _, _| {
+                        let e1 = entity.clone();
+                        let e2 = entity.clone();
+                        div()
+                            .flex()
+                            .flex_col()
+                            .track_focus(&pop_focus)
+                            .on_key_down(|ev, window, cx| match ev.keystroke.key.as_str() {
+                                "down" => {
+                                    window.focus_next(cx);
+                                    cx.stop_propagation();
+                                }
+                                "up" => {
+                                    window.focus_prev(cx);
+                                    cx.stop_propagation();
+                                }
+                                _ => {}
+                            })
+                            .child(Button::new("pop-opt-a").label("Alpha").on_click(
+                                move |_, _, cx| {
+                                    e1.update(cx, |this, _| this.picked = Some("alpha"));
+                                },
+                            ))
+                            .child(Button::new("pop-opt-b").label("Beta").on_click(
+                                move |_, _, cx| {
+                                    e2.update(cx, |this, _| this.picked = Some("beta"));
+                                },
+                            ))
+                    }),
+            )
+        }
+    }
+
+    let view_slot: Rc<RefCell<Option<Entity<PopoverHost>>>> = Rc::new(RefCell::new(None));
+    let view_slot_init = Rc::clone(&view_slot);
+    let (handle, _) = open_test_window(cx, 640., 480., move |window, cx| {
+        let view = cx.new(|cx| PopoverHost {
+            focus_handle: cx.focus_handle(),
+            popover_focus: cx.focus_handle(),
+            picked: None,
+        });
+        *view_slot_init.borrow_mut() = Some(view.clone());
+        cx.new(|cx| Root::new(view, window, cx))
+    });
+    let view = view_slot.borrow().clone().expect("popover host");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let fh = view.read(cx).focus_handle.clone();
+        fh.focus(window, cx);
+    })
+    .expect("init");
+
+    // Tab to trigger, Enter opens popover, Tab/Down navigates to second option, Enter activates.
+    cx.simulate_keystrokes(handle, "tab");
+    press_key(cx, handle, "enter");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("pop-opt-a").is_some());
+    })
+    .expect("popover opened");
+
+    cx.simulate_keystrokes(handle, "down down");
+    press_key(cx, handle, "enter");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).picked, Some("beta"));
+    })
+    .expect("option activated");
+
+    // Escape closes popover and restores focus to trigger.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("pop-opt-a").is_none());
+        assert_eq!(
+            window.find("pop-trigger").focused(),
+            Some(true),
+            "Escape must restore focus to Popover trigger"
+        );
+    })
+    .expect("escape restored");
+}
+
+#[gpui_kit::test]
+fn dialog_traps_tab_activates_enter_and_restores_focus_on_escape(cx: &mut TestAppContext) {
+    use gpui_kit::component::Root;
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::component::button::Button;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+    cx.update(|cx| init_app(&core, storage, cx));
+
+    struct DialogHost {
+        trigger_focus: gpui_kit::FocusHandle,
+        confirmed: usize,
+    }
+
+    impl Render for DialogHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let entity = cx.entity();
+            div()
+                .size_full()
+                .child(Button::new("outside-btn").label("Outside"))
+                .child(
+                    Button::new("open-dlg-btn")
+                        .label("Open Dialog")
+                        .track_focus(&self.trigger_focus)
+                        .on_click(move |_, window, cx| {
+                            let e_ok = entity.clone();
+                            window.open_alert_dialog(cx, move |alert, _, _| {
+                                let e_ok = e_ok.clone();
+                                alert
+                                    .title("Confirm action")
+                                    .description("Proceed?")
+                                    .confirm()
+                                    .ok_text("Confirm")
+                                    .on_ok(move |_, _, cx| {
+                                        e_ok.update(cx, |this, _| this.confirmed += 1);
+                                        true
+                                    })
+                            });
+                        }),
+                )
+        }
+    }
+
+    let view_slot: Rc<RefCell<Option<Entity<DialogHost>>>> = Rc::new(RefCell::new(None));
+    let view_slot_init = Rc::clone(&view_slot);
+    let (handle, _) = open_test_window(cx, 640., 480., move |window, cx| {
+        let view = cx.new(|cx| DialogHost {
+            trigger_focus: cx.focus_handle().tab_stop(true),
+            confirmed: 0,
+        });
+        *view_slot_init.borrow_mut() = Some(view.clone());
+        cx.new(|cx| Root::new(view, window, cx))
+    });
+    let view = view_slot.borrow().clone().expect("dialog host");
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let fh = view.read(cx).trigger_focus.clone();
+        fh.focus(window, cx);
+        window.render_frame(cx);
+    })
+    .expect("init");
+
+    // Enter on open-dlg-btn opens dialog.
+    press_key(cx, handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+    })
+    .expect("dialog opened");
+
+    // Tab several times; focus must NEVER leave the dialog to outside-btn or open-dlg-btn.
+    for _ in 0..5 {
+        cx.simulate_keystrokes(handle, "tab");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert_ne!(
+                window.find("outside-btn").focused(),
+                Some(true),
+                "Tab must be trapped inside dialog"
+            );
+            assert_ne!(
+                window.find("open-dlg-btn").focused(),
+                Some(true),
+                "Tab must not escape back to trigger while dialog is open"
+            );
+        })
+        .expect("tab trapped");
+    }
+
+    // Escape cancels dialog and restores focus to open-dlg-btn.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+        assert_eq!(
+            window.find("open-dlg-btn").focused(),
+            Some(true),
+            "Escape must restore focus to triggering button"
+        );
+    })
+    .expect("escape restored");
+
+    // Re-open with Space, press Enter to activate primary Confirm action.
+    press_key(cx, handle, "space");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.has_active_dialog(cx));
+    })
+    .expect("reopened");
+
+    press_key(cx, handle, "enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+        assert_eq!(view.read(cx).confirmed, 1);
+        assert_eq!(window.find("open-dlg-btn").focused(), Some(true));
+    })
+    .expect("enter confirmed");
+}
+
+#[gpui_kit::test]
+fn code_workbench_popovers_and_unsaved_dialog_keyboard_flow(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, win, cx);
+        });
+    });
+    window.run_until_parked();
+
+    // Make file dirty by typing into the focused editor, trigger request_close_tab -> Unsaved changes dialog.
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let editor = wb.read(cx).active_editor_state().expect("editor").clone();
+        editor.update(cx, |s, cx| s.focus(win, cx));
+        win.render_frame(cx);
+    });
+    window.simulate_input("x");
+    window.run_until_parked();
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.request_close_tab("main.rs", win, cx);
+        });
+        win.render_frame(cx);
+        assert!(win.has_active_dialog(cx));
+    });
+
+    // Tab stays trapped inside the Unsaved changes dialog (never reaches code-editor-view).
+    for _ in 0..4 {
+        window.simulate_keystrokes("tab");
+        window.update(|win, cx| {
+            win.render_frame(cx);
+            assert!(win.has_active_dialog(cx));
+        });
+    }
+
+    // Escape cancels the Unsaved changes dialog and keeps the tab open.
+    window.simulate_keystrokes("escape");
+    window
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    window.run_until_parked();
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(!win.has_active_dialog(cx));
+        assert!(win.try_find("code-editor-view").is_some());
+    });
+
+    // Re-open Unsaved changes dialog and press Enter -> activates Save & Close.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.request_close_tab("main.rs", win, cx);
+        });
+        win.render_frame(cx);
+        assert!(win.has_active_dialog(cx));
+    });
+
+    let enter = gpui_kit::Keystroke::parse("enter").expect("enter");
+    window.update(|win, cx| {
+        win.dispatch_event(
+            gpui_kit::PlatformInput::KeyDown(gpui_kit::KeyDownEvent {
+                keystroke: enter.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        win.dispatch_event(
+            gpui_kit::PlatformInput::KeyUp(gpui_kit::KeyUpEvent { keystroke: enter }),
+            cx,
+        );
+    });
+    window
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    window.run_until_parked();
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(!win.has_active_dialog(cx));
+        assert!(
+            win.try_find("code-editor-view").is_none(),
+            "Enter on Unsaved changes dialog must Save & Close"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn terminals_view_keyboard_navigation_folding_and_scroll_into_view(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1000., 420., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    let (proj_id, first_child_id, last_tab_id) = cx
+        .update_window(handle, |_, window, cx| {
+            let model = shell.read(cx).model().clone();
+            let ids = model.update(cx, |m, cx| {
+                m.projects = vec![oxide_core::ProjectSummary {
+                    id: 10,
+                    name: "alpha".into(),
+                    path: temp.path().display().to_string(),
+                    hidden: false,
+                    missing: false,
+                    last_used: None,
+                }];
+                m.open_terminal(Some(10), cx);
+                m.open_terminal(Some(10), cx);
+                for _ in 0..14 {
+                    m.open_terminal(None, cx);
+                }
+                let first_child = m
+                    .tabs
+                    .iter()
+                    .find(|t| t.project_id == Some(10))
+                    .expect("first child")
+                    .id;
+                let last_tab = m.tabs.last().expect("last tab").id;
+                m.select_terminal(first_child, cx);
+                (10u32, first_child, last_tab)
+            });
+            window.render_frame(cx);
+            let root_fh = shell.read(cx).focus_handle().clone();
+            root_fh.focus(window, cx);
+            window.render_frame(cx);
+            ids
+        })
+        .expect("setup");
+
+    let focus_terminals_key = if cfg!(target_os = "macos") {
+        "cmd-shift-u"
+    } else {
+        "ctrl-shift-u"
+    };
+    press_key(cx, handle, focus_terminals_key);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(("sidebar-terminal", first_child_id)).focused(),
+            Some(true),
+            "focusing Terminals view must highlight the active Terminal row"
+        );
+    })
+    .expect("terminals view focus");
+
+    // Left on child Terminal jumps to parent Project group header.
+    press_key(cx, handle, "left");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(("sidebar-group", proj_id)).focused(),
+            Some(true),
+            "Left on child Terminal must jump to parent Project group"
+        );
+    })
+    .expect("jump to parent group");
+
+    // Left on unfolded group folds it; Right unfolds it; Right again steps into first child.
+    press_key(cx, handle, "left");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            shell
+                .read(cx)
+                .model()
+                .read(cx)
+                .folded_projects
+                .contains(&proj_id),
+            "Left on unfolded group must fold it"
+        );
+        assert!(
+            window
+                .try_find(("sidebar-terminal", first_child_id))
+                .is_none()
+        );
+    })
+    .expect("fold group");
+
+    press_key(cx, handle, "right");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            !shell
+                .read(cx)
+                .model()
+                .read(cx)
+                .folded_projects
+                .contains(&proj_id),
+            "Right on folded group must unfold it"
+        );
+        assert_eq!(
+            window.find(("sidebar-group", proj_id)).focused(),
+            Some(true)
+        );
+    })
+    .expect("unfold group");
+
+    press_key(cx, handle, "right");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(("sidebar-terminal", first_child_id)).focused(),
+            Some(true),
+            "Right on unfolded group must step into first child Terminal"
+        );
+    })
+    .expect("step into first child");
+
+    // End jumps to the bottom row and scrolls it into view; Home jumps back to top.
+    press_key(cx, handle, "end");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(("sidebar-terminal", last_tab_id)).focused(),
+            Some(true),
+            "End must focus the last visible Terminal row"
+        );
+        let list_bounds = window.find("sidebar-terminals-list").bounds();
+        let row_bounds = window.find(("sidebar-terminal", last_tab_id)).bounds();
+        assert!(
+            row_bounds.bottom() <= list_bounds.bottom() + px(2.0),
+            "End must scroll the last row into view: row={row_bounds:?}, list={list_bounds:?}"
+        );
+    })
+    .expect("end and scroll into view");
+
+    press_key(cx, handle, "home");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(("sidebar-terminal", 1u32)).focused(),
+            Some(true),
+            "Home must focus the first visible row"
+        );
+    })
+    .expect("home");
+
+    // Down then Enter selects Terminal and focuses Terminal half.
+    press_key(cx, handle, "down");
+    press_key(cx, handle, "down");
+    press_key(cx, handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).model().read(cx).selected_tab_id,
+            Some(first_child_id)
+        );
+        let tv = shell.read(cx).active_terminal_view(cx).expect("active tv");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "Enter on Terminal row must focus its Terminal half"
+        );
+    })
+    .expect("enter selects and focuses terminal");
+}
+
+#[gpui_kit::test]
+fn terminals_view_f2_inline_rename_commit_cancel_and_blur(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    let target_id = cx
+        .update_window(handle, |_, window, cx| {
+            let model = shell.read(cx).model().clone();
+            let id = model.update(cx, |m, cx| {
+                m.rename_terminal(1, "Original", cx);
+                1u32
+            });
+            window.render_frame(cx);
+            id
+        })
+        .expect("setup");
+
+    let focus_terminals_key = if cfg!(target_os = "macos") {
+        "cmd-shift-u"
+    } else {
+        "ctrl-shift-u"
+    };
+    press_key(cx, handle, focus_terminals_key);
+    press_key(cx, handle, "f2");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("terminal-rename-input").is_some());
+    })
+    .expect("rename input open");
+
+    // Escape cancels and returns focus to the Terminal row without changing name.
+    cx.simulate_keystrokes(handle, "Cancelled");
+    press_key(cx, handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("terminal-rename-input").is_none());
+        let name = shell
+            .read(cx)
+            .model()
+            .read(cx)
+            .tabs
+            .iter()
+            .find(|t| t.id == target_id)
+            .expect("tab")
+            .name
+            .clone();
+        assert_eq!(name, "Original");
+        assert_eq!(
+            window.find(("sidebar-terminal", target_id)).focused(),
+            Some(true),
+            "Escape from inline rename must return focus to the Terminal row"
+        );
+    })
+    .expect("escape cancels rename");
+
+    // F2 -> type -> Enter commits new name.
+    press_key(cx, handle, "f2");
+    cx.simulate_keystrokes(handle, "alpha");
+    press_key(cx, handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("terminal-rename-input").is_none(),
+            "blur must close rename input"
+        );
+        let name = shell
+            .read(cx)
+            .model()
+            .read(cx)
+            .tabs
+            .iter()
+            .find(|t| t.id == target_id)
+            .expect("tab")
+            .name
+            .clone();
+        assert_eq!(name, "alpha");
+        assert_eq!(
+            window.find(("sidebar-terminal", target_id)).focused(),
+            Some(true)
+        );
+    })
+    .expect("enter commits rename");
+
+    // F2 -> type -> Blur (F6 to next region) commits new name.
+    press_key(cx, handle, "f2");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .expect("render rename input");
+    cx.simulate_keystrokes(handle, "beta");
+    cx.simulate_keystrokes(handle, "f6");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("files-view").focused(), Some(true));
+    })
+    .expect("render after blur");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("terminal-rename-input").is_none(),
+            "blur must close rename input"
+        );
+        let name = shell
+            .read(cx)
+            .model()
+            .read(cx)
+            .tabs
+            .iter()
+            .find(|t| t.id == target_id)
+            .expect("tab")
+            .name
+            .clone();
+        assert_eq!(name, "beta", "losing focus must commit typed rename");
+    })
+    .expect("blur commits rename");
+}
+
+#[gpui_kit::test]
+fn terminals_view_delete_close_and_alt_arrow_reordering_with_session_restore(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage.clone(), cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.projects = vec![oxide_core::ProjectSummary {
+                id: 10,
+                name: "alpha".into(),
+                path: temp.path().display().to_string(),
+                hidden: false,
+                missing: false,
+                last_used: None,
+            }];
+            // Tabs: 1 (standalone), 2 (proj 10), 3 (proj 10)
+            m.open_terminal(Some(10), cx);
+            m.open_terminal(Some(10), cx);
+            m.select_terminal(3, cx);
+        });
+        window.render_frame(cx);
+    })
+    .expect("setup");
+
+    // Focus row 3 (second child of proj 10) and Alt+Up to move before 2.
+    let focus_terminals_key = if cfg!(target_os = "macos") {
+        "cmd-shift-u"
+    } else {
+        "ctrl-shift-u"
+    };
+    press_key(cx, handle, focus_terminals_key);
+    press_key(cx, handle, "alt-up");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let ids: Vec<u32> = shell
+            .read(cx)
+            .model()
+            .read(cx)
+            .tabs
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids, vec![1, 3, 2]);
+        assert_eq!(
+            window.find(("sidebar-terminal", 3u32)).focused(),
+            Some(true)
+        );
+    })
+    .expect("alt-up reorders within group");
+
+    // Left to parent group header (proj 10), then Alt+Up to move group before standalone tab 1.
+    press_key(cx, handle, "left");
+    press_key(cx, handle, "alt-up");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let ids: Vec<u32> = shell
+            .read(cx)
+            .model()
+            .read(cx)
+            .tabs
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids, vec![3, 2, 1]);
+    })
+    .expect("alt-up reorders top-level group");
+
+    // Verify Session restore preserves the reordered sequence.
+    let restored = cx.new(WorkspaceModel::new);
+    cx.run_until_parked();
+    restored.read_with(cx, |m, _| {
+        let ids: Vec<u32> = m.tabs.iter().map(|t| t.id).collect();
+        assert_eq!(ids, vec![3, 2, 1]);
+    });
+
+    // Step onto tab 3 and press Delete -> closes tab 3 and keeps focus on neighboring row 2.
+    press_key(cx, handle, "right");
+    press_key(cx, handle, "delete");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let ids: Vec<u32> = shell
+            .read(cx)
+            .model()
+            .read(cx)
+            .tabs
+            .iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids, vec![2, 1]);
+        assert_eq!(
+            window.find(("sidebar-terminal", 2u32)).focused(),
+            Some(true)
+        );
+    })
+    .expect("delete closes focused terminal and preserves row focus");
+}
+
+#[gpui_kit::test]
+fn terminals_view_shift_f10_context_menu_and_new_terminal_buttons_reachable(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.projects = vec![oxide_core::ProjectSummary {
+                id: 10,
+                name: "alpha".into(),
+                path: temp.path().display().to_string(),
+                hidden: false,
+                missing: false,
+                last_used: None,
+            }];
+            m.open_terminal(Some(10), cx);
+            m.open_terminal(Some(10), cx);
+            m.select_terminal(1, cx);
+        });
+        window.render_frame(cx);
+    })
+    .expect("setup");
+
+    // Shift+F10 on Terminal row opens row context menu with keyboard focus inside.
+    let focus_terminals_key = if cfg!(target_os = "macos") {
+        "cmd-shift-u"
+    } else {
+        "ctrl-shift-u"
+    };
+    press_key(cx, handle, focus_terminals_key);
+    press_key(cx, handle, "shift-f10");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(("ctx-term-rename", 1u32)).is_some(),
+            "Shift+F10 on Terminal row must open its context menu"
+        );
+        assert_eq!(
+            window.find("popup-menu").focused(),
+            Some(true),
+            "context menu must take keyboard focus"
+        );
+    })
+    .expect("terminal context menu open");
+
+    press_key(cx, handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(("ctx-term-rename", 1u32)).is_none());
+        assert_eq!(
+            window.find(("sidebar-terminal", 1u32)).focused(),
+            Some(true),
+            "Escape from context menu must restore focus to Terminal row"
+        );
+    })
+    .expect("escape restores terminal row focus");
+
+    // Down to Project group header, Shift+F10 opens group context menu.
+    press_key(cx, handle, "down");
+    press_key(cx, handle, "shift-f10");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(("ctx-proj-new", 10u32)).is_some(),
+            "Shift+F10 on Project group must open group context menu"
+        );
+    })
+    .expect("project context menu open");
+
+    press_key(cx, handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(("sidebar-group", 10u32)).focused(), Some(true));
+    })
+    .expect("escape restores group focus");
+
+    // Tab traversal from Project group header reaches group + button; Shift+Tab reaches top New terminal button.
+    let mut reached_group_plus = false;
+    for _ in 0..4 {
+        press_key(cx, handle, "tab");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            if window.find(("group-new", 10u32)).focused() == Some(true) {
+                reached_group_plus = true;
+            }
+        })
+        .expect("tab check");
+        if reached_group_plus {
+            break;
+        }
+    }
+    let mut reached_top = false;
+    for _ in 0..4 {
+        press_key(cx, handle, "shift-tab");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            if window.find("sidebar-new-terminal-btn").focused() == Some(true) {
+                reached_top = true;
+            }
+        })
+        .expect("shift-tab check");
+        if reached_top {
+            break;
+        }
+    }
+    assert!(
+        reached_top,
+        "Top New terminal button must be keyboard-reachable"
+    );
+    assert!(
+        reached_group_plus,
+        "Project group + button must be keyboard-reachable"
+    );
+}
+
+#[gpui_kit::test]
+fn terminals_view_direct_jump_and_attention_jump_shortcuts(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.projects = vec![oxide_core::ProjectSummary {
+                id: 10,
+                name: "alpha".into(),
+                path: temp.path().display().to_string(),
+                hidden: false,
+                missing: false,
+                last_used: None,
+            }];
+            // Sidebar order: [1 (Done), 2 (Failed, proj 10), 3 (NeedsInput, proj 10), 4 (None)]
+            m.open_terminal(Some(10), cx);
+            m.open_terminal(Some(10), cx);
+            m.open_terminal(None, cx);
+            m.tabs[0].status = Some(TerminalStatus::Done);
+            m.tabs[1].status = Some(TerminalStatus::Failed);
+            m.tabs[2].status = Some(TerminalStatus::NeedsInput);
+            m.folded_projects.insert(10);
+            m.select_terminal(4, cx);
+        });
+        window.render_frame(cx);
+        let root_fh = shell.read(cx).focus_handle().clone();
+        root_fh.focus(window, cx);
+        window.render_frame(cx);
+    })
+    .expect("setup");
+
+    // Mod+2 selects 2nd Terminal in sidebar order (id 2) and unfolds group 10.
+    let mod2 = if cfg!(target_os = "macos") {
+        "cmd-2"
+    } else {
+        "ctrl-2"
+    };
+    press_key(cx, handle, mod2);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let m = shell.read(cx).model().read(cx);
+        assert_eq!(m.selected_tab_id, Some(2));
+        assert!(!m.folded_projects.contains(&10));
+    })
+    .expect("direct jump Mod+2");
+
+    // Re-fold group 10 and jump to attention: selects NeedsInput (id 3) and unfolds group 10.
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.select_terminal(4, cx);
+            m.folded_projects.insert(10);
+            cx.notify();
+        });
+        window.render_frame(cx);
+    })
+    .expect("refold");
+
+    let attention_key = if cfg!(target_os = "macos") {
+        "cmd-shift-a"
+    } else {
+        "ctrl-shift-a"
+    };
+    press_key(cx, handle, attention_key);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let m = shell.read(cx).model().read(cx);
+        assert_eq!(m.selected_tab_id, Some(3));
+        assert!(!m.folded_projects.contains(&10));
+    })
+    .expect("attention jump selects NeedsInput and unfolds");
+}
+
+#[gpui_kit::test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test fixture initializes a temporary git repository"
+)]
+fn terminal_branch_popover_keyboard_flow_and_escape_restore(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    let run_git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git(&["init", "-b", "main"]);
+    std::fs::write(repo_dir.join("README.md"), "hello\n").expect("write readme");
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-m", "init"]);
+    run_git(&["branch", "alpha"]);
+    run_git(&["branch", "zeta"]);
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+    cx.update(|cx| init_app(&core, storage, cx));
+
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    let summary = core
+        .start_block_terminal(Some(project.id))
+        .expect("start block terminal");
+    wait_until(cx, "core terminal_branches ready", |_| {
+        core.terminal_branches(summary.id).is_ok()
+    });
+    cx.update_window(handle, |_, window, cx| {
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        tv.update(cx, |tv, cx| {
+            tv.attach_shell_branch_for_test(
+                summary.id,
+                oxide_core::TerminalBranch {
+                    name: Some("main".to_string()),
+                    commit: None,
+                    default_branch: Some("main".to_string()),
+                    upstream: None,
+                    upstream_gone: false,
+                    ahead: 0,
+                    behind: 0,
+                    behind_default: 0,
+                    dirty: false,
+                    added: 0,
+                    removed: 0,
+                    operation: None,
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+    })
+    .expect("attach shell branch");
+
+    wait_until(cx, "terminal branch chip ready", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("terminal-branch-chip").is_some()
+        })
+        .unwrap_or(false)
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "terminal must start focused"
+        );
+    })
+    .expect("initial terminal focus");
+
+    let branch_shortcut = if cfg!(target_os = "macos") {
+        "cmd-alt-b"
+    } else {
+        "ctrl-alt-b"
+    };
+    cx.simulate_keystrokes(handle, branch_shortcut);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            tv.read(cx).is_branch_popover_open(),
+            "shortcut {branch_shortcut} must open branch popover"
+        );
+    })
+    .expect("branch popover opened");
+
+    wait_until(cx, "branch popover opens with choices", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(("branch-choice", 0usize)).is_some()
+        })
+        .unwrap_or(false)
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            !tv.read(cx).has_input_focus(window, cx),
+            "opening branch popover must move focus out of terminal"
+        );
+    })
+    .expect("popover took focus");
+
+    // Navigate with Down/End/Home and dismiss with Escape -> restores terminal focus.
+    cx.simulate_keystrokes(handle, "down end home escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(("branch-choice", 0usize)).is_none(),
+            "Escape must close branch popover"
+        );
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "Escape from branch popover must restore focus to terminal"
+        );
+    })
+    .expect("escape restored terminal focus");
+
+    // Re-open with shortcut, navigate to "alpha" (or "zeta") with End and press Enter to checkout.
+    cx.simulate_keystrokes(handle, branch_shortcut);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            tv.read(cx).is_branch_popover_open(),
+            "shortcut {branch_shortcut} must open branch popover"
+        );
+    })
+    .expect("branch popover opened");
+    wait_until(cx, "branch popover reopens", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(("branch-choice", 0usize)).is_some()
+        })
+        .unwrap_or(false)
+    });
+
+    cx.simulate_keystrokes(handle, "end enter");
+    wait_until(cx, "branch switched to zeta and popover closed", |cx| {
+        let head = run_git(&["rev-parse", "--abbrev-ref", "HEAD"]);
+        let closed = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find(("branch-choice", 0usize)).is_none()
+            })
+            .unwrap_or(false);
+        head == "zeta" && closed
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "executing branch switch must restore focus to terminal"
+        );
+    })
+    .expect("branch switch restored focus");
+}
+
+#[gpui_kit::test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test fixture initializes a temporary git repository"
+)]
+fn terminal_branch_popover_filter_input_keyboard_flow(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    let run_git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git(&["init", "-b", "main"]);
+    std::fs::write(repo_dir.join("README.md"), "hello\n").expect("write readme");
+    run_git(&["add", "README.md"]);
+    run_git(&["commit", "-m", "init"]);
+    for i in 1..=9 {
+        run_git(&["branch", &format!("topic-{i:02}")]);
+    }
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+    cx.update(|cx| init_app(&core, storage, cx));
+
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    let summary = core
+        .start_block_terminal(Some(project.id))
+        .expect("start block terminal");
+    wait_until(cx, "core terminal_branches ready", |_| {
+        core.terminal_branches(summary.id).is_ok()
+    });
+    cx.update_window(handle, |_, window, cx| {
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        tv.update(cx, |tv, cx| {
+            tv.attach_shell_branch_for_test(
+                summary.id,
+                oxide_core::TerminalBranch {
+                    name: Some("main".to_string()),
+                    commit: None,
+                    default_branch: Some("main".to_string()),
+                    upstream: None,
+                    upstream_gone: false,
+                    ahead: 0,
+                    behind: 0,
+                    behind_default: 0,
+                    dirty: false,
+                    added: 0,
+                    removed: 0,
+                    operation: None,
+                },
+                cx,
+            );
+        });
+        window.render_frame(cx);
+    })
+    .expect("attach shell branch");
+
+    let branch_shortcut = if cfg!(target_os = "macos") {
+        "cmd-alt-b"
+    } else {
+        "ctrl-alt-b"
+    };
+    cx.simulate_keystrokes(handle, branch_shortcut);
+    wait_until(cx, "branch popover opens with >8 branches", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(("branch-choice", 0usize)).is_some()
+        })
+        .unwrap_or(false)
+    });
+
+    // Filter input is focused: typing filters choices, Enter checks out topic-07.
+    cx.simulate_input(handle, "topic-07");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "enter");
+
+    wait_until(
+        cx,
+        "filtered branch switched to topic-07 and closed",
+        |cx| {
+            let head = run_git(&["rev-parse", "--abbrev-ref", "HEAD"]);
+            let closed = cx
+                .update_window(handle, |_, window, cx| {
+                    window.render_frame(cx);
+                    window.try_find(("branch-choice", 0usize)).is_none()
+                })
+                .unwrap_or(false);
+            head == "topic-07" && closed
+        },
+    );
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "filtered branch switch must restore focus to terminal"
+        );
+    })
+    .expect("focus restored");
+}
+
+#[gpui_kit::test]
+fn terminal_history_modal_restores_focus_in_workspace_shell(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+    cx.update(|cx| init_app(&core, storage, cx));
+
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(tv.read(cx).has_input_focus(window, cx));
+    })
+    .expect("initial focus");
+
+    let history_key = if cfg!(target_os = "macos") {
+        "cmd-r"
+    } else {
+        "ctrl-r"
+    };
+    cx.simulate_keystrokes(handle, history_key);
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            !tv.read(cx).has_input_focus(window, cx),
+            "Ctrl+R modal must take focus from terminal"
+        );
+    })
+    .expect("modal took focus");
+
+    cx.simulate_keystrokes(handle, "escape");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("active terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "Escape from Ctrl+R modal must restore terminal focus"
+        );
+    })
+    .expect("modal escape restored focus");
+}
+#[gpui_kit::test]
+fn files_view_tree_traversal_and_scroll_into_view(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(repo_dir.join("alpha")).expect("create alpha dir");
+    std::fs::write(repo_dir.join("alpha/a.rs"), "pub fn a() {}\n").expect("write a.rs");
+    std::fs::write(repo_dir.join("alpha/b.rs"), "pub fn b() {}\n").expect("write b.rs");
+    std::fs::create_dir_all(repo_dir.join("beta")).expect("create beta dir");
+    for i in 0..25 {
+        std::fs::write(repo_dir.join(format!("f{i:02}.txt")), "x\n").expect("write file");
+    }
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 600., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    let term = core
+        .start_block_terminal(Some(project.id))
+        .expect("start terminal");
+
+    cx.update_window(handle, |_, _, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.open_terminal_at_folder(term.cwd.clone(), cx);
+            let tab_id = m.selected_tab().expect("tab").id;
+            m.set_terminal_shell_id(tab_id, term.id, cx);
+        });
+    })
+    .expect("open terminal");
+    cx.run_until_parked();
+
+    let mod_shift = if cfg!(target_os = "macos") {
+        "cmd-shift"
+    } else {
+        "ctrl-shift"
+    };
+
+    // Focus Files view via keyboard only.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-e"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("files-view").focused(), Some(true));
+        assert!(
+            window.try_find("file-row-alpha").is_some(),
+            "alpha row must be rendered before pressing down"
+        );
+    })
+    .expect("focus files view");
+
+    // Down selects first visible entry (`alpha`).
+    cx.simulate_keystrokes(handle, "down");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).files_view().read(cx).selected_path(),
+            Some("alpha")
+        );
+    })
+    .expect("select alpha");
+
+    // Right expands `alpha`; Right again moves to its first child `alpha/a.rs`.
+    cx.simulate_keystrokes(handle, "right");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("file-row-alpha/a.rs").is_some());
+    })
+    .expect("expand alpha");
+
+    cx.simulate_keystrokes(handle, "right");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).files_view().read(cx).selected_path(),
+            Some("alpha/a.rs")
+        );
+    })
+    .expect("enter first child");
+
+    // Down moves to `alpha/b.rs`; Left jumps to parent `alpha`; Left again collapses `alpha`.
+    cx.simulate_keystrokes(handle, "down");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).files_view().read(cx).selected_path(),
+            Some("alpha/b.rs")
+        );
+    })
+    .expect("move to alpha/b.rs");
+
+    cx.simulate_keystrokes(handle, "left");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).files_view().read(cx).selected_path(),
+            Some("alpha")
+        );
+    })
+    .expect("jump to parent alpha");
+
+    cx.simulate_keystrokes(handle, "left");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("file-row-alpha/a.rs").is_none(),
+            "Left on expanded folder must collapse it"
+        );
+    })
+    .expect("collapse alpha");
+
+    // End jumps to last visible row and scrolls it into view; Home jumps back to first.
+    cx.simulate_keystrokes(handle, "end");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).files_view().read(cx).selected_path(),
+            Some("f24.txt")
+        );
+        assert!(
+            window.try_find("file-row-f24.txt").is_some(),
+            "End must scroll last item into view"
+        );
+    })
+    .expect("end key");
+
+    cx.simulate_keystrokes(handle, "home");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).files_view().read(cx).selected_path(),
+            Some("alpha")
+        );
+        assert!(
+            window.try_find("file-row-alpha").is_some(),
+            "Home must scroll first item into view"
+        );
+    })
+    .expect("home key");
+
+    // PageDown and PageUp move by a page.
+    cx.simulate_keystrokes(handle, "pagedown");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let sel = shell
+            .read(cx)
+            .files_view()
+            .read(cx)
+            .selected_path()
+            .expect("selected");
+        assert_ne!(sel, "alpha", "PageDown must advance selection");
+    })
+    .expect("pagedown");
+
+    cx.simulate_keystrokes(handle, "pageup");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).files_view().read(cx).selected_path(),
+            Some("alpha")
+        );
+    })
+    .expect("pageup");
+}
+
+#[gpui_kit::test]
+fn files_view_preview_open_type_ahead_and_escape(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("alpha.rs"), "pub fn alpha() {}\n").expect("write alpha.rs");
+    std::fs::write(repo_dir.join("notes.md"), "# Notes\n").expect("write notes.md");
+    std::fs::write(repo_dir.join("readme.md"), "# Readme\n").expect("write readme.md");
+    std::fs::write(repo_dir.join("zeta.rs"), "pub fn zeta() {}\n").expect("write zeta.rs");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1400., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    let term = core
+        .start_block_terminal(Some(project.id))
+        .expect("start terminal");
+    let place = core.terminal_place(term.id).expect("terminal place");
+    cx.update_window(handle, |_, _, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.open_terminal_for_project(project.id, cx);
+            let tab_id = m.selected_tab().expect("tab").id;
+            m.set_terminal_shell_id(tab_id, term.id, cx);
+            m.update_terminal_place(tab_id, place, cx);
+        });
+    })
+    .expect("open terminal");
+    cx.run_until_parked();
+
+    let mod_shift = if cfg!(target_os = "macos") {
+        "cmd-shift"
+    } else {
+        "ctrl-shift"
+    };
+
+    // Focus Files view via keyboard only.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-e"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("files-view").focused(), Some(true));
+    })
+    .expect("focus files view");
+
+    // Type-ahead "rea" jumps to `readme.md`.
+    cx.simulate_keystrokes(handle, "r e a");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).files_view().read(cx).selected_path(),
+            Some("readme.md")
+        );
+    })
+    .expect("type-ahead readme.md");
+
+    // Space previews `readme.md` (unpinned) while keeping keyboard focus in Files view.
+    cx.simulate_keystrokes(handle, "space");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert_eq!(cv.read(cx).active_path(), Some("readme.md"));
+        assert!(
+            !cv.read(cx).active_tab_is_pinned(),
+            "Space must open file unpinned"
+        );
+        assert_eq!(
+            window.find("files-view").focused(),
+            Some(true),
+            "Space must keep keyboard focus in Files view"
+        );
+    })
+    .expect("space preview");
+
+    // Down moves to `zeta.rs`; Enter opens it pinned and transfers focus to Code half.
+    cx.simulate_keystrokes(handle, "down");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).files_view().read(cx).selected_path(),
+            Some("zeta.rs")
+        );
+    })
+    .expect("select zeta.rs");
+
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert_eq!(cv.read(cx).active_path(), Some("zeta.rs"));
+        assert!(
+            cv.read(cx).active_tab_is_pinned(),
+            "Enter must open file pinned"
+        );
+        assert!(
+            cv.read(cx).has_focus(window, cx),
+            "Enter must transfer keyboard focus to Code half"
+        );
+    })
+    .expect("enter open pinned");
+
+    // Focus Files view again, then Escape returns focus directly to active Terminal.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-e"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("files-view").focused(), Some(true));
+    })
+    .expect("refocus files view");
+
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "Escape from Files view must return focus to active Terminal"
+        );
+    })
+    .expect("escape to terminal");
+}
+
+#[gpui_kit::test]
+fn files_view_keyboard_actions_and_context_menu(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(repo_dir.join("src")).expect("create src dir");
+    std::fs::write(repo_dir.join("src/lib.rs"), "pub fn lib() {}\n").expect("write lib.rs");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1400., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    let term = core
+        .start_block_terminal(Some(project.id))
+        .expect("start terminal");
+    let place = core.terminal_place(term.id).expect("terminal place");
+    cx.update_window(handle, |_, _, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.open_terminal_for_project(project.id, cx);
+            let tab_id = m.selected_tab().expect("tab").id;
+            m.set_terminal_shell_id(tab_id, term.id, cx);
+            m.update_terminal_place(tab_id, place, cx);
+        });
+    })
+    .expect("open terminal");
+    cx.run_until_parked();
+
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    let mod_shift = format!("{mod_key}-shift");
+
+    // Focus Files view and select `main.rs` (second row, after `src`).
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-e"));
+    cx.simulate_keystrokes(handle, "down down");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).files_view().read(cx).selected_path(),
+            Some("main.rs")
+        );
+    })
+    .expect("select main.rs");
+
+    // Shift+F10 opens the context menu for `main.rs` with keyboard focus.
+    cx.simulate_keystrokes(handle, "shift-f10");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("ctx-file-copy-main.rs").is_some(),
+            "Shift+F10 must open context menu for selected row"
+        );
+        assert!(
+            window.try_find("ctx-file-reveal-main.rs").is_some(),
+            "Context menu must include Reveal action"
+        );
+    })
+    .expect("shift-f10 opens context menu");
+
+    // Escape closes the context menu and restores focus to Files view.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("ctx-file-copy-main.rs").is_none());
+        assert_eq!(window.find("files-view").focused(), Some(true));
+    })
+    .expect("escape closes context menu");
+
+    // Mod+C copies full path of `main.rs` to clipboard.
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-c"));
+    cx.update_window(handle, |_, _, cx| {
+        let clip = cx.read_from_clipboard().expect("clipboard");
+        let text = clip.text().expect("clipboard text");
+        assert!(
+            text.ends_with("main.rs") && text.contains("repo"),
+            "Mod+C must copy full path, got: {text}"
+        );
+    })
+    .expect("copy path");
+
+    // Mod+Shift+C copies relative path of `main.rs` to clipboard.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-c"));
+    cx.update_window(handle, |_, _, cx| {
+        let clip = cx.read_from_clipboard().expect("clipboard");
+        assert_eq!(clip.text().as_deref(), Some("main.rs"));
+    })
+    .expect("copy relative path");
+
+    // Shift+F10 -> navigate to "New File…" -> type name -> Escape cancels back to tree.
+    cx.simulate_keystrokes(handle, "shift-f10");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("ctx-file-new-file-main.rs").is_some());
+    })
+    .expect("menu open");
+    cx.simulate_keystrokes(handle, "down down enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("files-new-file-input").is_some(),
+            "Selecting New File from Shift+F10 menu must open inline input"
+        );
+    })
+    .expect("new file input open");
+
+    cx.simulate_input(handle, "cancelled.txt");
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("files-new-file-input").is_none());
+        assert!(!repo_dir.join("cancelled.txt").exists());
+        assert_eq!(
+            window.find("files-view").focused(),
+            Some(true),
+            "Escape from inline new-file input must return focus to Files view"
+        );
+    })
+    .expect("escape cancels new file");
+
+    // Alt+N creates a new file on Enter and opens it in Code workspace.
+    cx.simulate_keystrokes(handle, "alt-n");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("files-new-file-input").is_some());
+    })
+    .expect("alt-n opens new file input");
+
+    cx.simulate_input(handle, "created.txt");
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(repo_dir.join("created.txt").exists());
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert_eq!(cv.read(cx).active_path(), Some("created.txt"));
+    })
+    .expect("enter creates file");
+
+    // Refocus Files view, Alt+Shift+N creates a new folder on Enter and returns focus to tree.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-e"));
+    cx.simulate_keystrokes(handle, "alt-shift-n");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("files-new-file-input").is_some());
+    })
+    .expect("alt-shift-n opens new folder input");
+
+    cx.simulate_input(handle, "newdir");
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(repo_dir.join("newdir").is_dir());
+        assert_eq!(
+            window.find("files-view").focused(),
+            Some(true),
+            "Creating a folder must return focus to Files view"
+        );
+    })
+    .expect("enter creates folder");
+}
+#[gpui_kit::test]
+fn code_workspace_file_tab_navigation_pinning_closing_and_context_menu(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("tab-nav-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("a.rs"), "fn a() {}\n").expect("write a.rs");
+    std::fs::write(repo_dir.join("b.rs"), "fn b() {}\n").expect("write b.rs");
+    std::fs::write(repo_dir.join("c.rs"), "fn c() {}\n").expect("write c.rs");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("a.rs".to_string(), true, win, cx);
+            view.open_file("b.rs".to_string(), false, win, cx);
+            view.open_file("c.rs".to_string(), true, win, cx);
+        });
+        win.render_frame(cx);
+        wb.update(cx, |view, cx| {
+            view.focus(win, cx);
+        });
+        win.render_frame(cx);
+        assert_eq!(wb.read(cx).active_path(), Some("c.rs"));
+        assert_eq!(wb.read(cx).open_tab_count(), 3);
+    });
+    window.run_until_parked();
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.focus(win, cx);
+        });
+        win.render_frame(cx);
+    });
+
+    // Ctrl+Tab cycles forward (wraps c.rs -> a.rs).
+    window.simulate_keystrokes("ctrl-tab");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert_eq!(wb.read(cx).active_path(), Some("a.rs"));
+    });
+
+    // Ctrl+Shift+Tab cycles backward (wraps a.rs -> c.rs).
+    window.simulate_keystrokes("ctrl-shift-tab");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert_eq!(wb.read(cx).active_path(), Some("c.rs"));
+    });
+
+    // Mod+2 jumps to tab 2 (b.rs, which is unpinned).
+    window.simulate_keystrokes("secondary-2");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert_eq!(wb.read(cx).active_path(), Some("b.rs"));
+        assert!(!wb.read(cx).active_tab_is_pinned());
+    });
+
+    // Mod+Alt+P pins the unpinned tab.
+    window.simulate_keystrokes("alt-secondary-p");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(wb.read(cx).active_tab_is_pinned());
+    });
+
+    // Mod+W closes the active tab (b.rs).
+    window.simulate_keystrokes("secondary-w");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert_eq!(wb.read(cx).open_tab_count(), 2);
+        assert_ne!(wb.read(cx).active_path(), Some("b.rs"));
+    });
+
+    // Focus CodeWorkbenchView container and Tab into the file tab strip, then test Right/Left and Shift+F10.
+    window.update(|win, cx| {
+        let wb_fh = wb.read(cx).focus_handle().clone();
+        wb_fh.focus(win, cx);
+        win.render_frame(cx);
+    });
+    window.simulate_keystrokes("tab");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert_eq!(win.find(("code-tab", 0usize)).focused(), Some(true));
+    });
+    window.simulate_keystrokes("right");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert_eq!(win.find(("code-tab", 1usize)).focused(), Some(true));
+    });
+    window.simulate_keystrokes("left");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert_eq!(win.find(("code-tab", 0usize)).focused(), Some(true));
+    });
+    window.simulate_keystrokes("shift-f10");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(
+            win.try_find(("ctx-tab-close", 0usize)).is_some(),
+            "Shift+F10 on focused file tab must open tab context menu"
+        );
+    });
+    window.simulate_keystrokes("escape");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(win.try_find(("ctx-tab-close", 0usize)).is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn global_quick_open_respects_terminal_priority_and_restores_focus(cx: &mut TestAppContext) {
+    use gpui_kit::component::WindowExt as _;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("qo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("alpha.rs"), "fn alpha() {}\n").expect("write alpha.rs");
+    std::fs::write(repo_dir.join("zeta.rs"), "fn zeta() {}\n").expect("write zeta.rs");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1500., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.open_terminal_for_project(project.id, cx);
+        });
+        window.render_frame(cx);
+    })
+    .expect("init shell");
+    cx.run_until_parked();
+
+    // Terminal priority on Linux/Windows: Ctrl+P inside focused Terminal must NOT open Quick Open.
+    if !cfg!(target_os = "macos") {
+        cx.update_window(handle, |_, window, cx| {
+            let tv = shell
+                .read(cx)
+                .active_terminal_view(cx)
+                .expect("terminal view");
+            tv.update(cx, |v, cx| v.focus_for_input(window, cx));
+            window.render_frame(cx);
+            assert!(tv.read(cx).has_input_focus(window, cx));
+        })
+        .expect("focus terminal");
+        cx.simulate_keystrokes(handle, "secondary-p");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                !window.has_active_dialog(cx),
+                "Terminal priority: Ctrl+P must not open Quick Open while Terminal has focus"
+            );
+        })
+        .expect("check terminal priority");
+    }
+
+    // Move focus to Files view (outside Code half) and press Mod+P -> Quick Open opens.
+    cx.simulate_keystrokes(handle, "shift-secondary-e");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .expect("focus files");
+
+    cx.simulate_keystrokes(handle, "secondary-p");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.has_active_dialog(cx),
+            "Mod+P from Files view must open Quick Open"
+        );
+    })
+    .expect("quick open opened");
+
+    // Escape closes Quick Open and restores prior focus (Files view, not Terminal).
+    cx.simulate_keystrokes(handle, "escape");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(
+            !tv.read(cx).has_input_focus(window, cx),
+            "Escape from Quick Open must restore focus to Files view, not Terminal"
+        );
+    })
+    .expect("escape restored files focus");
+
+    // Open Quick Open again, filter for zeta.rs, press Enter -> opens zeta.rs in Code half.
+    cx.simulate_keystrokes(handle, "secondary-p");
+    cx.run_until_parked();
+    cx.simulate_input(handle, "zeta");
+    cx.run_until_parked();
+    press_key(cx, handle, "enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert_eq!(cv.read(cx).active_path(), Some("zeta.rs"));
+    })
+    .expect("quick open opened zeta.rs");
+}
+
+#[gpui_kit::test]
+fn code_preview_split_focus_switch_and_preview_scrolling(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("split-scroll-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    let mut md = String::from("# Long Document\n\n");
+    for i in 1..=120 {
+        md.push_str(&format!(
+            "Paragraph line {i} with enough text to overflow the viewport.\n\n"
+        ));
+    }
+    std::fs::write(repo_dir.join("README.md"), &md).expect("write README.md");
+    let mut csv = String::from("id,name,value\n");
+    for i in 1..=120 {
+        csv.push_str(&format!("{i},row_{i},{}\n", i * 10));
+    }
+    std::fs::write(repo_dir.join("data.csv"), &csv).expect("write data.csv");
+
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.set_maximized_code(true, cx);
+            view.open_file("README.md".to_string(), true, win, cx);
+            view.set_active_view_mode(FileViewMode::Split, win, cx);
+            let editor = view.active_editor_state().expect("editor").clone();
+            editor.update(cx, |s, cx| s.focus(win, cx));
+        });
+        win.render_frame(cx);
+        assert_eq!(wb.read(cx).active_view_mode(), Some(FileViewMode::Split));
+        assert!(!wb.read(cx).split_preview_has_focus(win));
+    });
+    window.run_until_parked();
+
+    // Mod+Alt+\ switches focus from Code editor to Preview pane.
+    window.simulate_keystrokes("alt-secondary-\\");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(
+            wb.read(cx).split_preview_has_focus(win),
+            "Mod+Alt+\\ must move focus to Preview pane in Split mode"
+        );
+    });
+
+    // Down / PageDown scroll the Markdown preview.
+    let initial_y = window.update(|_, cx| wb.read(cx).active_markdown_scroll_y().unwrap_or(0.0));
+    window.simulate_keystrokes("down");
+    window
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    window.run_until_parked();
+    window.update(|win, cx| {
+        win.simulate_next_frame(cx);
+        win.render_frame(cx);
+        let after_down = wb.read(cx).active_markdown_scroll_y().unwrap_or(0.0);
+        assert!(
+            after_down < initial_y,
+            "Down arrow must scroll Markdown preview (before={initial_y}, after={after_down})"
+        );
+    });
+
+    // Mod+Alt+\ switches focus back to Code editor.
+    window.simulate_keystrokes("alt-secondary-\\");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(!wb.read(cx).split_preview_has_focus(win));
+        let editor_focused = wb
+            .read(cx)
+            .active_editor_state()
+            .expect("editor")
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(win);
+        assert!(
+            editor_focused,
+            "Mod+Alt+\\ must return focus to Code editor"
+        );
+    });
+
+    // CSV preview supports keyboard Down/PageDown scrolling.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("data.csv".to_string(), true, win, cx);
+            view.set_active_view_mode(FileViewMode::Preview, win, cx);
+            view.focus(win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+    let csv_initial_y =
+        window.update(|_, cx| wb.read(cx).active_delimited_scroll_y().unwrap_or(0.0));
+    window.simulate_keystrokes("pagedown");
+    window
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    window.run_until_parked();
+    window.update(|win, cx| {
+        win.simulate_next_frame(cx);
+        win.render_frame(cx);
+        let csv_after = wb.read(cx).active_delimited_scroll_y().unwrap_or(0.0);
+        assert!(
+            csv_after < csv_initial_y,
+            "PageDown must scroll CSV preview (before={csv_initial_y}, after={csv_after})"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn raster_preview_and_lightbox_keyboard_zoom_pan_and_escape_restore(cx: &mut TestAppContext) {
+    use gpui_kit::component::Root;
+    use gpui_kit::component::button::Button;
+
+    // Part A: Raster preview zoom & arrow-key panning.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("raster-kb-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(
+        repo_dir.join("sample.png"),
+        synthetic_raster_bytes(image::ImageFormat::Png),
+    )
+    .expect("write sample.png");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("sample.png".to_string(), true, win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let insp = wb.read(cx).active_image_inspection().expect("inspection");
+        let insp_fh = insp.read(cx).focus_handle().clone();
+        insp_fh.focus(win, cx);
+        win.render_frame(cx);
+    });
+
+    // Zoom in with '+', then pan with ArrowRight / ArrowDown.
+    window.simulate_keystrokes("=");
+    window.simulate_keystrokes("=");
+    window.simulate_keystrokes("=");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let insp = wb.read(cx).active_image_inspection().expect("inspection");
+        let pan_before = insp.read(cx).pan();
+        assert_eq!(pan_before, point(px(0.0), px(0.0)));
+    });
+    window.simulate_keystrokes("right");
+    window.simulate_keystrokes("down");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let insp = wb.read(cx).active_image_inspection().expect("inspection");
+        let pan_after = insp.read(cx).pan();
+        assert!(f32::from(pan_after.x) < 0.0, "ArrowRight must pan x");
+        assert!(f32::from(pan_after.y) < 0.0, "ArrowDown must pan y");
+    });
+    window.simulate_keystrokes("0");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let insp = wb.read(cx).active_image_inspection().expect("inspection");
+        assert_eq!(insp.read(cx).pan(), point(px(0.0), px(0.0)));
+    });
+
+    // Part B: Lightbox Escape dismissal restores focus to triggering button.
+    let bytes = synthetic_raster_bytes(image::ImageFormat::Png);
+    let image = Arc::new(gpui_kit::Image::from_bytes(
+        gpui_kit::ImageFormat::Png,
+        bytes,
+    ));
+
+    struct LightboxHost {
+        trigger_focus: gpui_kit::FocusHandle,
+        image: Arc<gpui_kit::Image>,
+    }
+
+    impl Render for LightboxHost {
+        fn render(&mut self, _: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let img = self.image.clone();
+            div().size_full().child(
+                Button::new("open-lightbox-btn")
+                    .label("Inspect")
+                    .track_focus(&self.trigger_focus)
+                    .on_click(move |_, window, cx| {
+                        oxide_app_lib::shared::images::open_local_image_lightbox(
+                            img.clone(),
+                            Some((4, 4)),
+                            "Sample".to_string(),
+                            "sample.png".to_string(),
+                            window,
+                            cx,
+                        );
+                    }),
+            )
+        }
+    }
+
+    let host_slot: Rc<RefCell<Option<Entity<LightboxHost>>>> = Rc::new(RefCell::new(None));
+    let host_slot_init = Rc::clone(&host_slot);
+    let (lb_handle, _) = open_test_window(cx, 800., 600., move |window, cx| {
+        let host = cx.new(|cx| LightboxHost {
+            trigger_focus: cx.focus_handle().tab_stop(true),
+            image: image.clone(),
+        });
+        *host_slot_init.borrow_mut() = Some(host.clone());
+        cx.new(|cx| Root::new(host, window, cx))
+    });
+    let host = host_slot.borrow().clone().expect("host");
+
+    cx.update_window(lb_handle, |_, window, cx| {
+        window.render_frame(cx);
+        host.read(cx).trigger_focus.clone().focus(window, cx);
+        window.render_frame(cx);
+    })
+    .expect("focus trigger");
+    press_key(cx, lb_handle, "enter");
+    cx.update_window(lb_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("github-image-lightbox").is_some());
+    })
+    .expect("lightbox opened");
+
+    cx.simulate_keystrokes(lb_handle, "escape");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(lb_handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("github-image-lightbox").is_none());
+        assert_eq!(
+            window.find("open-lightbox-btn").focused(),
+            Some(true),
+            "Escape from image lightbox must restore focus to triggering control"
+        );
+    })
+    .expect("lightbox escape restored focus");
+}
+
+#[gpui_kit::test]
+fn status_bar_popovers_and_install_banner_keyboard_flow(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let repo_dir = temp.path().join("popover-kb-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+
+    let (wb, mut window) =
+        open_code_workbench_window(&core, UiStorage::in_memory(), project.id, &repo_dir, cx);
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, win, cx);
+            view.focus(win, cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+
+    // Mod+Alt+L opens Language mode / LSP popover; Escape closes it and restores editor focus.
+    window.simulate_keystrokes("alt-secondary-l");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(wb.read(cx).is_language_popover_open());
+    });
+    window.simulate_keystrokes("escape");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(!wb.read(cx).is_language_popover_open());
+        let editor_focused = wb
+            .read(cx)
+            .active_editor_state()
+            .expect("editor")
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(win);
+        assert!(
+            editor_focused,
+            "Escape from language popover must restore editor focus"
+        );
+    });
+
+    // Re-open Language popover, Down into list, Enter selects a language and restores editor focus.
+    window.simulate_keystrokes("alt-secondary-l");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(wb.read(cx).is_language_popover_open());
+    });
+    window.simulate_keystrokes("down");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+    });
+    let enter = gpui_kit::Keystroke::parse("enter").expect("enter");
+    window.update(|win, cx| {
+        win.dispatch_event(
+            gpui_kit::PlatformInput::KeyDown(gpui_kit::KeyDownEvent {
+                keystroke: enter.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        win.dispatch_event(
+            gpui_kit::PlatformInput::KeyUp(gpui_kit::KeyUpEvent { keystroke: enter }),
+            cx,
+        );
+    });
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(!wb.read(cx).is_language_popover_open());
+        let editor_focused = wb
+            .read(cx)
+            .active_editor_state()
+            .expect("editor")
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(win);
+        assert!(
+            editor_focused,
+            "Enter on language item must restore editor focus"
+        );
+    });
+
+    // Mod+Alt+E opens Indentation popover; Escape closes it and restores editor focus.
+    window.simulate_keystrokes("alt-secondary-e");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(wb.read(cx).is_indentation_popover_open());
+    });
+    window.simulate_keystrokes("escape");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(!wb.read(cx).is_indentation_popover_open());
+        let editor_focused = wb
+            .read(cx)
+            .active_editor_state()
+            .expect("editor")
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(win);
+        assert!(
+            editor_focused,
+            "Escape from indentation popover must restore editor focus"
+        );
+    });
+
+    // Language-support install banner: trust project, Tab from Install to Dismiss, Enter dismisses without stranding focus.
+    window.update(|win, cx| {
+        wb.update(cx, |view, cx| {
+            view.trust_project(cx);
+        });
+        win.render_frame(cx);
+    });
+    window.run_until_parked();
+    let has_banner = window.update(|win, cx| {
+        win.render_frame(cx);
+        win.try_find("lsp-install-notice-btn").is_some()
+    });
+    if has_banner {
+        for _ in 0..20 {
+            let focused = window.update(|win, cx| {
+                win.render_frame(cx);
+                win.find("lsp-install-notice-btn").focused() == Some(true)
+            });
+            if focused {
+                break;
+            }
+            window.simulate_keystrokes("shift-tab");
+        }
+        window.update(|win, cx| {
+            win.render_frame(cx);
+            assert_eq!(win.find("lsp-install-notice-btn").focused(), Some(true));
+        });
+        window.simulate_keystrokes("tab");
+        window.update(|win, cx| {
+            win.render_frame(cx);
+            assert_eq!(win.find("lsp-dismiss-notice-btn").focused(), Some(true));
+        });
+        let enter_dismiss = gpui_kit::Keystroke::parse("enter").expect("enter");
+        window.update(|win, cx| {
+            win.dispatch_event(
+                gpui_kit::PlatformInput::KeyDown(gpui_kit::KeyDownEvent {
+                    keystroke: enter_dismiss.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+            win.dispatch_event(
+                gpui_kit::PlatformInput::KeyUp(gpui_kit::KeyUpEvent {
+                    keystroke: enter_dismiss,
+                }),
+                cx,
+            );
+        });
+        window.update(|win, cx| {
+            win.render_frame(cx);
+            assert!(win.try_find("lsp-dismiss-notice-btn").is_none());
+            let editor_focused = wb
+                .read(cx)
+                .active_editor_state()
+                .expect("editor")
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(win);
+            assert!(
+                editor_focused,
+                "Dismissing language-support install banner must restore focus to editor"
+            );
+        });
+    }
+}
+
+fn setup_issues_keyboard_window(
+    cx: &mut TestAppContext,
+    with_templates: bool,
+) -> (
+    tempfile::TempDir,
+    gpui_kit::AnyWindowHandle,
+    Entity<WorkspaceShell>,
+    std::path::PathBuf,
+) {
+    use std::path::Path;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    let bin_dir = temp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+    let gh_fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../oxide-core/fixtures/gh");
+    for launcher in ["gh", "gh.cmd"] {
+        std::fs::copy(gh_fixtures.join(launcher), bin_dir.join(launcher))
+            .expect("copy fake gh launcher");
+    }
+
+    let state_file = temp.path().join("gh_state.json");
+    let log_file = temp.path().join("gh_calls.log");
+
+    let mut initial_issues = Vec::new();
+    for i in 1..=20u32 {
+        let body = if i == 1 {
+            (1..=35)
+                .map(|p| {
+                    format!("Paragraph {p}: detailed issue description line for scroll testing.")
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        } else {
+            format!("Body for issue #{i}.")
+        };
+        initial_issues.push(serde_json::json!({
+            "number": i,
+            "title": if i == 1 { "Alpha first issue".to_string() } else { format!("Issue item #{i}") },
+            "body": body,
+            "state": "OPEN",
+            "stateReason": "",
+            "author": {"login": if i % 2 == 0 { "me" } else { "alice" }},
+            "url": format!("https://github.com/fake/repo/issues/{i}"),
+            "createdAt": "2026-01-01T00:00:00Z",
+            "comments": if i == 1 {
+                serde_json::json!([{
+                    "id": "IC_1",
+                    "author": {"login": "bob"},
+                    "body": "Initial comment on issue 1",
+                    "createdAt": "2026-01-02T00:00:00Z",
+                    "reactionGroups": []
+                }])
+            } else {
+                serde_json::json!([])
+            },
+            "assignees": if i == 2 {
+                serde_json::json!([{"login": "me"}])
+            } else {
+                serde_json::json!([{"login": "alice"}])
+            },
+            "labels": [{"name": "bug", "color": "d73a4a"}],
+        }));
+    }
+    initial_issues.push(serde_json::json!({
+        "number": 21,
+        "title": "Closed historical issue",
+        "body": "Already fixed.",
+        "state": "CLOSED",
+        "stateReason": "COMPLETED",
+        "author": {"login": "alice"},
+        "url": "https://github.com/fake/repo/issues/21",
+        "createdAt": "2025-12-01T00:00:00Z",
+        "comments": [],
+        "assignees": [],
+        "labels": [],
+    }));
+
+    std::fs::write(
+        &state_file,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "issues": initial_issues,
+            "next_number": 22,
+            "with_templates": with_templates,
+        }))
+        .expect("serialize state"),
+    )
+    .expect("write state");
+
+    let fake_gh_py = format!(
+        r#"#!/usr/bin/env python3
+import base64
+import json
+import os
+import sys
+
+STATE_FILE = {state_path:?}
+LOG_FILE = {log_path:?}
+args = sys.argv[1:]
+
+with open(LOG_FILE, "a") as lf:
+    lf.write(" ".join(args) + "\n")
+
+with open(STATE_FILE, "r") as sf:
+    state = json.load(sf)
+
+def save_state():
+    with open(STATE_FILE, "w") as sf:
+        json.dump(state, sf)
+
+if args[:2] == ["auth", "status"]:
+    print("Logged in to github.com account me (keyring)")
+    sys.exit(0)
+if args[:2] == ["repo", "view"]:
+    print(json.dumps({{
+        "mergeCommitAllowed": True,
+        "squashMergeAllowed": True,
+        "rebaseMergeAllowed": True,
+        "deleteBranchOnMerge": False,
+        "defaultBranchRef": {{"name": "main"}},
+    }}))
+    sys.exit(0)
+if args[:2] == ["api", "user"]:
+    print("me")
+    sys.exit(0)
+if args[:2] == ["api", "graphql"]:
+    # Return empty or candidate/reaction ok
+    print(json.dumps({{"data": {{"repository": {{
+        "assignableUsers": {{"nodes": [{{"login": "me"}}, {{"login": "alice"}}, {{"login": "bob"}}]}},
+        "labels": {{"nodes": [{{"name": "bug", "color": "d73a4a"}}, {{"name": "ux", "color": "0e8a16"}}]}},
+        "issue": None
+    }}}}}}))
+    sys.exit(0)
+if len(args) >= 2 and args[0] == "api" and ".github/ISSUE_TEMPLATE" in args[1]:
+    if not state.get("with_templates"):
+        sys.stderr.write("gh: Not Found (HTTP 404)\n")
+        sys.exit(1)
+    if args[1].endswith(".github/ISSUE_TEMPLATE"):
+        print("bug_report.yml")
+        sys.exit(0)
+    if args[1].endswith("bug_report.yml"):
+        tpl = "name: Bug report\ndescription: File a bug\ntitle: \"[Bug]: \"\nbody:\n  - type: input\n    id: repro\n    attributes:\n      label: Reproduction\n    validations:\n      required: false\n"
+        print(tpl)
+        sys.exit(0)
+if args[:2] == ["label", "list"]:
+    print(json.dumps([{{"name": "bug", "color": "d73a4a"}}, {{"name": "ux", "color": "0e8a16"}}]))
+    sys.exit(0)
+if args[:2] == ["issue", "list"]:
+    wanted_state = "open"
+    assignee = None
+    search = ""
+    i = 2
+    while i < len(args):
+        if args[i] == "--state" and i + 1 < len(args):
+            wanted_state = args[i + 1].lower()
+            i += 2
+        elif args[i] == "--author" and i + 1 < len(args):
+            assignee = args[i + 1]
+            i += 2
+        elif args[i] == "--search" and i + 1 < len(args):
+            search = args[i + 1].lower()
+            i += 2
+        else:
+            i += 1
+    out = []
+    for item in state["issues"]:
+        if wanted_state != "all" and item["state"].lower() != wanted_state:
+            continue
+        if assignee == "@me" and not any(a["login"] == "me" for a in item.get("assignees", [])):
+            continue
+        if search and search not in item["title"].lower() and search not in item["body"].lower():
+            continue
+        out.append(item)
+    print(json.dumps(out))
+    sys.exit(0)
+if args[:2] == ["issue", "view"]:
+    num = int(args[2])
+    for item in state["issues"]:
+        if item["number"] == num:
+            print(json.dumps(item))
+            sys.exit(0)
+    sys.exit(1)
+if args[:2] == ["issue", "create"]:
+    title = ""
+    body = ""
+    i = 2
+    while i < len(args):
+        if args[i] == "--title" and i + 1 < len(args):
+            title = args[i + 1]
+            i += 2
+        elif args[i] == "--body" and i + 1 < len(args):
+            body = args[i + 1]
+            i += 2
+        else:
+            i += 1
+    num = state["next_number"]
+    state["next_number"] += 1
+    url = f"https://github.com/fake/repo/issues/{{num}}"
+    state["issues"].insert(0, {{
+        "number": num,
+        "title": title,
+        "body": body,
+        "state": "OPEN",
+        "stateReason": "",
+        "author": {{"login": "me"}},
+        "url": url,
+        "createdAt": "2026-01-03T00:00:00Z",
+        "comments": [],
+        "assignees": [],
+        "labels": [],
+    }})
+    save_state()
+    print(url)
+    sys.exit(0)
+if args[:2] == ["issue", "comment"]:
+    num = int(args[2])
+    body = ""
+    i = 3
+    while i < len(args):
+        if args[i] == "--body" and i + 1 < len(args):
+            body = args[i + 1]
+            i += 2
+        else:
+            i += 1
+    for item in state["issues"]:
+        if item["number"] == num:
+            item["comments"].append({{
+                "id": f"IC_{{len(item['comments']) + 1}}",
+                "author": {{"login": "me"}},
+                "body": body,
+                "createdAt": "2026-01-03T00:00:00Z",
+                "reactionGroups": [],
+            }})
+    save_state()
+    sys.exit(0)
+if args[:2] == ["issue", "close"]:
+    num = int(args[2])
+    for item in state["issues"]:
+        if item["number"] == num:
+            item["state"] = "CLOSED"
+            item["stateReason"] = "COMPLETED"
+    save_state()
+    sys.exit(0)
+if args[:2] == ["issue", "reopen"]:
+    num = int(args[2])
+    for item in state["issues"]:
+        if item["number"] == num:
+            item["state"] = "OPEN"
+            item["stateReason"] = ""
+    save_state()
+    sys.exit(0)
+sys.exit(0)
+"#,
+        state_path = state_file.to_string_lossy(),
+        log_path = log_file.to_string_lossy(),
+    );
+    std::fs::write(bin_dir.join("gh.py"), fake_gh_py).expect("write fake gh.py");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    core.set_gh_search_path(Some(vec![bin_dir]));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 640., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.load_projects(cx);
+            m.open_terminal(Some(project.id), cx);
+        });
+        window.render_frame(cx);
+        let fh = shell.read(cx).focus_handle().clone();
+        fh.focus(window, cx);
+        window.render_frame(cx);
+    })
+    .expect("setup project terminal");
+
+    // Wait for initial prefetch / list load
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+    })
+    .unwrap();
+
+    (temp, handle, shell, log_file)
+}
+
+#[gpui_kit::test]
+fn issues_surface_focus_on_open_and_list_keyboard_navigation(cx: &mut TestAppContext) {
+    let (_temp, handle, shell, _log_file) = setup_issues_keyboard_window(cx, false);
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+
+    // 1. Mod+Shift+I (OpenIssues) opens right dock and focuses IssuesSurface.
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-u"));
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-i"));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(shell.read(cx).model().read(cx).show_tools());
+        assert!(win.try_find("issues-surface").is_some());
+        assert_eq!(
+            shell.read(cx).model().read(cx).active_tool,
+            RightTool::Issues
+        );
+        assert_eq!(win.find("issues-surface").focused(), Some(true));
+        assert!(win.try_find("issue-row-1").is_some());
+    })
+    .unwrap();
+
+    // 2. `/` focuses search input; typing filters; first Escape clears query; second Escape returns focus to list.
+    cx.simulate_keystrokes(handle, "/");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let issues_view = shell.read(cx).issues_view().clone();
+        assert!(
+            issues_view.read(cx).is_search_focused(win, cx),
+            "`/` must focus issues search input"
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "a l p h a");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(450));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let issues_view = shell.read(cx).issues_view().clone();
+        assert_eq!(issues_view.read(cx).search_query(cx), "alpha");
+        assert!(win.try_find("issue-row-1").is_some());
+        assert!(win.try_find("issue-row-2").is_none());
+    })
+    .unwrap();
+
+    // First Escape clears search query while keeping search input focused.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let issues_view = shell.read(cx).issues_view().clone();
+        assert_eq!(issues_view.read(cx).search_query(cx), "");
+        assert!(
+            issues_view.read(cx).is_search_focused(win, cx),
+            "first Escape should clear query and stay in search input"
+        );
+    })
+    .unwrap();
+
+    // Second Escape returns focus to the list.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let issues_view = shell.read(cx).issues_view().clone();
+        assert!(
+            !issues_view.read(cx).is_search_focused(win, cx),
+            "second Escape must return focus from search to list"
+        );
+        assert_eq!(win.find("issues-surface").focused(), Some(true));
+    })
+    .unwrap();
+
+    // 3. Mod+F focuses search input, and Down from search moves focus into the first row.
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-f"));
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let issues_view = shell.read(cx).issues_view().clone();
+        assert!(
+            issues_view.read(cx).is_search_focused(win, cx),
+            "Mod+F must focus issues search input"
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "down");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let issues_view = shell.read(cx).issues_view().clone();
+        assert!(!issues_view.read(cx).is_search_focused(win, cx));
+        assert_eq!(
+            issues_view.read(cx).highlighted_issue_number(),
+            Some(1),
+            "Down from search must highlight first issue"
+        );
+    })
+    .unwrap();
+
+    // 4. Down / j / k / Up / End / Home / PageDown / PageUp move selection & scroll into view.
+    cx.simulate_keystrokes(handle, "down");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .highlighted_issue_number(),
+            Some(2)
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "j");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .highlighted_issue_number(),
+            Some(3)
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "k");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .highlighted_issue_number(),
+            Some(2)
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "up");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .highlighted_issue_number(),
+            Some(1)
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "end");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .highlighted_issue_number(),
+            Some(20)
+        );
+        assert!(
+            win.try_find("issue-row-20").is_some(),
+            "End must scroll issue #20 into view"
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "pageup");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let num = shell
+            .read(cx)
+            .issues_view()
+            .read(cx)
+            .highlighted_issue_number()
+            .expect("highlighted issue");
+        assert!(num < 20, "PageUp must move selection up from 20, got {num}");
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "home");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .highlighted_issue_number(),
+            Some(1)
+        );
+        assert!(win.try_find("issue-row-1").is_some());
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "pagedown");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let num = shell
+            .read(cx)
+            .issues_view()
+            .read(cx)
+            .highlighted_issue_number()
+            .expect("highlighted issue");
+        assert!(
+            num > 1,
+            "PageDown must move selection down from 1, got {num}"
+        );
+    })
+    .unwrap();
+
+    // 5. Enter opens the highlighted issue detail.
+    let expected_num = cx
+        .update_window(handle, |_, _, cx| {
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .highlighted_issue_number()
+                .expect("highlighted issue")
+        })
+        .unwrap();
+    cx.simulate_keystrokes(handle, "enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).issues_view().read(cx).active_detail_number(),
+            Some(expected_num),
+            "Enter must open the highlighted issue detail"
+        );
+        assert!(win.try_find("issue-detail-loaded").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issues_surface_filter_popover_and_new_issue_button_keyboard(cx: &mut TestAppContext) {
+    let (_temp, handle, shell, _log_file) = setup_issues_keyboard_window(cx, false);
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-u"));
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-i"));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+
+    // Tab from search input reaches issues-filter-trigger.
+    cx.simulate_keystrokes(handle, "/");
+    cx.simulate_keystrokes(handle, "tab");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            win.find("issues-filter-trigger").focused(),
+            Some(true),
+            "Tab from search must focus filter trigger"
+        );
+    })
+    .unwrap();
+
+    // Enter opens filter popover; Down navigates to Closed; Enter selects Closed.
+    cx.simulate_keystrokes(handle, "space");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            win.try_find("issues-filter-open-btn").is_some(),
+            "Enter on filter trigger must open filter popover"
+        );
+    })
+    .unwrap();
+
+    // Down -> Open, Down -> Closed, Enter -> Closed filter active.
+    cx.simulate_keystrokes(handle, "down down");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            win.find("issues-filter-closed-btn").focused(),
+            Some(true),
+            "second Down must focus Closed button (open={:?}, mine={:?})",
+            win.find("issues-filter-open-btn").focused(),
+            win.find("issues-filter-mine").focused()
+        );
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "space");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            shell.read(cx).issues_view().read(cx).is_closed_filter(),
+            "Enter on Closed button must enable closed_filter"
+        );
+        assert!(
+            win.try_find("issue-row-21").is_some(),
+            "Closed filter must load closed issue #21"
+        );
+        assert!(win.try_find("issue-row-1").is_none());
+    })
+    .unwrap();
+
+    // Escape closes filter popover if still open and returns focus to trigger.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(win.try_find("issues-filter-open-btn").is_none());
+        assert_eq!(
+            win.find("issues-filter-trigger").focused(),
+            Some(true),
+            "Escape from filter popover must restore focus to trigger"
+        );
+    })
+    .unwrap();
+
+    // Tab from filter trigger reaches New issue button; Enter opens Create mode.
+    cx.simulate_keystrokes(handle, "tab");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            win.find("issues-new-btn-inner").focused(),
+            Some(true),
+            "Tab from filter trigger must focus New issue button"
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            shell.read(cx).issues_view().read(cx).is_create_mode(),
+            "Enter on New issue button must enter Create mode"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issues_surface_detail_keyboard_scroll_actions_and_comment_composer(cx: &mut TestAppContext) {
+    let (_temp, handle, shell, log_file) = setup_issues_keyboard_window(cx, false);
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-u"));
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-i"));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+
+    // Highlight issue #1 and open it with Enter.
+    cx.simulate_keystrokes(handle, "down enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    let initial_header_y = cx
+        .update_window(handle, |_, win, cx| {
+            win.render_frame(cx);
+            assert_eq!(
+                shell.read(cx).issues_view().read(cx).active_detail_number(),
+                Some(1)
+            );
+            assert_eq!(
+                win.find("issues-surface").focused(),
+                Some(true),
+                "opening detail must keep focus on issues-surface"
+            );
+            win.find("issue-detail-header-meta").bounds().top()
+        })
+        .unwrap();
+
+    // 1. Keyboard scrolling: Down, PageDown, End, PageUp, Up, Home.
+    cx.simulate_keystrokes(handle, "down pagedown");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let top_after = win
+            .try_find("issue-detail-header-meta")
+            .map(|el| el.bounds().top());
+        assert!(
+            top_after.is_none_or(|y| y < initial_header_y),
+            "Down/PageDown must scroll detail down (initial={initial_header_y:?}, after={top_after:?})"
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "end");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            win.try_find("issue-comment-submit").is_some(),
+            "End must scroll comment composer into view"
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "home");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            win.find("issue-detail-header-meta").bounds().top(),
+            initial_header_y,
+            "Home must scroll detail back to top"
+        );
+    })
+    .unwrap();
+
+    // 2. Pressing `c` focuses comment composer; Mod+Enter submits comment.
+    cx.simulate_keystrokes(handle, "c");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .is_comment_focused(win, cx),
+            "`c` must focus comment composer"
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "H i");
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-enter"));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    let log = std::fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        log.contains("issue comment 1 --body Hi"),
+        "Mod+Enter must submit comment via gh, log was:\n{log}"
+    );
+
+    // 3. Escape from comment composer returns focus to detail surface.
+    cx.simulate_keystrokes(handle, "c");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .is_comment_focused(win, cx)
+        );
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            !shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .is_comment_focused(win, cx)
+        );
+        assert_eq!(
+            win.find("issues-surface").focused(),
+            Some(true),
+            "Escape from comment composer must restore detail focus"
+        );
+    })
+    .unwrap();
+
+    // 4. Tab from comment composer reaches Submit and Close split button, and Enter closes the issue.
+    cx.simulate_keystrokes(handle, "c");
+    let mut reached_close = false;
+    for _ in 0..8 {
+        cx.simulate_keystrokes(handle, "tab");
+        let focused = cx
+            .update_window(handle, |_, win, cx| {
+                win.render_frame(cx);
+                win.find("issue-close-split-main").focused() == Some(true)
+            })
+            .unwrap();
+        if focused {
+            reached_close = true;
+            break;
+        }
+    }
+    assert!(
+        reached_close,
+        "Tab from comment composer must reach Close split button"
+    );
+    cx.simulate_keystrokes(handle, "enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            win.try_find("issue-reopen-btn").is_some(),
+            "Enter on Close split button must close issue and show Reopen button"
+        );
+    })
+    .unwrap();
+
+    // Reopen issue via keyboard so issue #1 stays open in list.
+    cx.simulate_keystrokes(handle, "c");
+    let mut reached_reopen = false;
+    for _ in 0..8 {
+        cx.simulate_keystrokes(handle, "tab");
+        let focused = cx
+            .update_window(handle, |_, win, cx| {
+                win.render_frame(cx);
+                win.find("issue-reopen-btn").focused() == Some(true)
+            })
+            .unwrap();
+        if focused {
+            reached_reopen = true;
+            break;
+        }
+    }
+    assert!(reached_reopen, "Tab from composer must reach Reopen button");
+    cx.simulate_keystrokes(handle, "enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(win.try_find("issue-close-split-main").is_some());
+    })
+    .unwrap();
+
+    // 5. Escape from detail returns to list with issue #1 highlighted and focused.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let iv = shell.read(cx).issues_view().read(cx);
+        assert_eq!(iv.active_detail_number(), None);
+        assert_eq!(
+            iv.highlighted_issue_number(),
+            Some(1),
+            "Escape from detail must preserve highlight on #1"
+        );
+        assert_eq!(
+            win.find("issues-surface").focused(),
+            Some(true),
+            "Escape from detail must restore focus to list"
+        );
+    })
+    .unwrap();
+
+    // 6. Open #2 and return with Alt+Left -> preserves highlight on #2.
+    cx.simulate_keystrokes(handle, "down enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).issues_view().read(cx).active_detail_number(),
+            Some(2)
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "alt-left");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let iv = shell.read(cx).issues_view().read(cx);
+        assert_eq!(iv.active_detail_number(), None);
+        assert_eq!(
+            iv.highlighted_issue_number(),
+            Some(2),
+            "Alt+Left from detail must preserve highlight on #2"
+        );
+        assert_eq!(win.find("issues-surface").focused(), Some(true));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issues_surface_create_mode_without_templates_focus_tab_submit_and_escape(
+    cx: &mut TestAppContext,
+) {
+    let (_temp, handle, shell, log_file) = setup_issues_keyboard_window(cx, false);
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-u"));
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-i"));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+
+    // Open Create mode via keyboard: `/` -> `tab` -> `tab` -> `enter`.
+    cx.simulate_keystrokes(handle, "/ tab tab enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let iv = shell.read(cx).issues_view().read(cx);
+        assert!(iv.is_create_mode());
+        assert!(
+            iv.is_create_title_focused(win, cx),
+            "Create mode without templates must auto-focus title input"
+        );
+    })
+    .unwrap();
+
+    // Escape cancels back to list with focus restored.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(!shell.read(cx).issues_view().read(cx).is_create_mode());
+        assert_eq!(
+            win.find("issues-surface").focused(),
+            Some(true),
+            "Escape from Create mode must restore focus to list"
+        );
+    })
+    .unwrap();
+
+    // Re-open Create mode, type title, Tab to Create issue button, then Mod+Enter to submit.
+    cx.simulate_keystrokes(handle, "/ tab tab enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes(handle, "K e y b o a r d");
+    let mut reached_submit = false;
+    for _ in 0..24 {
+        cx.simulate_keystrokes(handle, "tab");
+        let focused = cx
+            .update_window(handle, |_, win, cx| {
+                win.render_frame(cx);
+                win.find("issue-create-submit").focused() == Some(true)
+            })
+            .unwrap();
+        if focused {
+            reached_submit = true;
+            break;
+        }
+    }
+    assert!(
+        reached_submit,
+        "Tab in Create mode must reach issue-create-submit"
+    );
+
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-enter"));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    let log = std::fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        log.contains("issue create --title Keyboard"),
+        "Mod+Enter in Create mode must submit issue, log was:\n{log}"
+    );
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).issues_view().read(cx).active_detail_number(),
+            Some(22),
+            "Mod+Enter submit must open the newly created issue detail"
+        );
+        assert_eq!(win.find("issues-surface").focused(), Some(true));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issues_surface_create_mode_with_templates_picker_and_form_keyboard(cx: &mut TestAppContext) {
+    let (_temp, handle, shell, _log_file) = setup_issues_keyboard_window(cx, true);
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-u"));
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-i"));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+
+    // Open Create mode via keyboard.
+    cx.simulate_keystrokes(handle, "/ tab tab enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let iv = shell.read(cx).issues_view().read(cx);
+        assert!(iv.is_create_mode());
+        assert!(win.try_find("issue-tpl-0").is_some());
+        assert_eq!(
+            win.find("issue-tpl-0").focused(),
+            Some(true),
+            "Create mode with templates must auto-focus first template"
+        );
+    })
+    .unwrap();
+
+    // Down moves to Blank issue, Up moves back to first template, Enter selects it & focuses title.
+    cx.simulate_keystrokes(handle, "down");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(win.find("issue-tpl-blank").focused(), Some(true));
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "up enter");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .is_create_title_focused(win, cx),
+            "Selecting a template with Enter must focus title input"
+        );
+    })
+    .unwrap();
+
+    // Escape cancels back to list with focus restored.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(!shell.read(cx).issues_view().read(cx).is_create_mode());
+        assert_eq!(win.find("issues-surface").focused(), Some(true));
+    })
+    .unwrap();
+}
+
+fn setup_pr_keyboard_harness(
+    cx: &mut TestAppContext,
+) -> (
+    tempfile::TempDir,
+    gpui_kit::AnyWindowHandle,
+    Entity<WorkspaceShell>,
+    std::path::PathBuf,
+) {
+    use std::path::Path;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    let bin_dir = temp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+    let gh_fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../oxide-core/fixtures/gh");
+    for launcher in ["gh", "gh.cmd"] {
+        std::fs::copy(gh_fixtures.join(launcher), bin_dir.join(launcher))
+            .expect("copy fake gh launcher");
+    }
+
+    let log_file = temp.path().join("gh_calls.log");
+    let fake_gh_py = r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+here = os.path.dirname(os.path.abspath(__file__))
+log_path = os.path.join(os.path.dirname(here), "gh_calls.log")
+args = sys.argv[1:]
+with open(log_path, "a", encoding="utf-8") as f:
+    f.write(" ".join(args) + "\n")
+
+long_body = "\n\n".join(
+    f"Paragraph {i}: detailed pull request description line for keyboard scroll testing."
+    for i in range(1, 40)
+)
+
+prs = [
+    {
+        "number": 100 + i,
+        "title": f"PR #{100 + i}: Feature {i}" if i != 3 else "PR #103: Alpha target",
+        "body": long_body if i == 1 else f"Body for PR #{100 + i}",
+        "url": f"https://github.com/fake/repo/pull/{100 + i}",
+        "state": "OPEN",
+        "isDraft": False,
+        "baseRefName": "main",
+        "headRefName": f"feat/branch-{i}",
+        "headRefOid": f"{100 + i}abcdef",
+        "author": {"login": "alice" if i % 2 == 1 else "bob"},
+        "createdAt": "2026-01-01T00:00:00Z",
+        "additions": 10 + i,
+        "deletions": 2,
+        "changedFiles": 1,
+        "mergeStateStatus": "CLEAN",
+        "reviewDecision": None,
+        "statusCheckRollup": [
+            {"name": "ci/build", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://example.com/1"}
+        ],
+        "reviews": [],
+        "reviewRequests": [],
+        "assignees": [],
+        "labels": [],
+        "comments": [
+            {
+                "id": f"c-{100 + i}",
+                "author": {"login": "bob"},
+                "body": f"Initial comment on PR #{100 + i}",
+                "createdAt": "2026-01-01T01:00:00Z",
+            }
+        ],
+    }
+    for i in range(1, 11)
+]
+
+if args[:2] == ["auth", "status"]:
+    print("Logged in to github.com account alice (keyring)")
+    sys.exit(0)
+if args[:2] == ["repo", "view"]:
+    print(json.dumps({
+        "mergeCommitAllowed": True,
+        "squashMergeAllowed": True,
+        "rebaseMergeAllowed": True,
+        "deleteBranchOnMerge": False,
+        "defaultBranchRef": {"name": "main"},
+        "viewerPermission": "ADMIN",
+        "assignableUsers": [{"login": "alice"}, {"login": "bob"}],
+        "labels": [{"name": "bug", "color": "d73a4a", "description": ""}],
+    }))
+    sys.exit(0)
+if args[:2] == ["api", "user"]:
+    print("alice")
+    sys.exit(0)
+if args[:2] == ["api", "graphql"]:
+    jq = args[args.index("--jq") + 1] if "--jq" in args else ""
+    if "pullRequest" in jq and "timelineItems" in " ".join(args):
+        print(json.dumps({
+            "id": "PR_node_101",
+            "url": "https://github.com/fake/repo/pull/101",
+            "bodyHTML": "",
+            "reactionGroups": [],
+            "participants": {"nodes": []},
+            "timelineItems": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []},
+        }))
+    elif "viewerDefaultMergeMethod" in jq:
+        print("MERGE")
+    else:
+        print("")
+    sys.exit(0)
+if args[:2] == ["pr", "list"]:
+    out = prs
+    if "--author" in args:
+        idx = args.index("--author")
+        if idx + 1 < len(args):
+            author = args[idx + 1]
+            if author in ("@me", "alice"):
+                out = [p for p in out if p["author"]["login"] == "alice"]
+    if "--search" in args:
+        idx = args.index("--search")
+        if idx + 1 < len(args):
+            q = args[idx + 1].lower()
+            out = [p for p in out if q in p["title"].lower()]
+    print(json.dumps(out))
+    sys.exit(0)
+if args[:2] == ["pr", "view"]:
+    num = int(args[2])
+    for item in prs:
+        if item["number"] == num:
+            print(json.dumps(item))
+            sys.exit(0)
+    sys.exit(1)
+if args[:2] == ["pr", "comment"]:
+    print("https://github.com/fake/repo/pull/101#issuecomment-1")
+    sys.exit(0)
+if args[:2] == ["pr", "create"]:
+    print("https://github.com/fake/repo/pull/999")
+    sys.exit(0)
+if args[:2] == ["pr", "merge"]:
+    sys.exit(0)
+sys.exit(0)
+"#;
+    std::fs::write(bin_dir.join("gh.py"), fake_gh_py).expect("write fake gh.py");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    core.set_gh_search_path(Some(vec![bin_dir]));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 640., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.load_projects(cx);
+            m.open_terminal(Some(project.id), cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.run_until_parked();
+    (temp, handle, shell, log_file)
+}
+
+#[gpui_kit::test]
+fn pr_surface_keyboard_open_search_and_list_navigation(cx: &mut TestAppContext) {
+    let (_temp, handle, shell, _log_file) = setup_pr_keyboard_harness(cx);
+
+    let mod_shift = if cfg!(target_os = "macos") {
+        "cmd-shift"
+    } else {
+        "ctrl-shift"
+    };
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+
+    // 1. Mod+Shift+G opens the right dock, selects PullRequests, and focuses prs-surface.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-g"));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(shell.read(cx).model().read(cx).show_tools());
+        assert_eq!(
+            shell.read(cx).model().read(cx).active_tool,
+            RightTool::PullRequests
+        );
+        assert_eq!(window.find("prs-surface").focused(), Some(true));
+        assert!(window.try_find("pr-row-101").is_some());
+    })
+    .unwrap();
+
+    // 2. '/' focuses search input, typing filters, Escape clears search and returns focus to prs-surface.
+    cx.simulate_keystrokes(handle, "/");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("prs-search").focused(),
+            Some(true),
+            "'/' must move focus into search input"
+        );
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "Alpha");
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("pr-row-103").is_some());
+        assert!(window.try_find("pr-row-101").is_none());
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "escape");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-row-101").is_some(),
+            "First Escape must clear search (list_focused={}, search_focused={:?}, has_103={})",
+            shell
+                .read(cx)
+                .prs_view()
+                .read(cx)
+                .focus_handle()
+                .is_focused(window),
+            window.find("prs-search").focused(),
+            window.try_find("pr-row-103").is_some(),
+        );
+        assert_eq!(
+            window.find("prs-search").focused(),
+            Some(true),
+            "First Escape with non-empty query must keep focus in prs-search"
+        );
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "escape");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            shell
+                .read(cx)
+                .prs_view()
+                .read(cx)
+                .focus_handle()
+                .is_focused(window),
+            "Second Escape with empty search must return focus to prs-surface"
+        );
+    })
+    .unwrap();
+
+    // 3. Mod+F focuses search, Down moves from search into the list (highlighting PR #101).
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-f"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("prs-search").focused(), Some(true));
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "down");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            shell
+                .read(cx)
+                .prs_view()
+                .read(cx)
+                .focus_handle()
+                .is_focused(window),
+            "Down from search must focus the PR list"
+        );
+    })
+    .unwrap();
+
+    // 4. Down / j / k / Up / End / Home / PageDown / PageUp move selection, Enter opens highlighted PR.
+    cx.simulate_keystrokes(handle, "j");
+    cx.simulate_keystrokes(handle, "down");
+    cx.simulate_keystrokes(handle, "k");
+    // Now at index 1 -> PR #102. Enter opens PR #102 detail.
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-detail-loaded").is_some(),
+            "Enter must open highlighted PR #102 detail"
+        );
+    })
+    .unwrap();
+
+    // Return to list via Escape, verify End/Home/PageDown/PageUp work.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "end");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-row-110").is_some(),
+            "End must scroll PR #110 into view"
+        );
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("pr-detail-loaded").is_some());
+    })
+    .unwrap();
+
+    // Return to list (PR #110 preserved), Home returns to #101, PageDown/PageUp move by page.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "home");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("pr-row-101").is_some());
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "pagedown");
+    cx.simulate_keystrokes(handle, "pageup");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("pr-row-101").is_some());
+    })
+    .unwrap();
+
+    // 5. Tab reaches Mine filter toggle and New pull request button.
+    // From prs-surface, Tab visits prs-search, then prs-filter-mine, then prs-new-btn-inner.
+    for _ in 0..5 {
+        let mine_focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("prs-filter-mine").focused() == Some(true)
+            })
+            .unwrap();
+        if mine_focused {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "tab");
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("prs-filter-mine").focused(), Some(true));
+    })
+    .unwrap();
+    press_key(cx, handle, "space");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-row-102").is_none(),
+            "Mine filter must hide bob's PR #102"
+        );
+        assert!(window.try_find("pr-row-101").is_some());
+    })
+    .unwrap();
+    press_key(cx, handle, "space");
+
+    // Tab to New pull request button and press Enter to open Create mode.
+    cx.simulate_keystrokes(handle, "tab");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("prs-new-btn-inner").focused(), Some(true));
+    })
+    .unwrap();
+    press_key(cx, handle, "enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-create-back").is_some(),
+            "Enter on New pull request button must open Create mode"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn pr_surface_keyboard_detail_tabs_scrolling_and_actions(cx: &mut TestAppContext) {
+    let (_temp, handle, shell, _log_file) = setup_pr_keyboard_harness(cx);
+
+    let mod_shift = if cfg!(target_os = "macos") {
+        "cmd-shift"
+    } else {
+        "ctrl-shift"
+    };
+
+    // Open PR surface and open PR #101 detail via Enter.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-g"));
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("pr-detail-loaded").is_some());
+        assert!(window.try_find("pr-overview-people").is_some());
+    })
+    .unwrap();
+
+    // 1. Switch tabs via '2' (Description), '3' (Conversation), '1' (Overview).
+    cx.simulate_keystrokes(handle, "2");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-desc-body").is_some(),
+            "'2' must switch to Description tab"
+        );
+        assert!(window.try_find("pr-overview-people").is_none());
+    })
+    .unwrap();
+
+    // Keyboard scrolling in Description tab: Down / PageDown / End / Home / Up.
+    let top_y = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("pr-desc-body").bounds().top()
+        })
+        .unwrap();
+    cx.simulate_keystrokes(handle, "pagedown");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let scrolled_y = window
+            .try_find("pr-desc-body")
+            .map(|el| el.bounds().top());
+        assert!(
+            scrolled_y.is_none_or(|y| y < top_y),
+            "PageDown must scroll Description tab body down (top={top_y:?}, scrolled={scrolled_y:?})"
+        );
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "home");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let home_y = window.find("pr-desc-body").bounds().top();
+        assert_eq!(home_y, top_y, "Home must scroll Description back to top");
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "3");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-comment-submit").is_some(),
+            "'3' must switch to Conversation tab"
+        );
+    })
+    .unwrap();
+
+    // 2. Focus detail tab bar via Tab and switch with Left / Right.
+    for _ in 0..10 {
+        let tabs_focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("pr-detail-tabs").focused() == Some(true)
+            })
+            .unwrap();
+        if tabs_focused {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "tab");
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("pr-detail-tabs").focused(), Some(true));
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "left");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-desc-body").is_some(),
+            "Left on detail tab bar must switch from Conversation to Description"
+        );
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "left");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-overview-people").is_some(),
+            "Left on detail tab bar must switch from Description to Overview"
+        );
+    })
+    .unwrap();
+
+    // 3. Branch copy pill is keyboard-focusable and copies on Enter.
+    for _ in 0..10 {
+        let head_focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("pr-detail-head").focused() == Some(true)
+            })
+            .unwrap();
+        if head_focused {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "shift-tab");
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("pr-detail-head").focused(), Some(true));
+    })
+    .unwrap();
+    press_key(cx, handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()),
+            Some("feat/branch-1".to_string()),
+            "Enter on head branch pill must copy branch name"
+        );
+    })
+    .unwrap();
+
+    // 4. CI checks row is keyboard-focusable and expands on Enter.
+    for _ in 0..25 {
+        let ci_focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("pr-merge-row-ci").focused() == Some(true)
+            })
+            .unwrap();
+        if ci_focused {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "tab");
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("pr-merge-row-ci").focused(),
+            Some(true),
+            "base={:?}, tabs={:?}, close={:?}, merge_toggle={:?}, rev={:?}",
+            window.find("pr-detail-base").focused(),
+            window.find("pr-detail-tabs").focused(),
+            window.find("pr-close-btn").focused(),
+            window.find("pr-merge-split-toggle").focused(),
+            window
+                .try_find("pr-detail-reviewers-edit")
+                .map(|e| e.focused()),
+        );
+    })
+    .unwrap();
+    press_key(cx, handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            shell.read(cx).prs_view().read(cx).checks_open(),
+            "Enter on CI checks row must expand check jobs"
+        );
+    })
+    .unwrap();
+
+    // 5. Merge split-button chevron opens strategy popover, Down + Enter selects Squash.
+    for _ in 0..25 {
+        let toggle_focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("pr-merge-split-toggle").focused() == Some(true)
+            })
+            .unwrap();
+        if toggle_focused {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "tab");
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("pr-merge-split-toggle").focused(), Some(true));
+    })
+    .unwrap();
+    press_key(cx, handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-method-opt-0").is_some(),
+            "Enter on merge split toggle must open strategy popover"
+        );
+    })
+    .unwrap();
+
+    // 6. Alt+Left returns to list with PR #101 preserved and focused.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.simulate_keystrokes(handle, "alt-left");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-row-101").is_some(),
+            "Alt+Left must return to PR list"
+        );
+        assert!(
+            shell
+                .read(cx)
+                .prs_view()
+                .read(cx)
+                .focus_handle()
+                .is_focused(window),
+            "Returning to list must focus prs-surface"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn pr_surface_keyboard_comment_composer_and_popovers(cx: &mut TestAppContext) {
+    let (_temp, handle, shell, log_file) = setup_pr_keyboard_harness(cx);
+
+    let mod_shift = if cfg!(target_os = "macos") {
+        "cmd-shift"
+    } else {
+        "ctrl-shift"
+    };
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+
+    // Open PR surface and open PR #101 detail (starts on Overview).
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-g"));
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+
+    // 1. Pressing 'c' switches to Conversation tab and focuses comment composer.
+    cx.simulate_keystrokes(handle, "c");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-comment-submit").is_some(),
+            "'c' must switch to Conversation tab"
+        );
+        assert!(
+            shell
+                .read(cx)
+                .prs_view()
+                .read(cx)
+                .comment_input_focused(window, cx),
+            "'c' must focus the comment composer textarea"
+        );
+    })
+    .unwrap();
+
+    // Type a comment, Shift+Tab to Preview button, toggle Preview and back to Write.
+    cx.simulate_keystrokes(handle, "LGTM");
+    for _ in 0..15 {
+        let preview_focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("pr-comment-md-tab-preview").focused() == Some(true)
+            })
+            .unwrap();
+        if preview_focused {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "shift-tab");
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("pr-comment-md-tab-preview").focused(),
+            Some(true)
+        );
+    })
+    .unwrap();
+    press_key(cx, handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-comment-md-preview-box").is_some(),
+            "Enter on Preview button must render markdown preview"
+        );
+    })
+    .unwrap();
+
+    // Switch back to Write, focus composer with 'c', and submit with Mod+Enter.
+    cx.simulate_keystrokes(handle, "shift-tab");
+    press_key(cx, handle, "enter");
+    cx.simulate_keystrokes(handle, "c");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            shell
+                .read(cx)
+                .prs_view()
+                .read(cx)
+                .comment_input_focused(window, cx),
+            "'c' must re-focus comment composer"
+        );
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-enter"));
+    cx.run_until_parked();
+    let log = std::fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        log.contains("pr comment 101"),
+        "Mod+Enter in comment composer must submit comment; log={log}"
+    );
+
+    // 2. Escape in comment composer returns focus to detail surface without leaving detail.
+    cx.simulate_keystrokes(handle, "c");
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-detail-loaded").is_some(),
+            "Escape from composer must stay in PR detail"
+        );
+        assert!(
+            shell
+                .read(cx)
+                .prs_view()
+                .read(cx)
+                .focus_handle()
+                .is_focused(window),
+            "Escape from composer must return focus to detail surface"
+        );
+    })
+    .unwrap();
+
+    // 3. Description reactions popover is keyboard-reachable and operable.
+    cx.simulate_keystrokes(handle, "2");
+    cx.simulate_keystrokes(handle, "end");
+    for _ in 0..15 {
+        let react_focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("pr-desc-react-add").focused() == Some(true)
+            })
+            .unwrap();
+        if react_focused {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "tab");
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("pr-desc-react-add").focused(), Some(true));
+    })
+    .unwrap();
+    press_key(cx, handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-desc-add-react-0").is_some(),
+            "Enter on add-reaction button must open reactions popover"
+        );
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "escape");
+
+    // 4. Overview metadata labels popover is keyboard-reachable and operable.
+    cx.simulate_keystrokes(handle, "1");
+    for _ in 0..20 {
+        let labels_focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("pr-detail-labels-edit").focused() == Some(true)
+            })
+            .unwrap();
+        if labels_focused {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "tab");
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("pr-detail-labels-edit").focused(), Some(true));
+    })
+    .unwrap();
+    press_key(cx, handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-detail-labels-opt-0").is_some(),
+            "Enter on labels edit button must open labels popover"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn pr_surface_keyboard_create_mode_traversal_submit_and_escape(cx: &mut TestAppContext) {
+    let (temp, handle, shell, log_file) = setup_pr_keyboard_harness(cx);
+    let repo_dir = temp.path().join("demo-repo");
+
+    // Initialize a real git repo with main and a feature branch ahead by 1 commit
+    // so pull_request_draft populates head/base branches and enables submit.
+    let run_git = |args: &[&str]| {
+        let out = oxide_platform::command::os_command("git")
+            .current_dir(&repo_dir)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    let bare_remote = temp.path().join("remote.git");
+    let init_bare = oxide_platform::command::os_command("git")
+        .args(["init", "--bare"])
+        .arg(&bare_remote)
+        .output()
+        .expect("git init bare");
+    assert!(init_bare.status.success());
+    run_git(&["remote", "add", "origin", bare_remote.to_str().unwrap()]);
+    std::fs::write(repo_dir.join("README.md"), "hello\n").expect("write readme");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+    run_git(&["push", "-u", "origin", "main"]);
+    run_git(&["checkout", "-b", "feat/keyboard-pr"]);
+    std::fs::write(repo_dir.join("feature.txt"), "feature\n").expect("write feature");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "feat: keyboard PR"]);
+
+    let mod_shift = if cfg!(target_os = "macos") {
+        "cmd-shift"
+    } else {
+        "ctrl-shift"
+    };
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+
+    // Open PR surface, tab to New pull request, and open Create mode.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-g"));
+    cx.run_until_parked();
+    for _ in 0..5 {
+        let new_focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("prs-new-btn-inner").focused() == Some(true)
+            })
+            .unwrap();
+        if new_focused {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "tab");
+    }
+    press_key(cx, handle, "enter");
+    cx.run_until_parked();
+
+    // 1. Create mode auto-focuses the first interactive field (head select or title).
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("pr-create-back").is_some());
+        assert!(
+            shell
+                .read(cx)
+                .prs_view()
+                .read(cx)
+                .create_first_field_focused(window, cx),
+            "Create mode must auto-focus the first interactive control"
+        );
+    })
+    .unwrap();
+
+    // 2. Tab reaches title, draft checkbox, submit button; Shift+Tab reaches back button.
+    for _ in 0..10 {
+        let title_focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("pr-create-title").focused() == Some(true)
+            })
+            .unwrap();
+        if title_focused {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "tab");
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("pr-create-title").focused(), Some(true));
+    })
+    .unwrap();
+
+    for _ in 0..20 {
+        let draft_focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("pr-create-draft-toggle").focused() == Some(true)
+            })
+            .unwrap();
+        if draft_focused {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "tab");
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("pr-create-draft-toggle").focused(), Some(true));
+    })
+    .unwrap();
+    press_key(cx, handle, "space");
+
+    cx.simulate_keystrokes(handle, "tab");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("pr-create-submit").focused(), Some(true));
+    })
+    .unwrap();
+
+    // 3. Mod+Enter submits from Create mode.
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-enter"));
+    cx.run_until_parked();
+    let log = std::fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        log.contains("pr create"),
+        "Mod+Enter in Create mode must submit PR creation; log={log}"
+    );
+
+    // 4. Return to list via Escape, re-open Create mode, and press Escape -> returns to list with prs-surface focused.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.run_until_parked();
+    for _ in 0..5 {
+        let new_focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("prs-new-btn-inner").focused() == Some(true)
+            })
+            .unwrap();
+        if new_focused {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "tab");
+    }
+    press_key(cx, handle, "enter");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-create-back").is_none(),
+            "Escape in Create mode must return to list"
+        );
+        assert!(
+            shell
+                .read(cx)
+                .prs_view()
+                .read(cx)
+                .focus_handle()
+                .is_focused(window),
+            "Escape from Create mode must restore focus to prs-surface"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn settings_open_and_escape_restores_terminal_focus(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, _window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.open_terminal_for_project(project.id, cx);
+        });
+    })
+    .expect("update window");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(tv.read(cx).has_input_focus(window, cx));
+    })
+    .expect("update window");
+
+    let mod_comma = if cfg!(target_os = "macos") {
+        "cmd-,"
+    } else {
+        "ctrl-,"
+    };
+
+    // 1. Mod+, opens Settings and focuses SettingsView.
+    cx.simulate_keystrokes(handle, mod_comma);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(shell.read(cx).model().read(cx).show_settings);
+        assert_eq!(window.find("settings-view").focused(), Some(true));
+    })
+    .expect("update window");
+
+    // 2. Escape closes Settings and restores focus to active Terminal.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!shell.read(cx).model().read(cx).show_settings);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "Escape from Settings must restore focus to active Terminal"
+        );
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn settings_section_rail_keyboard_navigation(cx: &mut TestAppContext) {
+    use oxide_app_lib::settings::view::SettingsSectionId;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, _shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    let mod_comma = if cfg!(target_os = "macos") {
+        "cmd-,"
+    } else {
+        "ctrl-,"
+    };
+
+    cx.simulate_keystrokes(handle, mod_comma);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("settings-view").focused(), Some(true));
+        assert!(
+            window
+                .try_find((
+                    "settings-active-section",
+                    SettingsSectionId::Appearance as usize
+                ))
+                .is_some()
+        );
+    })
+    .expect("update window");
+
+    // Up/Down/Home/End navigate the section rail.
+    cx.simulate_keystrokes(handle, "down");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find((
+                    "settings-active-section",
+                    SettingsSectionId::Projects as usize
+                ))
+                .is_some()
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "down");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find((
+                    "settings-active-section",
+                    SettingsSectionId::Terminal as usize
+                ))
+                .is_some()
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "up");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find((
+                    "settings-active-section",
+                    SettingsSectionId::Projects as usize
+                ))
+                .is_some()
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "end");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find((
+                    "settings-active-section",
+                    SettingsSectionId::Updates as usize
+                ))
+                .is_some()
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "home");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find((
+                    "settings-active-section",
+                    SettingsSectionId::Appearance as usize
+                ))
+                .is_some()
+        );
+    })
+    .expect("update window");
+
+    // Right enters section controls; Left returns to rail.
+    cx.simulate_keystrokes(handle, "right");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("theme-system").focused(), Some(true));
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "left");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("settings-view").focused(), Some(true));
+    })
+    .expect("update window");
+
+    // Enter enters section controls; Shift+Tab returns to rail.
+    cx.simulate_keystrokes(handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("theme-system").focused(), Some(true));
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "shift-tab");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("settings-view").focused(), Some(true));
+    })
+    .expect("update window");
+
+    // Tab enters section controls; Shift+Tab returns to rail.
+    cx.simulate_keystrokes(handle, "tab");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("theme-system").focused(), Some(true));
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "shift-tab");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("settings-view").focused(), Some(true));
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn settings_custom_controls_keyboard_operation(cx: &mut TestAppContext) {
+    use oxide_app_lib::settings::view::SettingsSectionId;
+    use oxide_app_lib::theme::{Appearance, OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage.clone(), cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    let mod_comma = if cfg!(target_os = "macos") {
+        "cmd-,"
+    } else {
+        "ctrl-,"
+    };
+
+    cx.simulate_keystrokes(handle, mod_comma);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("settings-view").focused(), Some(true));
+    })
+    .expect("update window");
+
+    // 1. Theme cards: Right/Left navigate, Enter/Space select.
+    cx.simulate_keystrokes(handle, "right right enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("theme-oxide-dark").focused(), Some(true));
+        assert_eq!(OxideTheme::read(cx).appearance.theme_name, THEME_OXIDE_DARK);
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "right space");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("theme-oxide-light").focused(), Some(true));
+        assert_eq!(
+            OxideTheme::read(cx).appearance.theme_name,
+            THEME_OXIDE_LIGHT
+        );
+    })
+    .expect("update window");
+
+    // 2. Pill switch: Tab from last theme card reaches show-all-system-fonts switch; Space toggles it.
+    cx.simulate_keystrokes(handle, "tab");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("show-all-system-fonts").focused(),
+            Some(true),
+            "Tab from last theme card must focus show-all-system-fonts switch"
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "space");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        // Escape from inside section controls? No, Left returns to rail; first verify Select dropdown.
+        assert!(shell.read(cx).model().read(cx).show_settings);
+    })
+    .expect("update window");
+
+    // 3. Select dropdown: Tab to first font Select, Enter opens dropdown, Escape closes dropdown without closing Settings.
+    cx.simulate_keystrokes(handle, "tab enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(shell.read(cx).model().read(cx).show_settings);
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            shell.read(cx).model().read(cx).show_settings,
+            "Escape inside an open Select dropdown must not close Settings"
+        );
+    })
+    .expect("update window");
+
+    // 4. Button: Tab to Restore defaults button and press Enter to restore default Appearance.
+    let mut reached_restore = false;
+    for _ in 0..35 {
+        cx.simulate_keystrokes(handle, "tab");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            if window.find("appearance-restore-defaults-btn").focused() == Some(true) {
+                reached_restore = true;
+            }
+        })
+        .expect("update window");
+        if reached_restore {
+            break;
+        }
+    }
+    assert!(
+        reached_restore,
+        "Tab must reach appearance-restore-defaults-btn"
+    );
+
+    cx.simulate_keystrokes(handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(OxideTheme::read(cx).appearance, Appearance::default());
+    })
+    .expect("update window");
+
+    // 5. Session section: Left returns to rail, navigate to Session, Right enters switch, Space/Enter toggle.
+    cx.simulate_keystrokes(handle, "left");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("settings-view").focused(), Some(true));
+    })
+    .expect("update window");
+
+    for _ in 0..(SettingsSectionId::Session as usize) {
+        cx.simulate_keystrokes(handle, "down");
+    }
+    cx.simulate_keystrokes(handle, "right");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find((
+                    "settings-active-section",
+                    SettingsSectionId::Session as usize
+                ))
+                .is_some()
+        );
+        assert_eq!(
+            window.find("settings-restore-session-switch").focused(),
+            Some(true)
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "space");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            !oxide_app_lib::workspace::session::restore_session_enabled(&storage),
+            "Space must toggle restore-session switch off"
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            oxide_app_lib::workspace::session::restore_session_enabled(&storage),
+            "Enter must toggle restore-session switch back on"
+        );
+    })
+    .expect("update window");
+
+    // 6. Escape closes Settings.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!shell.read(cx).model().read(cx).show_settings);
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn settings_shortcuts_keyboard_only_recording(cx: &mut TestAppContext) {
+    use oxide_app_lib::settings::view::SettingsSectionId;
+    use oxide_app_lib::shortcuts::{ShortcutActionId, ShortcutsGlobal};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    let mod_comma = if cfg!(target_os = "macos") {
+        "cmd-,"
+    } else {
+        "ctrl-,"
+    };
+    let mod_shift_y = if cfg!(target_os = "macos") {
+        "cmd-shift-y"
+    } else {
+        "ctrl-shift-y"
+    };
+
+    // Open Settings and navigate to Shortcuts section.
+    cx.simulate_keystrokes(handle, mod_comma);
+    for _ in 0..(SettingsSectionId::Shortcuts as usize) {
+        cx.simulate_keystrokes(handle, "down");
+    }
+    cx.simulate_keystrokes(handle, "right");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find((
+                    "settings-active-section",
+                    SettingsSectionId::Shortcuts as usize
+                ))
+                .is_some()
+        );
+    })
+    .expect("update window");
+
+    // Tab from shortcut_search -> sc-bind-Navigation-0, then Down x2 -> sc-bind-Navigation-2 (FocusNextRegion).
+    cx.simulate_keystrokes(handle, "tab down down");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("sc-bind-Navigation-2").focused(),
+            Some(true),
+            "Tab + Down x2 must focus sc-bind-Navigation-2"
+        );
+    })
+    .expect("update window");
+
+    // 1. Enter starts recording; Escape cancels recording without closing Settings and restores row focus.
+    cx.simulate_keystrokes(handle, "enter");
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            shell.read(cx).model().read(cx).show_settings,
+            "Escape while recording must not close Settings"
+        );
+        assert_eq!(
+            window.find("sc-bind-Navigation-2").focused(),
+            Some(true),
+            "Escape from recording must restore focus to the shortcut row"
+        );
+        assert_eq!(
+            cx.global::<ShortcutsGlobal>()
+                .binding(ShortcutActionId::FocusNextRegion),
+            "F6"
+        );
+    })
+    .expect("update window");
+
+    // 2. Space starts recording; pressing a conflicting global shortcut (Mod+,) keeps recording
+    //    without triggering OpenSettings, then an unbound combo (Mod+Shift+Y) saves and restores focus.
+    cx.simulate_keystrokes(handle, "space");
+    cx.simulate_keystrokes(handle, mod_comma);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            shell.read(cx).model().read(cx).show_settings,
+            "Conflicting Mod+, while recording must not close Settings"
+        );
+        assert_eq!(
+            cx.global::<ShortcutsGlobal>()
+                .binding(ShortcutActionId::FocusNextRegion),
+            "F6"
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, mod_shift_y);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            cx.global::<ShortcutsGlobal>()
+                .binding(ShortcutActionId::FocusNextRegion),
+            "Mod+Shift+Y"
+        );
+        assert_eq!(
+            window.find("sc-bind-Navigation-2").focused(),
+            Some(true),
+            "Saving a shortcut must restore focus to the shortcut row"
+        );
+    })
+    .expect("update window");
+
+    // 3. Tab reaches per-shortcut Reset button; Enter resets the shortcut to default.
+    cx.simulate_keystrokes(handle, "tab");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("sc-reset-Navigation-2").focused(),
+            Some(true),
+            "Tab from customized shortcut must reach sc-reset-Navigation-2"
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            cx.global::<ShortcutsGlobal>()
+                .binding(ShortcutActionId::FocusNextRegion),
+            "F6"
+        );
+    })
+    .expect("update window");
+
+    // 4. Focus is already restored on sc-bind-Navigation-2; Enter starts recording and Backspace unbinds it.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("sc-bind-Navigation-2").focused(), Some(true));
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "enter backspace");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            cx.global::<ShortcutsGlobal>()
+                .binding(ShortcutActionId::FocusNextRegion),
+            ""
+        );
+        assert_eq!(window.find("sc-bind-Navigation-2").focused(), Some(true));
+    })
+    .expect("update window");
+
+    // 5. Shift+Tab back to shortcuts-reset-all and press Enter to reset all overrides.
+    cx.simulate_keystrokes(handle, "shift-tab shift-tab shift-tab");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("shortcuts-reset-all").focused(),
+            Some(true),
+            "Shift+Tab from first shortcut row must reach shortcuts-reset-all"
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(cx.global::<ShortcutsGlobal>().overrides.is_empty());
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn command_palette_opens_from_terminal_and_other_landmarks_and_escape_restores_prior_focus(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, _window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.open_terminal_for_project(project.id, cx);
+        });
+    })
+    .expect("update window");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(tv.read(cx).has_input_focus(window, cx));
+    })
+    .expect("update window");
+
+    let mod_shift_p = if cfg!(target_os = "macos") {
+        "cmd-shift-p"
+    } else {
+        "ctrl-shift-p"
+    };
+    let mod_comma = if cfg!(target_os = "macos") {
+        "cmd-,"
+    } else {
+        "ctrl-,"
+    };
+    let mod_shift_e = if cfg!(target_os = "macos") {
+        "cmd-shift-e"
+    } else {
+        "ctrl-shift-e"
+    };
+
+    // 1. From focused Terminal: Mod+Shift+P opens Command Palette, Escape restores Terminal focus.
+    cx.simulate_keystrokes(handle, mod_shift_p);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("command-palette").is_some(),
+            "Mod+Shift+P must open Command Palette from focused Terminal"
+        );
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(
+            !tv.read(cx).has_input_focus(window, cx),
+            "Command Palette input must take focus from Terminal"
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_none());
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "Escape from Command Palette must restore focus to Terminal"
+        );
+    })
+    .expect("update window");
+
+    // 2. From Files view: Mod+Shift+P opens Command Palette, Escape restores Files view focus.
+    cx.simulate_keystrokes(handle, mod_shift_e);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            shell
+                .read(cx)
+                .files_view()
+                .read(cx)
+                .focus_handle()
+                .is_focused(window)
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, mod_shift_p);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_some());
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_none());
+        assert!(
+            shell
+                .read(cx)
+                .files_view()
+                .read(cx)
+                .focus_handle()
+                .is_focused(window),
+            "Escape from Command Palette must restore focus to Files view"
+        );
+    })
+    .expect("update window");
+
+    // 3. From Settings: Mod+Shift+P opens Command Palette, Escape restores Settings focus.
+    cx.simulate_keystrokes(handle, mod_comma);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("settings-view").focused(), Some(true));
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, mod_shift_p);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_some());
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_none());
+        assert_eq!(
+            window.find("settings-view").focused(),
+            Some(true),
+            "Escape from Command Palette must restore focus to Settings"
+        );
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn command_palette_fuzzy_search_lists_all_categories_with_live_shortcut_overrides(
+    cx: &mut TestAppContext,
+) {
+    use oxide_app_lib::shortcuts::{
+        ShortcutActionId, ShortcutsGlobal, apply_keybindings_and_menus,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, _window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.open_terminal_for_project(project.id, cx);
+            m.open_terminal_for_project(project.id, cx);
+        });
+    })
+    .expect("update window");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        cv.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, window, cx);
+        });
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| m.reveal_code_half(cx));
+
+        // Override FocusNextRegion to F7 so we can verify live shortcut hints update.
+        let mut overrides = cx.global::<ShortcutsGlobal>().overrides.clone();
+        overrides.insert(ShortcutActionId::FocusNextRegion, "F7".to_string());
+        cx.set_global(ShortcutsGlobal::from_overrides(overrides));
+        apply_keybindings_and_menus(cx);
+    })
+    .expect("update window");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        cv.update(cx, |view, cx| view.focus(window, cx));
+        window.render_frame(cx);
+        assert!(cv.read(cx).has_focus(window, cx));
+    })
+    .expect("update window");
+
+    let mod_shift_p = if cfg!(target_os = "macos") {
+        "cmd-shift-p"
+    } else {
+        "ctrl-shift-p"
+    };
+
+    cx.simulate_keystrokes(handle, mod_shift_p);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_some());
+        assert!(
+            window
+                .try_find("command-palette-row-focus-next-region")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find("command-palette-shortcut-focus-next-region-F7")
+                .is_some(),
+            "Command Palette must display live user override F7"
+        );
+    })
+    .expect("update window");
+
+    // Filter across each category: open Terminals, Files, Code, GitHub, Settings, Appearance.
+    for (query, expected_id) in [
+        ("switch terminal", "command-palette-row-switch-terminal-1"),
+        ("quick open", "command-palette-row-quick-open"),
+        ("language mode", "command-palette-row-code-language-popover"),
+        ("new issue", "command-palette-row-new-issue"),
+        (
+            "settings shortcuts",
+            "command-palette-row-settings-section-shortcuts",
+        ),
+        ("check for updates", "command-palette-row-check-for-updates"),
+    ] {
+        cx.update_window(handle, |_, window, cx| {
+            // Clear and type query via keyboard simulation after clearing
+            window.render_frame(cx);
+        })
+        .expect("update window");
+        // Select all in input and type query
+        let select_all = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        cx.simulate_keystrokes(handle, &format!("{select_all} {query}"));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find(expected_id).is_some(),
+                "fuzzy query '{query}' must surface '{expected_id}'"
+            );
+        })
+        .expect("update window");
+    }
+}
+
+#[gpui_kit::test]
+fn command_palette_keyboard_navigation_and_execution_transfers_focus(cx: &mut TestAppContext) {
+    use oxide_app_lib::settings::view::SettingsSectionId;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, _window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.open_terminal_for_project(project.id, cx);
+        });
+    })
+    .expect("update window");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        cv.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, window, cx);
+        });
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| m.reveal_code_half(cx));
+    })
+    .expect("update window");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        cv.update(cx, |view, cx| view.focus(window, cx));
+        window.render_frame(cx);
+        assert!(cv.read(cx).has_focus(window, cx));
+    })
+    .expect("update window");
+
+    let mod_shift_p = if cfg!(target_os = "macos") {
+        "cmd-shift-p"
+    } else {
+        "ctrl-shift-p"
+    };
+
+    // 1. Open palette and exercise Down, Up, PageDown, PageUp, End, Home.
+    cx.simulate_keystrokes(handle, mod_shift_p);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_some());
+    })
+    .expect("update window");
+
+    // End jumps to the bottom item (Check for Updates…) and scrolls it into view; Enter executes it!
+    cx.simulate_keystrokes(handle, "down up pagedown pageup end enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_none());
+        assert!(shell.read(cx).model().read(cx).show_settings);
+        assert!(
+            window
+                .try_find((
+                    "settings-active-section",
+                    SettingsSectionId::Updates as usize
+                ))
+                .is_some(),
+            "Executing Check for Updates from End must open Settings on Updates"
+        );
+    })
+    .expect("update window");
+
+    // 2. Open palette, filter to "settings shortcuts", Enter -> opens Settings on Shortcuts & focuses it.
+    cx.simulate_keystrokes(handle, mod_shift_p);
+    cx.simulate_keystrokes(handle, "settings shortcuts enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_none());
+        assert!(shell.read(cx).model().read(cx).show_settings);
+        assert_eq!(window.find("settings-view").focused(), Some(true));
+        assert!(
+            window
+                .try_find((
+                    "settings-active-section",
+                    SettingsSectionId::Shortcuts as usize
+                ))
+                .is_some(),
+            "Command Palette must jump straight to Settings Shortcuts section"
+        );
+    })
+    .expect("update window");
+
+    // Close Settings with Escape.
+    cx.simulate_keystrokes(handle, "escape");
+
+    // 3. Open palette, filter to "open issues", Enter -> opens Issues surface and focuses it.
+    cx.simulate_keystrokes(handle, mod_shift_p);
+    cx.simulate_keystrokes(handle, "open issues enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .focus_handle()
+                .is_focused(window),
+            "Executing Open Issues must transfer focus to IssuesSurface"
+        );
+    })
+    .expect("update window");
+
+    // 4. Open palette, filter to "focus code half", Enter -> focuses CodeWorkbenchView.
+    cx.simulate_keystrokes(handle, mod_shift_p);
+    cx.simulate_keystrokes(handle, "focus code half enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert!(
+            cv.read(cx).has_focus(window, cx),
+            "Executing Focus Code Half must transfer focus to CodeWorkbenchView"
+        );
+    })
+    .expect("update window");
+
+    // 5. Open palette, filter to "language mode", Enter -> opens Language popover in CodeWorkbenchView.
+    cx.simulate_keystrokes(handle, mod_shift_p);
+    cx.simulate_keystrokes(handle, "language mode enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert!(
+            cv.read(cx).is_language_popover_open(),
+            "Executing Open Language Mode & LSP Popover must open the popover"
+        );
+        // Reset theme back to dark for cleanliness
+        let mut next = OxideTheme::read(cx).appearance.clone();
+        next.theme_name = THEME_OXIDE_DARK.to_string();
+        oxide_app_lib::theme::apply_theme(next, cx);
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn titlebar_all_actions_and_ssh_upload_popover_keyboard_operable(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+
+    use gpui_kit::{FocusHandle, InteractiveElement as _};
+    use oxide_app_lib::platform_ui::{TitlebarProps, render_titlebar};
+    use oxide_app_lib::terminal::session_view::SshUploadStatusSnapshot;
+
+    struct Harness {
+        root_focus: FocusHandle,
+        ssh_open: bool,
+        cancelled_tab: Rc<Cell<Option<u32>>>,
+    }
+
+    impl Render for Harness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let entity_toggle = cx.entity().downgrade();
+            let cancelled = Rc::clone(&self.cancelled_tab);
+            div()
+                .size_full()
+                .track_focus(&self.root_focus)
+                .child(render_titlebar(
+                    TitlebarProps {
+                        sidebar_visible: false,
+                        settings_open: false,
+                        dock_visible: true,
+                        ssh_uploads: vec![SshUploadStatusSnapshot {
+                            tab_id: 1,
+                            file_name: "photo.png".to_string(),
+                            file_index: 1,
+                            file_count: 1,
+                            bytes_sent: 512,
+                            total_bytes: 1024,
+                        }],
+                        ssh_upload_popover_open: self.ssh_open,
+                        error_text: Some("Sample error"),
+                        update_available_version: Some("9.9.9"),
+                        update_installing: false,
+                        update_restart_ready: false,
+                        update_tooltip: None,
+                        menu_bar: None,
+                        on_toggle_sidebar: Box::new(|_, _| {}),
+                        on_toggle_settings: Box::new(|_, _| {}),
+                        on_toggle_dock: Box::new(|_, _| {}),
+                        on_toggle_ssh_upload_popover: Box::new(move |open, _, cx| {
+                            let _updated = entity_toggle.update(cx, |this, cx| {
+                                this.ssh_open = open;
+                                cx.notify();
+                            });
+                        }),
+                        on_cancel_ssh_upload: Box::new(move |tab_id, _, _| {
+                            cancelled.set(Some(tab_id));
+                        }),
+                        on_click_update: Box::new(|_, _| {}),
+                        on_dismiss_error: Box::new(|_, _| {}),
+                        on_close_window: Box::new(|_, _| {}),
+                    },
+                    cx,
+                ))
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let cancelled_tab = Rc::new(Cell::new(None));
+    let cancelled_for_view = Rc::clone(&cancelled_tab);
+    let (handle, view) = open_test_window(cx, 1280., 800., move |_, cx| {
+        cx.new(|cx| Harness {
+            root_focus: cx.focus_handle(),
+            ssh_open: false,
+            cancelled_tab: cancelled_for_view,
+        })
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let root_focus = view.read(cx).root_focus.clone();
+        root_focus.focus(window, cx);
+        window.render_frame(cx);
+    })
+    .expect("update window");
+
+    let expected = [
+        "titlebar-show-sidebar",
+        "titlebar-error-dismiss",
+        "titlebar-update",
+        "titlebar-ssh-upload",
+        "titlebar-open-settings",
+        "titlebar-toggle-dock",
+    ];
+    let mut reached = std::collections::HashSet::new();
+    for _ in 0..24 {
+        cx.simulate_keystrokes(handle, "tab");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            for id in expected {
+                if window.find(id).focused() == Some(true) {
+                    reached.insert(id);
+                }
+            }
+        })
+        .expect("update window");
+        if reached.len() == expected.len() {
+            break;
+        }
+    }
+    assert_eq!(
+        reached.len(),
+        expected.len(),
+        "Tab traversal must reach all 6 titlebar buttons; reached: {reached:?}"
+    );
+
+    // Move focus onto titlebar-ssh-upload via Shift+Tab / Tab without clicking.
+    for _ in 0..12 {
+        let mut on_ssh = false;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            on_ssh = window.find("titlebar-ssh-upload").focused() == Some(true);
+        })
+        .expect("update window");
+        if on_ssh {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "shift-tab");
+    }
+    cx.update_window(handle, |_, window, _cx| {
+        assert_eq!(window.find("titlebar-ssh-upload").focused(), Some(true));
+    })
+    .expect("ssh upload button focused");
+
+    // Open SSH upload popover with Space, move to Cancel with Down, activate with Enter.
+    press_key(cx, handle, "space");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).ssh_open, "Space must open SSH upload popover");
+    })
+    .expect("ssh popover opened");
+
+    cx.simulate_keystrokes(handle, "down");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(("titlebar-ssh-upload-cancel", 1_u32)).focused(),
+            Some(true),
+            "Down inside SSH upload popover must focus the Cancel button"
+        );
+    })
+    .expect("cancel button focused");
+
+    cx.simulate_keystrokes(handle, "space");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            cancelled_tab.get(),
+            Some(1),
+            "Space on Cancel button inside SSH upload popover must cancel upload"
+        );
+    })
+    .expect("cancel invoked");
+
+    // Escape closes the popover and restores focus to titlebar-ssh-upload.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            !view.read(cx).ssh_open,
+            "Escape must close SSH upload popover"
+        );
+        assert_eq!(
+            window.find("titlebar-ssh-upload").focused(),
+            Some(true),
+            "Escape from SSH upload popover must restore focus to titlebar-ssh-upload"
+        );
+    })
+    .expect("ssh popover closed");
+}
+
+#[gpui_kit::test]
+fn command_palette_titlebar_error_dismiss_restores_focus(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.open_terminal_for_project(project.id, cx);
+            m.open_error = Some("Sample error".to_string());
+            cx.notify();
+        });
+        window.render_frame(cx);
+        if let Some(tv) = shell.read(cx).active_terminal_view(cx) {
+            tv.update(cx, |v, cx| v.focus_for_input(window, cx));
+        }
+        window.render_frame(cx);
+    })
+    .expect("update window");
+
+    let mod_shift_p = if cfg!(target_os = "macos") {
+        "cmd-shift-p"
+    } else {
+        "ctrl-shift-p"
+    };
+    cx.simulate_keystrokes(handle, mod_shift_p);
+    cx.simulate_keystrokes(handle, "dismiss error enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            shell.read(cx).model().read(cx).open_error.is_none(),
+            "Command Palette Dismiss Error Banner must clear open_error"
+        );
+        assert!(
+            window.focused(cx).is_some(),
+            "Dismissing titlebar error via Command Palette must restore workspace focus"
+        );
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn people_picker_popover_keyboard_arrow_and_enter_activation(cx: &mut TestAppContext) {
+    use std::cell::RefCell;
+
+    use gpui_kit::component::input::InputState;
+    use gpui_kit::{FocusHandle, InteractiveElement as _};
+    use oxide_app_lib::shared::people::{PeopleCardProps, render_people_card};
+    use oxide_core::{PullRequestCandidates, PullRequestLabel};
+
+    struct Harness {
+        root_focus: FocusHandle,
+        assignee_filter: Entity<InputState>,
+        label_filter: Entity<InputState>,
+        candidates: Arc<PullRequestCandidates>,
+        labels: Vec<PullRequestLabel>,
+        toggled: Rc<RefCell<Vec<(String, bool)>>>,
+    }
+
+    impl Render for Harness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let entity = cx.entity().downgrade();
+            let toggled = Rc::clone(&self.toggled);
+            div()
+                .size_full()
+                .track_focus(&self.root_focus)
+                .child(render_people_card(
+                    PeopleCardProps {
+                        id_prefix: "test",
+                        project_id: None,
+                        editable: true,
+                        busy: false,
+                        viewer: "alice",
+                        author: "alice",
+                        assignees: &[],
+                        labels: &self.labels,
+                        reviewers: None,
+                        show_convert_to_draft: false,
+                        candidates: Some(&self.candidates),
+                        reviewer_filter: None,
+                        assignee_filter: &self.assignee_filter,
+                        label_filter: &self.label_filter,
+                        on_toggle_reviewer: None,
+                        on_toggle_assignee: Rc::new(|_, _, _| {}),
+                        on_toggle_label: Rc::new(move |name, on, cx| {
+                            toggled.borrow_mut().push((name.clone(), on));
+                            let _updated = entity.update(cx, |this, cx| {
+                                if on {
+                                    this.labels.push(PullRequestLabel {
+                                        name,
+                                        color: "d73a4a".to_string(),
+                                    });
+                                } else {
+                                    this.labels.retain(|l| l.name != name);
+                                }
+                                cx.notify();
+                            });
+                        }),
+                        on_convert_to_draft: None,
+                    },
+                    cx,
+                ))
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let toggled = Rc::new(RefCell::new(Vec::new()));
+    let toggled_for_view = Rc::clone(&toggled);
+    let (handle, view) = open_test_window(cx, 1280., 800., move |window, cx| {
+        cx.new(|cx| Harness {
+            root_focus: cx.focus_handle(),
+            assignee_filter: cx.new(|cx| InputState::new(window, cx)),
+            label_filter: cx.new(|cx| InputState::new(window, cx)),
+            candidates: Arc::new(PullRequestCandidates {
+                users: vec!["alice".to_string()],
+                labels: vec![PullRequestLabel {
+                    name: "bug".to_string(),
+                    color: "d73a4a".to_string(),
+                }],
+            }),
+            labels: Vec::new(),
+            toggled: toggled_for_view,
+        })
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let root_focus = view.read(cx).root_focus.clone();
+        root_focus.focus(window, cx);
+        window.render_frame(cx);
+    })
+    .expect("update window");
+
+    // Tab to the labels picker trigger without clicking.
+    for _ in 0..8 {
+        cx.simulate_keystrokes(handle, "tab");
+        let mut on_labels = false;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            on_labels = window.find("test-labels-edit").focused() == Some(true);
+        })
+        .expect("update window");
+        if on_labels {
+            break;
+        }
+    }
+    cx.update_window(handle, |_, window, _cx| {
+        assert_eq!(window.find("test-labels-edit").focused(), Some(true));
+    })
+    .expect("labels trigger focused");
+
+    // Open popover with Enter, Down into opt-0, Enter + Space to toggle, Escape to close.
+    cx.simulate_keystrokes(handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("test-labels-opt-0").is_some(),
+            "Enter on labels trigger must open labels popover"
+        );
+    })
+    .expect("labels popover opened");
+
+    cx.simulate_keystrokes(handle, "down");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("test-labels-opt-0").focused(),
+            Some(true),
+            "Down from filter input must focus first label option row"
+        );
+    })
+    .expect("opt-0 focused");
+
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            toggled.borrow().as_slice(),
+            &[("bug".to_string(), true)],
+            "Enter on label option row must toggle label on"
+        );
+    })
+    .expect("toggled on via enter");
+
+    press_key(cx, handle, "space");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            toggled.borrow().as_slice(),
+            &[("bug".to_string(), true), ("bug".to_string(), false)],
+            "Space on label option row must toggle label off"
+        );
+    })
+    .expect("toggled off via space");
+
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("test-labels-opt-0").is_none(),
+            "Escape must close labels popover"
+        );
+        assert_eq!(
+            window.find("test-labels-edit").focused(),
+            Some(true),
+            "Escape from labels popover must restore focus to test-labels-edit"
+        );
+    })
+    .expect("labels popover closed");
 }

@@ -22,10 +22,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context,
-    Entity, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment, ListState,
-    MouseButton, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, TestSupportExt as _, Window, bounce, canvas, div, ease_in_out,
-    fill, list, px, size,
+    Entity, FocusHandle, Focusable as _, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
+    ListAlignment, ListOffset, ListState, MouseButton, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    bounce, canvas, div, ease_in_out, fill, list, px, size,
 };
 use oxide_core::{
     CheckState, GithubAvailability, IssuesState, MergeMethod, MergeState, PullRequest,
@@ -58,7 +58,7 @@ use crate::shared::markdown::{
 use crate::shared::markdown_editor::{MarkdownEditorProps, render_markdown_editor};
 use crate::shared::people::{PeopleCardProps, render_people_card};
 use crate::shared::reactions::{render_reaction_bar, toggle_reaction_groups};
-use crate::shared::search_field::render_search_field;
+use crate::shared::search_field::render_search_field_with_id;
 use crate::shared::split_button::{SplitButtonProps, render_split_button, render_split_menu_item};
 use crate::shared::timeline::{
     TimelineCallbacks, TimelineItemProps, render_timeline_item, render_timeline_truncated_row,
@@ -411,11 +411,14 @@ impl PrDetailCache {
 pub struct PullRequestsSurface {
     project_id: Option<u32>,
     workspace_model: Entity<WorkspaceModel>,
+    focus_handle: FocusHandle,
+    detail_tabs_focus: FocusHandle,
     active: bool,
     mode: PrMode,
     open_pr_by_project: HashMap<u32, u32>,
     state: Option<IssuesState>,
     prs: Vec<PullRequest>,
+    highlighted_pr: Option<u32>,
     pr_list_state: ListState,
     pr_list_generation: u64,
     pr_list_synced_generation: u64,
@@ -597,6 +600,13 @@ impl PullRequestsSurface {
             }));
         }
 
+        let focus_handle = cx.focus_handle();
+        subs.push(cx.on_blur(&focus_handle, window, |this, _, cx| {
+            if this.mode == PrMode::List && this.highlighted_pr.take().is_some() {
+                cx.notify();
+            }
+        }));
+
         let poll_task = cx.spawn(async move |weak, cx| {
             loop {
                 cx.background_executor()
@@ -644,11 +654,14 @@ impl PullRequestsSurface {
         Self {
             project_id: None,
             workspace_model,
+            focus_handle,
+            detail_tabs_focus: cx.focus_handle().tab_stop(true),
             active: false,
             mode: PrMode::List,
             open_pr_by_project: HashMap::new(),
             state: None,
             prs: Vec::new(),
+            highlighted_pr: None,
             pr_list_state: ListState::new(0, ListAlignment::Top, px(240.0)),
             pr_list_generation: 0,
             pr_list_synced_generation: 0,
@@ -728,6 +741,44 @@ impl PullRequestsSurface {
 
     pub fn set_on_open_issue(&mut self, cb: OpenIssueCallback) {
         self.on_open_issue = Some(cb);
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.focus_handle.focus(window, cx);
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
+    }
+
+    pub fn checks_open(&self) -> bool {
+        self.checks_open
+    }
+
+    pub fn start_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_create(window, cx);
+    }
+
+    pub fn comment_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.comment_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+    }
+
+    pub fn create_first_field_focused(&self, window: &Window, cx: &App) -> bool {
+        let has_heads = self.draft.as_ref().is_some_and(|d| !d.heads.is_empty());
+        if has_heads {
+            self.head_select
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        } else {
+            self.create_title_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        }
     }
 
     fn list_cache_key(&self, cx: &App) -> (bool, String) {
@@ -983,6 +1034,7 @@ impl PullRequestsSurface {
                 .any(|(a, b)| a.number != b.number);
         self.list_key = Some(key);
         self.prs = list;
+        self.sync_highlighted_pr();
         self.track_conflicts(left, cx);
         if reordered {
             self.pr_list_generation = self.pr_list_generation.wrapping_add(1);
@@ -1164,6 +1216,7 @@ impl PullRequestsSurface {
     }
 
     pub fn open_detail(&mut self, number: u32, cx: &mut Context<Self>) {
+        self.highlighted_pr = Some(number);
         self.detail_tab = PrDetailTab::Overview;
         self.collapsed_comments.clear();
         self.checks_open = false;
@@ -1363,6 +1416,367 @@ impl PullRequestsSurface {
             + self.recently_merged.len()
     }
 
+    fn visible_pr_numbers(&self) -> Vec<u32> {
+        self.visible_pr_entries()
+            .into_iter()
+            .map(|entry| match entry {
+                PrListEntry::Open(pr) => pr.number,
+                PrListEntry::Merged(merged) => merged.pr.number,
+            })
+            .collect()
+    }
+
+    fn sync_highlighted_pr(&mut self) {
+        let Some(cur) = self.highlighted_pr else {
+            return;
+        };
+        let numbers = self.visible_pr_numbers();
+        if !numbers.contains(&cur) {
+            self.highlighted_pr = numbers.first().copied();
+        }
+    }
+
+    fn ensure_highlighted_pr(&mut self) -> Option<u32> {
+        let numbers = self.visible_pr_numbers();
+        if let Some(cur) = self.highlighted_pr
+            && numbers.contains(&cur)
+        {
+            return Some(cur);
+        }
+        self.highlighted_pr = numbers.first().copied();
+        self.highlighted_pr
+    }
+
+    fn scroll_highlighted_into_view(&self) {
+        let Some(target) = self.highlighted_pr else {
+            return;
+        };
+        let numbers = self.visible_pr_numbers();
+        if let Some(pr_ix) = numbers.iter().position(|&n| n == target) {
+            let row_ix = pr_ix + usize::from(self.outcome.is_some());
+            self.pr_list_state.scroll_to_reveal_item(row_ix);
+        }
+    }
+
+    fn move_highlight(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let numbers = self.visible_pr_numbers();
+        if numbers.is_empty() {
+            self.highlighted_pr = None;
+            return;
+        }
+        let cur_ix = self
+            .highlighted_pr
+            .and_then(|cur| numbers.iter().position(|&n| n == cur))
+            .unwrap_or(0);
+        let Some(next_ix) = crate::shared::step_list_index(cur_ix, numbers.len(), delta) else {
+            return;
+        };
+        self.highlighted_pr = Some(numbers[next_ix]);
+        self.scroll_highlighted_into_view();
+        if !self.focus_handle.is_focused(window) {
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn highlight_edge(&mut self, end: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let numbers = self.visible_pr_numbers();
+        if numbers.is_empty() {
+            self.highlighted_pr = None;
+            return;
+        }
+        self.highlighted_pr = if end {
+            numbers.last().copied()
+        } else {
+            numbers.first().copied()
+        };
+        self.scroll_highlighted_into_view();
+        if !self.focus_handle.is_focused(window) {
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn any_list_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+    }
+
+    fn handle_input_escape(
+        &mut self,
+        _: &gpui_kit::component::input::Escape,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.mode {
+            PrMode::List => {
+                if self
+                    .search_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                {
+                    if !self.search_input.read(cx).value().is_empty() {
+                        self.search_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        self.load_list(cx);
+                    } else {
+                        self.focus_handle.focus(window, cx);
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }
+            PrMode::Create => {
+                self.mode = PrMode::List;
+                self.focus_handle.focus(window, cx);
+                self.scroll_highlighted_into_view();
+                cx.stop_propagation();
+                cx.notify();
+            }
+            PrMode::Detail(_) => {
+                let in_comment = self
+                    .comment_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window);
+                let in_edit = self
+                    .editing_comment
+                    .as_ref()
+                    .is_some_and(|(_, input)| input.read(cx).focus_handle(cx).is_focused(window));
+                if in_edit {
+                    self.editing_comment = None;
+                    self.focus_handle.focus(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                } else if in_comment {
+                    self.focus_handle.focus(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                } else {
+                    self.reset_to_list(cx);
+                    self.focus_handle.focus(window, cx);
+                    self.scroll_highlighted_into_view();
+                    cx.stop_propagation();
+                }
+            }
+        }
+    }
+
+    fn any_detail_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.comment_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+            || self
+                .editing_comment
+                .as_ref()
+                .is_some_and(|(_, input)| input.read(cx).focus_handle(cx).is_focused(window))
+            || self
+                .label_filter_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .reviewer_filter_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .assignee_filter_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+    }
+
+    fn focus_comment_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_detail_tab(PrDetailTab::Conversation, cx);
+        if let Some(ix) = self
+            .detail_slots
+            .iter()
+            .position(|slot| matches!(slot, PrDetailSlot::Composer))
+        {
+            self.detail_list_state.scroll_to_reveal_item(ix);
+        }
+        self.comment_input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    fn handle_detail_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.any_detail_input_focused(window, cx) {
+            return;
+        }
+        let mods = &ev.keystroke.modifiers;
+        let alt_only = mods.alt && !mods.control && !mods.platform && !mods.shift;
+        let plain = !mods.control && !mods.platform && !mods.alt && !mods.shift;
+
+        if alt_only && ev.keystroke.key == "left" {
+            self.reset_to_list(cx);
+            self.focus_handle.focus(window, cx);
+            self.scroll_highlighted_into_view();
+            cx.stop_propagation();
+            return;
+        }
+        if !plain {
+            return;
+        }
+
+        match ev.keystroke.key.as_str() {
+            "escape" | "backspace" => {
+                self.reset_to_list(cx);
+                self.focus_handle.focus(window, cx);
+                self.scroll_highlighted_into_view();
+                cx.stop_propagation();
+            }
+            "1" => {
+                self.set_detail_tab(PrDetailTab::Overview, cx);
+                cx.stop_propagation();
+            }
+            "2" => {
+                self.set_detail_tab(PrDetailTab::Description, cx);
+                cx.stop_propagation();
+            }
+            "3" => {
+                self.set_detail_tab(PrDetailTab::Conversation, cx);
+                cx.stop_propagation();
+            }
+            "c" => {
+                self.focus_comment_composer(window, cx);
+                cx.stop_propagation();
+            }
+            "up" => {
+                self.detail_list_state.scroll_by(px(-48.0));
+                cx.stop_propagation();
+            }
+            "down" => {
+                self.detail_list_state.scroll_by(px(48.0));
+                cx.stop_propagation();
+            }
+            "pageup" => {
+                let page = f32::from(self.detail_list_state.viewport_bounds().size.height)
+                    .max(200.0)
+                    * 0.85;
+                self.detail_list_state.scroll_by(px(-page));
+                cx.stop_propagation();
+            }
+            "pagedown" => {
+                let page = f32::from(self.detail_list_state.viewport_bounds().size.height)
+                    .max(200.0)
+                    * 0.85;
+                self.detail_list_state.scroll_by(px(page));
+                cx.stop_propagation();
+            }
+            "home" => {
+                self.detail_list_state.scroll_to(ListOffset {
+                    item_ix: 0,
+                    offset_in_item: px(0.0),
+                });
+                cx.stop_propagation();
+            }
+            "end" => {
+                self.detail_list_state.scroll_to_end();
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_create_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mods = &ev.keystroke.modifiers;
+        let is_mod = crate::shared::is_mod_key(mods);
+        if ev.keystroke.key == "enter" && is_mod && !mods.alt {
+            self.submit_create(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if ev.keystroke.key == "escape"
+            && !mods.control
+            && !mods.platform
+            && !mods.alt
+            && !mods.shift
+        {
+            self.reset_to_list(cx);
+            self.focus_handle.focus(window, cx);
+            self.scroll_highlighted_into_view();
+            cx.stop_propagation();
+        }
+    }
+
+    fn handle_list_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.any_list_input_focused(window, cx) {
+            return;
+        }
+        let mods = &ev.keystroke.modifiers;
+        let is_mod = crate::shared::is_mod_key(mods);
+        let plain = !mods.control && !mods.platform && !mods.alt && !mods.shift;
+        if (ev.keystroke.key == "/" && plain)
+            || (ev.keystroke.key == "f" && is_mod && !mods.alt && !mods.shift)
+        {
+            self.search_input.update(cx, |s, cx| s.focus(window, cx));
+            cx.stop_propagation();
+            return;
+        }
+        if !plain {
+            return;
+        }
+        match ev.keystroke.key.as_str() {
+            "up" | "k" => {
+                self.move_highlight(-1, window, cx);
+                cx.stop_propagation();
+            }
+            "down" | "j" => {
+                self.move_highlight(1, window, cx);
+                cx.stop_propagation();
+            }
+            "home" => {
+                self.highlight_edge(false, window, cx);
+                cx.stop_propagation();
+            }
+            "end" => {
+                self.highlight_edge(true, window, cx);
+                cx.stop_propagation();
+            }
+            "pageup" => {
+                self.move_highlight(-5, window, cx);
+                cx.stop_propagation();
+            }
+            "pagedown" => {
+                self.move_highlight(5, window, cx);
+                cx.stop_propagation();
+            }
+            "enter" if self.focus_handle.is_focused(window) => {
+                if let Some(number) = self.ensure_highlighted_pr() {
+                    self.open_detail(number, cx);
+                    cx.stop_propagation();
+                }
+            }
+            "escape"
+                if self.focus_handle.is_focused(window) && self.highlighted_pr.take().is_some() =>
+            {
+                cx.notify();
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+
     fn finish_pr_merge(&mut self, number: u32, cx: &mut Context<Self>) {
         let existing_index = self.prs.iter().position(|pr| pr.number == number);
         let snapshot = self
@@ -1435,8 +1849,10 @@ impl PullRequestsSurface {
         self.draft = None;
         self.create_draft_flag = false;
         self.create_body_preview = false;
-        self.create_title_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.create_title_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
         self.create_body_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
@@ -1466,6 +1882,7 @@ impl PullRequestsSurface {
                             bases
                         };
                         let heads = draft.heads.clone();
+                        let has_heads = !heads.is_empty();
                         let head_idx = heads.iter().position(|h| h == &draft.head);
                         let base_list = this.base_branches.clone();
                         let base_idx = base_list.iter().position(|b| b == &draft.base);
@@ -1493,6 +1910,12 @@ impl PullRequestsSurface {
                             this.create_body_input.update(cx, |s, cx| {
                                 s.set_value(body, window, cx);
                             });
+                            if has_heads {
+                                this.head_select.read(cx).focus_handle(cx).focus(window, cx);
+                            } else {
+                                this.create_title_input
+                                    .update(cx, |s, cx| s.focus(window, cx));
+                            }
                         });
                     }
                     Err(err) => this.error = Some(err.to_string()),
@@ -2185,6 +2608,7 @@ impl Render for PullRequestsSurface {
             return v_flex()
                 .id("prs-surface")
                 .test_support()
+                .track_focus(&self.focus_handle)
                 .size_full()
                 .font_family(surfaces_font)
                 .p_4()
@@ -2221,6 +2645,7 @@ impl Render for PullRequestsSurface {
             return v_flex()
                 .id("prs-surface")
                 .test_support()
+                .track_focus(&self.focus_handle)
                 .size_full()
                 .font_family(surfaces_font)
                 .p_4()
@@ -2262,6 +2687,9 @@ impl Render for PullRequestsSurface {
                 v_flex()
                     .id("prs-surface")
                     .test_support()
+                    .track_focus(&self.focus_handle)
+                    .on_action(cx.listener(Self::handle_input_escape))
+                    .on_key_down(cx.listener(Self::handle_list_key_down))
                     .size_full()
                     .font_family(surfaces_font)
                     .bg(palette.background)
@@ -2280,21 +2708,39 @@ impl Render for PullRequestsSurface {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .on_key_down(cx.listener(
+                                    .capture_key_down(cx.listener(
                                         |this, ev: &KeyDownEvent, window, cx| {
-                                            if ev.keystroke.key == "escape"
-                                                && !this.search_input.read(cx).value().is_empty()
-                                            {
-                                                this.search_input.update(cx, |s, cx| {
-                                                    s.set_value("", window, cx)
-                                                });
-                                                this.load_list(cx);
+                                            let mods = &ev.keystroke.modifiers;
+                                            let plain = !mods.control
+                                                && !mods.platform
+                                                && !mods.alt
+                                                && !mods.shift;
+                                            if ev.keystroke.key == "escape" && plain {
+                                                if !this.search_input.read(cx).value().is_empty() {
+                                                    this.search_input.update(cx, |s, cx| {
+                                                        s.set_value("", window, cx)
+                                                    });
+                                                    this.load_list(cx);
+                                                } else {
+                                                    this.focus_handle.focus(window, cx);
+                                                }
+                                                cx.stop_propagation();
+                                                cx.notify();
+                                            } else if ev.keystroke.key == "down" && plain {
+                                                this.ensure_highlighted_pr();
+                                                this.scroll_highlighted_into_view();
+                                                this.focus_handle.focus(window, cx);
+                                                cx.stop_propagation();
+                                                cx.notify();
                                             }
                                         },
                                     ))
-                                    .child(
-                                        render_search_field(&self.search_input, window, cx),
-                                    ),
+                                    .child(render_search_field_with_id(
+                                        "prs-search",
+                                        &self.search_input,
+                                        window,
+                                        cx,
+                                    )),
                             )
                             .when(self.loading && self.visible_pr_count() > 0, |row| {
                                 row.child(
@@ -2420,6 +2866,7 @@ impl Render for PullRequestsSurface {
                             }
                             let list_state = self.pr_list_state.clone();
                             let surface = cx.entity();
+                            let surface_focused = self.focus_handle.is_focused(window);
                             let list_el = div()
                                 .id("prs-list-scroll")
                                 .relative()
@@ -2428,9 +2875,15 @@ impl Render for PullRequestsSurface {
                                 .w_full()
                                 .overflow_hidden()
                                 .child(
-                                    list(list_state.clone(), move |ix, _window, cx| {
+                                    list(list_state.clone(), move |ix, window, cx| {
                                         surface.update(cx, |this, cx| {
-                                            this.render_pr_list_row(ix, total_rows, cx)
+                                            this.render_pr_list_row(
+                                                ix,
+                                                total_rows,
+                                                surface_focused,
+                                                window,
+                                                cx,
+                                            )
                                         })
                                     })
                                     .size_full(),
@@ -2449,7 +2902,7 @@ impl Render for PullRequestsSurface {
 
             PrMode::Create => self.render_create(cx),
 
-            PrMode::Detail(number) => self.render_detail(number, cx),
+            PrMode::Detail(number) => self.render_detail(number, window, cx),
         }
     }
 }
@@ -2459,6 +2912,8 @@ impl PullRequestsSurface {
         &self,
         ix: usize,
         total_rows: usize,
+        surface_focused: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = OxideTheme::read(cx).palette;
@@ -2509,10 +2964,20 @@ impl PullRequestsSurface {
             PullRequestPhase::Open
         };
         let status = card_status::status_box(pr).filter(|_| !is_merged);
-        let card_border = if is_merged {
+        let is_highlighted = crate::shared::is_keyboard_focus_visible(cx)
+            && surface_focused
+            && self.highlighted_pr == Some(number);
+        let card_border = if is_highlighted {
+            palette.focus_ring
+        } else if is_merged {
             palette.tint(palette.hint, 0.35)
         } else {
             palette.border
+        };
+        let card_bg = if is_highlighted {
+            palette.elevated
+        } else {
+            palette.surface
         };
         let badge_id = if is_merged {
             format!("pr-row-merged-badge-{number}")
@@ -2599,6 +3064,7 @@ impl PullRequestsSurface {
                         &pr.head,
                         &pr.base,
                         false,
+                        window,
                         cx,
                     )),
             );
@@ -2617,10 +3083,12 @@ impl PullRequestsSurface {
                     .rounded(radius)
                     .border_1()
                     .border_color(card_border)
-                    .bg(palette.surface)
+                    .bg(card_bg)
                     .overflow_hidden()
                     .cursor_pointer()
-                    .hover(|el| el.bg(palette.elevated).border_color(palette.element_border))
+                    .when(!is_highlighted, |el| {
+                        el.hover(|el| el.bg(palette.elevated).border_color(palette.element_border))
+                    })
                     .active(|el| el.bg(palette.element_active))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_detail(number, cx);
@@ -2670,6 +3138,17 @@ impl PullRequestsSurface {
         v_flex()
             .id("prs-surface")
             .test_support()
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::handle_input_escape))
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                let mods = &ev.keystroke.modifiers;
+                let is_mod = crate::shared::is_mod_key(mods);
+                if ev.keystroke.key == "enter" && is_mod && !mods.alt {
+                    this.submit_create(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_key_down(cx.listener(Self::handle_create_key_down))
             .size_full()
             .bg(palette.background)
             .child(
@@ -2689,8 +3168,10 @@ impl PullRequestsSurface {
                             .label("Pull requests")
                             .disabled(self.submitting)
                             .when(!self.submitting, |b| b.cursor_pointer())
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.mode = PrMode::List;
+                                this.focus_handle.focus(window, cx);
+                                this.scroll_highlighted_into_view();
                                 cx.notify();
                             })),
                     ),
@@ -2750,7 +3231,7 @@ impl PullRequestsSurface {
                                     .text_color(palette.text_bright)
                                     .child("Title"),
                             )
-                            .child(Input::new(&self.create_title_input).small()),
+                            .child(Input::new(&self.create_title_input).id("pr-create-title").small()),
                     )
                     .child(
                         v_flex()
@@ -2850,7 +3331,12 @@ impl PullRequestsSurface {
     }
 
     /// State, author, title and branches: what stays in place while the tabs scroll.
-    fn render_pr_header(&self, props: PrHeaderProps<'_>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_pr_header(
+        &self,
+        props: PrHeaderProps<'_>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let PrHeaderProps {
             pid,
             phase,
@@ -2945,12 +3431,12 @@ impl PullRequestsSurface {
                     .w_full()
                     .min_w_0()
                     .overflow_x_scroll()
-                    .child(self.render_branch_pair("pr-detail", head, base, true, cx)),
+                    .child(self.render_branch_pair("pr-detail", head, base, true, window, cx)),
             )
             .into_any_element()
     }
 
-    fn render_pr_detail_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_pr_detail_tabs(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let palette = OxideTheme::read(cx).palette;
         let count = self
             .detail_cache
@@ -2960,22 +3446,24 @@ impl PullRequestsSurface {
             .iter()
             .position(|&tab| tab == self.detail_tab)
             .unwrap_or_default();
+        let tabs_focused = crate::shared::is_keyboard_focus_visible(cx)
+            && self.detail_tabs_focus.is_focused(window);
         let show_icons = !self.detail_tabs_compact;
         let surface = cx.entity();
 
-        let tabs = TabBar::new("pr-detail-tabs")
+        let tabs = TabBar::new("pr-detail-tabs-bar")
             .underline()
             .small()
             .w_full()
-            .flex_shrink_0()
             .px_3()
             .border_b_1()
             .border_color(palette.border)
             .selected_index(selected)
-            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+            .on_click(cx.listener(|this, ix: &usize, window, cx| {
                 if let Some(&tab) = PrDetailTab::ALL.get(*ix) {
                     this.set_detail_tab(tab, cx);
                 }
+                this.focus_handle.focus(window, cx);
             }))
             .children(PrDetailTab::ALL.map(|tab| {
                 let name = if tab == PrDetailTab::Conversation && count > 0 {
@@ -3019,27 +3507,68 @@ impl PullRequestsSurface {
             }));
 
         div()
+            .id("pr-detail-tabs")
+            .test_support()
             .w_full()
             .flex_shrink_0()
-            .on_children_prepainted(move |bounds, window, cx| {
-                let min = window.rem_size() * DETAIL_TAB_ICONS_MIN_REMS;
-                let compact = bounds.first().is_some_and(|tabs| tabs.size.width < min);
-                let surface = surface.clone();
-                // A notify during prepaint schedules no frame, so apply it after the draw.
-                cx.defer(move |cx| {
-                    surface.update(cx, |this, cx| {
-                        if this.detail_tabs_compact != compact {
-                            this.detail_tabs_compact = compact;
-                            cx.notify();
-                        }
-                    });
-                });
+            .track_focus(&self.detail_tabs_focus)
+            .tab_stop(true)
+            .border_1()
+            .border_color(if tabs_focused {
+                palette.focus_ring
+            } else {
+                cx.theme().transparent
             })
-            .child(tabs)
+            .rounded(cx.theme().radius)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                let mods = &ev.keystroke.modifiers;
+                if mods.control || mods.platform || mods.alt || mods.shift {
+                    return;
+                }
+                let len = PrDetailTab::ALL.len();
+                let cur = PrDetailTab::ALL
+                    .iter()
+                    .position(|&t| t == this.detail_tab)
+                    .unwrap_or(0);
+                let next = match ev.keystroke.key.as_str() {
+                    "left" => Some((cur + len - 1) % len),
+                    "right" => Some((cur + 1) % len),
+                    _ => None,
+                };
+                if let Some(ix) = next {
+                    this.set_detail_tab(PrDetailTab::ALL[ix], cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .on_children_prepainted(move |bounds, window, cx| {
+                        let min = window.rem_size() * DETAIL_TAB_ICONS_MIN_REMS;
+                        let compact = bounds.first().is_some_and(|tabs| tabs.size.width < min);
+                        let surface = surface.clone();
+                        // A notify during prepaint schedules no frame, so apply it after the draw.
+                        cx.defer(move |cx| {
+                            surface.update(cx, |this, cx| {
+                                if this.detail_tabs_compact != compact {
+                                    this.detail_tabs_compact = compact;
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    })
+                    .child(tabs),
+            )
             .into_any_element()
     }
 
-    fn render_detail(&mut self, number: u32, cx: &mut Context<Self>) -> AnyElement {
+    fn render_detail(
+        &mut self,
+        number: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mono_font = cx.theme().mono_font_family.clone();
         let palette = OxideTheme::read(cx).palette;
         let pid = self.project_id;
@@ -3145,6 +3674,7 @@ impl PullRequestsSurface {
                     base: &d.pull_request.base,
                     diff_stats: Some((d.additions, d.deletions, d.changed_files)),
                 },
+                window,
                 cx,
             ))
         } else {
@@ -3165,6 +3695,7 @@ impl PullRequestsSurface {
                         base: &pr.base,
                         diff_stats: None,
                     },
+                    window,
                     cx,
                 )
             })
@@ -3177,7 +3708,7 @@ impl PullRequestsSurface {
         }
         // Also while loading under a known header, so the content does not shift when it arrives.
         let tabs = (detail.is_some() || (self.detail_loading && has_header))
-            .then(|| self.render_pr_detail_tabs(cx));
+            .then(|| self.render_pr_detail_tabs(window, cx));
 
         let body_and_footer = if let Some(d) = detail {
             self.sync_detail_slots();
@@ -3200,13 +3731,15 @@ impl PullRequestsSurface {
                 .w_full()
                 .overflow_hidden()
                 .child(
-                    list(list_state.clone(), move |ix, _window, cx| {
+                    list(list_state.clone(), move |ix, window, cx| {
                         let callbacks = callbacks.clone();
                         surface.update(cx, |this, cx| {
                             div()
                                 .w_full()
                                 .when(ix == 0, |row| row.pt_3())
-                                .child(this.render_pr_detail_slot(number, ix, &callbacks, cx))
+                                .child(
+                                    this.render_pr_detail_slot(number, ix, &callbacks, window, cx),
+                                )
                                 .into_any_element()
                         })
                     })
@@ -3215,7 +3748,7 @@ impl PullRequestsSurface {
                 .child(Scrollbar::vertical(&list_state));
 
             // Sticky footer (.pr-merge)
-            let footer = self.render_merge_footer(number, &d, verdict, cx);
+            let footer = self.render_merge_footer(number, &d, verdict, window, cx);
 
             let detail_el = v_flex()
                 .id("pr-detail-loaded")
@@ -3248,6 +3781,9 @@ impl PullRequestsSurface {
         v_flex()
             .id("prs-surface")
             .test_support()
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::handle_input_escape))
+            .on_key_down(cx.listener(Self::handle_detail_key_down))
             .size_full()
             .bg(palette.background)
             .child(nav)
@@ -3272,6 +3808,7 @@ impl PullRequestsSurface {
         number: u32,
         ix: usize,
         callbacks: &TimelineCallbacks,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(&slot) = self.detail_slots.get(ix) else {
@@ -3354,7 +3891,7 @@ impl PullRequestsSurface {
                 .into_any_element(),
 
             PrDetailSlot::MergeBox => match cache.merge_box.as_ref() {
-                Some(mb) => self.render_merge_box_card(number, mb, cache, cx),
+                Some(mb) => self.render_merge_box_card(number, mb, cache, window, cx),
                 None => div()
                     .id(("pr-slot-merge", number as usize))
                     .into_any_element(),
@@ -3587,6 +4124,7 @@ impl PullRequestsSurface {
 
         h_flex()
             .id(SharedString::from(id.to_string()))
+            .test_support()
             .w_full()
             .min_h(px(36.0))
             .px_3()
@@ -3653,6 +4191,7 @@ impl PullRequestsSurface {
         number: u32,
         mb: &MergeBox,
         cache: &PrDetailCache,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = OxideTheme::read(cx).palette;
@@ -3716,7 +4255,7 @@ impl PullRequestsSurface {
                     }),
             );
 
-        let rows = mb
+        let mut rows: Vec<AnyElement> = mb
             .rows
             .iter()
             .filter(|row| live || row.kind == MergeRowKind::Ci)
@@ -3735,10 +4274,23 @@ impl PullRequestsSurface {
                     MergeRowKind::Conflicts => "pr-merge-row-conflicts",
                     MergeRowKind::Review => "pr-merge-row-review",
                 };
+                let row_focus = expandable.then(|| {
+                    window
+                        .use_keyed_state(
+                            SharedString::from(format!("{row_id}-focus")),
+                            cx,
+                            |_, cx| cx.focus_handle().tab_stop(true),
+                        )
+                        .read(cx)
+                        .clone()
+                });
+                let row_focused = crate::shared::is_keyboard_focus_visible(cx)
+                    && row_focus.as_ref().is_some_and(|fh| fh.is_focused(window));
                 let show_detail = row.state != RowState::Done;
                 let counts = is_ci.then(|| ci_bar_segments(&cache.deduped_checks, &palette));
                 h_flex()
                     .id(row_id)
+                    .test_support()
                     .group("pr-merge-row")
                     .w_full()
                     .px_3()
@@ -3748,12 +4300,28 @@ impl PullRequestsSurface {
                     .border_t_1()
                     .border_color(palette.border)
                     .when(tinted, |r| r.bg(palette.tint(color, 0.06)))
+                    .when_some(row_focus, |r, fh| {
+                        r.track_focus(&fh).when(row_focused, |r| {
+                            r.border_1().border_color(palette.focus_ring)
+                        })
+                    })
                     .when(expandable, |r| {
                         r.cursor_pointer()
                             .hover(|s| s.bg(palette.tint(color, 0.12)))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.toggle_checks(window, cx)),
-                            )
+                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                let m = &ev.keystroke.modifiers;
+                                let plain = !m.control && !m.platform && !m.alt && !m.shift;
+                                if plain && matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                    this.toggle_checks(window, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .on_click(cx.listener(|this, ev: &gpui_kit::ClickEvent, window, cx| {
+                                if matches!(ev, gpui_kit::ClickEvent::Mouse(_)) {
+                                    this.toggle_checks(window, cx);
+                                    this.focus_handle.focus(window, cx);
+                                }
+                            }))
                     })
                     .child(
                         div()
@@ -3838,7 +4406,8 @@ impl PullRequestsSurface {
                     })
                     .child(render_row_glyph(row.kind, row.state, color))
                     .into_any_element()
-            });
+            })
+            .collect();
 
         let jobs = (list_height > 0.0).then(|| {
             v_flex()
@@ -3858,7 +4427,6 @@ impl PullRequestsSurface {
                 }))
         });
 
-        let mut rows: Vec<AnyElement> = rows.collect();
         let mut card_rows: Vec<AnyElement> = Vec::with_capacity(4);
         // The job list opens right under the CI row (the first row).
         let rest = rows.split_off(1);
@@ -3890,6 +4458,7 @@ impl PullRequestsSurface {
         number: u32,
         d: &PullRequestDetail,
         verdict: Verdict,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = OxideTheme::read(cx).palette;
@@ -4105,7 +4674,7 @@ impl PullRequestsSurface {
                                             }
                                         });
                                     }),
-                                    menu_content: Rc::new(move |_, cx| {
+                                    menu_content: Rc::new(move |window, cx| {
                                         let mut col = v_flex().w_full().gap_1().child(
                                             div()
                                                 .px_2()
@@ -4132,6 +4701,7 @@ impl PullRequestsSurface {
                                                         cx.notify();
                                                     });
                                                 }),
+                                                window,
                                                 cx,
                                             ));
                                         }
@@ -4152,6 +4722,7 @@ impl PullRequestsSurface {
                                                         cx.notify();
                                                     });
                                                 }),
+                                                window,
                                                 cx,
                                             ));
                                         }
@@ -4205,6 +4776,7 @@ impl PullRequestsSurface {
                                         col.into_any_element()
                                     }),
                                 },
+                                window,
                                 cx,
                             )),
                     ),
@@ -4266,12 +4838,14 @@ fn render_merged_countdown_bar(
 }
 
 impl PullRequestsSurface {
+    #[allow(clippy::too_many_arguments)]
     fn render_branch_pair(
         &self,
         id_prefix: &str,
         head: &str,
         base: &str,
         copyable: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = OxideTheme::read(cx).palette;
@@ -4285,6 +4859,7 @@ impl PullRequestsSurface {
                 SharedString::from(format!("{id_prefix}-head")),
                 head,
                 copyable,
+                window,
                 cx,
             )))
             .child(
@@ -4297,6 +4872,7 @@ impl PullRequestsSurface {
                 SharedString::from(format!("{id_prefix}-base")),
                 base,
                 copyable,
+                window,
                 cx,
             )))
             .into_any_element()
@@ -4307,9 +4883,10 @@ impl PullRequestsSurface {
         pill_id: SharedString,
         branch: &str,
         copyable: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = cx.theme();
+        let mono_font = cx.theme().mono_font_family.clone();
         let palette = OxideTheme::read(cx).palette;
         let is_copied = copyable && self.copied_branch.as_ref() == Some(&pill_id);
         let branch_owned = branch.to_string();
@@ -4319,6 +4896,20 @@ impl PullRequestsSurface {
             "Copy branch name"
         };
         let id_for_click = pill_id.clone();
+        let id_for_key = pill_id.clone();
+        let branch_for_key = branch_owned.clone();
+        let pill_focus = copyable.then(|| {
+            window
+                .use_keyed_state(
+                    SharedString::from(format!("{pill_id}-focus")),
+                    cx,
+                    |_, cx| cx.focus_handle().tab_stop(true),
+                )
+                .read(cx)
+                .clone()
+        });
+        let pill_focused = crate::shared::is_keyboard_focus_visible(cx)
+            && pill_focus.as_ref().is_some_and(|fh| fh.is_focused(window));
 
         div()
             .id(pill_id)
@@ -4327,19 +4918,22 @@ impl PullRequestsSurface {
             .py(px(1.0))
             .rounded(px(4.0))
             .border_1()
-            .border_color(if is_copied {
+            .border_color(if pill_focused {
+                palette.focus_ring
+            } else if is_copied {
                 palette.success
             } else {
                 palette.border
             })
             .bg(palette.elevated)
-            .font_family(theme.mono_font_family.clone())
+            .font_family(mono_font)
             .text_size(px(11.5))
             .text_color(if is_copied {
                 palette.success
             } else {
                 palette.text_muted
             })
+            .when_some(pill_focus, |el, fh| el.track_focus(&fh))
             .when(copyable, |el| {
                 el.cursor_pointer()
                     .when(!is_copied, |el| {
@@ -4351,10 +4945,23 @@ impl PullRequestsSurface {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.copy_branch(id_for_click.clone(), &branch_owned, cx);
+                    .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                        let m = &ev.keystroke.modifiers;
+                        let plain = !m.control && !m.platform && !m.alt && !m.shift;
+                        if plain && matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                            cx.stop_propagation();
+                            this.copy_branch(id_for_key.clone(), &branch_for_key, cx);
+                        }
                     }))
+                    .on_click(
+                        cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {
+                            if matches!(ev, gpui_kit::ClickEvent::Mouse(_)) {
+                                cx.stop_propagation();
+                                this.copy_branch(id_for_click.clone(), &branch_owned, cx);
+                                this.focus_handle.focus(window, cx);
+                            }
+                        }),
+                    )
                     .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
             })
             .child(branch.to_string())
@@ -4666,24 +5273,25 @@ mod tests {
     fn merge_split_button_shows_material_spinner_while_merging(cx: &mut gpui_kit::TestAppContext) {
         let (_temp, handle, surface) = setup_surface(cx);
         let d1 = sample_pr_detail(10, "PR Ten", "Body ten");
+        let pid = 999_999;
 
         cx.update_window(handle, |_, window, cx| {
             GithubProjectCache::try_entity(cx)
                 .expect("cache global")
                 .update(cx, |cache, _| {
                     cache.put_state(
-                        1,
+                        pid,
                         IssuesState {
                             availability: GithubAvailability::Ready,
                             guidance: None,
                         },
                     );
-                    cache.put_prs_list(1, (false, String::new()), vec![sample_pr(10, "PR Ten")]);
-                    cache.put_pr_detail(1, 10, d1);
+                    cache.put_prs_list(pid, (false, String::new()), vec![sample_pr(10, "PR Ten")]);
+                    cache.put_pr_detail(pid, 10, d1);
                 });
 
             surface.update(cx, |s, cx| {
-                s.set_project(Some(1), cx);
+                s.set_project(Some(pid), cx);
                 s.open_detail(10, cx);
             });
             window.render_frame(cx);
@@ -4706,24 +5314,25 @@ mod tests {
     ) {
         let (_temp, handle, surface) = setup_surface(cx);
         let d1 = sample_pr_detail(10, "PR Ten", "Body ten");
+        let pid = 999_999;
 
         cx.update_window(handle, |_, window, cx| {
             GithubProjectCache::try_entity(cx)
                 .expect("cache global")
                 .update(cx, |cache, _| {
                     cache.put_state(
-                        1,
+                        pid,
                         IssuesState {
                             availability: GithubAvailability::Ready,
                             guidance: None,
                         },
                     );
-                    cache.put_prs_list(1, (false, String::new()), vec![sample_pr(10, "PR Ten")]);
-                    cache.put_pr_detail(1, 10, d1);
+                    cache.put_prs_list(pid, (false, String::new()), vec![sample_pr(10, "PR Ten")]);
+                    cache.put_pr_detail(pid, 10, d1);
                 });
 
             surface.update(cx, |s, cx| {
-                s.set_project(Some(1), cx);
+                s.set_project(Some(pid), cx);
                 s.open_detail(10, cx);
             });
             window.render_frame(cx);
@@ -4753,6 +5362,7 @@ mod tests {
         .unwrap();
 
         // Advance past the default 5-second linger duration and verify the card disappears.
+        cx.run_until_parked();
         cx.background_executor.advance_clock(
             Duration::from_secs(super::super::DEFAULT_MERGED_PR_LINGER_SECS)
                 + Duration::from_millis(50),

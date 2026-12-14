@@ -10,7 +10,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Entity, InteractiveElement as _, IntoElement as _, KeyDownEvent,
-    ParentElement as _, SharedString, Styled as _, Window, div, px,
+    ParentElement as _, SharedString, Styled as _, TestSupportExt as _, Window, div, px,
 };
 
 use super::markdown::{MarkdownContext, render_markdown};
@@ -172,6 +172,8 @@ pub fn render_markdown_editor(props: MarkdownEditorProps<'_>, cx: &mut App) -> A
         )
         .child(if preview {
             div()
+                .id(SharedString::from(format!("{id_prefix}-preview-box")))
+                .test_support()
                 .w_full()
                 .min_h(px(72.0))
                 .p_2p5()
@@ -196,7 +198,7 @@ pub fn render_markdown_editor(props: MarkdownEditorProps<'_>, cx: &mut App) -> A
                 .min_w_0()
                 .p_1p5()
                 .when_some(on_submit, |el, submit| {
-                    el.on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                    el.capture_key_down(move |ev: &KeyDownEvent, window, cx| {
                         let m = &ev.keystroke.modifiers;
                         if ev.keystroke.key == "enter" && (m.platform || m.control) {
                             cx.stop_propagation();

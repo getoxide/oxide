@@ -1,26 +1,29 @@
 //! Top-level [`WorkspaceShell`] view mounted inside `gpui_kit::open_window`.
 
+mod commands;
+mod navigation;
+mod sidebar;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::shared::resize_handle::{HandleEdge, resize_handle};
-use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{AppMenuBar, ContextMenuExt as _};
-use gpui_kit::component::tag::Tag;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::menu::AppMenuBar;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, InteractiveElementExt as _, Sizable as _, StyledExt as _,
-    WindowExt as _, h_flex, scroll::ScrollableElement as _, v_flex,
+    WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Axis, Bounds, ClipboardItem, Context, Empty, Entity,
-    FocusHandle, HoverListenerMode, InteractiveElement as _, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement as _, Pixels, Point, Render, StatefulInteractiveElement as _,
-    StyleRefinement, Styled as _, Subscription, TestSupportExt as _, Window, div, img, px,
-    relative, transparent_black,
+    AnyWindowHandle, App, AppContext as _, Axis, Bounds, Context, Empty, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render,
+    ScrollHandle, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
+    TestSupportExt as _, Window, div, px,
 };
 
 use super::model::{RightTool, TerminalTab, WorkspaceModel};
@@ -37,31 +40,25 @@ use crate::projects::picker_dialog::{NewTerminalPicker, PickerCallbacks};
 use crate::projects::picker_search::empty_state_projects;
 use crate::pull_requests::surface::PullRequestsSurface;
 use crate::settings::view::{SettingsSectionId, SettingsView};
-use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
     CheckForUpdates, CloseTerminal, NewTerminal, NewTerminalPicker as NewTerminalPickerAction,
-    NextTerminal, OpenFiles, OpenIssues, OpenPullRequests, OpenSettings, PreviousTerminal,
-    QuickOpen, Quit, SaveAllFiles, SaveFile, ShortcutActionId, ShortcutsGlobal, TerminalZoomIn,
-    TerminalZoomOut, TerminalZoomReset, ToggleMaximizeHalf, ToggleSidebar, ToggleTools,
-    WORKSPACE_CONTEXT,
+    NextAttentionTerminal, NextTerminal, OpenSettings, PreviousTerminal, QuickOpen, Quit,
+    SaveAllFiles, SaveFile, SelectTerminal1, SelectTerminal2, SelectTerminal3, SelectTerminal4,
+    SelectTerminal5, SelectTerminal6, SelectTerminal7, SelectTerminal8, SelectTerminal9,
+    ShortcutsGlobal, SwitchTerminalBranch, TerminalZoomIn, TerminalZoomOut, TerminalZoomReset,
+    ToggleMaximizeHalf, ToggleSidebar, ToggleTools, WORKSPACE_CONTEXT,
 };
 use crate::terminal::session_view::{
     GhPrCommandFinished, SshUploadChanged, SshUploadStatusSnapshot, TerminalSessionView,
     TerminalStatusChanged,
 };
-use crate::terminal::sidebar_drag::{
-    PART_GAP_PX, SidebarDragGhost, SidebarDragItem, SidebarDragPayload, SidebarDragState,
-    SidebarDropFlash, SidebarLayoutCache, fallback_spans, render_drop_flash, render_drop_indicator,
-    spans_from_bounds, wrap_parting_slot,
-};
+use crate::terminal::sidebar_drag::{SidebarDragState, SidebarDropFlash, SidebarLayoutCache};
 use crate::terminal::sidebar_entries::{
-    SidebarEntry, SidebarTopKey, compute_drop_slot, drop_indicator_center_y, readable_path,
-    sidebar_entries, sidebar_order, terminal_display_title,
+    SidebarFocusItem, readable_path, sidebar_entries, sidebar_order, terminal_display_title,
 };
-use crate::terminal::status::TerminalStatus;
-use crate::terminal::status_mark::{status_color, status_mark};
 use crate::theme::{OxidePalette, OxideTheme};
 use crate::updates::{self, UpdatesGlobal};
+use navigation::FocusLandmark;
 
 #[derive(Clone)]
 struct DragSidebar;
@@ -81,21 +78,8 @@ impl Render for DragTools {
     }
 }
 
-/// Drag payload of the divider between the sidebar's Terminals and Files views.
-#[derive(Clone)]
-struct DragSidebarFiles;
-
-impl Render for DragSidebarFiles {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        Empty
-    }
-}
-
 /// How long the window placement must stay unchanged before it is saved.
 const WINDOW_SAVE_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
-
-/// Neither sidebar pane shrinks below this, however small the window gets.
-const SIDEBAR_PANE_MIN_HEIGHT: f32 = 96.0;
 
 #[derive(Clone)]
 struct DragCentreSplit;
@@ -129,16 +113,32 @@ pub struct WorkspaceShell {
     settings_view: Entity<SettingsView>,
     menu_bar: Entity<AppMenuBar>,
     renaming_tab: Option<(u32, Entity<InputState>, Subscription)>,
+    rename_from_sidebar: bool,
+    rename_was_focused: bool,
     /// The Terminal whose sidebar row is under the pointer.
     hovered_terminal: Option<u32>,
     sidebar_drag: Option<SidebarDragState>,
     sidebar_layout_cache: Rc<RefCell<SidebarLayoutCache>>,
+    sidebar_row_bounds: Rc<RefCell<HashMap<SidebarFocusItem, Bounds<Pixels>>>>,
     sidebar_drop_flash: Option<SidebarDropFlash>,
     sidebar_drop_flash_gen: u64,
     ssh_upload_popover_open: bool,
     last_synced: Option<LastSyncedChildren>,
     auto_start_terminals: bool,
     focus_handle: FocusHandle,
+    terminals_focus_handle: FocusHandle,
+    terminals_scroll_handle: ScrollHandle,
+    sidebar_focused_item: Option<SidebarFocusItem>,
+    sidebar_keyboard_focus_visible: bool,
+    sidebar_mouse_clicked: bool,
+    right_dock_keyboard_focus_visible: bool,
+    sidebar_row_focus_handles: HashMap<SidebarFocusItem, FocusHandle>,
+    group_new_focus_handles: HashMap<u32, FocusHandle>,
+    pending_sidebar_scroll: Option<SidebarFocusItem>,
+    preserve_sidebar_focus: bool,
+    empty_terminal_focus_handle: FocusHandle,
+    issues_tab_focus_handle: FocusHandle,
+    prs_tab_focus_handle: FocusHandle,
     _drop_task: Option<gpui_kit::Task<()>>,
     /// Saves the window placement once it stops changing (see [`Self::schedule_window_save`]).
     _window_save_task: Option<gpui_kit::Task<()>>,
@@ -146,7 +146,7 @@ pub struct WorkspaceShell {
     _subscriptions: Vec<Subscription>,
 }
 
-type FocusCallback = Arc<dyn Fn(&mut Window, &mut App)>;
+type FocusCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
 impl WorkspaceShell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -160,6 +160,10 @@ impl WorkspaceShell {
     fn build(auto_start_terminals: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = cx.new(WorkspaceModel::new);
         let focus_handle = cx.focus_handle();
+        let terminals_focus_handle = cx.focus_handle();
+        let empty_terminal_focus_handle = cx.focus_handle();
+        let issues_tab_focus_handle = cx.focus_handle();
+        let prs_tab_focus_handle = cx.focus_handle();
         let update_model = UpdatesGlobal::read(cx).model.clone();
 
         let shell_weak = cx.entity().downgrade();
@@ -167,12 +171,17 @@ impl WorkspaceShell {
         let files_view = cx.new(|cx| {
             FilesView::new(
                 Rc::new(move |target, pin, window, cx| {
-                    let _updated = shell_weak.update(cx, |shell, cx| match target {
-                        oxide_core::TerminalFileTarget::Project { project_id, path } => {
-                            shell.open_file_in_project(project_id, path, pin, window, cx);
+                    let _updated = shell_weak.update(cx, |shell, cx| {
+                        match target {
+                            oxide_core::TerminalFileTarget::Project { project_id, path } => {
+                                shell.open_file_in_project(project_id, path, pin, window, cx);
+                            }
+                            oxide_core::TerminalFileTarget::Folder { root, path } => {
+                                shell.open_file_in_folder(root, path, pin, window, cx);
+                            }
                         }
-                        oxide_core::TerminalFileTarget::Folder { root, path } => {
-                            shell.open_file_in_folder(root, path, pin, window, cx);
+                        if pin {
+                            shell.focus_landmark(FocusLandmark::CodeHalf, window, cx);
                         }
                     });
                 }),
@@ -205,11 +214,18 @@ impl WorkspaceShell {
                 }));
             });
         }
-        let model_for_settings_close = model.clone();
+        let shell_weak_settings_close = cx.entity().downgrade();
         let settings_view = cx.new(|cx| {
             SettingsView::new(
-                Rc::new(move |_, cx| {
-                    model_for_settings_close.update(cx, |m, cx| m.toggle_settings(cx));
+                Rc::new(move |window, cx| {
+                    let _updated = shell_weak_settings_close.update(cx, |shell, cx| {
+                        shell.model.update(cx, |m, cx| {
+                            if m.show_settings {
+                                m.toggle_settings(cx);
+                            }
+                        });
+                        shell.restore_workspace_focus(window, cx);
+                    });
                 }),
                 Rc::new(move |window, cx| {
                     let _updated = shell_weak_code.update(cx, |shell, cx| {
@@ -240,7 +256,9 @@ impl WorkspaceShell {
                 cx.refresh_windows();
             }),
             cx.on_focus_lost(window, |this, window, cx| {
-                if let Some(target) = window.focus_lost_restore_target(cx) {
+                if std::mem::take(&mut this.preserve_sidebar_focus) {
+                    this.focus_terminals_view_row(window, cx);
+                } else if let Some(target) = window.focus_lost_restore_target(cx) {
                     target.focus(window, cx);
                 } else if !this.focus_active_terminal(window, cx) {
                     this.focus_handle.focus(window, cx);
@@ -257,6 +275,9 @@ impl WorkspaceShell {
             }),
             cx.observe_window_bounds(window, |this, window, cx| {
                 this.schedule_window_save(window, cx);
+            }),
+            cx.observe_keystrokes(|_, _, _, cx| {
+                crate::shared::set_keyboard_focus_visible(true, cx);
             }),
         ];
 
@@ -305,15 +326,31 @@ impl WorkspaceShell {
             settings_view,
             menu_bar,
             renaming_tab: None,
+            rename_from_sidebar: false,
+            rename_was_focused: false,
             hovered_terminal: None,
             sidebar_drag: None,
             sidebar_layout_cache: Rc::new(RefCell::new(SidebarLayoutCache::default())),
+            sidebar_row_bounds: Rc::new(RefCell::new(HashMap::new())),
             sidebar_drop_flash: None,
             sidebar_drop_flash_gen: 0,
             ssh_upload_popover_open: false,
             last_synced: None,
             auto_start_terminals,
             focus_handle,
+            terminals_focus_handle,
+            terminals_scroll_handle: ScrollHandle::new(),
+            sidebar_focused_item: None,
+            sidebar_keyboard_focus_visible: false,
+            sidebar_mouse_clicked: false,
+            right_dock_keyboard_focus_visible: false,
+            sidebar_row_focus_handles: HashMap::new(),
+            group_new_focus_handles: HashMap::new(),
+            pending_sidebar_scroll: None,
+            preserve_sidebar_focus: false,
+            empty_terminal_focus_handle,
+            issues_tab_focus_handle,
+            prs_tab_focus_handle,
             _drop_task: drop_task,
             _window_save_task: None,
             window_handle,
@@ -359,14 +396,24 @@ impl WorkspaceShell {
         uploads
     }
 
-    pub fn restore_terminal_focus_if_unfocused(&self, window: &mut Window, cx: &mut App) {
-        if window.focused(cx).is_none() || self.focus_handle.is_focused(window) {
-            self.focus_active_terminal(window, cx);
-        }
-    }
-
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus_handle
+    }
+
+    pub fn issues_view(&self) -> &Entity<IssuesSurface> {
+        &self.issues_view
+    }
+
+    pub fn prs_view(&self) -> &Entity<PullRequestsSurface> {
+        &self.prs_view
+    }
+
+    pub fn issues_tab_focus_handle(&self) -> &FocusHandle {
+        &self.issues_tab_focus_handle
+    }
+
+    pub fn prs_tab_focus_handle(&self) -> &FocusHandle {
+        &self.prs_tab_focus_handle
     }
 
     pub fn active_terminal_view(&self, cx: &App) -> Option<Entity<TerminalSessionView>> {
@@ -374,26 +421,9 @@ impl WorkspaceShell {
         self.terminal_views.get(&tab_id).cloned()
     }
 
-    fn is_terminal_visible(&self, cx: &App) -> bool {
-        let m = self.model.read(cx);
-        if m.show_settings {
-            return false;
-        }
-        let is_max_code = m
-            .active_code_target()
-            .is_some_and(|t| m.layout_for_target(&t).maximized == Some(Half::Code));
-        !is_max_code
-    }
-
-    fn focus_active_terminal(&self, window: &mut Window, cx: &mut App) -> bool {
-        if self.renaming_tab.is_some() || !self.is_terminal_visible(cx) {
-            return false;
-        }
-        let Some(tv) = self.active_terminal_view(cx) else {
-            return false;
-        };
-        tv.update(cx, |v, cx| v.focus_for_input(window, cx));
-        true
+    pub fn active_code_view(&self, cx: &App) -> Option<Entity<CodeWorkbenchView>> {
+        let target = self.model.read(cx).active_code_target()?;
+        self.code_views.get(&target).cloned()
     }
 
     pub fn open_file_in_project(
@@ -450,6 +480,7 @@ impl WorkspaceShell {
         }
         let model = self.model.clone();
         let external_link_model = self.model.clone();
+        let reveal_model = self.model.clone();
         let window_handle = self.window_handle;
         let entity = cx.new(|cx| {
             CodeWorkbenchView::new(
@@ -465,6 +496,9 @@ impl WorkspaceShell {
                 external_link_model.update(cx, |model, cx| {
                     model.open_external_link(&url, window, cx);
                 });
+            }))
+            .with_reveal_code_half_handler(Rc::new(move |cx| {
+                reveal_model.update(cx, |m, cx| m.reveal_code_half(cx));
             }))
         });
         self._subscriptions
@@ -622,6 +656,8 @@ impl WorkspaceShell {
     }
 
     fn sync_children(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore_focus_if_hidden(window, cx);
+        self.sync_sidebar_focus_handles(window, cx);
         self.sync_files_view(cx);
         let (
             tab_ids,
@@ -685,7 +721,10 @@ impl WorkspaceShell {
 
         if let Some(tab) = selected_tab {
             let _ = self.ensure_terminal_view(&tab, window, cx);
-            if selected_tab_changed {
+            if selected_tab_changed
+                && !self.preserve_sidebar_focus
+                && !self.terminals_focus_handle.contains_focused(window, cx)
+            {
                 self.focus_active_terminal(window, cx);
             }
         }
@@ -711,7 +750,7 @@ impl WorkspaceShell {
 
     fn restore_terminal_focus_callback(&self, cx: &Context<Self>) -> FocusCallback {
         let shell_weak = cx.entity().downgrade();
-        Arc::new(move |window: &mut Window, cx: &mut App| {
+        Rc::new(move |window: &mut Window, cx: &mut App| {
             if let Some(shell) = shell_weak.upgrade() {
                 shell.update(cx, |shell, cx| {
                     if !shell.focus_active_terminal(window, cx) && window.focused(cx).is_none() {
@@ -723,31 +762,50 @@ impl WorkspaceShell {
     }
 
     fn open_new_terminal_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prior_focus = window.focused(cx).filter(|fh| fh != &self.focus_handle);
+        let confirmed = Arc::new(AtomicBool::new(false));
         let model = self.model.read(cx);
         let projects = model.projects.clone();
         let current_project = model.selected_project().map(|p| p.id);
         let model_home = self.model.clone();
         let model_proj = self.model.clone();
         let restore_terminal_focus = self.restore_terminal_focus_callback(cx);
+        let restore_on_cancel: FocusCallback = {
+            let confirmed = Arc::clone(&confirmed);
+            let restore_terminal = Rc::clone(&restore_terminal_focus);
+            Rc::new(move |window: &mut Window, cx: &mut App| {
+                if confirmed.load(Ordering::Relaxed) {
+                    restore_terminal(window, cx);
+                } else if let Some(fh) = &prior_focus {
+                    fh.focus(window, cx);
+                } else {
+                    restore_terminal(window, cx);
+                }
+            })
+        };
+        let confirmed_home = Arc::clone(&confirmed);
+        let confirmed_proj = Arc::clone(&confirmed);
         let callbacks = PickerCallbacks {
-            on_open_home: Arc::new(move |_, cx| {
+            on_open_home: Rc::new(move |_, cx| {
+                confirmed_home.store(true, Ordering::Relaxed);
                 model_home.update(cx, |m, cx| m.open_terminal(None, cx));
             }),
-            on_open_project: Arc::new(move |project, _, cx| {
+            on_open_project: Rc::new(move |project, _, cx| {
+                confirmed_proj.store(true, Ordering::Relaxed);
                 model_proj.update(cx, |m, cx| m.open_terminal_for_project(project.id, cx));
             }),
-            on_cancel: restore_terminal_focus.clone(),
+            on_cancel: Rc::clone(&restore_on_cancel),
         };
         let picker =
             cx.new(|cx| NewTerminalPicker::new(projects, current_project, callbacks, window, cx));
         let picker_for_dialog = picker.clone();
         let dialog_id = window.open_dialog(cx, move |dialog, _, _| {
-            let on_close_restore = Arc::clone(&restore_terminal_focus);
+            let on_close_restore = Rc::clone(&restore_on_cancel);
             dialog
                 .title("New Terminal")
                 .w(px(520.0))
                 .on_close(move |_, window, cx| {
-                    let restore = Arc::clone(&on_close_restore);
+                    let restore = Rc::clone(&on_close_restore);
                     window.defer(cx, move |window, cx| restore(window, cx));
                 })
                 .child(picker_for_dialog.clone())
@@ -757,6 +815,25 @@ impl WorkspaceShell {
     }
 
     pub fn start_rename_tab(&mut self, tab_id: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_rename_tab(tab_id, false, window, cx);
+    }
+
+    fn start_rename_tab_from_sidebar(
+        &mut self,
+        tab_id: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_rename_tab(tab_id, true, window, cx);
+    }
+
+    fn begin_rename_tab(
+        &mut self,
+        tab_id: u32,
+        from_sidebar: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(shown_title) = self
             .model
             .read(cx)
@@ -767,12 +844,13 @@ impl WorkspaceShell {
         else {
             return;
         };
+        self.rename_from_sidebar = from_sidebar;
+        self.rename_was_focused = false;
         let input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("Terminal name");
             s.set_value(shown_title, window, cx);
             let len = s.value().len();
             s.set_selected_range(0..len, cx);
-            s.focus(window, cx);
             s
         });
         // The single-line input strips line breaks, so compare with what it holds.
@@ -788,17 +866,35 @@ impl WorkspaceShell {
                         this.model
                             .update(cx, |m, cx| m.rename_terminal(tab_id, &next, cx));
                     }
+                    let return_to_sidebar = this.rename_from_sidebar;
                     this.renaming_tab = None;
-                    this.focus_active_terminal(window, cx);
+                    this.rename_from_sidebar = false;
+                    this.rename_was_focused = false;
+                    if return_to_sidebar {
+                        this.focus_sidebar_item(SidebarFocusItem::Terminal(tab_id), window, cx);
+                    } else {
+                        this.focus_active_terminal(window, cx);
+                    }
                     cx.notify();
                 }
-                InputEvent::Blur => {
+                InputEvent::Blur
+                    if this
+                        .renaming_tab
+                        .as_ref()
+                        .is_some_and(|(id, _, _)| *id == tab_id) =>
+                {
+                    let next = state.read(cx).value().to_string();
+                    this.model
+                        .update(cx, |m, cx| m.rename_terminal(tab_id, &next, cx));
                     this.renaming_tab = None;
+                    this.rename_from_sidebar = false;
+                    this.rename_was_focused = false;
                     cx.notify();
                 }
                 _ => {}
             },
         );
+        input.update(cx, |s, cx| s.focus(window, cx));
         self.renaming_tab = Some((tab_id, input, sub));
         cx.notify();
     }
@@ -811,8 +907,16 @@ impl WorkspaceShell {
         self.model.update(cx, |m, cx| m.toggle_tools(cx));
     }
 
-    fn on_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
-        self.model.update(cx, |m, cx| m.toggle_settings(cx));
+    fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        let opened = self.model.update(cx, |m, cx| {
+            m.toggle_settings(cx);
+            m.show_settings
+        });
+        if opened {
+            self.settings_view.update(cx, |sv, cx| sv.focus(window, cx));
+        } else {
+            self.restore_workspace_focus(window, cx);
+        }
     }
 
     fn on_check_for_updates(
@@ -829,6 +933,7 @@ impl WorkspaceShell {
                 model.toggle_settings(cx);
             }
         });
+        self.settings_view.update(cx, |sv, cx| sv.focus(window, cx));
         updates::check_now(cx);
     }
 
@@ -895,26 +1000,41 @@ impl WorkspaceShell {
             .update(cx, |m, cx| m.step_terminal_in_order(&order, 1, cx));
     }
 
-    fn on_open_files(&mut self, _: &OpenFiles, window: &mut Window, cx: &mut Context<Self>) {
-        self.model.update(cx, |m, cx| m.show_sidebar(cx));
-        let files_view = self.files_view.clone();
-        files_view.update(cx, |fv, cx| fv.focus(window, cx));
-    }
-
-    fn on_open_issues(&mut self, _: &OpenIssues, _: &mut Window, cx: &mut Context<Self>) {
-        self.model
-            .update(cx, |m, cx| m.select_tool(RightTool::Issues, cx));
-    }
-
-    fn on_open_pull_requests(
+    fn on_next_attention_terminal(
         &mut self,
-        _: &OpenPullRequests,
-        _: &mut Window,
+        _: &NextAttentionTerminal,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.model
-            .update(cx, |m, cx| m.select_tool(RightTool::PullRequests, cx));
+        let jumped = self
+            .model
+            .update(cx, |m, cx| m.select_next_attention_terminal(cx));
+        if jumped {
+            self.focus_landmark(FocusLandmark::TerminalHalf, window, cx);
+        }
     }
+
+    fn select_terminal_at(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let jumped = self
+            .model
+            .update(cx, |m, cx| m.select_terminal_at_index(index, cx));
+        if jumped {
+            self.focus_landmark(FocusLandmark::TerminalHalf, window, cx);
+        }
+    }
+
+    crate::shared::numbered_selection_handlers!(
+        select_terminal_at,
+        (on_select_terminal_1, SelectTerminal1, 0),
+        (on_select_terminal_2, SelectTerminal2, 1),
+        (on_select_terminal_3, SelectTerminal3, 2),
+        (on_select_terminal_4, SelectTerminal4, 3),
+        (on_select_terminal_5, SelectTerminal5, 4),
+        (on_select_terminal_6, SelectTerminal6, 5),
+        (on_select_terminal_7, SelectTerminal7, 6),
+        (on_select_terminal_8, SelectTerminal8, 7),
+        (on_select_terminal_9, SelectTerminal9, 8),
+    );
 
     fn on_save_file(&mut self, _: &SaveFile, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.model.read(cx).active_code_target();
@@ -977,1138 +1097,15 @@ impl WorkspaceShell {
         cx.notify();
     }
 
-    fn begin_sidebar_drag(&mut self, payload: &SidebarDragPayload, cx: &mut Context<Self>) {
-        self.hovered_terminal = None;
-        self.renaming_tab = None;
-        self.sidebar_drop_flash = None;
-
-        let (entries, tabs_len_for_project) = {
-            let m = self.model.read(cx);
-            let entries = sidebar_entries(&m.tabs, &m.projects);
-            let group_len = match payload.item {
-                SidebarDragItem::ProjectTerminal { project_id, .. } => m
-                    .tabs
-                    .iter()
-                    .filter(|t| t.project_id == Some(project_id))
-                    .count(),
-                SidebarDragItem::TopLevel(_) => 0,
-            };
-            (entries, group_len)
-        };
-
-        let cache = self.sidebar_layout_cache.borrow();
-        let (source_ix, rest_spans) = match payload.item {
-            SidebarDragItem::TopLevel(key) => {
-                let Some(ix) = entries.iter().position(|e| e.top_key() == key) else {
-                    return;
-                };
-                let spans = if cache.top_spans.len() == entries.len() {
-                    cache.top_spans.clone()
-                } else {
-                    fallback_spans(entries.len(), 36.0, 2.0)
-                };
-                (ix, spans)
-            }
-            SidebarDragItem::ProjectTerminal { project_id, tab_id } => {
-                let Some(SidebarEntry::Group { tabs, .. }) = entries.iter().find(|e| {
-                    matches!(e, SidebarEntry::Group { project, .. } if project.id == project_id)
-                }) else {
-                    return;
-                };
-                let Some(ix) = tabs.iter().position(|t| t.id == tab_id) else {
-                    return;
-                };
-                let cached = cache.group_spans.get(&project_id);
-                let spans = if let Some(s) = cached
-                    && s.len() == tabs_len_for_project
-                {
-                    s.clone()
-                } else {
-                    fallback_spans(tabs.len(), 30.0, 2.0)
-                };
-                (ix, spans)
-            }
-        };
-        drop(cache);
-
-        let last_indicator_y = drop_indicator_center_y(&rest_spans, source_ix, PART_GAP_PX);
-        self.sidebar_drag = Some(SidebarDragState {
-            item: payload.item,
-            source_ix,
-            rest_spans,
-            target_slot: None,
-            last_indicator_y,
-            pointer_in_viewport: true,
-        });
-        cx.notify();
-    }
-
-    fn update_sidebar_drag_viewport(
+    fn on_switch_terminal_branch(
         &mut self,
-        bounds: Bounds<Pixels>,
-        pos: Point<Pixels>,
+        _: &SwitchTerminalBranch,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(drag) = self.sidebar_drag.as_mut() else {
-            return;
-        };
-        let inside = pos.x >= bounds.left() - px(20.0)
-            && pos.x <= bounds.right() + px(28.0)
-            && pos.y >= bounds.top() - px(12.0)
-            && pos.y <= bounds.bottom() + px(12.0);
-        if drag.pointer_in_viewport != inside {
-            drag.pointer_in_viewport = inside;
-            if !inside && drag.target_slot.take().is_some() {
-                cx.notify();
-            }
+        if let Some(view) = self.active_terminal_view(cx) {
+            view.update(cx, |tv, cx| tv.open_branch_popover(window, cx));
         }
-    }
-
-    fn update_sidebar_drag_top_level(
-        &mut self,
-        bounds: Bounds<Pixels>,
-        pos: Point<Pixels>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(drag) = self.sidebar_drag.as_mut() else {
-            return;
-        };
-        if !matches!(drag.item, SidebarDragItem::TopLevel(_)) || !drag.pointer_in_viewport {
-            return;
-        }
-        let local_y = f32::from(pos.y) - f32::from(bounds.top());
-        let next_slot = compute_drop_slot(&drag.rest_spans, local_y, drag.source_ix);
-        if next_slot != drag.target_slot {
-            drag.target_slot = next_slot;
-            if let Some(slot) = next_slot {
-                drag.last_indicator_y =
-                    drop_indicator_center_y(&drag.rest_spans, slot, PART_GAP_PX);
-            }
-            cx.notify();
-        }
-    }
-
-    fn update_sidebar_drag_group(
-        &mut self,
-        project_id: u32,
-        bounds: Bounds<Pixels>,
-        pos: Point<Pixels>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(drag) = self.sidebar_drag.as_mut() else {
-            return;
-        };
-        if !matches!(
-            drag.item,
-            SidebarDragItem::ProjectTerminal { project_id: pid, .. } if pid == project_id
-        ) {
-            return;
-        }
-        if !drag.pointer_in_viewport {
-            if drag.target_slot.take().is_some() {
-                cx.notify();
-            }
-            return;
-        }
-        let local_y = f32::from(pos.y) - f32::from(bounds.top());
-        let height = f32::from(bounds.size.height);
-        let next_slot = if local_y < -4.0 || local_y > height + 4.0 {
-            None
-        } else {
-            compute_drop_slot(&drag.rest_spans, local_y, drag.source_ix)
-        };
-        if next_slot != drag.target_slot {
-            drag.target_slot = next_slot;
-            if let Some(slot) = next_slot {
-                drag.last_indicator_y =
-                    drop_indicator_center_y(&drag.rest_spans, slot, PART_GAP_PX);
-            }
-            cx.notify();
-        }
-    }
-
-    fn commit_sidebar_drag(&mut self, payload: &SidebarDragPayload, cx: &mut Context<Self>) {
-        let Some(state) = self.sidebar_drag.take() else {
-            return;
-        };
-        if state.item == payload.item
-            && let Some(target_slot) = state.target_slot
-        {
-            let reordered = match payload.item {
-                SidebarDragItem::TopLevel(source) => self
-                    .model
-                    .update(cx, |m, cx| m.reorder_sidebar_entry(source, target_slot, cx)),
-                SidebarDragItem::ProjectTerminal { project_id, tab_id } => {
-                    self.model.update(cx, |m, cx| {
-                        m.reorder_project_terminal(project_id, tab_id, target_slot, cx)
-                    })
-                }
-            };
-            if reordered {
-                self.sidebar_drop_flash_gen = self.sidebar_drop_flash_gen.saturating_add(1);
-                self.sidebar_drop_flash = Some(SidebarDropFlash {
-                    item: payload.item,
-                    generation: self.sidebar_drop_flash_gen,
-                });
-            }
-        }
-        cx.notify();
-    }
-
-    fn cancel_sidebar_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.sidebar_drag.take().is_some() {
-            cx.stop_active_drag(window);
-            cx.notify();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn render_terminal_row(
-        &self,
-        tab: &TerminalTab,
-        subtitle: Option<String>,
-        indented: bool,
-        project_id: Option<u32>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let m = self.model.read(cx);
-        let is_selected = m.selected_tab_id == Some(tab.id);
-        let palette = OxideTheme::read(cx).palette;
-        let tab_id = tab.id;
-        let is_renaming = self
-            .renaming_tab
-            .as_ref()
-            .is_some_and(|(id, _, _)| *id == tab_id);
-        let title = terminal_display_title(tab);
-        let can_add_project = project_id.is_none() && tab.shell_id.is_some();
-        let agent = tab.running.as_ref().and_then(|running| running.agent);
-        let status = tab.status;
-        // An alert tints the whole row; the selected row keeps the selection colour.
-        let tint = status
-            .filter(|s| s.is_alert())
-            .map(|s| status_color(s, &palette));
-        let is_hovered = self.hovered_terminal == Some(tab_id);
-        let drag_item = if indented && let Some(pid) = project_id {
-            SidebarDragItem::ProjectTerminal {
-                project_id: pid,
-                tab_id,
-            }
-        } else if let Some(pid) = project_id {
-            SidebarDragItem::TopLevel(SidebarTopKey::Project(pid))
-        } else {
-            SidebarDragItem::TopLevel(SidebarTopKey::Terminal(tab_id))
-        };
-        let is_being_dragged = self
-            .sidebar_drag
-            .as_ref()
-            .is_some_and(|d| d.item == drag_item);
-        let drop_flash_gen = self
-            .sidebar_drop_flash
-            .filter(|f| f.item == drag_item)
-            .map(|f| f.generation);
-        let drag_payload = SidebarDragPayload {
-            item: drag_item,
-            label: title.clone().into(),
-            subtitle: subtitle.clone().map(Into::into),
-            agent,
-            group_count: None,
-        };
-        let shell_for_drag = cx.entity().downgrade();
-
-        let model_select = self.model.clone();
-        let model_close = self.model.clone();
-        let model_middle_close = self.model.clone();
-        let model_ctx_new = self.model.clone();
-        let model_ctx_add = self.model.clone();
-        let model_ctx_close = self.model.clone();
-        let folder_ctx = tab.folder.clone();
-        let shell_weak = cx.entity().downgrade();
-
-        let rename_input_el = is_renaming
-            .then(|| self.renaming_tab.as_ref().map(|(_, input, _)| input))
-            .flatten()
-            .map(|input| {
-                div()
-                    .id("terminal-rename-input")
-                    .test_support()
-                    .w_full()
-                    .min_w_0()
-                    .h(px(20.0))
-                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                        if ev.keystroke.key == "escape" {
-                            this.renaming_tab = None;
-                            this.focus_active_terminal(window, cx);
-                            cx.notify();
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .child(
-                        Input::new(input)
-                            .xsmall()
-                            .appearance(false)
-                            .bordered(false)
-                            .p_0()
-                            .h(px(20.0))
-                            .text_size(px(14.0))
-                            .line_height(px(20.0))
-                            .font_medium()
-                            .text_color(palette.text_bright),
-                    )
-                    .into_any_element()
-            });
-
-        h_flex()
-            .id(("sidebar-terminal", tab_id))
-            .test_support()
-            .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
-            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                let next = if *hovered {
-                    Some(tab_id)
-                } else {
-                    this.hovered_terminal.filter(|id| *id != tab_id)
-                };
-                if this.hovered_terminal != next {
-                    this.hovered_terminal = next;
-                    cx.notify();
-                }
-            }))
-            .relative()
-            .w_full()
-            .min_h(px(30.0))
-            .px(px(8.0))
-            .py(px(5.0))
-            .gap(px(8.0))
-            .rounded(px(6.0))
-            .justify_between()
-            .items_center()
-            .cursor_pointer()
-            .when(is_selected, |row| {
-                row.bg(palette.element).text_color(palette.text_bright)
-            })
-            .when(!is_selected, |row| match tint {
-                Some(color) => row
-                    .bg(color.opacity(0.10))
-                    .hover(move |s| s.bg(color.opacity(0.16))),
-                None => row.hover(|s| s.bg(palette.elevated)),
-            })
-            .active(|s| s.bg(palette.element_active))
-            .when(is_being_dragged, |row| row.opacity(0.35))
-            .when(!is_renaming, |row| {
-                row.on_drag(drag_payload, move |drag, _, _, cx| {
-                    let _updated = shell_for_drag.update(cx, |shell, cx| {
-                        shell.begin_sidebar_drag(drag, cx);
-                    });
-                    let payload = drag.clone();
-                    cx.new(|_| SidebarDragGhost::new(payload))
-                })
-            })
-            .on_click(
-                cx.listener(move |this, ev: &gpui_kit::ClickEvent, window, cx| {
-                    if ev.click_count() >= 2 {
-                        this.start_rename_tab(tab_id, window, cx);
-                    } else {
-                        model_select.update(cx, |m, cx| m.select_terminal(tab_id, cx));
-                    }
-                }),
-            )
-            .when(!is_renaming, |row| {
-                row.on_mouse_down(MouseButton::Middle, |_, _, cx| {
-                    cx.stop_propagation();
-                })
-                .on_mouse_up(MouseButton::Middle, move |_, window, cx| {
-                    cx.stop_propagation();
-                    model_middle_close.update(cx, |m, cx| {
-                        m.request_close_terminal(tab_id, window, cx);
-                    });
-                })
-            })
-            .context_menu(move |menu, _, _| {
-                let weak_rename = shell_weak.clone();
-                let m_new = model_ctx_new.clone();
-                let m_add = model_ctx_add.clone();
-                let m_close = model_ctx_close.clone();
-                let f_copy = folder_ctx.clone();
-                menu.item(context_menu_item(
-                    ("ctx-term-rename", tab_id),
-                    "Rename",
-                    None,
-                    true,
-                    move |_, window, cx| {
-                        let _updated = weak_rename.update(cx, |shell, cx| {
-                            shell.start_rename_tab(tab_id, window, cx);
-                        });
-                    },
-                ))
-                .when(!indented, |m| {
-                    m.item(context_menu_item(
-                        ("ctx-term-new", tab_id),
-                        "New terminal here",
-                        Some(IconName::Plus),
-                        true,
-                        move |_, _, cx| {
-                            m_new.update(cx, |model, cx| {
-                                model.open_terminal(project_id, cx);
-                            });
-                        },
-                    ))
-                    .when(can_add_project, |m2| {
-                        let m_add = m_add.clone();
-                        m2.item(context_menu_item(
-                            ("ctx-term-add-proj", tab_id),
-                            "Add as Project",
-                            Some(IconName::Folder),
-                            true,
-                            move |_, _, cx| {
-                                m_add.update(cx, |model, cx| {
-                                    model.add_terminal_as_project(tab_id, cx);
-                                });
-                            },
-                        ))
-                    })
-                })
-                .when_some(f_copy, |m, folder| {
-                    m.separator().item(context_menu_item(
-                        ("ctx-term-copy-folder", tab_id),
-                        "Copy folder path",
-                        Some(IconName::Copy),
-                        true,
-                        move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(folder.clone()));
-                        },
-                    ))
-                })
-                .when_some(project_id, |m, pid| {
-                    m.item(context_menu_item(
-                        ("ctx-term-reveal", tab_id),
-                        crate::shared::menu::reveal_label(),
-                        Some(IconName::ExternalLink),
-                        true,
-                        move |_, _, cx| {
-                            let core = Arc::clone(&crate::bridge::CoreGlobal::read(cx).core);
-                            cx.background_executor()
-                                .spawn(async move {
-                                    oxide_core::diag::best_effort(
-                                        "reveal folder",
-                                        core.reveal_in_finder(pid),
-                                    );
-                                })
-                                .detach();
-                        },
-                    ))
-                })
-                .separator()
-                .item(context_menu_item(
-                    ("ctx-term-close", tab_id),
-                    "Close terminal",
-                    Some(IconName::Close),
-                    true,
-                    move |_, window, cx| {
-                        m_close.update(cx, |model, cx| {
-                            model.request_close_terminal(tab_id, window, cx)
-                        });
-                    },
-                ))
-            })
-            .occlude(true)
-            .when(is_selected && !indented && project_id.is_some(), |row| {
-                row.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top(px(6.0))
-                        .bottom(px(6.0))
-                        .w(px(3.0))
-                        .rounded_r(px(2.0))
-                        .bg(palette.accent),
-                )
-            })
-            .child(if let Some(agent) = agent {
-                img(agent.asset_path)
-                    .size(px(16.0))
-                    .flex_shrink_0()
-                    .into_any_element()
-            } else {
-                Icon::new(IconName::SquareTerminal)
-                    .size(px(16.0))
-                    .flex_shrink_0()
-                    .text_color(if is_selected {
-                        palette.text_bright
-                    } else {
-                        palette.text_muted
-                    })
-                    .into_any_element()
-            })
-            .child(if !indented {
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .when_some(subtitle, |col, sub| {
-                        let sub_color = if is_selected && project_id.is_some() {
-                            palette.text_accent
-                        } else if project_id.is_some() {
-                            palette.text_muted
-                        } else {
-                            palette.text_disabled
-                        };
-                        col.child(
-                            div()
-                                .text_size(px(11.0))
-                                .line_height(px(16.0))
-                                .when(project_id.is_some(), |d| d.font_semibold())
-                                .when(project_id.is_none(), |d| d.font_medium())
-                                .truncate()
-                                .text_color(sub_color)
-                                .child(sub),
-                        )
-                    })
-                    .child(rename_input_el.unwrap_or_else(|| {
-                        div()
-                            .id(("sidebar-terminal-title", tab_id))
-                            .test_support()
-                            .text_size(px(14.0))
-                            .line_height(px(20.0))
-                            .font_medium()
-                            .truncate()
-                            .text_color(if is_selected {
-                                palette.text_bright
-                            } else {
-                                palette.text_muted
-                            })
-                            .child(title)
-                            .into_any_element()
-                    }))
-                    .into_any_element()
-            } else if let Some(input_el) = rename_input_el {
-                div().flex_1().min_w_0().child(input_el).into_any_element()
-            } else {
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(14.0))
-                    .line_height(px(20.0))
-                    .font_medium()
-                    .truncate()
-                    .text_color(if is_selected {
-                        palette.text_bright
-                    } else {
-                        palette.text_muted
-                    })
-                    .child(title)
-                    .into_any_element()
-            })
-            .child(
-                // The close button takes room only under the pointer, so the status mark sits at
-                // the row's edge. A hover style can't do this: it repaints but doesn't lay out.
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .when_some(status, |el, status| {
-                        el.child(status_mark(status, tab_id, &palette))
-                    })
-                    .when(is_hovered, |el| {
-                        el.child(
-                            Button::new(("sidebar-close-terminal", tab_id))
-                                .custom(
-                                    ButtonCustomVariant::new(cx)
-                                        .color(transparent_black())
-                                        .foreground(palette.text_muted)
-                                        .hover(palette.element_active)
-                                        .hover_foreground(palette.text_bright)
-                                        .active(palette.element_active),
-                                )
-                                .xsmall()
-                                .icon(IconName::Close)
-                                .tooltip("Close terminal")
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    model_close.update(cx, |m, cx| {
-                                        m.request_close_terminal(tab_id, window, cx)
-                                    });
-                                }),
-                        )
-                    }),
-            )
-            .when_some(drop_flash_gen, |row, gen_id| {
-                row.child(render_drop_flash(gen_id, &palette))
-            })
-    }
-
-    fn render_sidebar(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        let (files_fraction, folded_projects, entries, active_project_id) = {
-            let m = self.model.read(cx);
-            (
-                m.files_fraction(),
-                m.folded_projects.clone(),
-                sidebar_entries(&m.tabs, &m.projects),
-                m.selected_project().map(|p| p.id),
-            )
-        };
-        let palette = OxideTheme::read(cx).palette;
-        let shortcuts = cx.global::<ShortcutsGlobal>();
-        let new_tip =
-            shortcuts.title_with_shortcut("New terminal", ShortcutActionId::NewTerminalPicker);
-        let model_for_reset = self.model.clone();
-        let model_for_files_reset = self.model.clone();
-        let model_for_files_drag = self.model.clone();
-        let drag_snapshot = self.sidebar_drag.clone();
-        let drop_flash = self.sidebar_drop_flash;
-        let is_any_drag = drag_snapshot.is_some();
-        let is_top_dragging = matches!(
-            drag_snapshot.as_ref().map(|d| d.item),
-            Some(SidebarDragItem::TopLevel(_))
-        );
-        let top_target_slot = if is_top_dragging {
-            drag_snapshot.as_ref().and_then(|d| d.target_slot)
-        } else {
-            None
-        };
-        let top_indicator_y = if is_top_dragging {
-            drag_snapshot.as_ref().and_then(|d| d.last_indicator_y)
-        } else {
-            None
-        };
-
-        let entry_count = entries.len();
-        let sidebar_items: Vec<gpui_kit::AnyElement> = {
-            entries
-                .into_iter()
-                .enumerate()
-                .map(|(entry_ix, entry)| {
-                    let top_key = entry.top_key();
-                    let entry_el = match entry {
-                        SidebarEntry::Terminal { tab, project } => {
-                            let subtitle = project
-                                .as_ref()
-                                .map(|p| p.name.clone())
-                                .or_else(|| tab.folder.as_deref().map(readable_path))
-                                // A Terminal outside any Project starts in the home folder.
-                                .or_else(|| Some("~".to_string()));
-                            self.render_terminal_row(
-                                &tab,
-                                subtitle,
-                                false,
-                                project.map(|p| p.id),
-                                cx,
-                            )
-                            .into_any_element()
-                        }
-                        SidebarEntry::Group { project, tabs } => {
-                            let pid = project.id;
-                            let folded = folded_projects.contains(&pid);
-                            let is_active_project = active_project_id == Some(pid);
-                            let count = tabs.len();
-                            let group_drag_item =
-                                SidebarDragItem::TopLevel(SidebarTopKey::Project(pid));
-                            let is_group_self_dragged = drag_snapshot
-                                .as_ref()
-                                .is_some_and(|d| d.item == group_drag_item);
-                            let group_drop_flash_gen = drop_flash
-                                .filter(|f| f.item == group_drag_item)
-                                .map(|f| f.generation);
-                            let is_group_child_dragging = matches!(
-                                drag_snapshot.as_ref().map(|d| d.item),
-                                Some(SidebarDragItem::ProjectTerminal { project_id, .. })
-                                    if project_id == pid
-                            );
-                            let group_target_slot = if is_group_child_dragging {
-                                drag_snapshot.as_ref().and_then(|d| d.target_slot)
-                            } else {
-                                None
-                            };
-                            let group_indicator_y = if is_group_child_dragging {
-                                drag_snapshot.as_ref().and_then(|d| d.last_indicator_y)
-                            } else {
-                                None
-                            };
-                            let group_payload = SidebarDragPayload {
-                                item: group_drag_item,
-                                label: project.name.clone().into(),
-                                subtitle: None,
-                                agent: None,
-                                group_count: Some(count),
-                            };
-                            let shell_for_group_drag = cx.entity().downgrade();
-                            let layout_cache_group = Rc::clone(&self.sidebar_layout_cache);
-
-                            // Folded, the group speaks for the rows it hides.
-                            let group_status = folded
-                                .then(|| {
-                                    TerminalStatus::most_urgent(
-                                        tabs.iter().filter_map(|t| t.status),
-                                    )
-                                })
-                                .flatten();
-                            let group_name: gpui_kit::SharedString =
-                                format!("sidebar-group-{pid}").into();
-                            let model_fold = self.model.clone();
-                            let model_new = self.model.clone();
-                            let model_ctx_new = self.model.clone();
-                            let model_ctx_close_all = self.model.clone();
-                            let proj_path = project.path.clone();
-                            let proj_missing = project.missing;
-                            let child_count = tabs.len();
-                            let child_rows: Vec<gpui_kit::AnyElement> = if folded {
-                                Vec::new()
-                            } else {
-                                tabs.iter()
-                                    .enumerate()
-                                    .map(|(child_ix, tab)| {
-                                        let row = self
-                                            .render_terminal_row(tab, None, true, Some(pid), cx)
-                                            .into_any_element();
-                                        wrap_parting_slot(
-                                            "sidebar-tab-mt",
-                                            "sidebar-tab-mb",
-                                            u64::from(tab.id),
-                                            child_ix,
-                                            child_count,
-                                            group_target_slot,
-                                            is_group_child_dragging,
-                                            row,
-                                        )
-                                    })
-                                    .collect()
-                            };
-
-                            v_flex()
-                                .w_full()
-                                .gap_0p5()
-                                .when(is_group_self_dragged, |col| col.opacity(0.35))
-                                .child(
-                                    h_flex()
-                                        .id(("sidebar-group", pid))
-                                        .test_support()
-                                        .group(group_name.clone())
-                                        .relative()
-                                        .w_full()
-                                        .px(px(8.0))
-                                        .py(px(6.0))
-                                        .gap(px(8.0))
-                                        .items_center()
-                                        .justify_between()
-                                        .rounded(px(6.0))
-                                        .cursor_pointer()
-                                        .when(is_active_project, |el| {
-                                            el.bg(palette.tint(palette.accent, 0.14))
-                                                .hover(|s| s.bg(palette.tint(palette.accent, 0.20)))
-                                        })
-                                        .when(!is_active_project, |el| {
-                                            el.hover(|s| s.bg(palette.elevated))
-                                        })
-                                        .active(|s| s.bg(palette.element_active))
-                                        .on_drag(group_payload, move |drag, _, _, cx| {
-                                            let _updated =
-                                                shell_for_group_drag.update(cx, |shell, cx| {
-                                                    shell.begin_sidebar_drag(drag, cx);
-                                                });
-                                            let payload = drag.clone();
-                                            cx.new(|_| SidebarDragGhost::new(payload))
-                                        })
-                                        .on_click(move |_, _, cx| {
-                                            model_fold.update(cx, |m, cx| {
-                                                m.toggle_project_fold(pid, cx);
-                                            });
-                                        })
-                                    .context_menu(move |menu, _, _| {
-                                        let m_new = model_ctx_new.clone();
-                                        let m_close = model_ctx_close_all.clone();
-                                        let p_copy = proj_path.clone();
-                                        menu.item(context_menu_item(
-                                            ("ctx-proj-new", pid),
-                                            "New terminal here",
-                                            Some(IconName::Plus),
-                                            true,
-                                            move |_, _, cx| {
-                                                m_new.update(cx, |m, cx| {
-                                                    m.open_terminal_for_project(pid, cx);
-                                                });
-                                            },
-                                        ))
-                                        .separator()
-                                        .item(context_menu_item(
-                                            ("ctx-proj-reveal", pid),
-                                            crate::shared::menu::reveal_label(),
-                                            Some(IconName::ExternalLink),
-                                            true,
-                                            move |_, _, cx| {
-                                                let core = Arc::clone(
-                                                    &crate::bridge::CoreGlobal::read(cx).core,
-                                                );
-                                                cx.background_executor()
-                                                    .spawn(async move {
-                                                        oxide_core::diag::best_effort(
-                                                            "reveal folder",
-                                                            core.reveal_in_finder(pid),
-                                                        );
-                                                    })
-                                                    .detach();
-                                            },
-                                        ))
-                                        .item(context_menu_item(
-                                            ("ctx-proj-copy", pid),
-                                            "Copy path",
-                                            Some(IconName::Copy),
-                                            true,
-                                            move |_, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    p_copy.clone(),
-                                                ));
-                                            },
-                                        ))
-                                        .separator()
-                                        .item(
-                                            context_menu_item(
-                                                ("ctx-proj-close-all", pid),
-                                                "Close all terminals",
-                                                Some(IconName::Close),
-                                                true,
-                                                move |_, window, cx| {
-                                                    m_close.update(cx, |m, cx| {
-                                                        m.request_close_project_terminals(
-                                                            pid, window, cx,
-                                                        );
-                                                    });
-                                                },
-                                            ),
-                                        )
-                                    })
-                                    .occlude(true)
-                                    .when(is_active_project, |el| {
-                                        el.child(
-                                            div()
-                                                .absolute()
-                                                .left_0()
-                                                .top(px(6.0))
-                                                .bottom(px(6.0))
-                                                .w(px(3.0))
-                                                .rounded_r(px(2.0))
-                                                .bg(palette.accent),
-                                        )
-                                    })
-                                    .child(
-                                        h_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .gap(px(8.0))
-                                            .items_center()
-                                            .child(
-                                                Icon::new(LucideIcon::FolderGit2)
-                                                    .size(px(16.0))
-                                                    .flex_shrink_0()
-                                                    .text_color(if is_active_project {
-                                                        palette.text_accent
-                                                    } else if folded {
-                                                        palette.text_disabled
-                                                    } else {
-                                                        palette.text_bright
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(px(14.0))
-                                                    .line_height(px(20.0))
-                                                    .font_semibold()
-                                                    .text_color(palette.text_muted)
-                                                    .when(proj_missing, |d| {
-                                                        d.line_through()
-                                                            .text_color(palette.text_disabled)
-                                                    })
-                                                    .when(!proj_missing && is_active_project, |d| {
-                                                        d.text_color(palette.text_bright)
-                                                    })
-                                                    .child(project.name),
-                                            )
-                                            .when(proj_missing, |row| {
-                                                row.child(
-                                                    Tag::secondary().xsmall().child("MISSING"),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .items_center()
-                                            .when_some(group_status, |row, status| {
-                                                row.child(status_mark(status, pid, &palette))
-                                            })
-                                            .when(folded, |row| {
-                                                row.child(
-                                                    div()
-                                                        .text_size(px(11.0))
-                                                        .text_color(palette.text_disabled)
-                                                        .group_hover(group_name.clone(), |s| {
-                                                            s.opacity(0.0)
-                                                        })
-                                                        .child(format!("{count}")),
-                                                )
-                                            })
-                                            .child(
-                                                div()
-                                                    .opacity(0.0)
-                                                    .group_hover(group_name, |s| s.opacity(1.0))
-                                                    .child(
-                                                        Button::new(("group-new", pid))
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .icon(IconName::Plus)
-                                                            .tooltip("New terminal")
-                                                            .on_click(move |_, _, cx| {
-                                                                cx.stop_propagation();
-                                                                model_new.update(cx, |m, cx| {
-                                                                    m.open_terminal_for_project(
-                                                                        pid, cx,
-                                                                    );
-                                                                });
-                                                            }),
-                                                    ),
-                                            ),
-                                    )
-                                    .when_some(group_drop_flash_gen, |header, gen_id| {
-                                        header.child(render_drop_flash(gen_id, &palette))
-                                    }),
-                            )
-                            .when(!child_rows.is_empty(), |col| {
-                                col.child(
-                                    div()
-                                        .relative()
-                                        .ml(px(14.0))
-                                        .my(px(2.0))
-                                        .pl(px(8.0))
-                                        .border_l_1()
-                                        .border_color(if is_group_child_dragging {
-                                            palette.accent.opacity(0.65)
-                                        } else {
-                                            palette.element_border
-                                        })
-                                        .on_drag_move::<SidebarDragPayload>(cx.listener(
-                                            move |this, ev: &gpui_kit::DragMoveEvent<SidebarDragPayload>, _, cx| {
-                                                this.update_sidebar_drag_group(
-                                                    pid,
-                                                    ev.bounds,
-                                                    ev.event.position,
-                                                    cx,
-                                                );
-                                            },
-                                        ))
-                                        .child(
-                                            v_flex()
-                                                .w_full()
-                                                .gap_0p5()
-                                                .on_children_prepainted(move |bounds, _, _| {
-                                                    if !is_any_drag {
-                                                        layout_cache_group
-                                                            .borrow_mut()
-                                                            .group_spans
-                                                            .insert(pid, spans_from_bounds(&bounds));
-                                                    }
-                                                })
-                                                .children(child_rows),
-                                        )
-                                        .when(is_group_child_dragging, |wrap| {
-                                            wrap.when_some(group_indicator_y, |w, y| {
-                                                w.child(render_drop_indicator(
-                                                    u64::from(pid) + 1,
-                                                    y,
-                                                    group_target_slot.is_some(),
-                                                    &palette,
-                                                ))
-                                            })
-                                        }),
-                                )
-                            })
-                            .into_any_element()
-                        }
-                    };
-                    wrap_parting_slot(
-                        "sidebar-top-mt",
-                        "sidebar-top-mb",
-                        top_key.element_key(),
-                        entry_ix,
-                        entry_count,
-                        top_target_slot,
-                        is_top_dragging,
-                        entry_el,
-                    )
-                })
-                .collect()
-        };
-        let layout_cache_top = Rc::clone(&self.sidebar_layout_cache);
-
-        v_flex()
-            .id("workspace-sidebar")
-            .test_support()
-            .relative()
-            .w(px(width))
-            .h_full()
-            .flex_shrink_0()
-            .bg(cx.theme().sidebar)
-            .text_color(cx.theme().sidebar_foreground)
-            .on_drag_move::<DragSidebarFiles>(move |ev, _, cx| {
-                let top: f32 = ev.bounds.top().into();
-                let height: f32 = ev.bounds.size.height.into();
-                if height <= 0.0 {
-                    return;
-                }
-                let y: f32 = ev.event.position.y.into();
-                let fraction = (top + height - y) / height;
-                model_for_files_drag.update(cx, |m, cx| m.set_files_fraction(Some(fraction), cx));
-            })
-            .child(
-                v_flex()
-                    .id("sidebar-terminals")
-                    .test_support()
-                    .w_full()
-                    .flex_1()
-                    .min_h(px(SIDEBAR_PANE_MIN_HEIGHT))
-                    .child(
-                        div()
-                            .id("sidebar-new-terminal")
-                            .test_support()
-                            .w_full()
-                            .p_3()
-                            .child(
-                                Button::new("sidebar-new-terminal-btn")
-                                    .outline()
-                                    .w_full()
-                                    .h(px(32.0))
-                                    .text_size(px(14.0))
-                                    .font_medium()
-                                    .icon(IconName::Plus)
-                                    .label("New terminal")
-                                    .tooltip(new_tip)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_new_terminal_picker(window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(if sidebar_items.is_empty() {
-                        v_flex()
-                            .flex_1()
-                            .min_h_0()
-                            .px_5()
-                            .py_6()
-                            .gap_2()
-                            .items_start()
-                            .child(
-                                Icon::new(IconName::SquareTerminal)
-                                    .size_5()
-                                    .text_color(palette.text_disabled),
-                            )
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(cx.theme().foreground)
-                                    .child("No terminals"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Open one with New terminal."),
-                            )
-                            .into_any_element()
-                    } else {
-                        v_flex()
-                            .id("sidebar-terminals-list")
-                            .flex_1()
-                            .min_h_0()
-                            .px_2()
-                            .pb_2()
-                            .overflow_y_scrollbar()
-                            .on_drag_move::<SidebarDragPayload>(cx.listener(
-                                |this, ev: &gpui_kit::DragMoveEvent<SidebarDragPayload>, _, cx| {
-                                    this.update_sidebar_drag_viewport(
-                                        ev.bounds,
-                                        ev.event.position,
-                                        cx,
-                                    );
-                                },
-                            ))
-                            .on_drop::<SidebarDragPayload>(cx.listener(|this, drag, _, cx| {
-                                this.commit_sidebar_drag(drag, cx);
-                            }))
-                            .child(
-                                div()
-                                    .relative()
-                                    .w_full()
-                                    .on_drag_move::<SidebarDragPayload>(cx.listener(
-                                        |this,
-                                         ev: &gpui_kit::DragMoveEvent<SidebarDragPayload>,
-                                         _,
-                                         cx| {
-                                            this.update_sidebar_drag_top_level(
-                                                ev.bounds,
-                                                ev.event.position,
-                                                cx,
-                                            );
-                                        },
-                                    ))
-                                    .child(
-                                        v_flex()
-                                            .w_full()
-                                            .gap_0p5()
-                                            .on_children_prepainted(move |bounds, _, _| {
-                                                if !is_any_drag {
-                                                    layout_cache_top.borrow_mut().top_spans =
-                                                        spans_from_bounds(&bounds);
-                                                }
-                                            })
-                                            .children(sidebar_items),
-                                    )
-                                    .when(is_top_dragging, |wrap| {
-                                        wrap.when_some(top_indicator_y, |w, y| {
-                                            w.child(render_drop_indicator(
-                                                0,
-                                                y,
-                                                top_target_slot.is_some(),
-                                                &palette,
-                                            ))
-                                        })
-                                    }),
-                            )
-                            .into_any_element()
-                    }),
-            )
-            .child(
-                div()
-                    .id("sidebar-files")
-                    .test_support()
-                    .relative()
-                    .w_full()
-                    .flex_shrink_0()
-                    .h(relative(files_fraction))
-                    .min_h(px(SIDEBAR_PANE_MIN_HEIGHT))
-                    .border_t_1()
-                    .border_color(palette.border)
-                    .child(
-                        self.files_view
-                            .clone()
-                            .cached(StyleRefinement::default().size_full()),
-                    )
-                    .child(
-                        resize_handle("sidebar-files-resize-handle", Axis::Vertical)
-                            .inside(HandleEdge::Leading)
-                            .on_drag(DragSidebarFiles, |drag, _, _, cx| cx.new(|_| drag.clone()))
-                            .on_double_click(move |_, _, cx| {
-                                model_for_files_reset
-                                    .update(cx, |m, cx| m.set_files_fraction(None, cx));
-                            }),
-                    ),
-            )
-            .child(
-                resize_handle("sidebar-resize-handle", Axis::Horizontal)
-                    .inside(HandleEdge::Trailing)
-                    .on_drag(DragSidebar, |drag, _, _, cx| cx.new(|_| drag.clone()))
-                    .on_double_click(move |_, _, cx| {
-                        model_for_reset.update(cx, |m, cx| m.set_sidebar_width(None, cx));
-                    }),
-            )
     }
 
     /// Tells the model which Terminal is on screen, after this frame, so it can drop its alert.
@@ -2129,6 +1126,7 @@ impl WorkspaceShell {
             return v_flex()
                 .id("empty-terminal-centre")
                 .test_support()
+                .track_focus(&self.empty_terminal_focus_handle)
                 .size_full()
                 .items_center()
                 .justify_center()
@@ -2175,6 +1173,7 @@ impl WorkspaceShell {
         v_flex()
             .id("empty-terminal-centre")
             .test_support()
+            .track_focus(&self.empty_terminal_focus_handle)
             .size_full()
             .items_center()
             .justify_center()
@@ -2468,15 +1467,38 @@ impl WorkspaceShell {
             )
     }
 
-    fn render_right_dock(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_right_dock(
+        &self,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let m = self.model.read(cx);
         let active_tool = m.active_tool;
         let palette = OxideTheme::read(cx).palette;
         let model_issues = self.model.clone();
+        let model_issues_key = self.model.clone();
         let model_prs = self.model.clone();
+        let model_prs_key = self.model.clone();
         let model_reset_tools = self.model.clone();
         let issues_view_reset = self.issues_view.clone();
+        let issues_view_key_reset = self.issues_view.clone();
+        let issues_view_focus = self.issues_view.clone();
         let prs_view_reset = self.prs_view.clone();
+        let prs_view_key_reset = self.prs_view.clone();
+        let prs_view_focus = self.prs_view.clone();
+        let issues_tab_focused = crate::shared::is_keyboard_focus_visible(cx)
+            && self.issues_tab_focus_handle.is_focused(window);
+        let prs_tab_focused = crate::shared::is_keyboard_focus_visible(cx)
+            && self.prs_tab_focus_handle.is_focused(window);
+        let issues_tab_fh_for_prs = self.issues_tab_focus_handle.clone();
+        let prs_tab_fh_for_issues = self.prs_tab_focus_handle.clone();
+        let show_right_dock_ring = crate::shared::is_keyboard_focus_visible(cx)
+            && self.right_dock_keyboard_focus_visible
+            && match active_tool {
+                RightTool::Issues => self.issues_view.read(cx).focus_handle().is_focused(window),
+                RightTool::PullRequests => self.prs_view.read(cx).focus_handle().is_focused(window),
+            };
 
         v_flex()
             .id("workspace-tools-dock")
@@ -2486,6 +1508,25 @@ impl WorkspaceShell {
             .h_full()
             .flex_shrink_0()
             .bg(cx.theme().background)
+            .on_mouse_down(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.right_dock_keyboard_focus_visible {
+                        this.right_dock_keyboard_focus_visible = false;
+                        cx.notify();
+                    }
+                }),
+            )
+            .when(show_right_dock_ring, |dock| {
+                dock.child(
+                    div()
+                        .id("workspace-tools-dock-focus-ring")
+                        .absolute()
+                        .inset_0()
+                        .border_1()
+                        .border_color(palette.focus_ring),
+                )
+            })
             .child(
                 h_flex()
                     .w_full()
@@ -2495,13 +1536,38 @@ impl WorkspaceShell {
                     .bg(cx.theme().tab_bar)
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .child(render_tool_tab(
+                    .child(render_tool_tab_with(
                         "dock-tab-issues",
                         LucideIcon::CircleDot,
                         RightTool::Issues.label(),
                         active_tool == RightTool::Issues,
                         &palette,
                         cx,
+                        Some((
+                            self.issues_tab_focus_handle.clone(),
+                            issues_tab_focused,
+                            Box::new(move |ev: &KeyDownEvent, window, cx| {
+                                match ev.keystroke.key.as_str() {
+                                    "right" | "left" => {
+                                        prs_tab_fh_for_issues.focus(window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                    "enter" | "space" => {
+                                        if active_tool == RightTool::Issues {
+                                            issues_view_key_reset
+                                                .update(cx, |v, cx| v.reset_to_list(cx));
+                                        } else {
+                                            model_issues_key.update(cx, |m, cx| {
+                                                m.select_tool(RightTool::Issues, cx)
+                                            });
+                                        }
+                                        issues_view_focus.update(cx, |v, cx| v.focus(window, cx));
+                                        cx.stop_propagation();
+                                    }
+                                    _ => {}
+                                }
+                            }),
+                        )),
                         move |cx| {
                             if active_tool == RightTool::Issues {
                                 issues_view_reset.update(cx, |v, cx| v.reset_to_list(cx));
@@ -2511,13 +1577,38 @@ impl WorkspaceShell {
                             }
                         },
                     ))
-                    .child(render_tool_tab(
+                    .child(render_tool_tab_with(
                         "dock-tab-prs",
                         LucideIcon::GitPullRequest,
                         RightTool::PullRequests.label(),
                         active_tool == RightTool::PullRequests,
                         &palette,
                         cx,
+                        Some((
+                            self.prs_tab_focus_handle.clone(),
+                            prs_tab_focused,
+                            Box::new(move |ev: &KeyDownEvent, window, cx| {
+                                match ev.keystroke.key.as_str() {
+                                    "left" | "right" => {
+                                        issues_tab_fh_for_prs.focus(window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                    "enter" | "space" => {
+                                        if active_tool == RightTool::PullRequests {
+                                            prs_view_key_reset
+                                                .update(cx, |v, cx| v.reset_to_list(cx));
+                                        } else {
+                                            model_prs_key.update(cx, |m, cx| {
+                                                m.select_tool(RightTool::PullRequests, cx)
+                                            });
+                                        }
+                                        prs_view_focus.update(cx, |v, cx| v.focus(window, cx));
+                                        cx.stop_propagation();
+                                    }
+                                    _ => {}
+                                }
+                            }),
+                        )),
                         move |cx| {
                             if active_tool == RightTool::PullRequests {
                                 prs_view_reset.update(cx, |v, cx| v.reset_to_list(cx));
@@ -2558,6 +1649,8 @@ impl Render for WorkspaceShell {
         if self.sidebar_drag.is_some() && !cx.has_active_drag() {
             self.sidebar_drag = None;
         }
+        self.restore_focus_if_hidden(window, cx);
+        self.sync_sidebar_focus_handles(window, cx);
         let viewport_width: f32 = window.viewport_size().width.into();
         let m = self.model.read(cx);
         let layout = workspace_layout(
@@ -2613,15 +1706,14 @@ impl Render for WorkspaceShell {
         } else {
             "View update instructions in Settings"
         };
-        let settings_view_for_update = self.settings_view.clone();
-        let model_for_update = self.model.clone();
+        let shell_for_update = cx.entity().downgrade();
 
         let ssh_uploads = self.active_ssh_uploads(cx);
         let ssh_upload_popover_open = self.ssh_upload_popover_open && !ssh_uploads.is_empty();
         let shell_for_upload_popover = cx.entity().downgrade();
         let shell_for_cancel_upload = cx.entity().downgrade();
         let model_sidebar = self.model.clone();
-        let model_settings = self.model.clone();
+        let shell_for_settings_toggle = cx.entity().downgrade();
         let model_dock = self.model.clone();
         let model_dismiss = self.model.clone();
         let model_close = self.model.clone();
@@ -2641,14 +1733,31 @@ impl Render for WorkspaceShell {
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_check_for_updates))
             .on_action(cx.listener(Self::on_quick_open))
+            .on_action(cx.listener(Self::on_command_palette))
             .on_action(cx.listener(Self::on_new_terminal))
             .on_action(cx.listener(Self::on_new_terminal_picker))
             .on_action(cx.listener(Self::on_close_terminal))
             .on_action(cx.listener(Self::on_previous_terminal))
             .on_action(cx.listener(Self::on_next_terminal))
+            .on_action(cx.listener(Self::on_next_attention_terminal))
+            .on_action(cx.listener(Self::on_select_terminal_1))
+            .on_action(cx.listener(Self::on_select_terminal_2))
+            .on_action(cx.listener(Self::on_select_terminal_3))
+            .on_action(cx.listener(Self::on_select_terminal_4))
+            .on_action(cx.listener(Self::on_select_terminal_5))
+            .on_action(cx.listener(Self::on_select_terminal_6))
+            .on_action(cx.listener(Self::on_select_terminal_7))
+            .on_action(cx.listener(Self::on_select_terminal_8))
+            .on_action(cx.listener(Self::on_select_terminal_9))
             .on_action(cx.listener(Self::on_open_files))
             .on_action(cx.listener(Self::on_open_issues))
             .on_action(cx.listener(Self::on_open_pull_requests))
+            .on_action(cx.listener(Self::on_focus_next_region))
+            .on_action(cx.listener(Self::on_focus_previous_region))
+            .on_action(cx.listener(Self::on_focus_terminals_view))
+            .on_action(cx.listener(Self::on_focus_terminal_half))
+            .on_action(cx.listener(Self::on_focus_code_half))
+            .on_action(cx.listener(Self::on_toggle_centre_half))
             .on_action(cx.listener(Self::on_save_file))
             .on_action(cx.listener(Self::on_save_all_files))
             .on_action(cx.listener(Self::on_toggle_maximize_half))
@@ -2656,11 +1765,58 @@ impl Render for WorkspaceShell {
             .on_action(cx.listener(Self::on_terminal_zoom_in))
             .on_action(cx.listener(Self::on_terminal_zoom_out))
             .on_action(cx.listener(Self::on_terminal_zoom_reset))
+            .on_action(cx.listener(Self::on_switch_terminal_branch))
+            .on_action(
+                cx.listener(|this, _: &gpui_kit::component::input::Escape, window, cx| {
+                    if let Some((tab_id, _, _)) = this.renaming_tab.take() {
+                        let return_to_sidebar = this.rename_from_sidebar;
+                        this.rename_from_sidebar = false;
+                        if return_to_sidebar {
+                            this.focus_sidebar_item(SidebarFocusItem::Terminal(tab_id), window, cx);
+                        } else {
+                            this.focus_active_terminal(window, cx);
+                        }
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    let terminal_focused = this
+                        .active_terminal_view(cx)
+                        .is_some_and(|tv| tv.read(cx).has_input_focus(window, cx));
+                    if !terminal_focused && !this.model.read(cx).show_settings {
+                        this.restore_workspace_focus(window, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if ev.keystroke.key == "escape" && this.cancel_sidebar_drag(window, cx) {
-                    cx.stop_propagation();
+                if ev.keystroke.key == "escape" {
+                    if this.cancel_sidebar_drag(window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    let terminal_focused = this
+                        .active_terminal_view(cx)
+                        .is_some_and(|tv| tv.read(cx).has_input_focus(window, cx));
+                    if !terminal_focused && !this.model.read(cx).show_settings {
+                        this.restore_workspace_focus(window, cx);
+                        cx.stop_propagation();
+                    }
                 }
             }))
+            .child(
+                gpui_kit::canvas(
+                    |_, _, _| {},
+                    |_, _, window, _| {
+                        window.on_mouse_event(|_: &gpui_kit::MouseDownEvent, phase, _, cx| {
+                            if phase == gpui_kit::DispatchPhase::Capture {
+                                crate::shared::set_keyboard_focus_visible(false, cx);
+                            }
+                        });
+                    },
+                )
+                .size_0(),
+            )
             .child(render_titlebar(
                 TitlebarProps {
                     sidebar_visible,
@@ -2681,8 +1837,10 @@ impl Render for WorkspaceShell {
                     on_toggle_sidebar: Box::new(move |_, cx| {
                         model_sidebar.update(cx, |m, cx| m.toggle_sidebar(cx));
                     }),
-                    on_toggle_settings: Box::new(move |_, cx| {
-                        model_settings.update(cx, |m, cx| m.toggle_settings(cx));
+                    on_toggle_settings: Box::new(move |window, cx| {
+                        let _updated = shell_for_settings_toggle.update(cx, |shell, cx| {
+                            shell.on_open_settings(&OpenSettings, window, cx);
+                        });
                     }),
                     on_toggle_dock: Box::new(move |_, cx| {
                         model_dock.update(cx, |m, cx| m.toggle_tools(cx));
@@ -2701,20 +1859,9 @@ impl Render for WorkspaceShell {
                         });
                     }),
                     on_click_update: Box::new(move |window, cx| {
-                        if update_restart_ready {
-                            updates::restart_to_apply(cx);
-                        } else if update_in_app_allowed {
-                            updates::install_now(cx);
-                        } else {
-                            settings_view_for_update.update(cx, |settings, cx| {
-                                settings.select_section(SettingsSectionId::Updates, window, cx);
-                            });
-                            model_for_update.update(cx, |m, cx| {
-                                if !m.show_settings {
-                                    m.toggle_settings(cx);
-                                }
-                            });
-                        }
+                        let _updated = shell_for_update.update(cx, |shell, cx| {
+                            shell.activate_titlebar_update(window, cx);
+                        });
                     }),
                     on_dismiss_error: Box::new(move |_, cx| {
                         model_dismiss.update(cx, |m, cx| m.dismiss_open_error(cx));
@@ -2752,15 +1899,17 @@ impl Render for WorkspaceShell {
                         }
                     })
                     .when(sidebar_visible, |row| {
-                        row.child(self.render_sidebar(layout.sidebar.value, cx))
+                        row.child(self.render_sidebar(layout.sidebar.value, window, cx))
                     })
                     .child(self.render_centre(centre_width, window, cx))
                     .when(dock_visible, |row| {
-                        row.child(self.render_right_dock(layout.tools.value, cx))
+                        row.child(self.render_right_dock(layout.tools.value, window, cx))
                     }),
             )
     }
 }
+
+type ToolTabKeyHandler = Box<dyn Fn(&KeyDownEvent, &mut Window, &mut App) + 'static>;
 
 fn render_tool_tab(
     id: &'static str,
@@ -2771,8 +1920,23 @@ fn render_tool_tab(
     cx: &App,
     on_select: impl Fn(&mut App) + 'static,
 ) -> impl IntoElement {
+    render_tool_tab_with(id, icon, label, active, palette, cx, None, on_select)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_tool_tab_with(
+    id: &'static str,
+    icon: LucideIcon,
+    label: &'static str,
+    active: bool,
+    palette: &OxidePalette,
+    cx: &App,
+    focus: Option<(FocusHandle, bool, ToolTabKeyHandler)>,
+    on_select: impl Fn(&mut App) + 'static,
+) -> impl IntoElement {
     let element_hover = palette.element_hover;
     let element_active = palette.element_active;
+    let focus_ring = palette.focus_ring;
     h_flex()
         .id(id)
         .test_support()
@@ -2784,6 +1948,13 @@ fn render_tool_tab(
             palette.text_accent
         } else {
             cx.theme().transparent
+        })
+        .when_some(focus, |el, (fh, focused, on_key)| {
+            el.track_focus(&fh)
+                .tab_index(0)
+                .tab_stop(true)
+                .when(focused, |s| s.bg(element_hover).border_color(focus_ring))
+                .on_key_down(move |ev, window, cx| on_key(ev, window, cx))
         })
         .text_sm()
         .font_medium()

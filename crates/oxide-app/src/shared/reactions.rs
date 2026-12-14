@@ -168,6 +168,17 @@ pub fn render_reaction_bar(
                     let prefix = prefix_owned.clone();
                     h_flex()
                         .gap(px(2.0))
+                        .on_key_down(|ev, window, cx| match ev.keystroke.key.as_str() {
+                            "right" | "down" => {
+                                window.focus_next(cx);
+                                cx.stop_propagation();
+                            }
+                            "left" | "up" => {
+                                window.focus_prev(cx);
+                                cx.stop_propagation();
+                            }
+                            _ => {}
+                        })
                         .children(ALL_REACTIONS.iter().enumerate().map(
                             move |(idx, &(content, emoji, label))| {
                                 let already_reacted = reactions_snapshot

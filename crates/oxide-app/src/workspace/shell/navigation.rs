@@ -1,0 +1,379 @@
+//! Window focus landmark model, region cycling, and focus restoration for [`WorkspaceShell`].
+
+use gpui_kit::{App, Context, Window};
+
+use super::WorkspaceShell;
+use crate::shortcuts::{
+    FocusCodeHalf, FocusNextRegion, FocusPreviousRegion, FocusTerminalHalf, FocusTerminalsView,
+    OpenFiles, OpenIssues, OpenPullRequests, ToggleCentreHalf,
+};
+use crate::workspace::model::RightTool;
+use crate::workspace::panel_layout::{LayoutPriority, workspace_layout};
+use crate::workspace::split_layout::{Half, SplitMode, shown_half, split_mode, visible_mode};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FocusLandmark {
+    TerminalsView,
+    FilesView,
+    TerminalHalf,
+    CodeHalf,
+    RightDock,
+    Settings,
+}
+
+impl WorkspaceShell {
+    pub fn restore_terminal_focus_if_unfocused(&self, window: &mut Window, cx: &mut App) {
+        if window.focused(cx).is_none() || self.focus_handle.is_focused(window) {
+            self.focus_active_terminal(window, cx);
+        }
+    }
+
+    fn is_terminal_visible(&self, cx: &App) -> bool {
+        let m = self.model.read(cx);
+        if m.show_settings {
+            return false;
+        }
+        let is_max_code = m
+            .active_code_target()
+            .is_some_and(|t| m.layout_for_target(&t).maximized == Some(Half::Code));
+        !is_max_code
+    }
+
+    pub(super) fn focus_active_terminal(&self, window: &mut Window, cx: &mut App) -> bool {
+        if self.renaming_tab.is_some() || !self.is_terminal_visible(cx) {
+            return false;
+        }
+        let Some(tv) = self.active_terminal_view(cx) else {
+            return false;
+        };
+        tv.update(cx, |v, cx| v.focus_for_input(window, cx));
+        true
+    }
+
+    fn visible_landmarks(&self, window: &Window, cx: &App) -> Vec<FocusLandmark> {
+        let viewport_width: f32 = window.viewport_size().width.into();
+        let m = self.model.read(cx);
+        let layout = workspace_layout(
+            viewport_width,
+            m.sidebar_width,
+            m.tools_width,
+            m.show_tools() && !m.show_settings,
+            m.show_sidebar,
+            LayoutPriority::Tools,
+            false,
+        );
+        let sidebar_w = if layout.sidebar_visible {
+            layout.sidebar.value
+        } else {
+            0.0
+        };
+        let tools_w = if layout.tools_visible {
+            layout.tools.value
+        } else {
+            0.0
+        };
+        let centre_width = (viewport_width - sidebar_w - tools_w).max(0.0);
+
+        let mut landmarks = Vec::new();
+        if layout.sidebar_visible {
+            landmarks.push(FocusLandmark::TerminalsView);
+            landmarks.push(FocusLandmark::FilesView);
+        }
+
+        if m.show_settings {
+            landmarks.push(FocusLandmark::Settings);
+            return landmarks;
+        }
+
+        let terminals_open = self.active_terminal_view(cx).is_some();
+        let code_open = self
+            .active_code_view(cx)
+            .is_some_and(|cv| cv.read(cx).has_open_tabs());
+        let raw_mode = split_mode(terminals_open, code_open);
+        let active_target = m.active_code_target();
+        let layout_for_project = active_target
+            .as_ref()
+            .map(|t| m.layout_for_target(t))
+            .unwrap_or_default();
+        let last_half = active_target
+            .as_ref()
+            .map(|t| m.last_half_for_target(t))
+            .unwrap_or(Half::Terminal);
+        let forced = shown_half(centre_width, layout_for_project.maximized, last_half);
+        let effective_mode = visible_mode(raw_mode, forced);
+
+        if matches!(effective_mode, SplitMode::Terminal | SplitMode::Split) {
+            landmarks.push(FocusLandmark::TerminalHalf);
+        }
+        if matches!(effective_mode, SplitMode::Code | SplitMode::Split) {
+            landmarks.push(FocusLandmark::CodeHalf);
+        }
+        if layout.tools_visible {
+            landmarks.push(FocusLandmark::RightDock);
+        }
+        landmarks
+    }
+
+    fn current_landmark(&self, window: &Window, cx: &App) -> Option<FocusLandmark> {
+        if self.terminals_focus_handle.contains_focused(window, cx) {
+            Some(FocusLandmark::TerminalsView)
+        } else if self
+            .files_view
+            .read(cx)
+            .focus_handle()
+            .contains_focused(window, cx)
+        {
+            Some(FocusLandmark::FilesView)
+        } else if self
+            .settings_view
+            .read(cx)
+            .focus_handle()
+            .contains_focused(window, cx)
+        {
+            Some(FocusLandmark::Settings)
+        } else if self
+            .active_terminal_view(cx)
+            .is_some_and(|tv| tv.read(cx).has_input_focus(window, cx))
+            || self
+                .empty_terminal_focus_handle
+                .contains_focused(window, cx)
+        {
+            Some(FocusLandmark::TerminalHalf)
+        } else if self
+            .active_code_view(cx)
+            .is_some_and(|cv| cv.read(cx).has_focus(window, cx))
+        {
+            Some(FocusLandmark::CodeHalf)
+        } else if self.issues_tab_focus_handle.is_focused(window)
+            || self.prs_tab_focus_handle.is_focused(window)
+            || self
+                .issues_view
+                .read(cx)
+                .focus_handle()
+                .contains_focused(window, cx)
+            || self
+                .prs_view
+                .read(cx)
+                .focus_handle()
+                .contains_focused(window, cx)
+        {
+            Some(FocusLandmark::RightDock)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn focus_landmark(
+        &mut self,
+        landmark: FocusLandmark,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::shared::set_keyboard_focus_visible(true, cx);
+        match landmark {
+            FocusLandmark::TerminalsView => {
+                self.focus_terminals_view_row(window, cx);
+            }
+            FocusLandmark::FilesView => {
+                self.files_view.update(cx, |fv, cx| fv.focus(window, cx));
+            }
+            FocusLandmark::TerminalHalf => {
+                if !self.focus_active_terminal(window, cx) {
+                    self.empty_terminal_focus_handle.focus(window, cx);
+                }
+            }
+            FocusLandmark::CodeHalf => {
+                if let Some(cv) = self.active_code_view(cx) {
+                    cv.update(cx, |v, cx| v.focus(window, cx));
+                }
+            }
+            FocusLandmark::RightDock => {
+                self.right_dock_keyboard_focus_visible = true;
+                match self.model.read(cx).active_tool {
+                    RightTool::Issues => self.issues_view.update(cx, |iv, cx| iv.focus(window, cx)),
+                    RightTool::PullRequests => {
+                        self.prs_view.update(cx, |pv, cx| pv.focus(window, cx))
+                    }
+                }
+            }
+            FocusLandmark::Settings => {
+                self.settings_view.update(cx, |sv, cx| sv.focus(window, cx));
+            }
+        }
+    }
+
+    fn step_landmark(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let landmarks = self.visible_landmarks(window, cx);
+        if landmarks.is_empty() {
+            return;
+        }
+        let target = match self
+            .current_landmark(window, cx)
+            .and_then(|cur| landmarks.iter().position(|&l| l == cur))
+        {
+            Some(idx) => {
+                let len = landmarks.len() as isize;
+                let next = (idx as isize + delta).rem_euclid(len) as usize;
+                landmarks[next]
+            }
+            None => {
+                if delta >= 0 {
+                    landmarks[0]
+                } else {
+                    landmarks[landmarks.len() - 1]
+                }
+            }
+        };
+        self.focus_landmark(target, window, cx);
+    }
+
+    pub(super) fn on_open_files(
+        &mut self,
+        _: &OpenFiles,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.update(cx, |m, cx| {
+            if m.show_settings {
+                m.toggle_settings(cx);
+            }
+            m.show_sidebar(cx);
+        });
+        let files_view = self.files_view.clone();
+        files_view.update(cx, |fv, cx| fv.focus(window, cx));
+    }
+
+    pub(super) fn on_open_issues(
+        &mut self,
+        _: &OpenIssues,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model
+            .update(cx, |m, cx| m.select_tool(RightTool::Issues, cx));
+        self.right_dock_keyboard_focus_visible = true;
+        self.issues_view.update(cx, |iv, cx| iv.focus(window, cx));
+    }
+
+    pub(super) fn on_open_pull_requests(
+        &mut self,
+        _: &OpenPullRequests,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model
+            .update(cx, |m, cx| m.select_tool(RightTool::PullRequests, cx));
+        self.right_dock_keyboard_focus_visible = true;
+        self.prs_view.update(cx, |pv, cx| pv.focus(window, cx));
+    }
+
+    pub(super) fn on_focus_next_region(
+        &mut self,
+        _: &FocusNextRegion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_landmark(1, window, cx);
+    }
+
+    pub(super) fn on_focus_previous_region(
+        &mut self,
+        _: &FocusPreviousRegion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_landmark(-1, window, cx);
+    }
+
+    pub(super) fn on_focus_terminals_view(
+        &mut self,
+        _: &FocusTerminalsView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.update(cx, |m, cx| {
+            if m.show_settings {
+                m.toggle_settings(cx);
+            }
+            m.show_sidebar(cx);
+        });
+        self.focus_terminals_view_row(window, cx);
+    }
+
+    pub(super) fn on_focus_terminal_half(
+        &mut self,
+        _: &FocusTerminalHalf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.update(cx, |m, cx| {
+            if m.show_settings {
+                m.toggle_settings(cx);
+            }
+            m.reveal_terminal_half(cx);
+        });
+        self.focus_landmark(FocusLandmark::TerminalHalf, window, cx);
+    }
+
+    pub(super) fn on_focus_code_half(
+        &mut self,
+        _: &FocusCodeHalf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let code_open = self
+            .active_code_view(cx)
+            .is_some_and(|cv| cv.read(cx).has_open_tabs());
+        if !code_open {
+            return;
+        }
+        self.model.update(cx, |m, cx| {
+            if m.show_settings {
+                m.toggle_settings(cx);
+            }
+            m.reveal_code_half(cx);
+        });
+        self.focus_landmark(FocusLandmark::CodeHalf, window, cx);
+    }
+
+    pub(super) fn on_toggle_centre_half(
+        &mut self,
+        _: &ToggleCentreHalf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let code_open = self
+            .active_code_view(cx)
+            .is_some_and(|cv| cv.read(cx).has_open_tabs());
+        if !code_open {
+            self.on_focus_terminal_half(&FocusTerminalHalf, window, cx);
+            return;
+        }
+        if self.current_landmark(window, cx) == Some(FocusLandmark::CodeHalf) {
+            self.on_focus_terminal_half(&FocusTerminalHalf, window, cx);
+        } else {
+            self.on_focus_code_half(&FocusCodeHalf, window, cx);
+        }
+    }
+
+    pub(super) fn restore_workspace_focus(&self, window: &mut Window, cx: &mut App) {
+        if self.focus_active_terminal(window, cx) {
+            return;
+        }
+        if let Some(cv) = self.active_code_view(cx)
+            && cv.read(cx).has_open_tabs()
+        {
+            cv.update(cx, |v, cx| v.focus(window, cx));
+            return;
+        }
+        self.empty_terminal_focus_handle.focus(window, cx);
+    }
+
+    pub(super) fn restore_focus_if_hidden(&self, window: &mut Window, cx: &mut App) {
+        if let Some(cur) = self.current_landmark(window, cx)
+            && !self.visible_landmarks(window, cx).contains(&cur)
+        {
+            self.restore_workspace_focus(window, cx);
+        }
+    }
+}
