@@ -30,7 +30,7 @@ use oxide_app_lib::shortcuts::{
 use oxide_app_lib::storage::UiStorage;
 use oxide_app_lib::terminal::status::TerminalStatus;
 use oxide_app_lib::theme::{OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
-use oxide_app_lib::workspace::model::{RightTool, WorkspaceModel};
+use oxide_app_lib::workspace::model::{RightTool, RunningProgram, WorkspaceModel};
 use oxide_app_lib::workspace::shell::WorkspaceShell;
 use oxide_app_lib::workspace::split_layout::Half;
 use oxide_app_lib::{init_app, schedule_startup_check};
@@ -11292,6 +11292,63 @@ fn inline_terminal_rename_updates_name_and_restores_focus(cx: &mut TestAppContex
         );
     })
     .expect("update window");
+}
+
+#[gpui_kit::test]
+fn terminal_rename_starts_from_the_title_the_row_shows(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    let tab_id = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let model = shell.read(cx).model().clone();
+            let tab_id = model.read(cx).tabs.first().expect("initial tab").id;
+            model.update(cx, |m, cx| {
+                let running = RunningProgram {
+                    command: "claude".into(),
+                    agent: None,
+                    session: None,
+                };
+                m.set_terminal_running(tab_id, Some(running), cx);
+            });
+            tab_id
+        })
+        .expect("update window");
+    let tab = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let model = shell.read(cx).model().read(cx);
+            model
+                .tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .expect("tab")
+                .clone()
+        })
+    };
+    let start_rename = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            shell.update(cx, |s, cx| s.start_rename_tab(tab_id, window, cx));
+            window.render_frame(cx);
+        })
+        .expect("update window");
+    };
+
+    // Confirming the untouched title keeps the row following the running program.
+    start_rename(cx);
+    cx.simulate_keystrokes(handle, "enter");
+    assert!(!tab(cx).custom_name);
+
+    // Editing starts from the shown title, not from the stored "Terminal <n>".
+    start_rename(cx);
+    cx.simulate_keystrokes(handle, "right x enter");
+    assert_eq!(tab(cx).name, "claudex");
+    assert!(tab(cx).custom_name);
 }
 
 #[gpui_kit::test]

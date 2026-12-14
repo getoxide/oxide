@@ -757,20 +757,20 @@ impl WorkspaceShell {
     }
 
     pub fn start_rename_tab(&mut self, tab_id: u32, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(current_name) = self
+        let Some(shown_title) = self
             .model
             .read(cx)
             .tabs
             .iter()
             .find(|t| t.id == tab_id)
-            .map(|t| t.name.clone())
+            .map(terminal_display_title)
         else {
             return;
         };
-        let len = current_name.len();
+        let len = shown_title.len();
         let input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("Terminal name");
-            s.set_value(current_name, window, cx);
+            s.set_value(shown_title.clone(), window, cx);
             s.set_selected_range(0..len, cx);
             s.focus(window, cx);
             s
@@ -781,8 +781,11 @@ impl WorkspaceShell {
             move |this, state, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { .. } => {
                     let next = state.read(cx).value().to_string();
-                    this.model
-                        .update(cx, |m, cx| m.rename_terminal(tab_id, &next, cx));
+                    // An untouched title is no rename: the row keeps following its program.
+                    if next != shown_title {
+                        this.model
+                            .update(cx, |m, cx| m.rename_terminal(tab_id, &next, cx));
+                    }
                     this.renaming_tab = None;
                     this.focus_active_terminal(window, cx);
                     cx.notify();
