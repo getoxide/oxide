@@ -172,6 +172,10 @@ impl FilesView {
         self.focus_handle.focus(window, cx);
     }
 
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
+    }
+
     /// Follows the selected Terminal: a new Terminal or folder shows that folder from its top;
     /// a command that ends in the same folder reloads what is shown, since it may have changed it.
     pub fn set_terminal(

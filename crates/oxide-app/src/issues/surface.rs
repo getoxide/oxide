@@ -19,10 +19,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, ClipboardItem, Context, Entity, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ListAlignment, ListState, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
-    div, list, px,
+    AnyElement, AppContext as _, ClipboardItem, Context, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment, ListState,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, TestSupportExt as _, Window, div, list, px,
 };
 use oxide_core::{
     GithubAvailability, IssueCloseReason, IssueDetail, IssueEdit, IssueSummary, IssuesState,
@@ -165,6 +165,7 @@ impl IssueDetailCache {
 pub struct IssuesSurface {
     project_id: Option<u32>,
     workspace_model: Entity<WorkspaceModel>,
+    focus_handle: FocusHandle,
     active: bool,
     mode: IssuesMode,
     issue_stack: Vec<u32>,
@@ -325,6 +326,7 @@ impl IssuesSurface {
         Self {
             project_id: None,
             workspace_model,
+            focus_handle: cx.focus_handle(),
             active: false,
             mode: IssuesMode::List,
             issue_stack: Vec::new(),
@@ -395,6 +397,14 @@ impl IssuesSurface {
 
     pub fn set_on_open_pr(&mut self, cb: OpenPrCallback) {
         self.on_open_pr = Some(cb);
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut gpui_kit::App) {
+        self.focus_handle.focus(window, cx);
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
     }
 
     fn list_cache_key(&self, cx: &gpui_kit::App) -> (bool, bool, String) {
@@ -1782,6 +1792,7 @@ impl Render for IssuesSurface {
             return v_flex()
                 .id("issues-surface")
                 .test_support()
+                .track_focus(&self.focus_handle)
                 .size_full()
                 .font_family(surfaces_font)
                 .p_4()
@@ -1818,6 +1829,7 @@ impl Render for IssuesSurface {
             return v_flex()
                 .id("issues-surface")
                 .test_support()
+                .track_focus(&self.focus_handle)
                 .size_full()
                 .font_family(surfaces_font)
                 .p_4()
@@ -1864,6 +1876,7 @@ impl Render for IssuesSurface {
                 v_flex()
                     .id("issues-surface")
                     .test_support()
+                    .track_focus(&self.focus_handle)
                     .size_full()
                     .font_family(surfaces_font)
                     .bg(palette.background)
@@ -2317,6 +2330,7 @@ impl IssuesSurface {
             return v_flex()
                 .id("issues-surface")
                 .test_support()
+                .track_focus(&self.focus_handle)
                 .size_full()
                 .bg(palette.background)
                 .child(
@@ -2553,6 +2567,7 @@ impl IssuesSurface {
         v_flex()
             .id("issues-surface")
             .test_support()
+            .track_focus(&self.focus_handle)
             .size_full()
             .bg(palette.background)
             .child(
@@ -3560,6 +3575,7 @@ impl IssuesSurface {
         v_flex()
             .id("issues-surface")
             .test_support()
+            .track_focus(&self.focus_handle)
             .size_full()
             .bg(palette.background)
             .child(nav)

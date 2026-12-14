@@ -22,10 +22,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, AppContext as _, Bounds, ClipboardItem, Context,
-    Entity, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment, ListState,
-    MouseButton, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, TestSupportExt as _, Window, bounce, canvas, div, ease_in_out,
-    fill, list, px, size,
+    Entity, FocusHandle, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment,
+    ListState, MouseButton, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    bounce, canvas, div, ease_in_out, fill, list, px, size,
 };
 use oxide_core::{
     CheckState, GithubAvailability, IssuesState, MergeMethod, MergeState, PullRequest,
@@ -347,6 +347,7 @@ impl PrDetailCache {
 pub struct PullRequestsSurface {
     project_id: Option<u32>,
     workspace_model: Entity<WorkspaceModel>,
+    focus_handle: FocusHandle,
     active: bool,
     mode: PrMode,
     open_pr_by_project: HashMap<u32, u32>,
@@ -578,6 +579,7 @@ impl PullRequestsSurface {
         Self {
             project_id: None,
             workspace_model,
+            focus_handle: cx.focus_handle(),
             active: false,
             mode: PrMode::List,
             open_pr_by_project: HashMap::new(),
@@ -661,6 +663,14 @@ impl PullRequestsSurface {
 
     pub fn set_on_open_issue(&mut self, cb: OpenIssueCallback) {
         self.on_open_issue = Some(cb);
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut gpui_kit::App) {
+        self.focus_handle.focus(window, cx);
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
     }
 
     fn list_cache_key(&self, cx: &gpui_kit::App) -> (bool, String) {
@@ -2118,6 +2128,7 @@ impl Render for PullRequestsSurface {
             return v_flex()
                 .id("prs-surface")
                 .test_support()
+                .track_focus(&self.focus_handle)
                 .size_full()
                 .font_family(surfaces_font)
                 .p_4()
@@ -2154,6 +2165,7 @@ impl Render for PullRequestsSurface {
             return v_flex()
                 .id("prs-surface")
                 .test_support()
+                .track_focus(&self.focus_handle)
                 .size_full()
                 .font_family(surfaces_font)
                 .p_4()
@@ -2195,6 +2207,7 @@ impl Render for PullRequestsSurface {
                 v_flex()
                     .id("prs-surface")
                     .test_support()
+                    .track_focus(&self.focus_handle)
                     .size_full()
                     .font_family(surfaces_font)
                     .bg(palette.background)
@@ -2603,6 +2616,7 @@ impl PullRequestsSurface {
         v_flex()
             .id("prs-surface")
             .test_support()
+            .track_focus(&self.focus_handle)
             .size_full()
             .bg(palette.background)
             .child(
@@ -3195,6 +3209,7 @@ impl PullRequestsSurface {
         v_flex()
             .id("prs-surface")
             .test_support()
+            .track_focus(&self.focus_handle)
             .size_full()
             .bg(palette.background)
             .child(nav)

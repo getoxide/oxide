@@ -832,6 +832,14 @@ impl SettingsView {
         ));
     }
 
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.focus_handle.focus(window, cx);
+    }
+
+    pub fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
+    }
+
     pub fn select_section(
         &mut self,
         section: SettingsSectionId,
