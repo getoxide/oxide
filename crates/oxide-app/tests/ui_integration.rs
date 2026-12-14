@@ -11914,6 +11914,762 @@ fn middle_click_on_code_tab_closes_it(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui_kit::test]
+fn right_dock_tabs_are_keyboard_focusable_and_switchable(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| m.toggle_tools(cx));
+        window.render_frame(cx);
+        assert!(window.try_find("dock-tab-issues").is_some());
+        assert!(window.try_find("dock-tab-prs").is_some());
+        assert_eq!(
+            window.find("dock-tab-issues").focused(),
+            Some(false),
+            "dock-tab-issues must track focus"
+        );
+        assert_eq!(
+            window.find("dock-tab-prs").focused(),
+            Some(false),
+            "dock-tab-prs must track focus"
+        );
+
+        // Focus dock-tab-issues and verify it is focused.
+        let issues_tab_fh = shell.read(cx).issues_tab_focus_handle().clone();
+        issues_tab_fh.focus(window, cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("dock-tab-issues").focused(), Some(true));
+    })
+    .expect("update window");
+
+    // Right arrow moves focus to dock-tab-prs.
+    cx.simulate_keystrokes(handle, "right");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("dock-tab-prs").focused(),
+            Some(true),
+            "Right arrow must move focus to dock-tab-prs"
+        );
+    })
+    .expect("update window");
+
+    // Enter activates PullRequests tool and focuses PullRequestsSurface.
+    cx.simulate_keystrokes(handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).model().read(cx).active_tool,
+            RightTool::PullRequests,
+            "Enter on dock-tab-prs must select PullRequests"
+        );
+        // Re-focus dock-tab-prs, then Left arrow moves focus back to dock-tab-issues.
+        let prs_tab_fh = shell.read(cx).prs_tab_focus_handle().clone();
+        prs_tab_fh.focus(window, cx);
+        window.render_frame(cx);
+    })
+    .expect("update window");
+
+    // Left arrow moves focus back to dock-tab-issues, Space activates Issues tool.
+    cx.simulate_keystrokes(handle, "left");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("dock-tab-issues").focused(),
+            Some(true),
+            "Left arrow must move focus back to dock-tab-issues"
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "space");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).model().read(cx).active_tool,
+            RightTool::Issues,
+            "Space on dock-tab-issues must select Issues"
+        );
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn titlebar_buttons_are_keyboard_reachable(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.toggle_sidebar(cx);
+            m.open_error = Some("Sample error".to_string());
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        let root_fh = shell.read(cx).focus_handle().clone();
+        root_fh.focus(window, cx);
+        window.render_frame(cx);
+    })
+    .expect("update window");
+
+    let mut reached = std::collections::HashSet::new();
+    for _ in 0..16 {
+        cx.simulate_keystrokes(handle, "tab");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            for id in [
+                "titlebar-show-sidebar",
+                "titlebar-error-dismiss",
+                "titlebar-open-settings",
+                "titlebar-toggle-dock",
+            ] {
+                if window.find(id).focused() == Some(true) {
+                    reached.insert(id);
+                }
+            }
+        })
+        .expect("update window");
+        if reached.len() == 4 {
+            break;
+        }
+    }
+    assert_eq!(
+        reached.len(),
+        4,
+        "Tab traversal must reach all visible titlebar buttons; reached: {reached:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn f6_and_shift_f6_cycle_across_visible_working_regions(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1500., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.open_terminal_for_project(project.id, cx);
+            m.select_tool(RightTool::Issues, cx);
+        });
+        shell.update(cx, |s, cx| {
+            s.open_file_in_project(project.id, "main.rs".to_string(), true, window, cx);
+        });
+    })
+    .expect("update window");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+
+        // Return focus to the active Terminal to start the cycle.
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        tv.update(cx, |v, cx| v.focus_for_input(window, cx));
+        window.render_frame(cx);
+        assert!(tv.read(cx).has_input_focus(window, cx));
+    })
+    .expect("update window");
+
+    // F6: Terminal -> Code -> Issues -> Terminals -> Files -> Terminal.
+    cx.simulate_keystrokes(handle, "f6");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert!(
+            cv.read(cx).has_focus(window, cx),
+            "F6 from Terminal must focus Code half"
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "f6");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("issues-surface").focused(),
+            Some(true),
+            "F6 from Code half must focus active right dock Surface"
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "f6");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("sidebar-terminals").focused(),
+            Some(true),
+            "F6 from Right dock must focus Terminals view"
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "f6");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("files-view").focused(),
+            Some(true),
+            "F6 from Terminals view must focus Files view"
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "f6");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "F6 from Files view must wrap back to Terminal half"
+        );
+    })
+    .expect("update window");
+
+    // Shift+F6 reverses: Terminal -> Files -> Terminals -> Issues -> Code -> Terminal.
+    cx.simulate_keystrokes(handle, "shift-f6");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("files-view").focused(), Some(true));
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "shift-f6");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("sidebar-terminals").focused(), Some(true));
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "shift-f6");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("issues-surface").focused(), Some(true));
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "shift-f6");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert!(cv.read(cx).has_focus(window, cx));
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "shift-f6");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(tv.read(cx).has_input_focus(window, cx));
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn direct_region_shortcuts_expand_hidden_regions_and_toggle_centre_half(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1500., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.open_terminal_for_project(project.id, cx);
+            m.toggle_sidebar(cx); // hide sidebar
+        });
+        shell.update(cx, |s, cx| {
+            s.open_file_in_project(project.id, "main.rs".to_string(), true, window, cx);
+        });
+    })
+    .expect("update window");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!shell.read(cx).model().read(cx).show_sidebar);
+    })
+    .expect("update window");
+
+    // FocusTerminalsView expands hidden sidebar and focuses Terminals view.
+    let mod_shift = if cfg!(target_os = "macos") {
+        "cmd-shift"
+    } else {
+        "ctrl-shift"
+    };
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-u"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(shell.read(cx).model().read(cx).show_sidebar);
+        assert_eq!(window.find("sidebar-terminals").focused(), Some(true));
+    })
+    .expect("update window");
+
+    // Hide sidebar again, OpenFiles expands it and focuses Files view.
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| m.toggle_sidebar(cx));
+        window.render_frame(cx);
+    })
+    .expect("update window");
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-e"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(shell.read(cx).model().read(cx).show_sidebar);
+        assert_eq!(window.find("files-view").focused(), Some(true));
+    })
+    .expect("update window");
+
+    // OpenIssues / OpenPullRequests open right dock and move focus into the Surface.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-i"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(shell.read(cx).model().read(cx).show_tools());
+        assert_eq!(window.find("issues-surface").focused(), Some(true));
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-g"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("prs-surface").focused(), Some(true));
+    })
+    .expect("update window");
+
+    // OpenSettings focuses SettingsView.
+    let mod_comma = if cfg!(target_os = "macos") {
+        "cmd-,"
+    } else {
+        "ctrl-,"
+    };
+    cx.simulate_keystrokes(handle, mod_comma);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(shell.read(cx).model().read(cx).show_settings);
+        assert_eq!(window.find("settings-view").focused(), Some(true));
+    })
+    .expect("update window");
+
+    // Closing Settings restores focus to Terminal.
+    cx.simulate_keystrokes(handle, mod_comma);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!shell.read(cx).model().read(cx).show_settings);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(tv.read(cx).has_input_focus(window, cx));
+    })
+    .expect("update window");
+
+    // Maximize Terminal half -> Code half hidden -> FocusCodeHalf reveals and focuses Code half.
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| m.toggle_maximize_half(Half::Terminal, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-code-half").is_none());
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-d"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-code-half").is_some());
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert!(cv.read(cx).has_focus(window, cx));
+    })
+    .expect("update window");
+
+    // ToggleCentreHalf bounces between Code half and Terminal half.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-r"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(tv.read(cx).has_input_focus(window, cx));
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-r"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert!(cv.read(cx).has_focus(window, cx));
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn narrow_window_switches_centre_half_and_focuses_on_toggle_or_direct_jump(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    // 800px wide with sidebar (~240px) leaves < 720px centre -> narrow-half-switcher active.
+    let (handle, shell) = open_test_window(cx, 800., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| m.open_terminal_for_project(project.id, cx));
+        shell.update(cx, |s, cx| {
+            s.open_file_in_project(project.id, "main.rs".to_string(), true, window, cx);
+        });
+    })
+    .expect("update window");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        // Reset to Terminal half in narrow mode.
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| m.set_last_half(Half::Terminal, cx));
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        tv.update(cx, |v, cx| v.focus_for_input(window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("narrow-half-switcher").is_some());
+        assert!(window.try_find("workspace-code-half").is_none());
+    })
+    .expect("update window");
+
+    let mod_shift = if cfg!(target_os = "macos") {
+        "cmd-shift"
+    } else {
+        "ctrl-shift"
+    };
+
+    // ToggleCentreHalf switches narrow switcher to Code and focuses Code half.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-r"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-code-half").is_some());
+        assert!(window.try_find("workspace-terminal-half").is_none());
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert!(cv.read(cx).has_focus(window, cx));
+    })
+    .expect("update window");
+
+    // FocusTerminalHalf switches narrow switcher back to Terminal and focuses Terminal.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-j"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-terminal-half").is_some());
+        assert!(window.try_find("workspace-code-half").is_none());
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(tv.read(cx).has_input_focus(window, cx));
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn hiding_focused_region_or_closing_last_tab_restores_focus_deterministically(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1500., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| m.open_terminal_for_project(project.id, cx));
+        shell.update(cx, |s, cx| {
+            s.open_file_in_project(project.id, "main.rs".to_string(), true, window, cx);
+        });
+    })
+    .expect("update window");
+    cx.run_until_parked();
+
+    let mod_shift = if cfg!(target_os = "macos") {
+        "cmd-shift"
+    } else {
+        "ctrl-shift"
+    };
+
+    // 1. Focus Files view, then hide sidebar -> focus restores to active Terminal.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-e"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("files-view").focused(), Some(true));
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-b"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!shell.read(cx).model().read(cx).show_sidebar);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "hiding focused sidebar must restore focus to active Terminal"
+        );
+    })
+    .expect("update window");
+
+    // 2. Focus IssuesSurface, then hide right dock -> focus restores to active Terminal.
+    cx.update_window(handle, |_, window, cx| {
+        window.dispatch_action(Box::new(oxide_app_lib::shortcuts::OpenIssues), cx);
+    })
+    .expect("update window");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("issues-surface").focused(), Some(true));
+        window.dispatch_action(Box::new(oxide_app_lib::shortcuts::ToggleTools), cx);
+    })
+    .expect("update window");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!shell.read(cx).model().read(cx).show_tools());
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "hiding focused right dock must restore focus to active Terminal"
+        );
+    })
+    .expect("update window");
+
+    // 3. Focus Code half, then maximize Terminal half -> focus restores to active Terminal.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-d"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert!(cv.read(cx).has_focus(window, cx));
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| m.toggle_maximize_half(Half::Terminal, cx));
+    })
+    .expect("update window");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-code-half").is_none());
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "maximizing Terminal while Code is focused must restore focus to Terminal"
+        );
+    })
+    .expect("update window");
+
+    // 4. Unmaximize, focus Code half, close last file tab -> focus restores to active Terminal.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-d"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert!(cv.read(cx).has_focus(window, cx));
+        cv.update(cx, |v, cx| v.request_close_tab("main.rs", window, cx));
+    })
+    .expect("update window");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("workspace-code-half").is_none());
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "closing last file tab must restore focus to active Terminal"
+        );
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn escape_from_non_terminal_landmark_returns_focus_to_active_terminal(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, false)
+        .expect("restricted mode");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1500., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| m.open_terminal_for_project(project.id, cx));
+        shell.update(cx, |s, cx| {
+            s.open_file_in_project(project.id, "main.rs".to_string(), true, window, cx);
+        });
+    })
+    .expect("update window");
+    cx.run_until_parked();
+
+    let mod_shift = if cfg!(target_os = "macos") {
+        "cmd-shift"
+    } else {
+        "ctrl-shift"
+    };
+
+    for (label, shortcut) in [
+        ("Terminals view", format!("{mod_shift}-u")),
+        ("Files view", format!("{mod_shift}-e")),
+        ("Pull requests surface", format!("{mod_shift}-g")),
+        ("Code half", format!("{mod_shift}-d")),
+    ] {
+        cx.simulate_keystrokes(handle, &shortcut);
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let tv = shell
+                .read(cx)
+                .active_terminal_view(cx)
+                .expect("terminal view");
+            assert!(
+                !tv.read(cx).has_input_focus(window, cx),
+                "{label} should have taken focus away from Terminal"
+            );
+        })
+        .expect("update window");
+
+        cx.simulate_keystrokes(handle, "escape");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let tv = shell
+                .read(cx)
+                .active_terminal_view(cx)
+                .expect("terminal view");
+            assert!(
+                tv.read(cx).has_input_focus(window, cx),
+                "Escape from {label} must return focus to active Terminal"
+            );
+        })
+        .expect("update window");
+    }
+
+    // Also verify Escape from dock tab returns focus to active Terminal.
+    cx.update_window(handle, |_, window, cx| {
+        let tab_fh = shell.read(cx).issues_tab_focus_handle().clone();
+        tab_fh.focus(window, cx);
+        window.render_frame(cx);
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "Escape from dock tab must return focus to active Terminal"
+        );
+    })
+    .expect("update window");
+}
+
 fn press_key(cx: &mut TestAppContext, handle: gpui_kit::AnyWindowHandle, key: &'static str) {
     let keystroke = gpui_kit::Keystroke::parse(key).expect("parse keystroke");
     cx.update_window(handle, |_, window, cx| {

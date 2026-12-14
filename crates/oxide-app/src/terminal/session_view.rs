@@ -3701,53 +3701,40 @@ impl TerminalSessionView {
             return;
         }
 
-        // Let active Terminal zoom shortcuts reach GPUI's keybinding dispatcher instead of
-        // `translate_pty_key` (on Windows/Linux Ctrl+- would otherwise be swallowed as 0x1f).
+        // Let active Global/Terminal shortcuts (e.g. F6, Mod+Shift+..., Terminal zoom, New
+        // Terminal) reach GPUI's keybinding dispatcher instead of `translate_pty_key`.
         if let Some(shortcuts) = cx.try_global::<ShortcutsGlobal>() {
             let is_mac = cfg!(target_os = "macos");
-            let matches_zoom = [
-                ShortcutActionId::TerminalZoomIn,
-                ShortcutActionId::TerminalZoomOut,
-                ShortcutActionId::TerminalZoomReset,
-            ]
-            .into_iter()
-            .any(|id| {
-                ParsedShortcut::parse(shortcuts.binding(id)).is_some_and(|mut parsed| {
-                    if parsed.matches_keystroke(&event.keystroke, is_mac) {
-                        return true;
-                    }
-                    if id == ShortcutActionId::TerminalZoomIn && parsed.key == "+" && !parsed.shift
-                    {
-                        for (alt_key, alt_shift) in [("=", false), ("=", true), ("+", true)] {
-                            parsed.key = alt_key.to_string();
-                            parsed.shift = alt_shift;
-                            if parsed.matches_keystroke(&event.keystroke, is_mac) {
-                                return true;
+            let matches_shortcut = crate::shortcuts::SHORTCUT_SPECS
+                .iter()
+                .filter(|spec| spec.scope != crate::shortcuts::ShortcutScope::Code)
+                .any(|spec| {
+                    ParsedShortcut::parse(shortcuts.binding(spec.id)).is_some_and(|mut parsed| {
+                        let allowed_in_terminal = !parsed.is_terminal_conflict(is_mac)
+                            || shortcuts.is_explicit_override(spec.id)
+                            || spec.id == ShortcutActionId::NewTerminalPicker;
+                        if !allowed_in_terminal {
+                            return false;
+                        }
+                        if parsed.matches_keystroke(&event.keystroke, is_mac) {
+                            return true;
+                        }
+                        if spec.id == ShortcutActionId::TerminalZoomIn
+                            && parsed.key == "+"
+                            && !parsed.shift
+                        {
+                            for (alt_key, alt_shift) in [("=", false), ("=", true), ("+", true)] {
+                                parsed.key = alt_key.to_string();
+                                parsed.shift = alt_shift;
+                                if parsed.matches_keystroke(&event.keystroke, is_mac) {
+                                    return true;
+                                }
                             }
                         }
-                    }
-                    false
-                })
-            });
-            if matches_zoom {
-                return;
-            }
-        }
-
-        // Let the New Terminal and Switch Branch shortcuts reach GPUI's keybinding dispatcher
-        // instead of `translate_pty_key` (on Windows/Linux Ctrl+N would otherwise be swallowed as 0x0e).
-        if let Some(shortcuts) = cx.try_global::<ShortcutsGlobal>() {
-            let is_mac = cfg!(target_os = "macos");
-            let matches_workspace_action = [
-                ShortcutActionId::NewTerminalPicker,
-                ShortcutActionId::SwitchTerminalBranch,
-            ]
-            .into_iter()
-            .any(|id| {
-                ParsedShortcut::parse(shortcuts.binding(id))
-                    .is_some_and(|parsed| parsed.matches_keystroke(&event.keystroke, is_mac))
-            });
-            if matches_workspace_action {
+                        false
+                    })
+                });
+            if matches_shortcut {
                 return;
             }
         }
@@ -10247,5 +10234,45 @@ mod tests {
         ]
         .concat();
         assert_eq!(captured, expected);
+    }
+
+    #[gpui_kit::test]
+    async fn terminal_priority_delivers_navigation_and_control_bytes_with_global_shortcuts_active(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+        window.update(|_, cx| {
+            crate::shortcuts::apply_keybindings_and_menus(cx);
+        });
+        let writes = attach_write_sink(&view, window);
+
+        view.update_in(window, |v, window, cx| {
+            start_block(v, "vim", cx);
+            v.focus_handle.focus(window, cx);
+        });
+        window.run_until_parked();
+        oxide_core::LockExt::lock_recover(&*writes).clear();
+
+        // Tab, Shift+Tab, Escape, arrows, and bare Ctrl+<letter> reach the PTY directly.
+        window.simulate_keystrokes("tab shift-tab escape up down left right ctrl-a ctrl-c ctrl-e");
+        window.run_until_parked();
+        assert_eq!(
+            oxide_core::LockExt::lock_recover(&*writes).concat(),
+            b"\t\x1b[Z\x1b\x1b[A\x1b[B\x1b[D\x1b[C\x01\x03\x05"
+        );
+        oxide_core::LockExt::lock_recover(&*writes).clear();
+
+        // F6 / Shift+F6 / Mod+Shift+J do not leak bytes into the PTY.
+        let mod_shift = if cfg!(target_os = "macos") {
+            "cmd-shift"
+        } else {
+            "ctrl-shift"
+        };
+        window.simulate_keystrokes(&format!("f6 shift-f6 {mod_shift}-j"));
+        window.run_until_parked();
+        assert!(
+            oxide_core::LockExt::lock_recover(&*writes).is_empty(),
+            "landmark navigation shortcuts must not write bytes to the PTY"
+        );
     }
 }

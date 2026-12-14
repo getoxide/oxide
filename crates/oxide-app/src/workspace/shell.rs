@@ -39,11 +39,13 @@ use crate::pull_requests::surface::PullRequestsSurface;
 use crate::settings::view::{SettingsSectionId, SettingsView};
 use crate::shared::menu::context_menu_item;
 use crate::shortcuts::{
-    CheckForUpdates, CloseTerminal, NewTerminal, NewTerminalPicker as NewTerminalPickerAction,
-    NextTerminal, OpenFiles, OpenIssues, OpenPullRequests, OpenSettings, PreviousTerminal,
-    QuickOpen, Quit, SaveAllFiles, SaveFile, ShortcutActionId, ShortcutsGlobal,
-    SwitchTerminalBranch, TerminalZoomIn, TerminalZoomOut, TerminalZoomReset, ToggleMaximizeHalf,
-    ToggleSidebar, ToggleTools, WORKSPACE_CONTEXT,
+    CheckForUpdates, CloseTerminal, FocusCodeHalf, FocusNextRegion, FocusPreviousRegion,
+    FocusTerminalHalf, FocusTerminalsView, NewTerminal,
+    NewTerminalPicker as NewTerminalPickerAction, NextTerminal, OpenFiles, OpenIssues,
+    OpenPullRequests, OpenSettings, PreviousTerminal, QuickOpen, Quit, SaveAllFiles, SaveFile,
+    ShortcutActionId, ShortcutsGlobal, SwitchTerminalBranch, TerminalZoomIn, TerminalZoomOut,
+    TerminalZoomReset, ToggleCentreHalf, ToggleMaximizeHalf, ToggleSidebar, ToggleTools,
+    WORKSPACE_CONTEXT,
 };
 use crate::terminal::session_view::{
     GhPrCommandFinished, SshUploadChanged, SshUploadStatusSnapshot, TerminalSessionView,
@@ -118,6 +120,16 @@ struct LastSyncedChildren {
     is_max_code: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusLandmark {
+    TerminalsView,
+    FilesView,
+    TerminalHalf,
+    CodeHalf,
+    RightDock,
+    Settings,
+}
+
 /// Main window shell coordinating the titlebar, sidebar, centre workbench, and right tools dock.
 pub struct WorkspaceShell {
     model: Entity<WorkspaceModel>,
@@ -139,6 +151,10 @@ pub struct WorkspaceShell {
     last_synced: Option<LastSyncedChildren>,
     auto_start_terminals: bool,
     focus_handle: FocusHandle,
+    terminals_focus_handle: FocusHandle,
+    empty_terminal_focus_handle: FocusHandle,
+    issues_tab_focus_handle: FocusHandle,
+    prs_tab_focus_handle: FocusHandle,
     _drop_task: Option<gpui_kit::Task<()>>,
     /// Saves the window placement once it stops changing (see [`Self::schedule_window_save`]).
     _window_save_task: Option<gpui_kit::Task<()>>,
@@ -160,6 +176,10 @@ impl WorkspaceShell {
     fn build(auto_start_terminals: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = cx.new(WorkspaceModel::new);
         let focus_handle = cx.focus_handle();
+        let terminals_focus_handle = cx.focus_handle();
+        let empty_terminal_focus_handle = cx.focus_handle();
+        let issues_tab_focus_handle = cx.focus_handle();
+        let prs_tab_focus_handle = cx.focus_handle();
         let update_model = UpdatesGlobal::read(cx).model.clone();
 
         let shell_weak = cx.entity().downgrade();
@@ -314,6 +334,10 @@ impl WorkspaceShell {
             last_synced: None,
             auto_start_terminals,
             focus_handle,
+            terminals_focus_handle,
+            empty_terminal_focus_handle,
+            issues_tab_focus_handle,
+            prs_tab_focus_handle,
             _drop_task: drop_task,
             _window_save_task: None,
             window_handle,
@@ -369,9 +393,30 @@ impl WorkspaceShell {
         &self.focus_handle
     }
 
+    pub fn issues_view(&self) -> &Entity<IssuesSurface> {
+        &self.issues_view
+    }
+
+    pub fn prs_view(&self) -> &Entity<PullRequestsSurface> {
+        &self.prs_view
+    }
+
+    pub fn issues_tab_focus_handle(&self) -> &FocusHandle {
+        &self.issues_tab_focus_handle
+    }
+
+    pub fn prs_tab_focus_handle(&self) -> &FocusHandle {
+        &self.prs_tab_focus_handle
+    }
+
     pub fn active_terminal_view(&self, cx: &App) -> Option<Entity<TerminalSessionView>> {
         let tab_id = self.model.read(cx).selected_tab_id?;
         self.terminal_views.get(&tab_id).cloned()
+    }
+
+    pub fn active_code_view(&self, cx: &App) -> Option<Entity<CodeWorkbenchView>> {
+        let target = self.model.read(cx).active_code_target()?;
+        self.code_views.get(&target).cloned()
     }
 
     fn is_terminal_visible(&self, cx: &App) -> bool {
@@ -394,6 +439,172 @@ impl WorkspaceShell {
         };
         tv.update(cx, |v, cx| v.focus_for_input(window, cx));
         true
+    }
+
+    fn visible_landmarks(&self, window: &Window, cx: &App) -> Vec<FocusLandmark> {
+        let viewport_width: f32 = window.viewport_size().width.into();
+        let m = self.model.read(cx);
+        let layout = workspace_layout(
+            viewport_width,
+            m.sidebar_width,
+            m.tools_width,
+            m.show_tools() && !m.show_settings,
+            m.show_sidebar,
+            LayoutPriority::Tools,
+            false,
+        );
+        let sidebar_w = if layout.sidebar_visible {
+            layout.sidebar.value
+        } else {
+            0.0
+        };
+        let tools_w = if layout.tools_visible {
+            layout.tools.value
+        } else {
+            0.0
+        };
+        let centre_width = (viewport_width - sidebar_w - tools_w).max(0.0);
+
+        let mut landmarks = Vec::new();
+        if layout.sidebar_visible {
+            landmarks.push(FocusLandmark::TerminalsView);
+            landmarks.push(FocusLandmark::FilesView);
+        }
+
+        if m.show_settings {
+            landmarks.push(FocusLandmark::Settings);
+            return landmarks;
+        }
+
+        let terminals_open = self.active_terminal_view(cx).is_some();
+        let code_open = self
+            .active_code_view(cx)
+            .is_some_and(|cv| cv.read(cx).has_open_tabs());
+        let raw_mode = split_mode(terminals_open, code_open);
+        let active_target = m.active_code_target();
+        let layout_for_project = active_target
+            .as_ref()
+            .map(|t| m.layout_for_target(t))
+            .unwrap_or_default();
+        let last_half = active_target
+            .as_ref()
+            .map(|t| m.last_half_for_target(t))
+            .unwrap_or(Half::Terminal);
+        let forced = shown_half(centre_width, layout_for_project.maximized, last_half);
+        let effective_mode = visible_mode(raw_mode, forced);
+
+        if matches!(effective_mode, SplitMode::Terminal | SplitMode::Split) {
+            landmarks.push(FocusLandmark::TerminalHalf);
+        }
+        if matches!(effective_mode, SplitMode::Code | SplitMode::Split) {
+            landmarks.push(FocusLandmark::CodeHalf);
+        }
+        if layout.tools_visible {
+            landmarks.push(FocusLandmark::RightDock);
+        }
+        landmarks
+    }
+
+    fn current_landmark(&self, window: &Window, cx: &App) -> Option<FocusLandmark> {
+        if self.terminals_focus_handle.contains_focused(window, cx) {
+            Some(FocusLandmark::TerminalsView)
+        } else if self
+            .files_view
+            .read(cx)
+            .focus_handle()
+            .contains_focused(window, cx)
+        {
+            Some(FocusLandmark::FilesView)
+        } else if self
+            .settings_view
+            .read(cx)
+            .focus_handle()
+            .contains_focused(window, cx)
+        {
+            Some(FocusLandmark::Settings)
+        } else if self
+            .active_terminal_view(cx)
+            .is_some_and(|tv| tv.read(cx).has_input_focus(window, cx))
+            || self
+                .empty_terminal_focus_handle
+                .contains_focused(window, cx)
+        {
+            Some(FocusLandmark::TerminalHalf)
+        } else if self
+            .active_code_view(cx)
+            .is_some_and(|cv| cv.read(cx).has_focus(window, cx))
+        {
+            Some(FocusLandmark::CodeHalf)
+        } else if self.issues_tab_focus_handle.is_focused(window)
+            || self.prs_tab_focus_handle.is_focused(window)
+            || self
+                .issues_view
+                .read(cx)
+                .focus_handle()
+                .contains_focused(window, cx)
+            || self
+                .prs_view
+                .read(cx)
+                .focus_handle()
+                .contains_focused(window, cx)
+        {
+            Some(FocusLandmark::RightDock)
+        } else {
+            None
+        }
+    }
+
+    fn focus_landmark(&self, landmark: FocusLandmark, window: &mut Window, cx: &mut App) {
+        match landmark {
+            FocusLandmark::TerminalsView => {
+                self.terminals_focus_handle.focus(window, cx);
+            }
+            FocusLandmark::FilesView => {
+                self.files_view.update(cx, |fv, cx| fv.focus(window, cx));
+            }
+            FocusLandmark::TerminalHalf => {
+                if !self.focus_active_terminal(window, cx) {
+                    self.empty_terminal_focus_handle.focus(window, cx);
+                }
+            }
+            FocusLandmark::CodeHalf => {
+                if let Some(cv) = self.active_code_view(cx) {
+                    cv.update(cx, |v, cx| v.focus(window, cx));
+                }
+            }
+            FocusLandmark::RightDock => match self.model.read(cx).active_tool {
+                RightTool::Issues => self.issues_view.update(cx, |iv, cx| iv.focus(window, cx)),
+                RightTool::PullRequests => self.prs_view.update(cx, |pv, cx| pv.focus(window, cx)),
+            },
+            FocusLandmark::Settings => {
+                self.settings_view.update(cx, |sv, cx| sv.focus(window, cx));
+            }
+        }
+    }
+
+    fn step_landmark(&self, delta: isize, window: &mut Window, cx: &mut App) {
+        let landmarks = self.visible_landmarks(window, cx);
+        if landmarks.is_empty() {
+            return;
+        }
+        let target = match self
+            .current_landmark(window, cx)
+            .and_then(|cur| landmarks.iter().position(|&l| l == cur))
+        {
+            Some(idx) => {
+                let len = landmarks.len() as isize;
+                let next = (idx as isize + delta).rem_euclid(len) as usize;
+                landmarks[next]
+            }
+            None => {
+                if delta >= 0 {
+                    landmarks[0]
+                } else {
+                    landmarks[landmarks.len() - 1]
+                }
+            }
+        };
+        self.focus_landmark(target, window, cx);
     }
 
     pub fn open_file_in_project(
@@ -622,6 +833,7 @@ impl WorkspaceShell {
     }
 
     fn sync_children(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore_focus_if_hidden(window, cx);
         self.sync_files_view(cx);
         let (
             tab_ids,
@@ -806,8 +1018,16 @@ impl WorkspaceShell {
         self.model.update(cx, |m, cx| m.toggle_tools(cx));
     }
 
-    fn on_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
-        self.model.update(cx, |m, cx| m.toggle_settings(cx));
+    fn on_open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        let opened = self.model.update(cx, |m, cx| {
+            m.toggle_settings(cx);
+            m.show_settings
+        });
+        if opened {
+            self.settings_view.update(cx, |sv, cx| sv.focus(window, cx));
+        } else {
+            self.restore_workspace_focus(window, cx);
+        }
     }
 
     fn on_check_for_updates(
@@ -891,24 +1111,141 @@ impl WorkspaceShell {
     }
 
     fn on_open_files(&mut self, _: &OpenFiles, window: &mut Window, cx: &mut Context<Self>) {
-        self.model.update(cx, |m, cx| m.show_sidebar(cx));
+        self.model.update(cx, |m, cx| {
+            if m.show_settings {
+                m.toggle_settings(cx);
+            }
+            m.show_sidebar(cx);
+        });
         let files_view = self.files_view.clone();
         files_view.update(cx, |fv, cx| fv.focus(window, cx));
     }
 
-    fn on_open_issues(&mut self, _: &OpenIssues, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_open_issues(&mut self, _: &OpenIssues, window: &mut Window, cx: &mut Context<Self>) {
         self.model
             .update(cx, |m, cx| m.select_tool(RightTool::Issues, cx));
+        self.issues_view.update(cx, |iv, cx| iv.focus(window, cx));
     }
 
     fn on_open_pull_requests(
         &mut self,
         _: &OpenPullRequests,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.model
             .update(cx, |m, cx| m.select_tool(RightTool::PullRequests, cx));
+        self.prs_view.update(cx, |pv, cx| pv.focus(window, cx));
+    }
+
+    fn on_focus_next_region(
+        &mut self,
+        _: &FocusNextRegion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_landmark(1, window, cx);
+    }
+
+    fn on_focus_previous_region(
+        &mut self,
+        _: &FocusPreviousRegion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_landmark(-1, window, cx);
+    }
+
+    fn on_focus_terminals_view(
+        &mut self,
+        _: &FocusTerminalsView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.update(cx, |m, cx| {
+            if m.show_settings {
+                m.toggle_settings(cx);
+            }
+            m.show_sidebar(cx);
+        });
+        self.terminals_focus_handle.focus(window, cx);
+    }
+
+    fn on_focus_terminal_half(
+        &mut self,
+        _: &FocusTerminalHalf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.model.update(cx, |m, cx| {
+            if m.show_settings {
+                m.toggle_settings(cx);
+            }
+            m.reveal_terminal_half(cx);
+        });
+        self.focus_landmark(FocusLandmark::TerminalHalf, window, cx);
+    }
+
+    fn on_focus_code_half(
+        &mut self,
+        _: &FocusCodeHalf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let code_open = self
+            .active_code_view(cx)
+            .is_some_and(|cv| cv.read(cx).has_open_tabs());
+        if !code_open {
+            return;
+        }
+        self.model.update(cx, |m, cx| {
+            if m.show_settings {
+                m.toggle_settings(cx);
+            }
+            m.reveal_code_half(cx);
+        });
+        self.focus_landmark(FocusLandmark::CodeHalf, window, cx);
+    }
+
+    fn on_toggle_centre_half(
+        &mut self,
+        _: &ToggleCentreHalf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let code_open = self
+            .active_code_view(cx)
+            .is_some_and(|cv| cv.read(cx).has_open_tabs());
+        if !code_open {
+            self.on_focus_terminal_half(&FocusTerminalHalf, window, cx);
+            return;
+        }
+        if self.current_landmark(window, cx) == Some(FocusLandmark::CodeHalf) {
+            self.on_focus_terminal_half(&FocusTerminalHalf, window, cx);
+        } else {
+            self.on_focus_code_half(&FocusCodeHalf, window, cx);
+        }
+    }
+
+    fn restore_workspace_focus(&self, window: &mut Window, cx: &mut App) {
+        if self.focus_active_terminal(window, cx) {
+            return;
+        }
+        if let Some(cv) = self.active_code_view(cx)
+            && cv.read(cx).has_open_tabs()
+        {
+            cv.update(cx, |v, cx| v.focus(window, cx));
+            return;
+        }
+        self.empty_terminal_focus_handle.focus(window, cx);
+    }
+
+    fn restore_focus_if_hidden(&self, window: &mut Window, cx: &mut App) {
+        if let Some(cur) = self.current_landmark(window, cx)
+            && !self.visible_landmarks(window, cx).contains(&cur)
+        {
+            self.restore_workspace_focus(window, cx);
+        }
     }
 
     fn on_save_file(&mut self, _: &SaveFile, window: &mut Window, cx: &mut Context<Self>) {
@@ -1968,6 +2305,7 @@ impl WorkspaceShell {
                 v_flex()
                     .id("sidebar-terminals")
                     .test_support()
+                    .track_focus(&self.terminals_focus_handle)
                     .w_full()
                     .flex_1()
                     .min_h(px(SIDEBAR_PANE_MIN_HEIGHT))
@@ -2135,6 +2473,7 @@ impl WorkspaceShell {
             return v_flex()
                 .id("empty-terminal-centre")
                 .test_support()
+                .track_focus(&self.empty_terminal_focus_handle)
                 .size_full()
                 .items_center()
                 .justify_center()
@@ -2181,6 +2520,7 @@ impl WorkspaceShell {
         v_flex()
             .id("empty-terminal-centre")
             .test_support()
+            .track_focus(&self.empty_terminal_focus_handle)
             .size_full()
             .items_center()
             .justify_center()
@@ -2474,15 +2814,30 @@ impl WorkspaceShell {
             )
     }
 
-    fn render_right_dock(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_right_dock(
+        &self,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let m = self.model.read(cx);
         let active_tool = m.active_tool;
         let palette = OxideTheme::read(cx).palette;
         let model_issues = self.model.clone();
+        let model_issues_key = self.model.clone();
         let model_prs = self.model.clone();
+        let model_prs_key = self.model.clone();
         let model_reset_tools = self.model.clone();
         let issues_view_reset = self.issues_view.clone();
+        let issues_view_key_reset = self.issues_view.clone();
+        let issues_view_focus = self.issues_view.clone();
         let prs_view_reset = self.prs_view.clone();
+        let prs_view_key_reset = self.prs_view.clone();
+        let prs_view_focus = self.prs_view.clone();
+        let issues_tab_focused = self.issues_tab_focus_handle.is_focused(window);
+        let prs_tab_focused = self.prs_tab_focus_handle.is_focused(window);
+        let issues_tab_fh_for_prs = self.issues_tab_focus_handle.clone();
+        let prs_tab_fh_for_issues = self.prs_tab_focus_handle.clone();
 
         v_flex()
             .id("workspace-tools-dock")
@@ -2503,71 +2858,153 @@ impl WorkspaceShell {
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(
-                        h_flex()
-                            .id("dock-tab-issues")
-                            .test_support()
-                            .gap_1p5()
+                        div()
+                            .relative()
+                            .flex()
                             .items_center()
-                            .cursor_pointer()
                             .border_b_2()
                             .border_color(if active_tool == RightTool::Issues {
                                 palette.text_accent
                             } else {
                                 cx.theme().transparent
                             })
-                            .text_sm()
-                            .font_medium()
-                            .text_color(if active_tool == RightTool::Issues {
-                                palette.text_bright
-                            } else {
-                                cx.theme().muted_foreground
-                            })
-                            .hover(|s| s.text_color(cx.theme().foreground))
-                            .active(|s| s.opacity(0.7))
-                            .on_click(move |_, _, cx| {
-                                if active_tool == RightTool::Issues {
-                                    issues_view_reset.update(cx, |v, cx| v.reset_to_list(cx));
-                                } else {
-                                    model_issues
-                                        .update(cx, |m, cx| m.select_tool(RightTool::Issues, cx));
-                                }
-                            })
-                            .child(Icon::new(LucideIcon::CircleDot).size(px(16.0)))
-                            .child(RightTool::Issues.label()),
+                            .child(
+                                h_flex()
+                                    .id("dock-tab-issues")
+                                    .test_support()
+                                    .track_focus(&self.issues_tab_focus_handle)
+                                    .tab_index(0)
+                                    .tab_stop(true)
+                                    .px_1p5()
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(if issues_tab_focused {
+                                        palette.focus_ring
+                                    } else {
+                                        cx.theme().transparent
+                                    })
+                                    .gap_1p5()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(if active_tool == RightTool::Issues {
+                                        palette.text_bright
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .hover(|s| s.text_color(cx.theme().foreground))
+                                    .active(|s| s.opacity(0.7))
+                                    .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                                        match ev.keystroke.key.as_str() {
+                                            "right" | "left" => {
+                                                prs_tab_fh_for_issues.focus(window, cx);
+                                                cx.stop_propagation();
+                                            }
+                                            "enter" | "space" => {
+                                                if active_tool == RightTool::Issues {
+                                                    issues_view_key_reset
+                                                        .update(cx, |v, cx| v.reset_to_list(cx));
+                                                } else {
+                                                    model_issues_key.update(cx, |m, cx| {
+                                                        m.select_tool(RightTool::Issues, cx)
+                                                    });
+                                                }
+                                                issues_view_focus
+                                                    .update(cx, |v, cx| v.focus(window, cx));
+                                                cx.stop_propagation();
+                                            }
+                                            _ => {}
+                                        }
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        if active_tool == RightTool::Issues {
+                                            issues_view_reset
+                                                .update(cx, |v, cx| v.reset_to_list(cx));
+                                        } else {
+                                            model_issues.update(cx, |m, cx| {
+                                                m.select_tool(RightTool::Issues, cx)
+                                            });
+                                        }
+                                    })
+                                    .child(Icon::new(LucideIcon::CircleDot).size(px(16.0)))
+                                    .child(RightTool::Issues.label()),
+                            ),
                     )
                     .child(
-                        h_flex()
-                            .id("dock-tab-prs")
-                            .test_support()
-                            .gap_1p5()
+                        div()
+                            .relative()
+                            .flex()
                             .items_center()
-                            .cursor_pointer()
                             .border_b_2()
                             .border_color(if active_tool == RightTool::PullRequests {
                                 palette.text_accent
                             } else {
                                 cx.theme().transparent
                             })
-                            .text_sm()
-                            .font_medium()
-                            .text_color(if active_tool == RightTool::PullRequests {
-                                palette.text_bright
-                            } else {
-                                cx.theme().muted_foreground
-                            })
-                            .hover(|s| s.text_color(cx.theme().foreground))
-                            .active(|s| s.opacity(0.7))
-                            .on_click(move |_, _, cx| {
-                                if active_tool == RightTool::PullRequests {
-                                    prs_view_reset.update(cx, |v, cx| v.reset_to_list(cx));
-                                } else {
-                                    model_prs.update(cx, |m, cx| {
-                                        m.select_tool(RightTool::PullRequests, cx)
-                                    });
-                                }
-                            })
-                            .child(Icon::new(LucideIcon::GitPullRequest).size(px(16.0)))
-                            .child(RightTool::PullRequests.label()),
+                            .child(
+                                h_flex()
+                                    .id("dock-tab-prs")
+                                    .test_support()
+                                    .track_focus(&self.prs_tab_focus_handle)
+                                    .tab_index(0)
+                                    .tab_stop(true)
+                                    .px_1p5()
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .border_1()
+                                    .border_color(if prs_tab_focused {
+                                        palette.focus_ring
+                                    } else {
+                                        cx.theme().transparent
+                                    })
+                                    .gap_1p5()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(if active_tool == RightTool::PullRequests {
+                                        palette.text_bright
+                                    } else {
+                                        cx.theme().muted_foreground
+                                    })
+                                    .hover(|s| s.text_color(cx.theme().foreground))
+                                    .active(|s| s.opacity(0.7))
+                                    .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                                        match ev.keystroke.key.as_str() {
+                                            "left" | "right" => {
+                                                issues_tab_fh_for_prs.focus(window, cx);
+                                                cx.stop_propagation();
+                                            }
+                                            "enter" | "space" => {
+                                                if active_tool == RightTool::PullRequests {
+                                                    prs_view_key_reset
+                                                        .update(cx, |v, cx| v.reset_to_list(cx));
+                                                } else {
+                                                    model_prs_key.update(cx, |m, cx| {
+                                                        m.select_tool(RightTool::PullRequests, cx)
+                                                    });
+                                                }
+                                                prs_view_focus
+                                                    .update(cx, |v, cx| v.focus(window, cx));
+                                                cx.stop_propagation();
+                                            }
+                                            _ => {}
+                                        }
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        if active_tool == RightTool::PullRequests {
+                                            prs_view_reset.update(cx, |v, cx| v.reset_to_list(cx));
+                                        } else {
+                                            model_prs.update(cx, |m, cx| {
+                                                m.select_tool(RightTool::PullRequests, cx)
+                                            });
+                                        }
+                                    })
+                                    .child(Icon::new(LucideIcon::GitPullRequest).size(px(16.0)))
+                                    .child(RightTool::PullRequests.label()),
+                            ),
                     ),
             )
             .child(
@@ -2600,6 +3037,7 @@ impl Render for WorkspaceShell {
         if self.sidebar_drag.is_some() && !cx.has_active_drag() {
             self.sidebar_drag = None;
         }
+        self.restore_focus_if_hidden(window, cx);
         let viewport_width: f32 = window.viewport_size().width.into();
         let m = self.model.read(cx);
         let layout = workspace_layout(
@@ -2691,6 +3129,12 @@ impl Render for WorkspaceShell {
             .on_action(cx.listener(Self::on_open_files))
             .on_action(cx.listener(Self::on_open_issues))
             .on_action(cx.listener(Self::on_open_pull_requests))
+            .on_action(cx.listener(Self::on_focus_next_region))
+            .on_action(cx.listener(Self::on_focus_previous_region))
+            .on_action(cx.listener(Self::on_focus_terminals_view))
+            .on_action(cx.listener(Self::on_focus_terminal_half))
+            .on_action(cx.listener(Self::on_focus_code_half))
+            .on_action(cx.listener(Self::on_toggle_centre_half))
             .on_action(cx.listener(Self::on_save_file))
             .on_action(cx.listener(Self::on_save_all_files))
             .on_action(cx.listener(Self::on_toggle_maximize_half))
@@ -2699,9 +3143,30 @@ impl Render for WorkspaceShell {
             .on_action(cx.listener(Self::on_terminal_zoom_out))
             .on_action(cx.listener(Self::on_terminal_zoom_reset))
             .on_action(cx.listener(Self::on_switch_terminal_branch))
+            .on_action(
+                cx.listener(|this, _: &gpui_kit::component::input::Escape, window, cx| {
+                    let terminal_focused = this
+                        .active_terminal_view(cx)
+                        .is_some_and(|tv| tv.read(cx).has_input_focus(window, cx));
+                    if !terminal_focused && !this.model.read(cx).show_settings {
+                        this.restore_workspace_focus(window, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                if ev.keystroke.key == "escape" && this.cancel_sidebar_drag(window, cx) {
-                    cx.stop_propagation();
+                if ev.keystroke.key == "escape" {
+                    if this.cancel_sidebar_drag(window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    let terminal_focused = this
+                        .active_terminal_view(cx)
+                        .is_some_and(|tv| tv.read(cx).has_input_focus(window, cx));
+                    if !terminal_focused && !this.model.read(cx).show_settings {
+                        this.restore_workspace_focus(window, cx);
+                        cx.stop_propagation();
+                    }
                 }
             }))
             .child(render_titlebar(
@@ -2799,7 +3264,7 @@ impl Render for WorkspaceShell {
                     })
                     .child(self.render_centre(centre_width, window, cx))
                     .when(dock_visible, |row| {
-                        row.child(self.render_right_dock(layout.tools.value, cx))
+                        row.child(self.render_right_dock(layout.tools.value, window, cx))
                     }),
             )
     }
