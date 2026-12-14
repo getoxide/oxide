@@ -16255,3 +16255,1064 @@ fn status_bar_popovers_and_install_banner_keyboard_flow(cx: &mut TestAppContext)
         });
     }
 }
+
+fn setup_issues_keyboard_window(
+    cx: &mut TestAppContext,
+    with_templates: bool,
+) -> (
+    tempfile::TempDir,
+    gpui_kit::AnyWindowHandle,
+    Entity<WorkspaceShell>,
+    std::path::PathBuf,
+) {
+    use std::path::Path;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    let bin_dir = temp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+    let gh_fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../oxide-core/fixtures/gh");
+    for launcher in ["gh", "gh.cmd"] {
+        std::fs::copy(gh_fixtures.join(launcher), bin_dir.join(launcher))
+            .expect("copy fake gh launcher");
+    }
+
+    let state_file = temp.path().join("gh_state.json");
+    let log_file = temp.path().join("gh_calls.log");
+
+    let mut initial_issues = Vec::new();
+    for i in 1..=20u32 {
+        let body = if i == 1 {
+            (1..=35)
+                .map(|p| {
+                    format!("Paragraph {p}: detailed issue description line for scroll testing.")
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        } else {
+            format!("Body for issue #{i}.")
+        };
+        initial_issues.push(serde_json::json!({
+            "number": i,
+            "title": if i == 1 { "Alpha first issue".to_string() } else { format!("Issue item #{i}") },
+            "body": body,
+            "state": "OPEN",
+            "stateReason": "",
+            "author": {"login": if i % 2 == 0 { "me" } else { "alice" }},
+            "url": format!("https://github.com/fake/repo/issues/{i}"),
+            "createdAt": "2026-01-01T00:00:00Z",
+            "comments": if i == 1 {
+                serde_json::json!([{
+                    "id": "IC_1",
+                    "author": {"login": "bob"},
+                    "body": "Initial comment on issue 1",
+                    "createdAt": "2026-01-02T00:00:00Z",
+                    "reactionGroups": []
+                }])
+            } else {
+                serde_json::json!([])
+            },
+            "assignees": if i == 2 {
+                serde_json::json!([{"login": "me"}])
+            } else {
+                serde_json::json!([{"login": "alice"}])
+            },
+            "labels": [{"name": "bug", "color": "d73a4a"}],
+        }));
+    }
+    initial_issues.push(serde_json::json!({
+        "number": 21,
+        "title": "Closed historical issue",
+        "body": "Already fixed.",
+        "state": "CLOSED",
+        "stateReason": "COMPLETED",
+        "author": {"login": "alice"},
+        "url": "https://github.com/fake/repo/issues/21",
+        "createdAt": "2025-12-01T00:00:00Z",
+        "comments": [],
+        "assignees": [],
+        "labels": [],
+    }));
+
+    std::fs::write(
+        &state_file,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "issues": initial_issues,
+            "next_number": 22,
+            "with_templates": with_templates,
+        }))
+        .expect("serialize state"),
+    )
+    .expect("write state");
+
+    let fake_gh_py = format!(
+        r#"#!/usr/bin/env python3
+import base64
+import json
+import os
+import sys
+
+STATE_FILE = {state_path:?}
+LOG_FILE = {log_path:?}
+args = sys.argv[1:]
+
+with open(LOG_FILE, "a") as lf:
+    lf.write(" ".join(args) + "\n")
+
+with open(STATE_FILE, "r") as sf:
+    state = json.load(sf)
+
+def save_state():
+    with open(STATE_FILE, "w") as sf:
+        json.dump(state, sf)
+
+if args[:2] == ["auth", "status"]:
+    print("Logged in to github.com account me (keyring)")
+    sys.exit(0)
+if args[:2] == ["repo", "view"]:
+    print(json.dumps({{
+        "mergeCommitAllowed": True,
+        "squashMergeAllowed": True,
+        "rebaseMergeAllowed": True,
+        "deleteBranchOnMerge": False,
+        "defaultBranchRef": {{"name": "main"}},
+    }}))
+    sys.exit(0)
+if args[:2] == ["api", "user"]:
+    print("me")
+    sys.exit(0)
+if args[:2] == ["api", "graphql"]:
+    # Return empty or candidate/reaction ok
+    print(json.dumps({{"data": {{"repository": {{
+        "assignableUsers": {{"nodes": [{{"login": "me"}}, {{"login": "alice"}}, {{"login": "bob"}}]}},
+        "labels": {{"nodes": [{{"name": "bug", "color": "d73a4a"}}, {{"name": "ux", "color": "0e8a16"}}]}},
+        "issue": None
+    }}}}}}))
+    sys.exit(0)
+if len(args) >= 2 and args[0] == "api" and ".github/ISSUE_TEMPLATE" in args[1]:
+    if not state.get("with_templates"):
+        sys.stderr.write("gh: Not Found (HTTP 404)\n")
+        sys.exit(1)
+    if args[1].endswith(".github/ISSUE_TEMPLATE"):
+        print("bug_report.yml")
+        sys.exit(0)
+    if args[1].endswith("bug_report.yml"):
+        tpl = "name: Bug report\ndescription: File a bug\ntitle: \"[Bug]: \"\nbody:\n  - type: input\n    id: repro\n    attributes:\n      label: Reproduction\n    validations:\n      required: false\n"
+        print(tpl)
+        sys.exit(0)
+if args[:2] == ["label", "list"]:
+    print(json.dumps([{{"name": "bug", "color": "d73a4a"}}, {{"name": "ux", "color": "0e8a16"}}]))
+    sys.exit(0)
+if args[:2] == ["issue", "list"]:
+    wanted_state = "open"
+    assignee = None
+    search = ""
+    i = 2
+    while i < len(args):
+        if args[i] == "--state" and i + 1 < len(args):
+            wanted_state = args[i + 1].lower()
+            i += 2
+        elif args[i] == "--author" and i + 1 < len(args):
+            assignee = args[i + 1]
+            i += 2
+        elif args[i] == "--search" and i + 1 < len(args):
+            search = args[i + 1].lower()
+            i += 2
+        else:
+            i += 1
+    out = []
+    for item in state["issues"]:
+        if wanted_state != "all" and item["state"].lower() != wanted_state:
+            continue
+        if assignee == "@me" and not any(a["login"] == "me" for a in item.get("assignees", [])):
+            continue
+        if search and search not in item["title"].lower() and search not in item["body"].lower():
+            continue
+        out.append(item)
+    print(json.dumps(out))
+    sys.exit(0)
+if args[:2] == ["issue", "view"]:
+    num = int(args[2])
+    for item in state["issues"]:
+        if item["number"] == num:
+            print(json.dumps(item))
+            sys.exit(0)
+    sys.exit(1)
+if args[:2] == ["issue", "create"]:
+    title = ""
+    body = ""
+    i = 2
+    while i < len(args):
+        if args[i] == "--title" and i + 1 < len(args):
+            title = args[i + 1]
+            i += 2
+        elif args[i] == "--body" and i + 1 < len(args):
+            body = args[i + 1]
+            i += 2
+        else:
+            i += 1
+    num = state["next_number"]
+    state["next_number"] += 1
+    url = f"https://github.com/fake/repo/issues/{{num}}"
+    state["issues"].insert(0, {{
+        "number": num,
+        "title": title,
+        "body": body,
+        "state": "OPEN",
+        "stateReason": "",
+        "author": {{"login": "me"}},
+        "url": url,
+        "createdAt": "2026-01-03T00:00:00Z",
+        "comments": [],
+        "assignees": [],
+        "labels": [],
+    }})
+    save_state()
+    print(url)
+    sys.exit(0)
+if args[:2] == ["issue", "comment"]:
+    num = int(args[2])
+    body = ""
+    i = 3
+    while i < len(args):
+        if args[i] == "--body" and i + 1 < len(args):
+            body = args[i + 1]
+            i += 2
+        else:
+            i += 1
+    for item in state["issues"]:
+        if item["number"] == num:
+            item["comments"].append({{
+                "id": f"IC_{{len(item['comments']) + 1}}",
+                "author": {{"login": "me"}},
+                "body": body,
+                "createdAt": "2026-01-03T00:00:00Z",
+                "reactionGroups": [],
+            }})
+    save_state()
+    sys.exit(0)
+if args[:2] == ["issue", "close"]:
+    num = int(args[2])
+    for item in state["issues"]:
+        if item["number"] == num:
+            item["state"] = "CLOSED"
+            item["stateReason"] = "COMPLETED"
+    save_state()
+    sys.exit(0)
+if args[:2] == ["issue", "reopen"]:
+    num = int(args[2])
+    for item in state["issues"]:
+        if item["number"] == num:
+            item["state"] = "OPEN"
+            item["stateReason"] = ""
+    save_state()
+    sys.exit(0)
+sys.exit(0)
+"#,
+        state_path = state_file.to_string_lossy(),
+        log_path = log_file.to_string_lossy(),
+    );
+    std::fs::write(bin_dir.join("gh.py"), fake_gh_py).expect("write fake gh.py");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    core.set_gh_search_path(Some(vec![bin_dir]));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    core.set_project_trusted(project.id, true)
+        .expect("trust project");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 640., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.load_projects(cx);
+            m.open_terminal(Some(project.id), cx);
+        });
+        window.render_frame(cx);
+        let fh = shell.read(cx).focus_handle().clone();
+        fh.focus(window, cx);
+        window.render_frame(cx);
+    })
+    .expect("setup project terminal");
+
+    // Wait for initial prefetch / list load
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+    })
+    .unwrap();
+
+    (temp, handle, shell, log_file)
+}
+
+#[gpui_kit::test]
+fn issues_surface_focus_on_open_and_list_keyboard_navigation(cx: &mut TestAppContext) {
+    let (_temp, handle, shell, _log_file) = setup_issues_keyboard_window(cx, false);
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+
+    // 1. Mod+Shift+I (OpenIssues) opens right dock and focuses IssuesSurface.
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-u"));
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-i"));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(shell.read(cx).model().read(cx).show_tools());
+        assert!(win.try_find("issues-surface").is_some());
+        assert_eq!(
+            shell.read(cx).model().read(cx).active_tool,
+            RightTool::Issues
+        );
+        assert_eq!(win.find("issues-surface").focused(), Some(true));
+        assert!(win.try_find("issue-row-1").is_some());
+    })
+    .unwrap();
+
+    // 2. `/` focuses search input; typing filters; first Escape clears query; second Escape returns focus to list.
+    cx.simulate_keystrokes(handle, "/");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let issues_view = shell.read(cx).issues_view().clone();
+        assert!(
+            issues_view.read(cx).is_search_focused(win, cx),
+            "`/` must focus issues search input"
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "a l p h a");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(450));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let issues_view = shell.read(cx).issues_view().clone();
+        assert_eq!(issues_view.read(cx).search_query(cx), "alpha");
+        assert!(win.try_find("issue-row-1").is_some());
+        assert!(win.try_find("issue-row-2").is_none());
+    })
+    .unwrap();
+
+    // First Escape clears search query while keeping search input focused.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let issues_view = shell.read(cx).issues_view().clone();
+        assert_eq!(issues_view.read(cx).search_query(cx), "");
+        assert!(
+            issues_view.read(cx).is_search_focused(win, cx),
+            "first Escape should clear query and stay in search input"
+        );
+    })
+    .unwrap();
+
+    // Second Escape returns focus to the list.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let issues_view = shell.read(cx).issues_view().clone();
+        assert!(
+            !issues_view.read(cx).is_search_focused(win, cx),
+            "second Escape must return focus from search to list"
+        );
+        assert_eq!(win.find("issues-surface").focused(), Some(true));
+    })
+    .unwrap();
+
+    // 3. Mod+F focuses search input, and Down from search moves focus into the first row.
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-f"));
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let issues_view = shell.read(cx).issues_view().clone();
+        assert!(
+            issues_view.read(cx).is_search_focused(win, cx),
+            "Mod+F must focus issues search input"
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "down");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let issues_view = shell.read(cx).issues_view().clone();
+        assert!(!issues_view.read(cx).is_search_focused(win, cx));
+        assert_eq!(
+            issues_view.read(cx).highlighted_issue_number(),
+            Some(1),
+            "Down from search must highlight first issue"
+        );
+    })
+    .unwrap();
+
+    // 4. Down / j / k / Up / End / Home / PageDown / PageUp move selection & scroll into view.
+    cx.simulate_keystrokes(handle, "down");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .highlighted_issue_number(),
+            Some(2)
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "j");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .highlighted_issue_number(),
+            Some(3)
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "k");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .highlighted_issue_number(),
+            Some(2)
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "up");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .highlighted_issue_number(),
+            Some(1)
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "end");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .highlighted_issue_number(),
+            Some(20)
+        );
+        assert!(
+            win.try_find("issue-row-20").is_some(),
+            "End must scroll issue #20 into view"
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "pageup");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let num = shell
+            .read(cx)
+            .issues_view()
+            .read(cx)
+            .highlighted_issue_number()
+            .expect("highlighted issue");
+        assert!(num < 20, "PageUp must move selection up from 20, got {num}");
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "home");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .highlighted_issue_number(),
+            Some(1)
+        );
+        assert!(win.try_find("issue-row-1").is_some());
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "pagedown");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let num = shell
+            .read(cx)
+            .issues_view()
+            .read(cx)
+            .highlighted_issue_number()
+            .expect("highlighted issue");
+        assert!(
+            num > 1,
+            "PageDown must move selection down from 1, got {num}"
+        );
+    })
+    .unwrap();
+
+    // 5. Enter opens the highlighted issue detail.
+    let expected_num = cx
+        .update_window(handle, |_, _, cx| {
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .highlighted_issue_number()
+                .expect("highlighted issue")
+        })
+        .unwrap();
+    cx.simulate_keystrokes(handle, "enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).issues_view().read(cx).active_detail_number(),
+            Some(expected_num),
+            "Enter must open the highlighted issue detail"
+        );
+        assert!(win.try_find("issue-detail-loaded").is_some());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issues_surface_filter_popover_and_new_issue_button_keyboard(cx: &mut TestAppContext) {
+    let (_temp, handle, shell, _log_file) = setup_issues_keyboard_window(cx, false);
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-u"));
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-i"));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+
+    // Tab from search input reaches issues-filter-trigger.
+    cx.simulate_keystrokes(handle, "/");
+    cx.simulate_keystrokes(handle, "tab");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            win.find("issues-filter-trigger").focused(),
+            Some(true),
+            "Tab from search must focus filter trigger"
+        );
+    })
+    .unwrap();
+
+    // Enter opens filter popover; Down navigates to Closed; Enter selects Closed.
+    cx.simulate_keystrokes(handle, "space");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            win.try_find("issues-filter-open-btn").is_some(),
+            "Enter on filter trigger must open filter popover"
+        );
+    })
+    .unwrap();
+
+    // Down -> Open, Down -> Closed, Enter -> Closed filter active.
+    cx.simulate_keystrokes(handle, "down down");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            win.find("issues-filter-closed-btn").focused(),
+            Some(true),
+            "second Down must focus Closed button (open={:?}, mine={:?})",
+            win.find("issues-filter-open-btn").focused(),
+            win.find("issues-filter-mine").focused()
+        );
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "space");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            shell.read(cx).issues_view().read(cx).is_closed_filter(),
+            "Enter on Closed button must enable closed_filter"
+        );
+        assert!(
+            win.try_find("issue-row-21").is_some(),
+            "Closed filter must load closed issue #21"
+        );
+        assert!(win.try_find("issue-row-1").is_none());
+    })
+    .unwrap();
+
+    // Escape closes filter popover if still open and returns focus to trigger.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(win.try_find("issues-filter-open-btn").is_none());
+        assert_eq!(
+            win.find("issues-filter-trigger").focused(),
+            Some(true),
+            "Escape from filter popover must restore focus to trigger"
+        );
+    })
+    .unwrap();
+
+    // Tab from filter trigger reaches New issue button; Enter opens Create mode.
+    cx.simulate_keystrokes(handle, "tab");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            win.find("issues-new-btn-inner").focused(),
+            Some(true),
+            "Tab from filter trigger must focus New issue button"
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            shell.read(cx).issues_view().read(cx).is_create_mode(),
+            "Enter on New issue button must enter Create mode"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issues_surface_detail_keyboard_scroll_actions_and_comment_composer(cx: &mut TestAppContext) {
+    let (_temp, handle, shell, log_file) = setup_issues_keyboard_window(cx, false);
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-u"));
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-i"));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+
+    // Highlight issue #1 and open it with Enter.
+    cx.simulate_keystrokes(handle, "down enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    let initial_header_y = cx
+        .update_window(handle, |_, win, cx| {
+            win.render_frame(cx);
+            assert_eq!(
+                shell.read(cx).issues_view().read(cx).active_detail_number(),
+                Some(1)
+            );
+            assert_eq!(
+                win.find("issues-surface").focused(),
+                Some(true),
+                "opening detail must keep focus on issues-surface"
+            );
+            win.find("issue-detail-header-meta").bounds().top()
+        })
+        .unwrap();
+
+    // 1. Keyboard scrolling: Down, PageDown, End, PageUp, Up, Home.
+    cx.simulate_keystrokes(handle, "down pagedown");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let top_after = win
+            .try_find("issue-detail-header-meta")
+            .map(|el| el.bounds().top());
+        assert!(
+            top_after.is_none_or(|y| y < initial_header_y),
+            "Down/PageDown must scroll detail down (initial={initial_header_y:?}, after={top_after:?})"
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "end");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            win.try_find("issue-comment-submit").is_some(),
+            "End must scroll comment composer into view"
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "home");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            win.find("issue-detail-header-meta").bounds().top(),
+            initial_header_y,
+            "Home must scroll detail back to top"
+        );
+    })
+    .unwrap();
+
+    // 2. Pressing `c` focuses comment composer; Mod+Enter submits comment.
+    cx.simulate_keystrokes(handle, "c");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .is_comment_focused(win, cx),
+            "`c` must focus comment composer"
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "H i");
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-enter"));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    let log = std::fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        log.contains("issue comment 1 --body Hi"),
+        "Mod+Enter must submit comment via gh, log was:\n{log}"
+    );
+
+    // 3. Escape from comment composer returns focus to detail surface.
+    cx.simulate_keystrokes(handle, "c");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .is_comment_focused(win, cx)
+        );
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            !shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .is_comment_focused(win, cx)
+        );
+        assert_eq!(
+            win.find("issues-surface").focused(),
+            Some(true),
+            "Escape from comment composer must restore detail focus"
+        );
+    })
+    .unwrap();
+
+    // 4. Tab from comment composer reaches Submit and Close split button, and Enter closes the issue.
+    cx.simulate_keystrokes(handle, "c");
+    let mut reached_close = false;
+    for _ in 0..8 {
+        cx.simulate_keystrokes(handle, "tab");
+        let focused = cx
+            .update_window(handle, |_, win, cx| {
+                win.render_frame(cx);
+                win.find("issue-close-split-main").focused() == Some(true)
+            })
+            .unwrap();
+        if focused {
+            reached_close = true;
+            break;
+        }
+    }
+    assert!(
+        reached_close,
+        "Tab from comment composer must reach Close split button"
+    );
+    cx.simulate_keystrokes(handle, "enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            win.try_find("issue-reopen-btn").is_some(),
+            "Enter on Close split button must close issue and show Reopen button"
+        );
+    })
+    .unwrap();
+
+    // Reopen issue via keyboard so issue #1 stays open in list.
+    cx.simulate_keystrokes(handle, "c");
+    let mut reached_reopen = false;
+    for _ in 0..8 {
+        cx.simulate_keystrokes(handle, "tab");
+        let focused = cx
+            .update_window(handle, |_, win, cx| {
+                win.render_frame(cx);
+                win.find("issue-reopen-btn").focused() == Some(true)
+            })
+            .unwrap();
+        if focused {
+            reached_reopen = true;
+            break;
+        }
+    }
+    assert!(reached_reopen, "Tab from composer must reach Reopen button");
+    cx.simulate_keystrokes(handle, "enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(win.try_find("issue-close-split-main").is_some());
+    })
+    .unwrap();
+
+    // 5. Escape from detail returns to list with issue #1 highlighted and focused.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let iv = shell.read(cx).issues_view().read(cx);
+        assert_eq!(iv.active_detail_number(), None);
+        assert_eq!(
+            iv.highlighted_issue_number(),
+            Some(1),
+            "Escape from detail must preserve highlight on #1"
+        );
+        assert_eq!(
+            win.find("issues-surface").focused(),
+            Some(true),
+            "Escape from detail must restore focus to list"
+        );
+    })
+    .unwrap();
+
+    // 6. Open #2 and return with Alt+Left -> preserves highlight on #2.
+    cx.simulate_keystrokes(handle, "down enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).issues_view().read(cx).active_detail_number(),
+            Some(2)
+        );
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "alt-left");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let iv = shell.read(cx).issues_view().read(cx);
+        assert_eq!(iv.active_detail_number(), None);
+        assert_eq!(
+            iv.highlighted_issue_number(),
+            Some(2),
+            "Alt+Left from detail must preserve highlight on #2"
+        );
+        assert_eq!(win.find("issues-surface").focused(), Some(true));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issues_surface_create_mode_without_templates_focus_tab_submit_and_escape(
+    cx: &mut TestAppContext,
+) {
+    let (_temp, handle, shell, log_file) = setup_issues_keyboard_window(cx, false);
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-u"));
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-i"));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+
+    // Open Create mode via keyboard: `/` -> `tab` -> `tab` -> `enter`.
+    cx.simulate_keystrokes(handle, "/ tab tab enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let iv = shell.read(cx).issues_view().read(cx);
+        assert!(iv.is_create_mode());
+        assert!(
+            iv.is_create_title_focused(win, cx),
+            "Create mode without templates must auto-focus title input"
+        );
+    })
+    .unwrap();
+
+    // Escape cancels back to list with focus restored.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(!shell.read(cx).issues_view().read(cx).is_create_mode());
+        assert_eq!(
+            win.find("issues-surface").focused(),
+            Some(true),
+            "Escape from Create mode must restore focus to list"
+        );
+    })
+    .unwrap();
+
+    // Re-open Create mode, type title, Tab to Create issue button, then Mod+Enter to submit.
+    cx.simulate_keystrokes(handle, "/ tab tab enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes(handle, "K e y b o a r d");
+    let mut reached_submit = false;
+    for _ in 0..24 {
+        cx.simulate_keystrokes(handle, "tab");
+        let focused = cx
+            .update_window(handle, |_, win, cx| {
+                win.render_frame(cx);
+                win.find("issue-create-submit").focused() == Some(true)
+            })
+            .unwrap();
+        if focused {
+            reached_submit = true;
+            break;
+        }
+    }
+    assert!(
+        reached_submit,
+        "Tab in Create mode must reach issue-create-submit"
+    );
+
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-enter"));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    cx.run_until_parked();
+    let log = std::fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        log.contains("issue create --title Keyboard"),
+        "Mod+Enter in Create mode must submit issue, log was:\n{log}"
+    );
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).issues_view().read(cx).active_detail_number(),
+            Some(22),
+            "Mod+Enter submit must open the newly created issue detail"
+        );
+        assert_eq!(win.find("issues-surface").focused(), Some(true));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issues_surface_create_mode_with_templates_picker_and_form_keyboard(cx: &mut TestAppContext) {
+    let (_temp, handle, shell, _log_file) = setup_issues_keyboard_window(cx, true);
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-u"));
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-shift-i"));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    cx.run_until_parked();
+
+    // Open Create mode via keyboard.
+    cx.simulate_keystrokes(handle, "/ tab tab enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        let iv = shell.read(cx).issues_view().read(cx);
+        assert!(iv.is_create_mode());
+        assert!(win.try_find("issue-tpl-0").is_some());
+        assert_eq!(
+            win.find("issue-tpl-0").focused(),
+            Some(true),
+            "Create mode with templates must auto-focus first template"
+        );
+    })
+    .unwrap();
+
+    // Down moves to Blank issue, Up moves back to first template, Enter selects it & focuses title.
+    cx.simulate_keystrokes(handle, "down");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert_eq!(win.find("issue-tpl-blank").focused(), Some(true));
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "up enter");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .is_create_title_focused(win, cx),
+            "Selecting a template with Enter must focus title input"
+        );
+    })
+    .unwrap();
+
+    // Escape cancels back to list with focus restored.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, win, cx| {
+        win.render_frame(cx);
+        assert!(!shell.read(cx).issues_view().read(cx).is_create_mode());
+        assert_eq!(win.find("issues-surface").focused(), Some(true));
+    })
+    .unwrap();
+}

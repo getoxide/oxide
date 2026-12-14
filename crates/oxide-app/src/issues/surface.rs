@@ -13,13 +13,13 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _, Size,
-    StyledExt as _, h_flex,
+    StyledExt as _, ThemeStyled as _, h_flex,
     scroll::{ScrollableElement as _, Scrollbar},
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, AppContext as _, ClipboardItem, Context, Entity, FocusHandle,
+    AnyElement, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment, ListState,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, Task, TestSupportExt as _, Window, div, list, px,
@@ -166,6 +166,7 @@ pub struct IssuesSurface {
     project_id: Option<u32>,
     workspace_model: Entity<WorkspaceModel>,
     focus_handle: FocusHandle,
+    list_focus_handle: FocusHandle,
     active: bool,
     mode: IssuesMode,
     issue_stack: Vec<u32>,
@@ -175,6 +176,10 @@ pub struct IssuesSurface {
     issues_list_state: ListState,
     issues_list_generation: u64,
     issues_list_synced_generation: u64,
+    highlighted_issue_ix: Option<usize>,
+    highlighted_issue_number: Option<u32>,
+    pending_create_focus: bool,
+    pending_surface_focus: bool,
     closed_filter: bool,
     mine_filter: bool,
     search_input: Entity<InputState>,
@@ -327,6 +332,7 @@ impl IssuesSurface {
             project_id: None,
             workspace_model,
             focus_handle: cx.focus_handle(),
+            list_focus_handle: cx.focus_handle().tab_stop(true),
             active: false,
             mode: IssuesMode::List,
             issue_stack: Vec::new(),
@@ -336,6 +342,10 @@ impl IssuesSurface {
             issues_list_state: ListState::new(0, ListAlignment::Top, px(84.0)),
             issues_list_generation: 0,
             issues_list_synced_generation: 0,
+            highlighted_issue_ix: None,
+            highlighted_issue_number: None,
+            pending_create_focus: false,
+            pending_surface_focus: false,
             closed_filter: false,
             mine_filter: false,
             search_input,
@@ -407,6 +417,359 @@ impl IssuesSurface {
         &self.focus_handle
     }
 
+    pub fn is_search_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+    }
+
+    pub fn search_query(&self, cx: &gpui_kit::App) -> String {
+        self.search_input.read(cx).value().to_string()
+    }
+
+    pub fn highlighted_issue_number(&self) -> Option<u32> {
+        self.highlighted_issue_number
+    }
+
+    pub fn active_detail_number(&self) -> Option<u32> {
+        match self.mode {
+            IssuesMode::Detail(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    pub fn is_create_mode(&self) -> bool {
+        self.mode == IssuesMode::Create
+    }
+
+    pub fn is_closed_filter(&self) -> bool {
+        self.closed_filter
+    }
+
+    pub fn is_comment_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.comment_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+    }
+
+    pub fn is_create_title_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.create_title_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+    }
+
+    fn is_any_text_input_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
+        self.search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+            || self
+                .edit_title_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .edit_body_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .comment_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .edit_comment_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .editing_comment
+                .as_ref()
+                .is_some_and(|(_, ta)| ta.read(cx).focus_handle(cx).is_focused(window))
+            || self
+                .label_filter_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .assignee_filter_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .create_title_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .create_body_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+            || self
+                .form_inputs
+                .values()
+                .any(|i| i.read(cx).focus_handle(cx).is_focused(window))
+            || self
+                .form_textareas
+                .values()
+                .any(|t| t.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    fn sync_highlighted_issue(&mut self) {
+        if self.issues.is_empty() {
+            self.highlighted_issue_ix = None;
+            self.highlighted_issue_number = None;
+            return;
+        }
+        if let Some(num) = self.highlighted_issue_number
+            && let Some(pos) = self.issues.iter().position(|i| i.number == num)
+        {
+            self.highlighted_issue_ix = Some(pos);
+            return;
+        }
+        if let Some(ix) = self.highlighted_issue_ix {
+            let clamped = ix.min(self.issues.len() - 1);
+            self.highlighted_issue_ix = Some(clamped);
+            self.highlighted_issue_number = Some(self.issues[clamped].number);
+        }
+    }
+
+    fn highlight_issue_at(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if self.issues.is_empty() {
+            self.highlighted_issue_ix = None;
+            self.highlighted_issue_number = None;
+            return;
+        }
+        let clamped = ix.min(self.issues.len() - 1);
+        self.highlighted_issue_ix = Some(clamped);
+        self.highlighted_issue_number = Some(self.issues[clamped].number);
+        if clamped == 0 {
+            self.issues_list_state.scroll_to(gpui_kit::ListOffset {
+                item_ix: 0,
+                offset_in_item: px(0.0),
+            });
+        } else if clamped + 1 == self.issues.len() {
+            self.issues_list_state.scroll_to_end();
+        } else {
+            self.issues_list_state.scroll_to_reveal_item(clamped);
+        }
+        cx.notify();
+    }
+
+    fn move_issue_highlight(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.issues.is_empty() {
+            return;
+        }
+        let next = match self.highlighted_issue_ix {
+            Some(cur) => {
+                if delta >= 0 {
+                    cur.saturating_add(delta as usize)
+                        .min(self.issues.len() - 1)
+                } else {
+                    cur.saturating_sub(delta.unsigned_abs())
+                }
+            }
+            None => 0,
+        };
+        self.highlight_issue_at(next, cx);
+    }
+
+    fn handle_detail_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let m = &ev.keystroke.modifiers;
+        let key = ev.keystroke.key.as_str();
+
+        if key == "escape" && !m.control && !m.platform && !m.alt && !m.shift {
+            if self.editing_title {
+                self.editing_title = false;
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.editing_body {
+                self.editing_body = false;
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.editing_comment.is_some() {
+                self.editing_comment = None;
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.is_any_text_input_focused(window, cx) {
+                self.focus_handle.focus(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            self.navigate_back_from_detail(Some(window), cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.is_any_text_input_focused(window, cx) {
+            return;
+        }
+
+        if (key == "left" && m.alt && !m.control && !m.platform && !m.shift)
+            || (key == "backspace" && !m.control && !m.platform && !m.alt && !m.shift)
+        {
+            self.navigate_back_from_detail(Some(window), cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        if !m.control && !m.platform && !m.alt && !m.shift {
+            match key {
+                "c" => {
+                    self.comment_preview = false;
+                    if let Some(ix) = self
+                        .detail_slots
+                        .iter()
+                        .position(|s| matches!(s, IssueDetailSlot::Composer))
+                    {
+                        self.detail_list_state.scroll_to_reveal_item(ix);
+                    }
+                    self.comment_input.update(cx, |s, cx| s.focus(window, cx));
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                "down" => {
+                    self.detail_list_state.scroll_by(px(64.0));
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                "up" => {
+                    self.detail_list_state.scroll_by(px(-64.0));
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                "pagedown" => {
+                    let page = self
+                        .detail_list_state
+                        .viewport_bounds()
+                        .size
+                        .height
+                        .max(px(280.0));
+                    self.detail_list_state.scroll_by(page * 0.85);
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                "pageup" => {
+                    let page = self
+                        .detail_list_state
+                        .viewport_bounds()
+                        .size
+                        .height
+                        .max(px(280.0));
+                    self.detail_list_state.scroll_by(-page * 0.85);
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                "home" => {
+                    self.detail_list_state.scroll_to(gpui_kit::ListOffset {
+                        item_ix: 0,
+                        offset_in_item: px(0.0),
+                    });
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                "end" => {
+                    self.detail_list_state.scroll_to_end();
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn handle_list_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let m = &ev.keystroke.modifiers;
+        let key = ev.keystroke.key.as_str();
+
+        // Mod+F focuses search from anywhere in list mode.
+        if key == "f" && (m.platform || m.control) && !m.alt && !m.shift {
+            self.search_input.update(cx, |s, cx| s.focus(window, cx));
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.is_any_text_input_focused(window, cx) {
+            return;
+        }
+
+        if key == "/" && !m.control && !m.platform && !m.alt {
+            self.search_input.update(cx, |s, cx| s.focus(window, cx));
+            cx.stop_propagation();
+            return;
+        }
+
+        let list_focused =
+            self.focus_handle.is_focused(window) || self.list_focus_handle.is_focused(window);
+        if !list_focused {
+            return;
+        }
+
+        let no_mods = !m.control && !m.platform && !m.alt && !m.shift;
+        if no_mods {
+            match key {
+                "down" | "j" => {
+                    self.move_issue_highlight(1, cx);
+                    cx.stop_propagation();
+                }
+                "up" | "k" => {
+                    self.move_issue_highlight(-1, cx);
+                    cx.stop_propagation();
+                }
+                "home" => {
+                    self.highlight_issue_at(0, cx);
+                    cx.stop_propagation();
+                }
+                "end" => {
+                    if !self.issues.is_empty() {
+                        self.highlight_issue_at(self.issues.len() - 1, cx);
+                    }
+                    cx.stop_propagation();
+                }
+                "pagedown" => {
+                    self.move_issue_highlight(6, cx);
+                    cx.stop_propagation();
+                }
+                "pageup" => {
+                    self.move_issue_highlight(-6, cx);
+                    cx.stop_propagation();
+                }
+                "enter" => {
+                    if let Some(num) = self.highlighted_issue_number {
+                        self.issue_stack.clear();
+                        self.open_detail(num, cx);
+                        cx.stop_propagation();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn list_cache_key(&self, cx: &gpui_kit::App) -> (bool, bool, String) {
         (
             self.closed_filter,
@@ -434,6 +797,7 @@ impl IssuesSurface {
                 fresh = GithubProjectCache::is_fresh(*st_at);
             } else if let Some((list, list_at)) = cache.get_issues_list(pid, &key) {
                 self.issues = list.clone();
+                self.sync_highlighted_issue();
                 self.issues_list_generation = self.issues_list_generation.wrapping_add(1);
                 has_data = true;
                 fresh =
@@ -687,6 +1051,7 @@ impl IssuesSurface {
             && let Some((cached, at)) = cache.read(cx).get_issues_list(pid, &key).cloned()
         {
             self.issues = cached;
+            self.sync_highlighted_issue();
             self.issues_list_generation = self.issues_list_generation.wrapping_add(1);
             self.loading = false;
             self.awaiting_prefetch = false;
@@ -718,6 +1083,7 @@ impl IssuesSurface {
                 match result {
                     Ok(list) => {
                         this.issues = list;
+                        this.sync_highlighted_issue();
                         this.issues_list_generation = this.issues_list_generation.wrapping_add(1);
                     }
                     Err(err) => this.error = Some(err.to_string()),
@@ -735,8 +1101,8 @@ impl IssuesSurface {
         self.fetch_detail(number, cx);
     }
 
-    fn navigate_back_from_detail(&mut self, cx: &mut Context<Self>) {
-        self.issue_stack.pop();
+    fn navigate_back_from_detail(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let popped = self.issue_stack.pop();
         self.title_expanded = false;
         self.editing_title = false;
         self.editing_body = false;
@@ -745,11 +1111,18 @@ impl IssuesSurface {
             self.fetch_detail(prev, cx);
         } else {
             self.mode = IssuesMode::List;
+            if let Some(num) = popped {
+                self.highlighted_issue_number = Some(num);
+                self.sync_highlighted_issue();
+            }
             self.clear_detail();
             self.detail_loading = false;
             self.detail_request_id = self.detail_request_id.wrapping_add(1);
             self._detail_fetch_task = None;
             self.load_list(cx);
+            if let Some(window) = window {
+                self.focus_handle.focus(window, cx);
+            }
             cx.notify();
         }
     }
@@ -899,6 +1272,7 @@ impl IssuesSurface {
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.create_body_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.pending_create_focus = true;
         cx.notify();
 
         run_core(
@@ -932,6 +1306,7 @@ impl IssuesSurface {
                         if let Some(cands) = candidates {
                             this.candidates = Some(Arc::new(cands));
                         }
+                        this.pending_create_focus = true;
                     }
                     Err(_) => {
                         this.templates = Some(IssueTemplateSet {
@@ -940,6 +1315,7 @@ impl IssuesSurface {
                             templates: Vec::new(),
                         });
                         this.chosen_template = Some(None);
+                        this.pending_create_focus = true;
                     }
                 }
                 cx.notify();
@@ -1040,6 +1416,9 @@ impl IssuesSurface {
             self.create_assignees.clear();
         }
         self.chosen_template = Some(tpl);
+        self.pending_create_focus = false;
+        self.create_title_input
+            .update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
 
@@ -1093,6 +1472,7 @@ impl IssuesSurface {
                         }
                         this.issue_stack.clear();
                         this.open_detail(summary.number, cx);
+                        this.pending_surface_focus = true;
                         this.load_list(cx);
                     }
                     Err(err) => {
@@ -1779,6 +2159,9 @@ impl IssuesSurface {
 
 impl Render for IssuesSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.pending_surface_focus) {
+            self.focus_handle.focus(window, cx);
+        }
         let theme_state = OxideTheme::read(cx);
         let palette = theme_state.palette;
         let surfaces_font: SharedString = theme_state
@@ -1877,6 +2260,7 @@ impl Render for IssuesSurface {
                     .id("issues-surface")
                     .test_support()
                     .track_focus(&self.focus_handle)
+                    .on_key_down(cx.listener(Self::handle_list_key_down))
                     .size_full()
                     .font_family(surfaces_font)
                     .bg(palette.background)
@@ -1895,15 +2279,31 @@ impl Render for IssuesSurface {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .on_key_down(cx.listener(
-                                        |this, ev: &KeyDownEvent, window, cx| {
-                                            if ev.keystroke.key == "escape"
-                                                && !this.search_input.read(cx).value().is_empty()
-                                            {
+                                    .capture_action(cx.listener(
+                                        |this,
+                                         _: &gpui_kit::component::input::Escape,
+                                         window,
+                                         cx| {
+                                            if !this.search_input.read(cx).value().is_empty() {
                                                 this.search_input.update(cx, |s, cx| {
                                                     s.set_value("", window, cx)
                                                 });
                                                 this.load_list(cx);
+                                            } else {
+                                                this.focus_handle.focus(window, cx);
+                                            }
+                                            cx.stop_propagation();
+                                        },
+                                    ))
+                                    .capture_action(cx.listener(
+                                        |this,
+                                         _: &gpui_kit::component::input::MoveDown,
+                                         window,
+                                         cx| {
+                                            if !this.issues.is_empty() {
+                                                this.highlight_issue_at(0, cx);
+                                                this.focus_handle.focus(window, cx);
+                                                cx.stop_propagation();
                                             }
                                         },
                                     ))
@@ -1972,48 +2372,88 @@ impl Render for IssuesSurface {
                                                     _ => {}
                                                 }
                                             })
-                                            .child(
+                                            .child({
+                                                let se = se1.clone();
                                                 Button::new("issues-filter-open-btn")
                                                     .ghost()
                                                     .xsmall()
                                                     .w_full()
                                                     .selected(!closed_filter)
                                                     .label("Open")
+                                                    .on_key_down(move |ev: &KeyDownEvent, _, cx| {
+                                                        if matches!(
+                                                            ev.keystroke.key.as_str(),
+                                                            "enter" | "space"
+                                                        ) {
+                                                            se.update(cx, |this, cx| {
+                                                                this.closed_filter = false;
+                                                                this.load_list(cx);
+                                                            });
+                                                            cx.stop_propagation();
+                                                        }
+                                                    })
                                                     .on_click(move |_, _, cx| {
                                                         se1.update(cx, |this, cx| {
                                                             this.closed_filter = false;
                                                             this.load_list(cx);
                                                         });
-                                                    }),
-                                            )
-                                            .child(
+                                                    })
+                                            })
+                                            .child({
+                                                let se = se2.clone();
                                                 Button::new("issues-filter-closed-btn")
                                                     .ghost()
                                                     .xsmall()
                                                     .w_full()
                                                     .selected(closed_filter)
                                                     .label("Closed")
+                                                    .on_key_down(move |ev: &KeyDownEvent, _, cx| {
+                                                        if matches!(
+                                                            ev.keystroke.key.as_str(),
+                                                            "enter" | "space"
+                                                        ) {
+                                                            se.update(cx, |this, cx| {
+                                                                this.closed_filter = true;
+                                                                this.load_list(cx);
+                                                            });
+                                                            cx.stop_propagation();
+                                                        }
+                                                    })
                                                     .on_click(move |_, _, cx| {
                                                         se2.update(cx, |this, cx| {
                                                             this.closed_filter = true;
                                                             this.load_list(cx);
                                                         });
-                                                    }),
-                                            )
-                                            .child(
+                                                    })
+                                            })
+                                            .child({
+                                                let se = se3.clone();
                                                 Button::new("issues-filter-mine")
                                                     .ghost()
                                                     .xsmall()
                                                     .w_full()
                                                     .selected(mine_filter)
                                                     .label("Assigned to me")
+                                                    .on_key_down(move |ev: &KeyDownEvent, _, cx| {
+                                                        if matches!(
+                                                            ev.keystroke.key.as_str(),
+                                                            "enter" | "space"
+                                                        ) {
+                                                            se.update(cx, |this, cx| {
+                                                                this.mine_filter =
+                                                                    !this.mine_filter;
+                                                                this.load_list(cx);
+                                                            });
+                                                            cx.stop_propagation();
+                                                        }
+                                                    })
                                                     .on_click(move |_, _, cx| {
                                                         se3.update(cx, |this, cx| {
                                                             this.mine_filter = !this.mine_filter;
                                                             this.load_list(cx);
                                                         });
-                                                    }),
-                                            )
+                                                    })
+                                            })
                                     })
                             })
                             .child(
@@ -2023,6 +2463,17 @@ impl Render for IssuesSurface {
                                         .small()
                                         .icon(IconName::Plus)
                                         .label("New issue")
+                                        .on_key_down(cx.listener(
+                                            |this, ev: &KeyDownEvent, window, cx| {
+                                                if matches!(
+                                                    ev.keystroke.key.as_str(),
+                                                    "enter" | "space"
+                                                ) {
+                                                    this.open_create(window, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                            },
+                                        ))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.open_create(window, cx);
                                         })),
@@ -2116,17 +2567,26 @@ impl Render for IssuesSurface {
                             }
                             let list_state = self.issues_list_state.clone();
                             let surface = cx.entity();
+                            let list_active = self.focus_handle.is_focused(window)
+                                || self.list_focus_handle.is_focused(window);
                             div()
                                 .id("issues-list-scroll")
+                                .track_focus(&self.list_focus_handle)
                                 .relative()
                                 .flex_1()
                                 .min_h_0()
                                 .w_full()
                                 .overflow_hidden()
                                 .child(
-                                    list(list_state.clone(), move |ix, _window, cx| {
+                                    list(list_state.clone(), move |ix, window, cx| {
                                         surface.update(cx, |this, cx| {
-                                            this.render_issue_list_row(ix, total_rows, cx)
+                                            this.render_issue_list_row(
+                                                ix,
+                                                total_rows,
+                                                list_active,
+                                                window,
+                                                cx,
+                                            )
                                         })
                                     })
                                     .size_full(),
@@ -2138,7 +2598,7 @@ impl Render for IssuesSurface {
                     .into_any_element()
             }
 
-            IssuesMode::Create => self.render_create(cx),
+            IssuesMode::Create => self.render_create(window, cx),
 
             IssuesMode::Detail(number) => self.render_detail(number, window, cx),
         }
@@ -2150,6 +2610,8 @@ impl IssuesSurface {
         &self,
         ix: usize,
         total_rows: usize,
+        list_active: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(issue) = self.issues.get(ix) else {
@@ -2160,6 +2622,7 @@ impl IssuesSurface {
         let mono_font = cx.theme().mono_font_family.clone();
         let pid = self.project_id;
         let number = issue.number;
+        let is_highlighted = list_active && self.highlighted_issue_number == Some(number);
         let phase = issue_phase(&issue.state, &issue.state_reason);
         let has_badges = !issue.labels.is_empty()
             || issue.blocked_by_count > 0
@@ -2185,12 +2648,23 @@ impl IssuesSurface {
                     .items_start()
                     .rounded(radius)
                     .border_1()
-                    .border_color(palette.border)
-                    .bg(palette.surface)
+                    .border_color(if is_highlighted {
+                        palette.focus_ring
+                    } else {
+                        palette.border
+                    })
+                    .bg(if is_highlighted {
+                        palette.elevated
+                    } else {
+                        palette.surface
+                    })
+                    .when(is_highlighted, |el| el.focus_ring_style(window, cx))
                     .cursor_pointer()
                     .hover(|el| el.bg(palette.elevated).border_color(palette.element_border))
                     .active(|el| el.bg(palette.element_active))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.highlighted_issue_ix = Some(ix);
+                        this.highlighted_issue_number = Some(number);
                         this.issue_stack.clear();
                         this.open_detail(number, cx);
                     }))
@@ -2335,8 +2809,8 @@ impl IssuesSurface {
             .into_any_element()
     }
 
-    fn render_create(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
+    fn render_create(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let radius = cx.theme().radius;
         let palette = OxideTheme::read(cx).palette;
         let pid = self.project_id;
         let md_ctx = MarkdownContext {
@@ -2349,10 +2823,45 @@ impl IssuesSurface {
         let Some(chosen_opt) = &self.chosen_template else {
             // Template chooser step
             let templates = self.templates.clone();
+            let first_tpl_focus = window
+                .use_keyed_state("issue-tpl-focus-0", cx, |_, cx| {
+                    cx.focus_handle().tab_stop(true)
+                })
+                .read(cx)
+                .clone();
+            let blank_tpl_focus = window
+                .use_keyed_state("issue-tpl-blank-focus", cx, |_, cx| {
+                    cx.focus_handle().tab_stop(true)
+                })
+                .read(cx)
+                .clone();
+            if let Some(tset) = &templates
+                && std::mem::take(&mut self.pending_create_focus)
+            {
+                if !tset.templates.is_empty() {
+                    first_tpl_focus.focus(window, cx);
+                } else {
+                    blank_tpl_focus.focus(window, cx);
+                }
+            }
             return v_flex()
                 .id("issues-surface")
                 .test_support()
                 .track_focus(&self.focus_handle)
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    let m = &ev.keystroke.modifiers;
+                    if ev.keystroke.key == "escape"
+                        && !m.control
+                        && !m.platform
+                        && !m.alt
+                        && !m.shift
+                    {
+                        this.mode = IssuesMode::List;
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                }))
                 .size_full()
                 .bg(palette.background)
                 .child(
@@ -2371,8 +2880,17 @@ impl IssuesSurface {
                                 .icon(IconName::ArrowLeft)
                                 .label("Issues")
                                 .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                        this.mode = IssuesMode::List;
+                                        this.focus_handle.focus(window, cx);
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }
+                                }))
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.mode = IssuesMode::List;
+                                    this.focus_handle.focus(window, cx);
                                     cx.notify();
                                 })),
                         ),
@@ -2385,6 +2903,19 @@ impl IssuesSurface {
                         .p_3()
                         .gap_2()
                         .overflow_y_scrollbar()
+                        .on_key_down(|ev: &KeyDownEvent, window, cx| {
+                            match ev.keystroke.key.as_str() {
+                                "down" => {
+                                    window.focus_next(cx);
+                                    cx.stop_propagation();
+                                }
+                                "up" => {
+                                    window.focus_prev(cx);
+                                    cx.stop_propagation();
+                                }
+                                _ => {}
+                            }
+                        })
                         .child(
                             div()
                                 .text_sm()
@@ -2394,20 +2925,55 @@ impl IssuesSurface {
                         )
                         .children(tset.templates.into_iter().enumerate().map(|(idx, tpl)| {
                             let tpl_pick = tpl.clone();
+                            let tpl_pick_key = tpl.clone();
+                            let tpl_focus = if idx == 0 {
+                                first_tpl_focus.clone()
+                            } else {
+                                window
+                                    .use_keyed_state(
+                                        SharedString::from(format!("issue-tpl-focus-{idx}")),
+                                        cx,
+                                        |_, cx| cx.focus_handle().tab_stop(true),
+                                    )
+                                    .read(cx)
+                                    .clone()
+                            };
+                            let tpl_focused = tpl_focus.is_focused(window);
                             h_flex()
                                 .id(SharedString::from(format!("issue-tpl-{idx}")))
+                                .test_support()
+                                .track_focus(&tpl_focus)
                                 .w_full()
                                 .py_2p5()
                                 .px_2()
                                 .gap_3()
                                 .items_center()
                                 .justify_between()
-                                .rounded(theme.radius)
+                                .rounded(radius)
                                 .border_b_1()
-                                .border_color(palette.border)
+                                .border_color(if tpl_focused {
+                                    palette.focus_ring
+                                } else {
+                                    palette.border
+                                })
+                                .when(tpl_focused, |el| {
+                                    el.bg(palette.elevated).focus_ring_style(window, cx)
+                                })
                                 .cursor_pointer()
                                 .hover(|s| s.bg(palette.elevated))
                                 .active(|s| s.bg(palette.element_active))
+                                .on_key_down(cx.listener(
+                                    move |this, ev: &KeyDownEvent, window, cx| {
+                                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                            this.select_template(
+                                                Some(tpl_pick_key.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                ))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.select_template(Some(tpl_pick.clone()), window, cx);
                                 }))
@@ -2438,21 +3004,37 @@ impl IssuesSurface {
                                         .text_color(palette.text_muted),
                                 )
                         }))
-                        .child(
+                        .child({
+                            let blank_focused = blank_tpl_focus.is_focused(window);
                             h_flex()
                                 .id("issue-tpl-blank")
+                                .test_support()
+                                .track_focus(&blank_tpl_focus)
                                 .w_full()
                                 .py_2p5()
                                 .px_2()
                                 .gap_3()
                                 .items_center()
                                 .justify_between()
-                                .rounded(theme.radius)
+                                .rounded(radius)
                                 .border_b_1()
-                                .border_color(palette.border)
+                                .border_color(if blank_focused {
+                                    palette.focus_ring
+                                } else {
+                                    palette.border
+                                })
+                                .when(blank_focused, |el| {
+                                    el.bg(palette.elevated).focus_ring_style(window, cx)
+                                })
                                 .cursor_pointer()
                                 .hover(|s| s.bg(palette.elevated))
                                 .active(|s| s.bg(palette.element_active))
+                                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                        this.select_template(None, window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                }))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.select_template(None, window, cx);
                                 }))
@@ -2496,8 +3078,8 @@ impl IssuesSurface {
                                     Icon::new(LucideIcon::ArrowRight)
                                         .xsmall()
                                         .text_color(palette.text_muted),
-                                ),
-                        )
+                                )
+                        })
                         .children(
                             tset.contact_links
                                 .into_iter()
@@ -2513,7 +3095,7 @@ impl IssuesSurface {
                                         .gap_3()
                                         .items_center()
                                         .justify_between()
-                                        .rounded(theme.radius)
+                                        .rounded(radius)
                                         .cursor_pointer()
                                         .hover(|s| s.bg(palette.elevated))
                                         .active(|s| s.bg(palette.element_active))
@@ -2558,6 +3140,10 @@ impl IssuesSurface {
         };
 
         // Issue form step
+        if std::mem::take(&mut self.pending_create_focus) {
+            self.create_title_input
+                .update(cx, |s, cx| s.focus(window, cx));
+        }
         let has_templates = self
             .templates
             .as_ref()
@@ -2590,6 +3176,31 @@ impl IssuesSurface {
             .id("issues-surface")
             .test_support()
             .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let m = &ev.keystroke.modifiers;
+                if ev.keystroke.key == "enter" && (m.platform || m.control) && !m.alt {
+                    this.submit_create(cx);
+                    cx.stop_propagation();
+                } else if ev.keystroke.key == "escape"
+                    && !m.control
+                    && !m.platform
+                    && !m.alt
+                    && !m.shift
+                {
+                    this.mode = IssuesMode::List;
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(
+                |this, _: &gpui_kit::component::input::Escape, window, cx| {
+                    this.mode = IssuesMode::List;
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                },
+            ))
             .size_full()
             .bg(palette.background)
             .child(
@@ -2609,11 +3220,26 @@ impl IssuesSurface {
                             .label(if has_templates { "Templates" } else { "Issues" })
                             .disabled(self.submitting)
                             .when(!self.submitting, |b| b.cursor_pointer())
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                    if has_templates {
+                                        this.chosen_template = None;
+                                        this.pending_create_focus = true;
+                                    } else {
+                                        this.mode = IssuesMode::List;
+                                        this.focus_handle.focus(window, cx);
+                                    }
+                                    cx.notify();
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 if has_templates {
                                     this.chosen_template = None;
+                                    this.pending_create_focus = true;
                                 } else {
                                     this.mode = IssuesMode::List;
+                                    this.focus_handle.focus(window, cx);
                                 }
                                 cx.notify();
                             })),
@@ -2745,8 +3371,22 @@ impl IssuesSurface {
                                     .small()
                                     .disabled(self.submitting)
                                     .label("Cancel")
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_key_down(cx.listener(
+                                        |this, ev: &KeyDownEvent, window, cx| {
+                                            if matches!(
+                                                ev.keystroke.key.as_str(),
+                                                "enter" | "space"
+                                            ) {
+                                                this.mode = IssuesMode::List;
+                                                this.focus_handle.focus(window, cx);
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.mode = IssuesMode::List;
+                                        this.focus_handle.focus(window, cx);
                                         cx.notify();
                                     })),
                             )
@@ -2766,6 +3406,12 @@ impl IssuesSurface {
                                         },
                                         Size::Small,
                                     )
+                                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                            this.submit_create(cx);
+                                            cx.stop_propagation();
+                                        }
+                                    }))
                                     .on_click(cx.listener(|this, _, _, cx| this.submit_create(cx))),
                             ),
                     ),
@@ -3208,8 +3854,14 @@ impl IssuesSurface {
                     .icon(IconName::ArrowLeft)
                     .label(back_label)
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.navigate_back_from_detail(cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.navigate_back_from_detail(Some(window), cx);
+                    }))
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                            this.navigate_back_from_detail(Some(window), cx);
+                            cx.stop_propagation();
+                        }
                     })),
             )
             .child(div().flex_1().min_w_0().child(if self.editing_title {
@@ -3543,6 +4195,18 @@ impl IssuesSurface {
                                 },
                                 Size::Small,
                             )
+                            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                    this.close_or_reopen(
+                                        number,
+                                        true,
+                                        IssueCloseReason::Completed,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                }
+                            }))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.close_or_reopen(
                                     number,
@@ -3606,6 +4270,30 @@ impl IssuesSurface {
             .id("issues-surface")
             .test_support()
             .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_detail_key_down))
+            .capture_action(cx.listener(
+                |this, _: &gpui_kit::component::input::Escape, window, cx| {
+                    if this.editing_title {
+                        this.editing_title = false;
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                    } else if this.editing_body {
+                        this.editing_body = false;
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                    } else if this.editing_comment.is_some() {
+                        this.editing_comment = None;
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                    } else if this.is_comment_focused(window, cx) {
+                        this.focus_handle.focus(window, cx);
+                        cx.stop_propagation();
+                    }
+                },
+            ))
             .size_full()
             .bg(palette.background)
             .child(nav)
@@ -4760,7 +5448,7 @@ mod tests {
 
             // Navigating back from #2 returns to #1.
             surface.update(cx, |s, cx| {
-                s.navigate_back_from_detail(cx);
+                s.navigate_back_from_detail(None, cx);
             });
             window.render_frame(cx);
             assert_eq!(surface.read(cx).mode, IssuesMode::Detail(1));
