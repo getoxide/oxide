@@ -1,5 +1,5 @@
-//! How a Pull request card in the list shows its merge readiness: an accent bar for the verdict
-//! and one glyph each for CI, Conflicts and Review, tinted like the merge box rows.
+//! How a Pull request card in the list shows its merge readiness: one glyph each for CI,
+//! Conflicts and Review, tinted like the merge box rows.
 
 use gpui_kit::component::{Icon, Sizable as _, Size, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -28,17 +28,6 @@ pub fn status_box(pr: &PullRequest) -> Option<MergeBox> {
         st.review_decision,
         st.viewer_is_admin,
     ))
-}
-
-/// Vertical bar at the left edge of the card, in the colour of the verdict.
-pub fn accent_bar(mb: &MergeBox, palette: &OxidePalette) -> AnyElement {
-    div()
-        .w(px(3.0))
-        .self_stretch()
-        .rounded_full()
-        .bg(tone_color(mb.verdict.tone(), palette))
-        .flex_shrink_0()
-        .into_any_element()
 }
 
 /// CI, Conflicts and Review at the right of the card. A row still in progress keeps its icon and
