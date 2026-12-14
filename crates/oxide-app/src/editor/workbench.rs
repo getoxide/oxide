@@ -117,13 +117,16 @@ use crate::shared::markdown::{
 use crate::shared::menu::context_menu_item;
 use crate::shared::resize_handle::resize_handle;
 use crate::shortcuts::{
-    CODE_CONTEXT, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine, DuplicateLineDown,
-    DuplicateLineUp, FindAndReplace, FindInFile, Fold, FoldAll, FormatDocument, GoToDefinition,
-    GoToLine, GoToSymbol, InsertLineBelow, JumpToMatchingBracket, MoveLineDown, MoveLineUp,
-    NavigateBack, NavigateForward, NextProblem, PreviousProblem, QuickFix, QuickOpen, RenameSymbol,
-    SaveAllFiles, SaveFile, SelectAllOccurrences, SelectNextOccurrence, ShowHover,
-    ToggleBlockComment, ToggleLineComment, TogglePreview, ToggleSplitPreview, TriggerCompletions,
-    TriggerSignatureHelp, Unfold, UnfoldAll,
+    CODE_CONTEXT, CloseFileTab, CodeBackspace, CodeIndent, CodeOutdent, DeleteLine,
+    DuplicateLineDown, DuplicateLineUp, FindAndReplace, FindInFile, Fold, FoldAll, FormatDocument,
+    GoToDefinition, GoToLine, GoToSymbol, InsertLineBelow, JumpToMatchingBracket, MoveLineDown,
+    MoveLineUp, NavigateBack, NavigateForward, NextFileTab, NextProblem, OpenIndentationPopover,
+    OpenLanguagePopover, PinFileTab, PreviousFileTab, PreviousProblem, QuickFix, QuickOpen,
+    RenameSymbol, SaveAllFiles, SaveFile, SelectAllOccurrences, SelectFileTab1, SelectFileTab2,
+    SelectFileTab3, SelectFileTab4, SelectFileTab5, SelectFileTab6, SelectFileTab7, SelectFileTab8,
+    SelectFileTab9, SelectNextOccurrence, ShowHover, ToggleBlockComment, ToggleLineComment,
+    TogglePreview, ToggleSplitFocus, ToggleSplitPreview, TriggerCompletions, TriggerSignatureHelp,
+    Unfold, UnfoldAll,
 };
 use crate::storage::keys;
 use crate::theme::OxideTheme;
@@ -364,7 +367,6 @@ impl QuickOpenModal {
                 _ => {}
             },
         );
-        input.update(cx, |s, cx| s.focus(window, cx));
         let mut modal = Self {
             project_id,
             root_path,
@@ -1002,8 +1004,13 @@ pub struct CodeWorkbenchView {
     maximized_code: bool,
     markdown_views: Rc<RefCell<MarkdownViewCache>>,
     focus_handle: FocusHandle,
+    split_preview_focus: FocusHandle,
+    focus_language_popover_on_next_render: bool,
+    focus_indentation_popover_on_next_render: bool,
+    restore_editor_focus_on_popover_close: bool,
     on_toggle_maximize: MaximizeCallback,
     on_open_external_link: ExternalLinkCallback,
+    on_reveal_code_half: Rc<dyn Fn(&mut App)>,
     _theme_sub: Subscription,
     signature_help: Option<SignatureHelpState>,
     _signature_help_task: Task<()>,
@@ -1109,8 +1116,13 @@ impl CodeWorkbenchView {
             maximized_code: false,
             markdown_views: Rc::new(RefCell::new(MarkdownViewCache::new())),
             focus_handle: cx.focus_handle(),
+            split_preview_focus: cx.focus_handle(),
+            focus_language_popover_on_next_render: false,
+            focus_indentation_popover_on_next_render: false,
+            restore_editor_focus_on_popover_close: false,
             on_toggle_maximize,
             on_open_external_link: Rc::new(|_, _, _| {}),
+            on_reveal_code_half: Rc::new(|_| {}),
             _theme_sub: theme_sub,
             signature_help: None,
             _signature_help_task: Task::ready(()),
@@ -1151,6 +1163,11 @@ impl CodeWorkbenchView {
         self
     }
 
+    pub fn with_reveal_code_half_handler(mut self, handler: Rc<dyn Fn(&mut App)>) -> Self {
+        self.on_reveal_code_half = handler;
+        self
+    }
+
     pub fn signature_help(&self) -> Option<&SignatureHelpState> {
         self.signature_help.as_ref()
     }
@@ -1183,6 +1200,41 @@ impl CodeWorkbenchView {
 
     pub fn active_tab_is_pinned(&self) -> bool {
         self.active_tab().is_some_and(|tab| !tab.unpinned)
+    }
+
+    pub fn open_tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    pub fn split_preview_has_focus(&self, window: &Window) -> bool {
+        self.split_preview_focus.is_focused(window)
+    }
+
+    pub fn is_language_popover_open(&self) -> bool {
+        self.language_popover_open
+    }
+
+    pub fn is_indentation_popover_open(&self) -> bool {
+        self.indentation_popover_open
+    }
+
+    pub fn active_language(&self) -> Option<String> {
+        self.active_tab().map(EditorTab::effective_language)
+    }
+
+    pub fn active_markdown_scroll_y(&self) -> Option<f32> {
+        self.active_tab()
+            .map(|t| f32::from(t.preview_state.markdown_scroll_handle.offset().y))
+    }
+
+    pub fn active_delimited_scroll_y(&self) -> Option<f32> {
+        self.active_tab()
+            .map(|t| f32::from(t.preview_state.delimited_scroll_handle.offset().y))
+    }
+
+    pub fn active_image_inspection(&self) -> Option<Entity<ImageInspectionState>> {
+        self.active_tab()
+            .and_then(|t| t.preview_state.image_inspection.clone())
     }
 
     pub fn set_active_view_mode(
@@ -1529,6 +1581,7 @@ impl CodeWorkbenchView {
         if let Some(tab) = self.active_tab()
             && tab.has_text_buffer()
             && tab.view_mode != FileViewMode::Preview
+            && !tab.loading
         {
             tab.editor_state.read(cx).focus_handle(cx).focus(window, cx);
         } else {
@@ -1559,7 +1612,7 @@ impl CodeWorkbenchView {
         if matches!(key, "pageup" | "pagedown") && (mods.control || mods.platform) {
             return false;
         }
-        if !matches!(key, "pageup" | "pagedown" | "home" | "end") {
+        if !matches!(key, "up" | "down" | "pageup" | "pagedown" | "home" | "end") {
             return false;
         }
         let Some(tab) = self.active_tab() else {
@@ -1586,21 +1639,22 @@ impl CodeWorkbenchView {
         if !is_focused {
             return false;
         }
-        let (scroll_handle, animator, is_markdown) = if tab.preview_capability.is_markdown() {
-            (
-                tab.preview_state.markdown_scroll_handle.clone(),
-                tab.preview_state.markdown_smooth_scroll.clone(),
-                true,
-            )
-        } else if tab.preview_capability.delimited_kind().is_some() {
-            (
-                tab.preview_state.delimited_scroll_handle.clone(),
-                tab.preview_state.delimited_smooth_scroll.clone(),
-                false,
-            )
-        } else {
-            return false;
-        };
+        let (scroll_handle, animator, is_markdown) =
+            if tab.preview_capability.is_markdown() || tab.preview_capability.is_mermaid() {
+                (
+                    tab.preview_state.markdown_scroll_handle.clone(),
+                    tab.preview_state.markdown_smooth_scroll.clone(),
+                    true,
+                )
+            } else if tab.preview_capability.delimited_kind().is_some() {
+                (
+                    tab.preview_state.delimited_scroll_handle.clone(),
+                    tab.preview_state.delimited_smooth_scroll.clone(),
+                    false,
+                )
+            } else {
+                return false;
+            };
         let max_y = f32::from(scroll_handle.max_offset().y.max(px(0.0)));
         let viewport_h = f32::from(scroll_handle.bounds().size.height);
         let page_step = if viewport_h > 40.0 {
@@ -1608,8 +1662,11 @@ impl CodeWorkbenchView {
         } else {
             320.0
         };
+        const LINE_SCROLL_STEP: f32 = 48.0;
         let base_y = smooth_scroll_anchor_y(&animator, &scroll_handle);
         let (target_y, duration_secs) = match key {
+            "up" => ((base_y + LINE_SCROLL_STEP).clamp(-max_y, 0.0), 0.12),
+            "down" => ((base_y - LINE_SCROLL_STEP).clamp(-max_y, 0.0), 0.12),
             "pageup" => ((base_y + page_step).clamp(-max_y, 0.0), 0.22),
             "pagedown" => ((base_y - page_step).clamp(-max_y, 0.0), 0.22),
             "home" => (
@@ -1918,6 +1975,7 @@ impl CodeWorkbenchView {
                         tab.refresh_delimited_table();
                         tab.dirty = false;
                         tab.externally_modified = false;
+                        let is_preview = tab.view_mode == FileViewMode::Preview;
                         let editor_state = tab.editor_state.clone();
                         let content_for_editor = fc.content.clone();
                         let effective_lang = tab.effective_language();
@@ -1931,13 +1989,22 @@ impl CodeWorkbenchView {
                         } else {
                             None
                         };
+                        let should_focus_editor = !fc.binary
+                            && !fc.truncated
+                            && !is_preview
+                            && this.active_path.as_deref() == Some(rel_path.as_str());
+                        let workbench_focus_handle = this.focus_handle.clone();
                         let _updated = window_handle.update(cx, |_, window, cx| {
+                            let focus_in_workbench =
+                                should_focus_editor && workbench_focus_handle.is_focused(window);
                             editor_state.update(cx, |s, cx| {
                                 s.set_value(content_for_editor, window, cx);
                                 if let Some(jump) = pending {
                                     let pos = EditorPosition::new(jump.line, jump.col);
                                     s.unfold_at(pos, cx);
                                     s.set_cursor_position(pos, window, cx);
+                                    s.focus(window, cx);
+                                } else if focus_in_workbench {
                                     s.focus(window, cx);
                                 }
                             });
@@ -4040,6 +4107,10 @@ impl CodeWorkbenchView {
                     v_flex()
                         .id(preview_pane_id)
                         .test_support()
+                        .track_focus(&self.split_preview_focus)
+                        .when(self.split_preview_focus.is_focused(window), |el| {
+                            el.focus_ring_style(window, cx)
+                        })
                         .relative()
                         .flex_1()
                         .h_full()
@@ -4920,6 +4991,8 @@ impl CodeWorkbenchView {
                 Rc::new(move |path, window, cx| {
                     let _updated = weak_pick.update(cx, |this, cx| {
                         this.open_file(path, true, window, cx);
+                        (this.on_reveal_code_half)(cx);
+                        this.focus(window, cx);
                     });
                 }),
                 Some(Rc::new(move |line, col, window, cx| {
@@ -4950,6 +5023,7 @@ impl CodeWorkbenchView {
                 .child(modal_for_dialog.clone())
         });
         modal.read(cx).dialog_id.set(Some(dialog_id));
+        modal.update(cx, |m, cx| m.input.update(cx, |s, cx| s.focus(window, cx)));
         self.active_modal_dialog = Some((EditorModalKind::QuickOpen, dialog_id));
     }
 
@@ -5125,6 +5199,215 @@ impl CodeWorkbenchView {
         cx: &mut Context<Self>,
     ) {
         self.save_all(window, cx);
+    }
+
+    fn activate_tab_by_index(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.tabs.get(index).map(|t| t.path.clone()) {
+            self.active_path = Some(path);
+            self.save_error = None;
+            self.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn on_close_file_tab_action(
+        &mut self,
+        _: &CloseFileTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(active) = self.active_path.clone() {
+            self.request_close_tab(&active, window, cx);
+        }
+    }
+
+    fn on_next_file_tab_action(
+        &mut self,
+        _: &NextFileTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.len() < 2 {
+            return;
+        }
+        let current = self
+            .active_path
+            .as_deref()
+            .and_then(|p| self.tabs.iter().position(|t| t.path == p))
+            .unwrap_or(0);
+        let next = (current + 1) % self.tabs.len();
+        self.activate_tab_by_index(next, window, cx);
+    }
+
+    fn on_previous_file_tab_action(
+        &mut self,
+        _: &PreviousFileTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tabs.len() < 2 {
+            return;
+        }
+        let current = self
+            .active_path
+            .as_deref()
+            .and_then(|p| self.tabs.iter().position(|t| t.path == p))
+            .unwrap_or(0);
+        let prev = if current == 0 {
+            self.tabs.len() - 1
+        } else {
+            current - 1
+        };
+        self.activate_tab_by_index(prev, window, cx);
+    }
+
+    fn on_pin_file_tab_action(&mut self, _: &PinFileTab, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.active_tab_mut()
+            && tab.unpinned
+        {
+            tab.unpinned = false;
+            cx.notify();
+        }
+    }
+
+    fn on_select_file_tab_1(&mut self, _: &SelectFileTab1, w: &mut Window, cx: &mut Context<Self>) {
+        self.activate_tab_by_index(0, w, cx);
+    }
+    fn on_select_file_tab_2(&mut self, _: &SelectFileTab2, w: &mut Window, cx: &mut Context<Self>) {
+        self.activate_tab_by_index(1, w, cx);
+    }
+    fn on_select_file_tab_3(&mut self, _: &SelectFileTab3, w: &mut Window, cx: &mut Context<Self>) {
+        self.activate_tab_by_index(2, w, cx);
+    }
+    fn on_select_file_tab_4(&mut self, _: &SelectFileTab4, w: &mut Window, cx: &mut Context<Self>) {
+        self.activate_tab_by_index(3, w, cx);
+    }
+    fn on_select_file_tab_5(&mut self, _: &SelectFileTab5, w: &mut Window, cx: &mut Context<Self>) {
+        self.activate_tab_by_index(4, w, cx);
+    }
+    fn on_select_file_tab_6(&mut self, _: &SelectFileTab6, w: &mut Window, cx: &mut Context<Self>) {
+        self.activate_tab_by_index(5, w, cx);
+    }
+    fn on_select_file_tab_7(&mut self, _: &SelectFileTab7, w: &mut Window, cx: &mut Context<Self>) {
+        self.activate_tab_by_index(6, w, cx);
+    }
+    fn on_select_file_tab_8(&mut self, _: &SelectFileTab8, w: &mut Window, cx: &mut Context<Self>) {
+        self.activate_tab_by_index(7, w, cx);
+    }
+    fn on_select_file_tab_9(&mut self, _: &SelectFileTab9, w: &mut Window, cx: &mut Context<Self>) {
+        self.activate_tab_by_index(8, w, cx);
+    }
+
+    fn on_toggle_split_focus_action(
+        &mut self,
+        _: &ToggleSplitFocus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        if tab.view_mode != FileViewMode::Split {
+            return;
+        }
+        let editor_focus = tab.editor_state.read(cx).focus_handle(cx);
+        if editor_focus.contains_focused(window, cx) {
+            if let Some(inspection) = &tab.preview_state.image_inspection {
+                let insp_focus = inspection.read(cx).focus_handle().clone();
+                insp_focus.focus(window, cx);
+            } else {
+                self.split_preview_focus.focus(window, cx);
+            }
+        } else {
+            editor_focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_open_language_popover_action(
+        &mut self,
+        _: &OpenLanguagePopover,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .active_tab()
+            .is_some_and(|t| t.preview_capability.is_preview_only())
+        {
+            return;
+        }
+        self.indentation_popover_open = false;
+        self.language_popover_open = true;
+        self.focus_language_popover_on_next_render = true;
+        self.restore_editor_focus_on_popover_close = true;
+        cx.notify();
+    }
+
+    fn on_open_indentation_popover_action(
+        &mut self,
+        _: &OpenIndentationPopover,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shows_editor = self.active_tab().is_some_and(|tab| {
+            !tab.preview_capability.is_preview_only() && tab.view_mode != FileViewMode::Preview
+        });
+        if !shows_editor {
+            return;
+        }
+        self.language_popover_open = false;
+        self.indentation_popover_open = true;
+        self.focus_indentation_popover_on_next_render = true;
+        self.restore_editor_focus_on_popover_close = true;
+        cx.notify();
+    }
+
+    fn select_language_mode(&mut self, lang: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let mut opened_for_lsp = None;
+        let srv_for_lang = self.server_language_for(lang);
+        if let Some(active) = self.active_path.clone()
+            && let Some(tab) = self.tabs.iter_mut().find(|t| t.path == active)
+        {
+            tab.language_override = Some(lang.to_string());
+            tab.preview_capability = preview_capability(&tab.path, Some(lang));
+            tab.refresh_delimited_table();
+            if !tab.preview_capability.is_dual_mode() {
+                tab.view_mode = FileViewMode::Code;
+                tab.split_requested = false;
+            }
+            tab.editor_state.update(cx, |s, cx| {
+                s.set_highlighter(lang.to_string(), cx);
+            });
+            if !tab.binary
+                && !tab.loading
+                && let Some(srv) = srv_for_lang
+            {
+                let content = tab.editor_state.read(cx).value().to_string();
+                opened_for_lsp = Some((tab.path.clone(), srv, content));
+            }
+            self.sync_tab_visuals(&active, true, false, cx);
+        }
+        self.language_popover_open = false;
+        self.restore_editor_focus_on_popover_close = false;
+        if let Some((path, srv, content)) = opened_for_lsp {
+            match self.trust_state {
+                ProjectTrustState::Trusted => {
+                    self.lsp
+                        .did_open(&path, lang, Some(&srv), content, cx, |v| &mut v.lsp);
+                }
+                ProjectTrustState::Undecided => {
+                    let entity = cx.entity();
+                    self.prompt_project_trust(entity, window, cx);
+                }
+                ProjectTrustState::Restricted => {}
+            }
+        }
+        self.sync_lsp_to_tabs(cx);
+        if let Some(active) = self.active_path.clone() {
+            self.schedule_syntax_diagnostics(&active, cx);
+        }
+        self.focus(window, cx);
+        cx.notify();
     }
 
     fn on_toggle_preview_action(
@@ -6632,6 +6915,24 @@ impl Render for CodeWorkbenchView {
             .use_keyed_state("code-language-popover-focus", cx, |_, cx| cx.focus_handle())
             .read(cx)
             .clone();
+        if self.focus_indentation_popover_on_next_render {
+            self.focus_indentation_popover_on_next_render = false;
+            indent_popover_focus.focus(window, cx);
+        }
+        if self.focus_language_popover_on_next_render {
+            self.focus_language_popover_on_next_render = false;
+            lang_popover_focus.focus(window, cx);
+        }
+        let tab_focuses: Vec<FocusHandle> = (0..self.tabs.len())
+            .map(|idx| {
+                window
+                    .use_keyed_state(("code-tab-focus", idx), cx, |_, cx| {
+                        cx.focus_handle().tab_stop(true)
+                    })
+                    .read(cx)
+                    .clone()
+            })
+            .collect();
         let theme = cx.theme();
         let palette = OxideTheme::read(cx).palette;
         let active_tab = self.active_tab();
@@ -6713,8 +7014,24 @@ impl Render for CodeWorkbenchView {
             .capture_key_down(cx.listener(Self::on_editor_capture_key_down))
             .on_action(cx.listener(Self::on_save_file_action))
             .on_action(cx.listener(Self::on_save_all_action))
+            .on_action(cx.listener(Self::on_close_file_tab_action))
+            .on_action(cx.listener(Self::on_next_file_tab_action))
+            .on_action(cx.listener(Self::on_previous_file_tab_action))
+            .on_action(cx.listener(Self::on_pin_file_tab_action))
+            .on_action(cx.listener(Self::on_select_file_tab_1))
+            .on_action(cx.listener(Self::on_select_file_tab_2))
+            .on_action(cx.listener(Self::on_select_file_tab_3))
+            .on_action(cx.listener(Self::on_select_file_tab_4))
+            .on_action(cx.listener(Self::on_select_file_tab_5))
+            .on_action(cx.listener(Self::on_select_file_tab_6))
+            .on_action(cx.listener(Self::on_select_file_tab_7))
+            .on_action(cx.listener(Self::on_select_file_tab_8))
+            .on_action(cx.listener(Self::on_select_file_tab_9))
             .on_action(cx.listener(Self::on_toggle_preview_action))
             .on_action(cx.listener(Self::on_toggle_split_preview_action))
+            .on_action(cx.listener(Self::on_toggle_split_focus_action))
+            .on_action(cx.listener(Self::on_open_language_popover_action))
+            .on_action(cx.listener(Self::on_open_indentation_popover_action))
             .on_action(cx.listener(Self::on_quick_open_action))
             .on_action(cx.listener(Self::on_find_in_file_action))
             .on_action(cx.listener(Self::on_find_and_replace_action))
@@ -6808,15 +7125,32 @@ impl Render for CodeWorkbenchView {
                                 let is_dirty = tab.dirty;
                                 let is_unpinned = tab.unpinned;
                                 let p_select = path.clone();
+                                let p_key_enter = path.clone();
+                                let p_key_space = path.clone();
+                                let p_key_del = path.clone();
                                 let p_middle_close = path.clone();
                                 let p_close = path.clone();
                                 let p_ctx = path;
                                 let tab_group: SharedString = format!("code-tab-grp-{idx}").into();
                                 let ent_ctx = entity.clone();
+                                let tab_focus = tab_focuses[idx].clone();
+                                let prev_tab_focus = if idx > 0 {
+                                    Some(tab_focuses[idx - 1].clone())
+                                } else {
+                                    tab_focuses.last().cloned()
+                                };
+                                let next_tab_focus = if idx + 1 < tab_focuses.len() {
+                                    Some(tab_focuses[idx + 1].clone())
+                                } else {
+                                    tab_focuses.first().cloned()
+                                };
+                                let tab_focused = tab_focus.is_focused(window);
 
                                 h_flex()
                                     .id(("code-tab", idx))
                                     .test_support()
+                                    .track_focus(&tab_focus)
+                                    .when(tab_focused, |el| el.focus_ring_style(window, cx))
                                     .group(tab_group.clone())
                                     .relative()
                                     .px_3()
@@ -6828,6 +7162,48 @@ impl Render for CodeWorkbenchView {
                                     .when(is_active, |el| el.bg(theme.tab_active))
                                     .when(!is_active, |el| el.hover(|h| h.bg(theme.list_hover)))
                                     .active(|h| h.bg(palette.element_active))
+                                    .on_key_down(cx.listener(
+                                        move |this, ev: &KeyDownEvent, window, cx| {
+                                            match ev.keystroke.key.as_str() {
+                                                "enter" => {
+                                                    this.open_file(
+                                                        p_key_enter.clone(),
+                                                        true,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    this.focus(window, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                                "space" => {
+                                                    this.open_file(
+                                                        p_key_space.clone(),
+                                                        false,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                }
+                                                "left" => {
+                                                    if let Some(prev) = &prev_tab_focus {
+                                                        prev.focus(window, cx);
+                                                    }
+                                                    cx.stop_propagation();
+                                                }
+                                                "right" => {
+                                                    if let Some(next) = &next_tab_focus {
+                                                        next.focus(window, cx);
+                                                    }
+                                                    cx.stop_propagation();
+                                                }
+                                                "delete" | "backspace" => {
+                                                    this.request_close_tab(&p_key_del, window, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                                _ => {}
+                                            }
+                                        },
+                                    ))
                                     .on_click(cx.listener(
                                         move |this, ev: &gpui_kit::ClickEvent, window, cx| {
                                             this.open_file(
@@ -7181,12 +7557,13 @@ impl Render for CodeWorkbenchView {
                                         .ghost()
                                         .xsmall()
                                         .icon(IconName::Close)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                        .on_click(cx.listener(move |this, _, window, cx| {
                                             this.dismissed_notices.insert(srv_dismiss.clone());
                                             CoreGlobal::read(cx).storage.write(
                                                 &keys::language_dismissed(&srv_dismiss),
                                                 &true,
                                             );
+                                            this.focus(window, cx);
                                             cx.notify();
                                         })),
                                 ),
@@ -7809,11 +8186,20 @@ impl Render for CodeWorkbenchView {
                                 el.child(
                                 div().flex_none().child({
                                     let indent_popover_focus_content = indent_popover_focus.clone();
+                                    let v_indent_esc = view_for_indent.clone();
                                     Popover::new("code-indentation-popover")
                                         .track_focus(&indent_popover_focus)
                                         .open(self.indentation_popover_open)
-                                        .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                                        .on_open_change(cx.listener(|this, open: &bool, window, cx| {
                                             this.indentation_popover_open = *open;
+                                            if *open {
+                                                this.focus_indentation_popover_on_next_render = true;
+                                                this.restore_editor_focus_on_popover_close = true;
+                                            } else if std::mem::take(
+                                                &mut this.restore_editor_focus_on_popover_close,
+                                            ) {
+                                                this.focus(window, cx);
+                                            }
                                             cx.notify();
                                         }))
                                         .trigger(
@@ -7825,11 +8211,12 @@ impl Render for CodeWorkbenchView {
                                         .content(move |_, _, cx| {
                                             let v_spaces = view_for_indent.clone();
                                             let v_tabs = view_for_indent.clone();
+                                            let v_esc = v_indent_esc.clone();
                                             v_flex()
                                                 .w(px(210.))
                                                 .gap_2()
                                                 .track_focus(&indent_popover_focus_content)
-                                                .on_key_down(|ev, window, cx| {
+                                                .on_key_down(move |ev, window, cx| {
                                                     match ev.keystroke.key.as_str() {
                                                         "down" | "right" => {
                                                             window.focus_next(cx);
@@ -7837,6 +8224,16 @@ impl Render for CodeWorkbenchView {
                                                         }
                                                         "up" | "left" => {
                                                             window.focus_prev(cx);
+                                                            cx.stop_propagation();
+                                                        }
+                                                        "escape" => {
+                                                            v_esc.update(cx, |this, cx| {
+                                                                this.indentation_popover_open =
+                                                                    false;
+                                                                this.restore_editor_focus_on_popover_close = false;
+                                                                this.focus(window, cx);
+                                                                cx.notify();
+                                                            });
                                                             cx.stop_propagation();
                                                         }
                                                         _ => {}
@@ -7907,15 +8304,17 @@ impl Render for CodeWorkbenchView {
                                                                 .flex_1()
                                                                 .selected(current_tab_size == size)
                                                                 .label(size.to_string())
-                                                                .on_click(move |_, _, cx| {
+                                                                .on_click(move |_, window, cx| {
                                                                     v_size.update(cx, |this, cx| {
                                                                         this.indentation_popover_open =
                                                                             false;
+                                                                        this.restore_editor_focus_on_popover_close = false;
                                                                         this.apply_indentation_settings(
                                                                             insert_spaces,
                                                                             size,
                                                                             cx,
                                                                         );
+                                                                        this.focus(window, cx);
                                                                     });
                                                                 })
                                                         }),
@@ -7950,11 +8349,20 @@ impl Render for CodeWorkbenchView {
                         h_flex().flex_none().items_center().when(!active_is_raster, |row| row.child({
                             let installing = self.installing_language.is_some();
                             let lang_popover_focus_content = lang_popover_focus.clone();
+                            let v_lang_esc = view_for_lang.clone();
                             Popover::new("code-language-popover")
                                     .track_focus(&lang_popover_focus)
                                     .open(self.language_popover_open)
-                                    .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                                    .on_open_change(cx.listener(|this, open: &bool, window, cx| {
                                         this.language_popover_open = *open;
+                                        if *open {
+                                            this.focus_language_popover_on_next_render = true;
+                                            this.restore_editor_focus_on_popover_close = true;
+                                        } else if std::mem::take(
+                                            &mut this.restore_editor_focus_on_popover_close,
+                                        ) {
+                                            this.focus(window, cx);
+                                        }
                                         cx.notify();
                                     }))
                                     .w(px(296.))
@@ -8001,17 +8409,29 @@ impl Render for CodeWorkbenchView {
                                                             .overflow_y_scrollbar()
                                                             .gap(px(2.))
                                                             .track_focus(&lang_popover_focus_content)
-                                                            .on_key_down(|ev, window, cx| {
-                                                                match ev.keystroke.key.as_str() {
-                                                                    "down" => {
-                                                                        window.focus_next(cx);
-                                                                        cx.stop_propagation();
+                                                            .on_key_down({
+                                                                let v_lang_esc = v_lang_esc.clone();
+                                                                move |ev, window, cx| {
+                                                                    match ev.keystroke.key.as_str() {
+                                                                        "down" => {
+                                                                            window.focus_next(cx);
+                                                                            cx.stop_propagation();
+                                                                        }
+                                                                        "up" => {
+                                                                            window.focus_prev(cx);
+                                                                            cx.stop_propagation();
+                                                                        }
+                                                                        "escape" => {
+                                                                            v_lang_esc.update(cx, |this, cx| {
+                                                                                this.language_popover_open = false;
+                                                                                this.restore_editor_focus_on_popover_close = false;
+                                                                                this.focus(window, cx);
+                                                                                cx.notify();
+                                                                            });
+                                                                            cx.stop_propagation();
+                                                                        }
+                                                                        _ => {}
                                                                     }
-                                                                    "up" => {
-                                                                        window.focus_prev(cx);
-                                                                        cx.stop_propagation();
-                                                                    }
-                                                                    _ => {}
                                                                 }
                                                             })
                                                             .children(ALL_EDITOR_LANGUAGES.iter().enumerate().map(
@@ -8072,89 +8492,31 @@ impl Render for CodeWorkbenchView {
                                                                                     .text_color(palette.text_accent),
                                                                             )
                                                                         })
+                                                                        .on_key_down({
+                                                                            let v_key = v_set.clone();
+                                                                            move |ev, window, cx| {
+                                                                                if matches!(
+                                                                                    ev.keystroke.key.as_str(),
+                                                                                    "enter" | "space"
+                                                                                ) {
+                                                                                    v_key.update(cx, |this, cx| {
+                                                                                        this.select_language_mode(
+                                                                                            lang,
+                                                                                            window,
+                                                                                            cx,
+                                                                                        );
+                                                                                    });
+                                                                                    cx.stop_propagation();
+                                                                                }
+                                                                            }
+                                                                        })
                                                                         .on_click(move |_, window, cx| {
                                                                             v_set.update(cx, |this, cx| {
-                                                                                let mut opened_for_lsp = None;
-                                                                                let srv_for_lang = this.server_language_for(lang);
-                                                                                if let Some(active) = this.active_path.clone()
-                                                                                    && let Some(tab) = this
-                                                                                        .tabs
-                                                                                        .iter_mut()
-                                                                                        .find(|t| t.path == active)
-                                                                                {
-                                                                                    tab.language_override =
-                                                                                        Some(lang.to_string());
-                                                                                    tab.preview_capability =
-                                                                                        preview_capability(
-                                                                                            &tab.path,
-                                                                                            Some(lang),
-                                                                                        );
-                                                                                    tab.refresh_delimited_table();
-                                                                                    if !tab
-                                                                                        .preview_capability
-                                                                                        .is_dual_mode()
-                                                                                    {
-                                                                                        tab.view_mode =
-                                                                                            FileViewMode::Code;
-                                                                                        tab.split_requested = false;
-                                                                                    }
-                                                                                    tab.editor_state.update(
-                                                                                        cx,
-                                                                                        |s, cx| {
-                                                                                            s.set_highlighter(
-                                                                                                lang.to_string(),
-                                                                                                cx,
-                                                                                            );
-                                                                                        },
-                                                                                    );
-                                                                                    if !tab.binary
-                                                                                        && !tab.loading
-                                                                                        && let Some(srv) = srv_for_lang
-                                                                                    {
-                                                                                        let content = tab
-                                                                                            .editor_state
-                                                                                            .read(cx)
-                                                                                            .value()
-                                                                                            .to_string();
-                                                                                        opened_for_lsp = Some((
-                                                                                            tab.path.clone(),
-                                                                                            srv,
-                                                                                            content,
-                                                                                        ));
-                                                                                    }
-                                                                                    this.sync_tab_visuals(
-                                                                                        &active,
-                                                                                        true,
-                                                                                        false,
-                                                                                        cx,
-                                                                                    );
-                                                                                }
-                                                                                this.language_popover_open =
-                                                                                    false;
-                                                                                if let Some((path, srv, content)) = opened_for_lsp {
-                                                                                    match this.trust_state {
-                                                                                        ProjectTrustState::Trusted => {
-                                                                                            this.lsp.did_open(
-                                                                                                &path,
-                                                                                                lang,
-                                                                                                Some(&srv),
-                                                                                                content,
-                                                                                                cx,
-                                                                                                |v| &mut v.lsp,
-                                                                                            );
-                                                                                        }
-                                                                                        ProjectTrustState::Undecided => {
-                                                                                            let entity = cx.entity();
-                                                                                            this.prompt_project_trust(entity, window, cx);
-                                                                                        }
-                                                                                        ProjectTrustState::Restricted => {}
-                                                                                    }
-                                                                                }
-                                                                                this.sync_lsp_to_tabs(cx);
-                                                                                if let Some(active) = this.active_path.clone() {
-                                                                                    this.schedule_syntax_diagnostics(&active, cx);
-                                                                                }
-                                                                                cx.notify();
+                                                                                this.select_language_mode(
+                                                                                    lang,
+                                                                                    window,
+                                                                                    cx,
+                                                                                );
                                                                             });
                                                                         })
                                                                 },

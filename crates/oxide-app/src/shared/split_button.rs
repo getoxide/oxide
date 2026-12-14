@@ -13,9 +13,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, AnyElement, App, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
-    px,
+    Anchor, AnyElement, App, InteractiveElement as _, IntoElement as _, KeyDownEvent,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Window, div, px,
 };
 
 use crate::assets::LucideIcon;
@@ -116,11 +116,18 @@ pub fn render_split_button(
         .text_color(fg_col)
         .when(main_disabled, |el| el.opacity(0.55))
         .when(!main_disabled, |el| {
+            let on_click_key = Rc::clone(&on_click);
             el.track_focus(&main_focus)
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_col))
                 .active(move |s| s.bg(active_col))
                 .when(main_focused, |el| el.focus_ring_style(window, cx))
+                .on_key_down(move |ev: &KeyDownEvent, window, cx| {
+                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                        on_click_key(window, cx);
+                        cx.stop_propagation();
+                    }
+                })
                 .on_click(move |_, window, cx| on_click(window, cx))
         })
         .when_some(props.tooltip, |el, tip| {
