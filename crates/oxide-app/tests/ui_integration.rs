@@ -18832,3 +18832,421 @@ fn settings_shortcuts_keyboard_only_recording(cx: &mut TestAppContext) {
     })
     .expect("update window");
 }
+
+#[gpui_kit::test]
+fn command_palette_opens_from_terminal_and_other_landmarks_and_escape_restores_prior_focus(
+    cx: &mut TestAppContext,
+) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, _window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.open_terminal_for_project(project.id, cx);
+        });
+    })
+    .expect("update window");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(tv.read(cx).has_input_focus(window, cx));
+    })
+    .expect("update window");
+
+    let mod_shift_p = if cfg!(target_os = "macos") {
+        "cmd-shift-p"
+    } else {
+        "ctrl-shift-p"
+    };
+    let mod_comma = if cfg!(target_os = "macos") {
+        "cmd-,"
+    } else {
+        "ctrl-,"
+    };
+    let mod_shift_e = if cfg!(target_os = "macos") {
+        "cmd-shift-e"
+    } else {
+        "ctrl-shift-e"
+    };
+
+    // 1. From focused Terminal: Mod+Shift+P opens Command Palette, Escape restores Terminal focus.
+    cx.simulate_keystrokes(handle, mod_shift_p);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("command-palette").is_some(),
+            "Mod+Shift+P must open Command Palette from focused Terminal"
+        );
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(
+            !tv.read(cx).has_input_focus(window, cx),
+            "Command Palette input must take focus from Terminal"
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_none());
+        let tv = shell
+            .read(cx)
+            .active_terminal_view(cx)
+            .expect("terminal view");
+        assert!(
+            tv.read(cx).has_input_focus(window, cx),
+            "Escape from Command Palette must restore focus to Terminal"
+        );
+    })
+    .expect("update window");
+
+    // 2. From Files view: Mod+Shift+P opens Command Palette, Escape restores Files view focus.
+    cx.simulate_keystrokes(handle, mod_shift_e);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            shell
+                .read(cx)
+                .files_view()
+                .read(cx)
+                .focus_handle()
+                .is_focused(window)
+        );
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, mod_shift_p);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_some());
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_none());
+        assert!(
+            shell
+                .read(cx)
+                .files_view()
+                .read(cx)
+                .focus_handle()
+                .is_focused(window),
+            "Escape from Command Palette must restore focus to Files view"
+        );
+    })
+    .expect("update window");
+
+    // 3. From Settings: Mod+Shift+P opens Command Palette, Escape restores Settings focus.
+    cx.simulate_keystrokes(handle, mod_comma);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("settings-view").focused(), Some(true));
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, mod_shift_p);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_some());
+    })
+    .expect("update window");
+
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_none());
+        assert_eq!(
+            window.find("settings-view").focused(),
+            Some(true),
+            "Escape from Command Palette must restore focus to Settings"
+        );
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn command_palette_fuzzy_search_lists_all_categories_with_live_shortcut_overrides(
+    cx: &mut TestAppContext,
+) {
+    use oxide_app_lib::shortcuts::{
+        ShortcutActionId, ShortcutsGlobal, apply_keybindings_and_menus,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, _window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.open_terminal_for_project(project.id, cx);
+            m.open_terminal_for_project(project.id, cx);
+        });
+    })
+    .expect("update window");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        cv.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, window, cx);
+        });
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| m.reveal_code_half(cx));
+
+        // Override FocusNextRegion to F7 so we can verify live shortcut hints update.
+        let mut overrides = cx.global::<ShortcutsGlobal>().overrides.clone();
+        overrides.insert(ShortcutActionId::FocusNextRegion, "F7".to_string());
+        cx.set_global(ShortcutsGlobal::from_overrides(overrides));
+        apply_keybindings_and_menus(cx);
+    })
+    .expect("update window");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        cv.update(cx, |view, cx| view.focus(window, cx));
+        window.render_frame(cx);
+        assert!(cv.read(cx).has_focus(window, cx));
+    })
+    .expect("update window");
+
+    let mod_shift_p = if cfg!(target_os = "macos") {
+        "cmd-shift-p"
+    } else {
+        "ctrl-shift-p"
+    };
+
+    cx.simulate_keystrokes(handle, mod_shift_p);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_some());
+        assert!(
+            window
+                .try_find("command-palette-row-focus-next-region")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find("command-palette-shortcut-focus-next-region-F7")
+                .is_some(),
+            "Command Palette must display live user override F7"
+        );
+    })
+    .expect("update window");
+
+    // Filter across each category: open Terminals, Files, Code, GitHub, Settings, Appearance.
+    for (query, expected_id) in [
+        ("switch terminal", "command-palette-row-switch-terminal-1"),
+        ("quick open", "command-palette-row-quick-open"),
+        ("language mode", "command-palette-row-code-language-popover"),
+        ("new issue", "command-palette-row-new-issue"),
+        (
+            "settings shortcuts",
+            "command-palette-row-settings-section-shortcuts",
+        ),
+        ("toggle theme", "command-palette-row-toggle-theme"),
+    ] {
+        cx.update_window(handle, |_, window, cx| {
+            // Clear and type query via keyboard simulation after clearing
+            window.render_frame(cx);
+        })
+        .expect("update window");
+        // Select all in input and type query
+        let select_all = if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        };
+        cx.simulate_keystrokes(handle, &format!("{select_all} {query}"));
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find(expected_id).is_some(),
+                "fuzzy query '{query}' must surface '{expected_id}'"
+            );
+        })
+        .expect("update window");
+    }
+}
+
+#[gpui_kit::test]
+fn command_palette_keyboard_navigation_and_execution_transfers_focus(cx: &mut TestAppContext) {
+    use oxide_app_lib::settings::view::SettingsSectionId;
+    use oxide_app_lib::theme::{OxideTheme, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+    std::fs::write(repo_dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, _window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.open_terminal_for_project(project.id, cx);
+        });
+    })
+    .expect("update window");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        cv.update(cx, |view, cx| {
+            view.open_file("main.rs".to_string(), true, window, cx);
+        });
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| m.reveal_code_half(cx));
+    })
+    .expect("update window");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        cv.update(cx, |view, cx| view.focus(window, cx));
+        window.render_frame(cx);
+        assert!(cv.read(cx).has_focus(window, cx));
+    })
+    .expect("update window");
+
+    let mod_shift_p = if cfg!(target_os = "macos") {
+        "cmd-shift-p"
+    } else {
+        "ctrl-shift-p"
+    };
+
+    // 1. Open palette and exercise Down, Up, PageDown, PageUp, End, Home.
+    cx.simulate_keystrokes(handle, mod_shift_p);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_some());
+    })
+    .expect("update window");
+
+    // End jumps to the bottom item (Toggle Theme) and scrolls it into view; Enter executes it!
+    cx.simulate_keystrokes(handle, "down up pagedown pageup end enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_none());
+        assert_eq!(
+            OxideTheme::read(cx).appearance.theme_name,
+            THEME_OXIDE_LIGHT,
+            "Executing Toggle Theme from End must switch to Oxide Light"
+        );
+    })
+    .expect("update window");
+
+    // 2. Open palette, filter to "settings shortcuts", Enter -> opens Settings on Shortcuts & focuses it.
+    cx.simulate_keystrokes(handle, mod_shift_p);
+    cx.simulate_keystrokes(handle, "settings shortcuts enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("command-palette").is_none());
+        assert!(shell.read(cx).model().read(cx).show_settings);
+        assert_eq!(window.find("settings-view").focused(), Some(true));
+        assert!(
+            window
+                .try_find((
+                    "settings-active-section",
+                    SettingsSectionId::Shortcuts as usize
+                ))
+                .is_some(),
+            "Command Palette must jump straight to Settings Shortcuts section"
+        );
+    })
+    .expect("update window");
+
+    // Close Settings with Escape.
+    cx.simulate_keystrokes(handle, "escape");
+
+    // 3. Open palette, filter to "open issues", Enter -> opens Issues surface and focuses it.
+    cx.simulate_keystrokes(handle, mod_shift_p);
+    cx.simulate_keystrokes(handle, "open issues enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .focus_handle()
+                .is_focused(window),
+            "Executing Open Issues must transfer focus to IssuesSurface"
+        );
+    })
+    .expect("update window");
+
+    // 4. Open palette, filter to "focus code half", Enter -> focuses CodeWorkbenchView.
+    cx.simulate_keystrokes(handle, mod_shift_p);
+    cx.simulate_keystrokes(handle, "focus code half enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert!(
+            cv.read(cx).has_focus(window, cx),
+            "Executing Focus Code Half must transfer focus to CodeWorkbenchView"
+        );
+    })
+    .expect("update window");
+
+    // 5. Open palette, filter to "language mode", Enter -> opens Language popover in CodeWorkbenchView.
+    cx.simulate_keystrokes(handle, mod_shift_p);
+    cx.simulate_keystrokes(handle, "language mode enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cv = shell.read(cx).active_code_view(cx).expect("code view");
+        assert!(
+            cv.read(cx).is_language_popover_open(),
+            "Executing Open Language Mode & LSP Popover must open the popover"
+        );
+        // Reset theme back to dark for cleanliness
+        let mut next = OxideTheme::read(cx).appearance.clone();
+        next.theme_name = THEME_OXIDE_DARK.to_string();
+        oxide_app_lib::theme::apply_theme(next, cx);
+    })
+    .expect("update window");
+}
