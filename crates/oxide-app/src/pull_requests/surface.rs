@@ -681,6 +681,10 @@ impl PullRequestsSurface {
         self.checks_open
     }
 
+    pub fn start_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_create(window, cx);
+    }
+
     pub fn comment_input_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
         self.comment_input
             .read(cx)

@@ -10262,13 +10262,13 @@ mod tests {
         );
         oxide_core::LockExt::lock_recover(&*writes).clear();
 
-        // F6 / Shift+F6 / Mod+Shift+J do not leak bytes into the PTY.
+        // F6 / Shift+F6 / Mod+Shift+J / Mod+Shift+P do not leak bytes into the PTY.
         let mod_shift = if cfg!(target_os = "macos") {
             "cmd-shift"
         } else {
             "ctrl-shift"
         };
-        window.simulate_keystrokes(&format!("f6 shift-f6 {mod_shift}-j"));
+        window.simulate_keystrokes(&format!("f6 shift-f6 {mod_shift}-j {mod_shift}-p"));
         window.run_until_parked();
         assert!(
             oxide_core::LockExt::lock_recover(&*writes).is_empty(),

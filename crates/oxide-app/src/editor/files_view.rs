@@ -352,6 +352,22 @@ impl FilesView {
         self.start_new_entry_in(parent, true, window, cx);
     }
 
+    pub fn reveal_selected_or_folder(&mut self, cx: &mut Context<Self>) {
+        if let Some(sel) = self.selected_path.clone() {
+            self.reveal_entry(sel, cx);
+        } else {
+            self.reveal_folder(cx);
+        }
+    }
+
+    pub fn copy_selected_or_folder_path(&mut self, cx: &mut Context<Self>) {
+        if let Some(sel) = self.selected_path.clone() {
+            self.copy_entry_path(&sel, cx);
+        } else if let Some(folder) = self.folder.clone() {
+            cx.write_to_clipboard(ClipboardItem::new_string(folder));
+        }
+    }
+
     fn start_new_entry_in(
         &mut self,
         parent: String,

@@ -42,6 +42,13 @@ actions!(
         OpenFiles,
         OpenIssues,
         OpenPullRequests,
+        CommandPalette,
+        CommandPaletteUp,
+        CommandPaletteDown,
+        CommandPalettePageUp,
+        CommandPalettePageDown,
+        CommandPaletteHome,
+        CommandPaletteEnd,
         FocusNextRegion,
         FocusPreviousRegion,
         FocusTerminalsView,
@@ -120,6 +127,7 @@ pub const TERMINAL_CONTEXT: &str = "OxideTerminal";
 pub const CODE_CONTEXT: &str = "OxideCode";
 pub const SETTINGS_CONTEXT: &str = "OxideSettings";
 pub const SHORTCUT_RECORDER_CONTEXT: &str = "OxideShortcutRecorder";
+pub const COMMAND_PALETTE_CONTEXT: &str = "OxideCommandPalette";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -145,6 +153,7 @@ pub enum ShortcutActionId {
     OpenFiles,
     OpenIssues,
     OpenPullRequests,
+    CommandPalette,
     FocusNextRegion,
     FocusPreviousRegion,
     FocusTerminalsView,
@@ -256,6 +265,13 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         category: ShortcutCategory::Navigation,
         label: "Open Settings",
         default_binding: "Mod+,",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::CommandPalette,
+        category: ShortcutCategory::Navigation,
+        label: "Open Command Palette",
+        default_binding: "Mod+Shift+P",
         scope: ShortcutScope::Global,
     },
     ShortcutSpec {
@@ -1222,6 +1238,7 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
         ShortcutActionId::OpenFiles => Box::new(OpenFiles),
         ShortcutActionId::OpenIssues => Box::new(OpenIssues),
         ShortcutActionId::OpenPullRequests => Box::new(OpenPullRequests),
+        ShortcutActionId::CommandPalette => Box::new(CommandPalette),
         ShortcutActionId::FocusNextRegion => Box::new(FocusNextRegion),
         ShortcutActionId::FocusPreviousRegion => Box::new(FocusPreviousRegion),
         ShortcutActionId::FocusTerminalsView => Box::new(FocusTerminalsView),
@@ -1507,6 +1524,41 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
     bindings.push(KeyBinding::new("home", PickerGithubHome, Some("Input")));
     bindings.push(KeyBinding::new("end", PickerGithubEnd, Some("Input")));
 
+    let palette_input_ctx = format!("{COMMAND_PALETTE_CONTEXT} && Input");
+    for (keystroke, action) in [
+        ("up", Box::new(CommandPaletteUp) as Box<dyn Action>),
+        ("down", Box::new(CommandPaletteDown)),
+        ("pageup", Box::new(CommandPalettePageUp)),
+        ("pagedown", Box::new(CommandPalettePageDown)),
+        ("home", Box::new(CommandPaletteHome)),
+        ("end", Box::new(CommandPaletteEnd)),
+    ] {
+        if let Ok(binding) = KeyBinding::load(
+            keystroke,
+            action.boxed_clone(),
+            KeyBindingContextPredicate::parse(&palette_input_ctx)
+                .ok()
+                .map(Rc::new),
+            false,
+            None,
+            cx,
+        ) {
+            bindings.push(binding);
+        }
+        if let Ok(binding) = KeyBinding::load(
+            keystroke,
+            action,
+            KeyBindingContextPredicate::parse(COMMAND_PALETTE_CONTEXT)
+                .ok()
+                .map(Rc::new),
+            false,
+            None,
+            cx,
+        ) {
+            bindings.push(binding);
+        }
+    }
+
     let quit_predicate = if cfg!(target_os = "macos") {
         None
     } else {
@@ -1649,6 +1701,8 @@ fn build_menus() -> Vec<Menu> {
         Menu {
             name: "View".into(),
             items: vec![
+                MenuItem::action("Command Palette…", CommandPalette),
+                MenuItem::separator(),
                 MenuItem::action("Toggle Sidebar", ToggleSidebar),
                 MenuItem::action("Toggle Right Dock", ToggleTools),
                 MenuItem::separator(),
@@ -2398,6 +2452,52 @@ mod tests {
                     format!("{WORKSPACE_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}")
                 );
             }
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn command_palette_shortcut_is_registered_terminal_safe_and_in_menu(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let spec = SHORTCUT_SPECS
+            .iter()
+            .find(|s| s.id == ShortcutActionId::CommandPalette)
+            .expect("CommandPalette shortcut spec registered");
+        assert_eq!(spec.category, ShortcutCategory::Navigation);
+        assert_eq!(spec.scope, ShortcutScope::Global);
+        assert_eq!(spec.default_binding, "Mod+Shift+P");
+
+        let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid shortcut");
+        assert!(!parsed.is_terminal_conflict(true), "macOS conflict");
+        assert!(
+            !parsed.is_terminal_conflict(false),
+            "Linux/Windows conflict"
+        );
+
+        let menus = build_menus();
+        assert!(
+            menus
+                .iter()
+                .any(|m| menu_contains_action(&m.items, CommandPalette.name())),
+            "CommandPalette must be present in native menus"
+        );
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(ShortcutsGlobal::from_overrides(BTreeMap::new()));
+            apply_keybindings_and_menus(cx);
+
+            let key_bindings_ref = cx.key_bindings();
+            let key_bindings = key_bindings_ref.borrow();
+            let binding = key_bindings
+                .bindings()
+                .find(|b| b.action().name() == CommandPalette.name())
+                .expect("CommandPalette keybinding registered");
+            let predicate = binding.predicate().expect("workspace predicate");
+            assert_eq!(
+                predicate.to_string(),
+                format!("{WORKSPACE_CONTEXT} && !{SHORTCUT_RECORDER_CONTEXT}")
+            );
         });
     }
 }

@@ -443,6 +443,10 @@ impl IssuesSurface {
         self.mode == IssuesMode::Create
     }
 
+    pub fn start_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_create(window, cx);
+    }
+
     pub fn is_closed_filter(&self) -> bool {
         self.closed_filter
     }

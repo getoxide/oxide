@@ -4,6 +4,7 @@
 /// with it.
 pub const WORKSPACE_FOOTER_HEIGHT: f32 = 41.0;
 
+pub mod command_palette;
 pub mod model;
 pub mod panel_layout;
 pub mod session;
