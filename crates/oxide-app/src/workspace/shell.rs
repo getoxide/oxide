@@ -242,11 +242,18 @@ impl WorkspaceShell {
                 }));
             });
         }
-        let model_for_settings_close = model.clone();
+        let shell_weak_settings_close = cx.entity().downgrade();
         let settings_view = cx.new(|cx| {
             SettingsView::new(
-                Rc::new(move |_, cx| {
-                    model_for_settings_close.update(cx, |m, cx| m.toggle_settings(cx));
+                Rc::new(move |window, cx| {
+                    let _updated = shell_weak_settings_close.update(cx, |shell, cx| {
+                        shell.model.update(cx, |m, cx| {
+                            if m.show_settings {
+                                m.toggle_settings(cx);
+                            }
+                        });
+                        shell.restore_workspace_focus(window, cx);
+                    });
                 }),
                 Rc::new(move |window, cx| {
                     let _updated = shell_weak_code.update(cx, |shell, cx| {
@@ -1142,6 +1149,7 @@ impl WorkspaceShell {
                 model.toggle_settings(cx);
             }
         });
+        self.settings_view.update(cx, |sv, cx| sv.focus(window, cx));
         updates::check_now(cx);
     }
 
@@ -3806,7 +3814,7 @@ impl Render for WorkspaceShell {
         let shell_for_upload_popover = cx.entity().downgrade();
         let shell_for_cancel_upload = cx.entity().downgrade();
         let model_sidebar = self.model.clone();
-        let model_settings = self.model.clone();
+        let shell_for_settings_toggle = cx.entity().downgrade();
         let model_dock = self.model.clone();
         let model_dismiss = self.model.clone();
         let model_close = self.model.clone();
@@ -3916,8 +3924,10 @@ impl Render for WorkspaceShell {
                     on_toggle_sidebar: Box::new(move |_, cx| {
                         model_sidebar.update(cx, |m, cx| m.toggle_sidebar(cx));
                     }),
-                    on_toggle_settings: Box::new(move |_, cx| {
-                        model_settings.update(cx, |m, cx| m.toggle_settings(cx));
+                    on_toggle_settings: Box::new(move |window, cx| {
+                        let _updated = shell_for_settings_toggle.update(cx, |shell, cx| {
+                            shell.on_open_settings(&OpenSettings, window, cx);
+                        });
                     }),
                     on_toggle_dock: Box::new(move |_, cx| {
                         model_dock.update(cx, |m, cx| m.toggle_tools(cx));
@@ -3949,6 +3959,8 @@ impl Render for WorkspaceShell {
                                     m.toggle_settings(cx);
                                 }
                             });
+                            settings_view_for_update
+                                .update(cx, |settings, cx| settings.focus(window, cx));
                         }
                     }),
                     on_dismiss_error: Box::new(move |_, cx| {
