@@ -694,6 +694,7 @@ impl WorkspaceShell {
         }
         let model = self.model.clone();
         let external_link_model = self.model.clone();
+        let reveal_model = self.model.clone();
         let window_handle = self.window_handle;
         let entity = cx.new(|cx| {
             CodeWorkbenchView::new(
@@ -709,6 +710,9 @@ impl WorkspaceShell {
                 external_link_model.update(cx, |model, cx| {
                     model.open_external_link(&url, window, cx);
                 });
+            }))
+            .with_reveal_code_half_handler(Rc::new(move |cx| {
+                reveal_model.update(cx, |m, cx| m.reveal_code_half(cx));
             }))
         });
         self._subscriptions

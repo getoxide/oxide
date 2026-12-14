@@ -51,8 +51,24 @@ actions!(
         ToggleMaximizeHalf,
         SaveFile,
         SaveAllFiles,
+        CloseFileTab,
+        NextFileTab,
+        PreviousFileTab,
+        PinFileTab,
+        SelectFileTab1,
+        SelectFileTab2,
+        SelectFileTab3,
+        SelectFileTab4,
+        SelectFileTab5,
+        SelectFileTab6,
+        SelectFileTab7,
+        SelectFileTab8,
+        SelectFileTab9,
         TogglePreview,
         ToggleSplitPreview,
+        ToggleSplitFocus,
+        OpenLanguagePopover,
+        OpenIndentationPopover,
         QuickOpen,
         FindInFile,
         FindAndReplace,
@@ -134,8 +150,24 @@ pub enum ShortcutActionId {
     ToggleMaximizeHalf,
     SaveFile,
     SaveAllFiles,
+    CloseFileTab,
+    NextFileTab,
+    PreviousFileTab,
+    PinFileTab,
+    SelectFileTab1,
+    SelectFileTab2,
+    SelectFileTab3,
+    SelectFileTab4,
+    SelectFileTab5,
+    SelectFileTab6,
+    SelectFileTab7,
+    SelectFileTab8,
+    SelectFileTab9,
     TogglePreview,
     ToggleSplitPreview,
+    ToggleSplitFocus,
+    OpenLanguagePopover,
+    OpenIndentationPopover,
     FindInFile,
     FindAndReplace,
     ToggleLineComment,
@@ -454,6 +486,97 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         scope: ShortcutScope::Code,
     },
     ShortcutSpec {
+        id: ShortcutActionId::CloseFileTab,
+        category: ShortcutCategory::Code,
+        label: "Close file tab",
+        default_binding: "Mod+W",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::NextFileTab,
+        category: ShortcutCategory::Code,
+        label: "Next file tab",
+        default_binding: "Ctrl+Tab",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::PreviousFileTab,
+        category: ShortcutCategory::Code,
+        label: "Previous file tab",
+        default_binding: "Ctrl+Shift+Tab",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::PinFileTab,
+        category: ShortcutCategory::Code,
+        label: "Pin file tab",
+        default_binding: "Mod+Alt+P",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectFileTab1,
+        category: ShortcutCategory::Code,
+        label: "Switch to file tab 1",
+        default_binding: "Mod+1",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectFileTab2,
+        category: ShortcutCategory::Code,
+        label: "Switch to file tab 2",
+        default_binding: "Mod+2",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectFileTab3,
+        category: ShortcutCategory::Code,
+        label: "Switch to file tab 3",
+        default_binding: "Mod+3",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectFileTab4,
+        category: ShortcutCategory::Code,
+        label: "Switch to file tab 4",
+        default_binding: "Mod+4",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectFileTab5,
+        category: ShortcutCategory::Code,
+        label: "Switch to file tab 5",
+        default_binding: "Mod+5",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectFileTab6,
+        category: ShortcutCategory::Code,
+        label: "Switch to file tab 6",
+        default_binding: "Mod+6",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectFileTab7,
+        category: ShortcutCategory::Code,
+        label: "Switch to file tab 7",
+        default_binding: "Mod+7",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectFileTab8,
+        category: ShortcutCategory::Code,
+        label: "Switch to file tab 8",
+        default_binding: "Mod+8",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectFileTab9,
+        category: ShortcutCategory::Code,
+        label: "Switch to file tab 9",
+        default_binding: "Mod+9",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
         id: ShortcutActionId::TogglePreview,
         category: ShortcutCategory::Code,
         label: "Toggle preview",
@@ -465,6 +588,27 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         category: ShortcutCategory::Code,
         label: "Toggle split preview",
         default_binding: "Mod+Alt+V",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::ToggleSplitFocus,
+        category: ShortcutCategory::Code,
+        label: "Switch focus between Code and Preview",
+        default_binding: "Mod+Alt+\\",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::OpenLanguagePopover,
+        category: ShortcutCategory::Code,
+        label: "Open language mode & LSP popover",
+        default_binding: "Mod+Alt+L",
+        scope: ShortcutScope::Code,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::OpenIndentationPopover,
+        category: ShortcutCategory::Code,
+        label: "Open indentation popover",
+        default_binding: "Mod+Alt+E",
         scope: ShortcutScope::Code,
     },
     ShortcutSpec {
@@ -1083,8 +1227,24 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
         ShortcutActionId::ToggleMaximizeHalf => Box::new(ToggleMaximizeHalf),
         ShortcutActionId::SaveFile => Box::new(SaveFile),
         ShortcutActionId::SaveAllFiles => Box::new(SaveAllFiles),
+        ShortcutActionId::CloseFileTab => Box::new(CloseFileTab),
+        ShortcutActionId::NextFileTab => Box::new(NextFileTab),
+        ShortcutActionId::PreviousFileTab => Box::new(PreviousFileTab),
+        ShortcutActionId::PinFileTab => Box::new(PinFileTab),
+        ShortcutActionId::SelectFileTab1 => Box::new(SelectFileTab1),
+        ShortcutActionId::SelectFileTab2 => Box::new(SelectFileTab2),
+        ShortcutActionId::SelectFileTab3 => Box::new(SelectFileTab3),
+        ShortcutActionId::SelectFileTab4 => Box::new(SelectFileTab4),
+        ShortcutActionId::SelectFileTab5 => Box::new(SelectFileTab5),
+        ShortcutActionId::SelectFileTab6 => Box::new(SelectFileTab6),
+        ShortcutActionId::SelectFileTab7 => Box::new(SelectFileTab7),
+        ShortcutActionId::SelectFileTab8 => Box::new(SelectFileTab8),
+        ShortcutActionId::SelectFileTab9 => Box::new(SelectFileTab9),
         ShortcutActionId::TogglePreview => Box::new(TogglePreview),
         ShortcutActionId::ToggleSplitPreview => Box::new(ToggleSplitPreview),
+        ShortcutActionId::ToggleSplitFocus => Box::new(ToggleSplitFocus),
+        ShortcutActionId::OpenLanguagePopover => Box::new(OpenLanguagePopover),
+        ShortcutActionId::OpenIndentationPopover => Box::new(OpenIndentationPopover),
         ShortcutActionId::FindInFile => Box::new(FindInFile),
         ShortcutActionId::FindAndReplace => Box::new(FindAndReplace),
         ShortcutActionId::ToggleLineComment => Box::new(ToggleLineComment),
@@ -1268,13 +1428,18 @@ pub fn apply_keybindings_and_menus(cx: &mut App) {
         }
     }
 
-    let code_predicate = KeyBindingContextPredicate::parse(CODE_CONTEXT)
+    let quick_open_context = if cfg!(target_os = "macos") {
+        WORKSPACE_CONTEXT.to_string()
+    } else {
+        format!("{WORKSPACE_CONTEXT} && !{TERMINAL_CONTEXT}")
+    };
+    let quick_open_predicate = KeyBindingContextPredicate::parse(&quick_open_context)
         .ok()
         .map(Rc::new);
     if let Ok(binding) = KeyBinding::load(
         "secondary-p",
         Box::new(QuickOpen),
-        code_predicate,
+        quick_open_predicate,
         false,
         None,
         cx,
@@ -1994,6 +2159,94 @@ mod tests {
                 let predicate = binding.predicate().expect("workspace predicate");
                 assert_eq!(predicate.to_string(), WORKSPACE_CONTEXT);
             }
+        });
+    }
+
+    #[gpui_kit::test]
+    fn code_workspace_navigation_shortcuts_are_registered_and_quick_open_is_global(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let expected = [
+            (ShortcutActionId::CloseFileTab, "Mod+W", CloseFileTab.name()),
+            (
+                ShortcutActionId::NextFileTab,
+                "Ctrl+Tab",
+                NextFileTab.name(),
+            ),
+            (
+                ShortcutActionId::PreviousFileTab,
+                "Ctrl+Shift+Tab",
+                PreviousFileTab.name(),
+            ),
+            (ShortcutActionId::PinFileTab, "Mod+Alt+P", PinFileTab.name()),
+            (
+                ShortcutActionId::SelectFileTab1,
+                "Mod+1",
+                SelectFileTab1.name(),
+            ),
+            (
+                ShortcutActionId::SelectFileTab9,
+                "Mod+9",
+                SelectFileTab9.name(),
+            ),
+            (
+                ShortcutActionId::ToggleSplitFocus,
+                "Mod+Alt+\\",
+                ToggleSplitFocus.name(),
+            ),
+            (
+                ShortcutActionId::OpenLanguagePopover,
+                "Mod+Alt+L",
+                OpenLanguagePopover.name(),
+            ),
+            (
+                ShortcutActionId::OpenIndentationPopover,
+                "Mod+Alt+E",
+                OpenIndentationPopover.name(),
+            ),
+        ];
+
+        for (id, binding, _action_name) in expected {
+            let spec = SHORTCUT_SPECS
+                .iter()
+                .find(|s| s.id == id)
+                .expect("code workspace shortcut spec registered");
+            assert_eq!(spec.category, ShortcutCategory::Code);
+            assert_eq!(spec.scope, ShortcutScope::Code);
+            assert_eq!(spec.default_binding, binding);
+            assert!(
+                ParsedShortcut::parse(spec.default_binding).is_some(),
+                "{id:?} default binding must parse"
+            );
+        }
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(ShortcutsGlobal::from_overrides(BTreeMap::new()));
+            apply_keybindings_and_menus(cx);
+
+            let key_bindings_ref = cx.key_bindings();
+            let key_bindings = key_bindings_ref.borrow();
+            for (_, _, action_name) in expected {
+                let binding = key_bindings
+                    .bindings()
+                    .find(|b| b.action().name() == action_name)
+                    .expect("code workspace keybinding registered");
+                let predicate = binding.predicate().expect("code predicate");
+                assert_eq!(predicate.to_string(), CODE_CONTEXT);
+            }
+
+            let quick_open = key_bindings
+                .bindings()
+                .find(|b| b.action().name() == QuickOpen.name())
+                .expect("QuickOpen keybinding registered");
+            let qo_predicate = quick_open.predicate().expect("QuickOpen predicate");
+            let expected_qo = if cfg!(target_os = "macos") {
+                WORKSPACE_CONTEXT.to_string()
+            } else {
+                format!("{WORKSPACE_CONTEXT} && !{TERMINAL_CONTEXT}")
+            };
+            assert_eq!(qo_predicate.to_string(), expected_qo);
         });
     }
 

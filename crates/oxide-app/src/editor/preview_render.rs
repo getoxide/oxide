@@ -1,7 +1,7 @@
 //! Native renderers for delimited, vector and raster preview capabilities.
 
 use gpui_kit::component::label::Label;
-use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
+use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
@@ -426,75 +426,89 @@ pub(crate) fn render_mermaid_preview(state: &PreviewState, cx: &App) -> AnyEleme
     let theme = cx.theme();
     let palette = OxideTheme::read(cx).palette;
     if let Some(details) = &state.vector_error {
+        let scroll_handle = state.markdown_scroll_handle.clone();
         return div()
+            .relative()
             .size_full()
             .min_w_0()
             .min_h_0()
             .bg(palette.background)
-            .overflow_y_scrollbar()
             .child(
-                v_flex().w_full().items_center().p_6().child(
-                    v_flex()
-                        .w_full()
-                        .max_w(rems(48.0))
-                        .min_w_0()
-                        .gap_3()
-                        .child(
-                            h_flex()
-                                .id("mermaid-image-error")
-                                .test_support()
-                                .aria_label(format!("Mermaid preview unavailable. {details}"))
+                div()
+                    .id("mermaid-error-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll_handle)
+                    .child(
+                        v_flex().w_full().items_center().p_6().child(
+                            v_flex()
                                 .w_full()
-                                .flex_shrink_0()
-                                .px_3p5()
-                                .py_2p5()
-                                .gap_2p5()
-                                .items_center()
-                                .rounded_r(theme.radius)
-                                .border_l(px(3.0))
-                                .border_color(palette.warning)
-                                .bg(palette.tint(palette.warning, 0.10))
+                                .max_w(rems(48.0))
+                                .min_w_0()
+                                .gap_3()
                                 .child(
-                                    Icon::new(IconName::TriangleAlert).text_color(palette.warning),
-                                )
-                                .child(
-                                    v_flex()
-                                        .min_w_0()
-                                        .gap_0p5()
+                                    h_flex()
+                                        .id("mermaid-image-error")
+                                        .test_support()
+                                        .aria_label(format!(
+                                            "Mermaid preview unavailable. {details}"
+                                        ))
+                                        .w_full()
+                                        .flex_shrink_0()
+                                        .px_3p5()
+                                        .py_2p5()
+                                        .gap_2p5()
+                                        .items_center()
+                                        .rounded_r(theme.radius)
+                                        .border_l(px(3.0))
+                                        .border_color(palette.warning)
+                                        .bg(palette.tint(palette.warning, 0.10))
                                         .child(
-                                            div()
-                                                .text_xs()
-                                                .font_semibold()
-                                                .text_color(palette.text_bright)
-                                                .child("Couldn’t render the Mermaid diagram"),
+                                            Icon::new(IconName::TriangleAlert)
+                                                .text_color(palette.warning),
                                         )
                                         .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(palette.text_muted)
-                                                .child(details.clone()),
+                                            v_flex()
+                                                .min_w_0()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_semibold()
+                                                        .text_color(palette.text_bright)
+                                                        .child(
+                                                            "Couldn’t render the Mermaid diagram",
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(palette.text_muted)
+                                                        .child(details.clone()),
+                                                ),
                                         ),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .id("mermaid-source")
+                                        .test_support()
+                                        .aria_label(format!("Mermaid source\n{}", state.content))
+                                        .w_full()
+                                        .px_3p5()
+                                        .py_3()
+                                        .rounded(theme.radius_lg)
+                                        .border_1()
+                                        .border_color(palette.border)
+                                        .bg(palette.surface)
+                                        .text_xs()
+                                        .text_color(palette.text)
+                                        .child(state.content.clone()),
                                 ),
-                        )
-                        .child(
-                            div()
-                                .font_family(theme.mono_font_family.clone())
-                                .id("mermaid-source")
-                                .test_support()
-                                .aria_label(format!("Mermaid source\n{}", state.content))
-                                .w_full()
-                                .px_3p5()
-                                .py_3()
-                                .rounded(theme.radius_lg)
-                                .border_1()
-                                .border_color(palette.border)
-                                .bg(palette.surface)
-                                .text_xs()
-                                .text_color(palette.text)
-                                .child(state.content.clone()),
                         ),
-                ),
+                    ),
             )
+            .child(Scrollbar::vertical(&scroll_handle))
             .into_any_element();
     }
     if let Some(inspection) = &state.image_inspection {
