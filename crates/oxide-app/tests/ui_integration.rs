@@ -4019,7 +4019,7 @@ sys.exit(0)
         );
         assert_eq!(
             window.find("pr-detail-title").bounds().left(),
-            tab_left + px(12.),
+            window.find("dock-tab-issues-content").bounds().left(),
             "the dock tab labels and the pull request detail share one left inset"
         );
     })
