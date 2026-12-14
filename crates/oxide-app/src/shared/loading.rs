@@ -308,6 +308,41 @@ pub fn render_github_list_skeleton(
     let title_widths = [0.78_f32, 0.90, 0.64, 0.84, 0.72];
     let meta_widths = [96.0_f32, 120.0, 84.0, 112.0, 92.0];
 
+    if kind == GithubListSkeletonKind::PullRequests {
+        let cards = title_widths
+            .into_iter()
+            .zip(meta_widths)
+            .map(|(title_w, meta_w)| {
+                v_flex()
+                    .w_full()
+                    .p_3()
+                    .gap_2()
+                    .rounded(radius)
+                    .border_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(skeleton_px(58.0, 22.0, 6.0, skel))
+                            .child(skeleton_circle(16.0, subtle))
+                            .child(skeleton_px(meta_w, 10.0, 4.0, subtle)),
+                    )
+                    .child(skeleton_block(title_w, 14.0, skel))
+                    .child(skeleton_px(28.0, 10.0, 4.0, subtle))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(skeleton_px(120.0, 18.0, 4.0, subtle))
+                            .child(skeleton_px(10.0, 8.0, 2.0, subtle))
+                            .child(skeleton_px(44.0, 18.0, 4.0, subtle)),
+                    )
+            });
+        return list_skeleton(id_prefix, v_flex().w_full().gap_2().children(cards));
+    }
+
     let rows =
         title_widths
             .into_iter()
@@ -316,7 +351,6 @@ pub fn render_github_list_skeleton(
             .map(|(idx, (title_w, meta_w))| {
                 let show_labels = kind == GithubListSkeletonKind::Issues && idx.is_multiple_of(2);
                 let show_assignee = kind == GithubListSkeletonKind::Issues && idx % 3 == 1;
-                let show_branches = kind == GithubListSkeletonKind::PullRequests;
 
                 h_flex()
                     .w_full()
@@ -351,16 +385,6 @@ pub fn render_github_list_skeleton(
                                         .child(skeleton_px(54.0, 18.0, 9.0, subtle))
                                         .child(skeleton_px(68.0, 18.0, 9.0, subtle)),
                                 )
-                            })
-                            .when(show_branches, |col| {
-                                col.child(
-                                    h_flex()
-                                        .gap_1()
-                                        .items_center()
-                                        .child(skeleton_px(82.0, 17.0, 4.0, subtle))
-                                        .child(skeleton_px(10.0, 8.0, 2.0, subtle))
-                                        .child(skeleton_px(56.0, 17.0, 4.0, subtle)),
-                                )
                             }),
                     )
                     .when(show_assignee, |row| {
@@ -368,6 +392,10 @@ pub fn render_github_list_skeleton(
                     })
             });
 
+    list_skeleton(id_prefix, v_flex().w_full().gap_2().children(rows))
+}
+
+fn list_skeleton(id_prefix: &str, rows: Div) -> AnyElement {
     v_flex()
         .id(SharedString::from(format!("{id_prefix}-list-skeleton")))
         .test_support()
@@ -375,7 +403,7 @@ pub fn render_github_list_skeleton(
         .gap_2()
         .child(wrap_pulse(
             SharedString::from(format!("{id_prefix}-list-skeleton-pulse")),
-            v_flex().w_full().gap_2().children(rows),
+            rows,
         ))
         .into_any_element()
 }
@@ -647,7 +675,7 @@ pub fn render_pr_detail_skeleton(
                             .flex_wrap()
                             .gap_2()
                             .items_center()
-                            .child(skeleton_px(64.0, 22.0, 11.0, skel))
+                            .child(skeleton_px(64.0, 22.0, 6.0, skel))
                             .child(skeleton_circle(20.0, subtle))
                             .child(skeleton_px(136.0, 12.0, 4.0, skel)),
                     )

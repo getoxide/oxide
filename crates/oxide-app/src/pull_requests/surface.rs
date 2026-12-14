@@ -21,7 +21,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, AppContext as _, Bounds, ClipboardItem, Context,
+    Animation, AnimationExt as _, AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context,
     Entity, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ListAlignment, ListState,
     MouseButton, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, Task, TestSupportExt as _, Window, bounce, canvas, div, ease_in_out,
@@ -136,6 +136,49 @@ fn phase_label(phase: PullRequestPhase) -> &'static str {
     }
 }
 
+/// The state of a pull request, squared like the CI, conflicts and review glyphs of the list.
+fn render_state_badge(id: SharedString, phase: PullRequestPhase, cx: &App) -> AnyElement {
+    let palette = OxideTheme::read(cx).palette;
+    let (bg, fg, icon) = match phase {
+        PullRequestPhase::Open => (
+            palette.tint(palette.success, 0.14),
+            palette.green_on_tint(),
+            LucideIcon::GitPullRequest,
+        ),
+        PullRequestPhase::Draft => (
+            palette.element,
+            palette.text_muted,
+            LucideIcon::GitPullRequestDraft,
+        ),
+        PullRequestPhase::Merged => (
+            palette.tint(palette.hint, 0.14),
+            palette.purple_on_tint(),
+            LucideIcon::GitMerge,
+        ),
+        PullRequestPhase::Closed => (
+            palette.tint(palette.error, 0.14),
+            palette.red_on_tint(),
+            LucideIcon::GitPullRequestClosed,
+        ),
+    };
+    h_flex()
+        .id(id)
+        .test_support()
+        .flex_shrink_0()
+        .h(px(22.0))
+        .px_2()
+        .gap_1()
+        .items_center()
+        .rounded_md()
+        .bg(bg)
+        .text_xs()
+        .font_semibold()
+        .text_color(fg)
+        .child(Icon::new(icon).size(px(13.0)))
+        .child(phase_label(phase))
+        .into_any_element()
+}
+
 pub(super) fn tone_color(tone: Tone, palette: &crate::theme::OxidePalette) -> Hsla {
     match tone {
         Tone::Ok => palette.success,
@@ -206,7 +249,7 @@ fn check_state_word(state: CheckState) -> &'static str {
     }
 }
 
-fn render_check_icon(id: &str, state: CheckState, cx: &gpui_kit::App) -> AnyElement {
+fn render_check_icon(id: &str, state: CheckState, cx: &App) -> AnyElement {
     let palette = OxideTheme::read(cx).palette;
     let (icon, color) = match state {
         CheckState::Success => (LucideIcon::CircleCheck, palette.success),
@@ -253,7 +296,7 @@ struct PrHeaderProps<'a> {
 }
 
 /// Right-dock GitHub Pull Requests surface.
-type OpenIssueCallback = Arc<dyn Fn(u32, &mut gpui_kit::App) + Send + Sync>;
+type OpenIssueCallback = Arc<dyn Fn(u32, &mut App) + Send + Sync>;
 
 /// The tabs under the header of the pull request detail, in display order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -663,7 +706,7 @@ impl PullRequestsSurface {
         self.on_open_issue = Some(cb);
     }
 
-    fn list_cache_key(&self, cx: &gpui_kit::App) -> (bool, String) {
+    fn list_cache_key(&self, cx: &App) -> (bool, String) {
         (
             self.mine_filter,
             self.search_input.read(cx).value().trim().to_string(),
@@ -672,7 +715,7 @@ impl PullRequestsSurface {
 
     /// Hydrates state, PR list, and candidates from [`GithubProjectCache`].
     /// Returns `(has_data, is_fresh, is_prefetching)`.
-    fn hydrate_from_cache(&mut self, pid: u32, cx: &gpui_kit::App) -> (bool, bool, bool) {
+    fn hydrate_from_cache(&mut self, pid: u32, cx: &App) -> (bool, bool, bool) {
         let Some(cache_entity) = GithubProjectCache::try_entity(cx) else {
             return (false, false, false);
         };
@@ -2441,12 +2484,12 @@ impl PullRequestsSurface {
         };
         let is_merged = merged_info.is_some();
         let number = pr.number;
-        let (pr_icon, pr_color) = if is_merged {
-            (LucideIcon::GitMerge, palette.hint)
+        let phase = if is_merged {
+            PullRequestPhase::Merged
         } else if pr.draft {
-            (LucideIcon::GitPullRequestDraft, palette.text_disabled)
+            PullRequestPhase::Draft
         } else {
-            (LucideIcon::GitPullRequest, palette.success)
+            PullRequestPhase::Open
         };
         let status = card_status::status_box(pr).filter(|_| !is_merged);
         let card_border = if is_merged {
@@ -2454,97 +2497,110 @@ impl PullRequestsSurface {
         } else {
             palette.border
         };
+        let badge = render_state_badge(format!("pr-row-{number}-state").into(), phase, cx);
 
-        let row_body = h_flex()
+        // Laid out like the detail header: state, author and age, then the title, then the branches.
+        let row_body = v_flex()
             .w_full()
-            .px_3()
-            .py_2p5()
-            .gap_2p5()
-            .items_start()
-            .when_some(status.as_ref(), |row, mb| {
-                row.child(card_status::accent_bar(mb, &palette))
-            })
+            .p_3()
+            .gap_2()
             .child(
-                div().pt(px(2.0)).child(
-                    Icon::new(pr_icon)
-                        .size(px(16.0))
-                        .text_color(pr_color)
-                        .flex_shrink_0(),
-                ),
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .items_center()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .map(|row| {
+                        if is_merged {
+                            row.child(
+                                div()
+                                    .id(SharedString::from(format!("pr-row-merged-badge-{number}")))
+                                    .test_support()
+                                    .flex_shrink_0()
+                                    .child(badge),
+                            )
+                        } else {
+                            row.child(badge)
+                        }
+                    })
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .gap_1p5()
+                            .items_center()
+                            .child(render_avatar(&pr.author, 16.0, pid, cx))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_semibold()
+                                    .text_color(palette.text_bright)
+                                    .child(pr.author.clone()),
+                            )
+                            .when(!pr.created_at.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .child(format_relative_iso(&pr.created_at)),
+                                )
+                            }),
+                    )
+                    .when_some(status.as_ref(), |row, mb| {
+                        row.child(card_status::glyph_strip(number, mb, &palette))
+                    }),
             )
             .child(
                 v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_1()
+                    .w_full()
                     .child(
                         div()
-                            .text_size(px(14.0))
+                            .id(SharedString::from(format!("pr-row-{number}-title")))
+                            .test_support()
+                            .w_full()
+                            .text_base()
                             .font_semibold()
                             .text_color(palette.text_bright)
                             .child(pr.title.clone()),
                     )
                     .child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap_1p5()
-                            .items_center()
+                        div()
+                            .font_family(mono_font)
                             .text_xs()
-                            .text_color(palette.text_muted)
-                            .child(div().font_family(mono_font).child(format!("#{number}")))
-                            .when(is_merged, |row| {
-                                row.child("·").child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "pr-row-merged-badge-{number}"
-                                        )))
-                                        .test_support()
-                                        .font_semibold()
-                                        .text_color(palette.hint)
-                                        .child("Merged"),
-                                )
-                            })
-                            .child("·")
-                            .child(render_avatar(&pr.author, 16.0, pid, cx))
-                            .child(pr.author.clone())
-                            .when(!pr.created_at.is_empty(), |row| {
-                                row.child("·").child(format_relative_iso(&pr.created_at))
-                            })
-                            .when(!is_merged && pr.draft, |row| {
-                                row.child(
-                                    div()
-                                        .h(px(18.0))
-                                        .px(px(7.0))
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(palette.element_border)
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(11.0))
-                                        .text_color(palette.text_muted)
-                                        .child("Draft"),
-                                )
-                            }),
-                    )
+                            .text_color(palette.text_disabled)
+                            .child(format!("#{number}")),
+                    ),
+            )
+            // Full names on one line, which scrolls sideways when it does not fit. A vertical
+            // wheel over it still scrolls the list.
+            .child(
+                h_flex()
+                    // Per Project, so one never inherits another's sideways scroll.
+                    .id(SharedString::from(format!(
+                        "pr-row-{number}-branches-{pid:?}"
+                    )))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
                     .child(self.render_branch_pair(
                         &format!("pr-row-{number}"),
                         &pr.head,
                         &pr.base,
                         false,
-                        true,
                         cx,
                     )),
-            )
-            .when_some(status.as_ref(), |row, mb| {
-                row.child(card_status::glyph_strip(number, mb, &palette))
-            });
+            );
 
         div()
             .id(("pr-list-slot", number as usize))
             .w_full()
-            .px_2p5()
-            .when(is_first, |d| d.pt_2p5())
-            .pb(if is_last { px(10.0) } else { px(8.0) })
+            .px_3()
+            .when(is_first, |d| d.pt_3())
+            .pb(if is_last { px(12.0) } else { px(8.0) })
             .child(
                 v_flex()
                     .id(SharedString::from(format!("pr-row-{number}")))
@@ -2796,33 +2852,6 @@ impl PullRequestsSurface {
         } = props;
         let mono_font = cx.theme().mono_font_family.clone();
         let palette = OxideTheme::read(cx).palette;
-        let (pill_bg, pill_border, pill_fg, pill_icon) = match phase {
-            PullRequestPhase::Open => (
-                palette.tint(palette.success, 0.13),
-                palette.tint(palette.success, 0.32),
-                palette.green_on_tint(),
-                LucideIcon::GitPullRequest,
-            ),
-            PullRequestPhase::Draft => (
-                palette.element,
-                palette.element_border,
-                palette.text_muted,
-                LucideIcon::GitPullRequestDraft,
-            ),
-            PullRequestPhase::Merged => (
-                palette.tint(palette.hint, 0.13),
-                palette.tint(palette.hint, 0.32),
-                palette.purple_on_tint(),
-                LucideIcon::GitMerge,
-            ),
-            PullRequestPhase::Closed => (
-                palette.tint(palette.error, 0.13),
-                palette.tint(palette.error, 0.32),
-                palette.red_on_tint(),
-                LucideIcon::GitPullRequestClosed,
-            ),
-        };
-
         v_flex()
             .id("pr-detail-header-meta")
             .test_support()
@@ -2838,23 +2867,7 @@ impl PullRequestsSurface {
                     .min_w_0()
                     .gap_2()
                     .items_center()
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .h(px(22.0))
-                            .px_2()
-                            .gap_1()
-                            .items_center()
-                            .rounded_full()
-                            .border_1()
-                            .border_color(pill_border)
-                            .bg(pill_bg)
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(pill_fg)
-                            .child(Icon::new(pill_icon).size(px(13.0)))
-                            .child(phase_label(phase)),
-                    )
+                    .child(render_state_badge("pr-detail-state".into(), phase, cx))
                     .child(
                         h_flex()
                             .flex_1()
@@ -2921,7 +2934,7 @@ impl PullRequestsSurface {
                     .w_full()
                     .min_w_0()
                     .overflow_x_scroll()
-                    .child(self.render_branch_pair("pr-detail", head, base, true, false, cx)),
+                    .child(self.render_branch_pair("pr-detail", head, base, true, cx)),
             )
             .into_any_element()
     }
@@ -3519,7 +3532,7 @@ impl PullRequestsSurface {
         id: &str,
         chk: &oxide_core::PullRequestCheck,
         optional: bool,
-        cx: &gpui_kit::App,
+        cx: &App,
     ) -> AnyElement {
         let palette = OxideTheme::read(cx).palette;
         let state_color = match chk.state {
@@ -4219,25 +4232,13 @@ impl PullRequestsSurface {
         head: &str,
         base: &str,
         copyable: bool,
-        wrap: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = OxideTheme::read(cx).palette;
-        // Without wrapping, each pill keeps its full width for the caller to scroll.
-        let pill = |pill: AnyElement| {
-            if wrap {
-                pill
-            } else {
-                div()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .child(pill)
-                    .into_any_element()
-            }
-        };
+        // Each pill keeps its full width; the caller scrolls the row sideways.
+        let pill = |pill: AnyElement| div().flex_shrink_0().whitespace_nowrap().child(pill);
         h_flex()
-            .when(wrap, |row| row.flex_wrap())
-            .when(!wrap, |row| row.flex_shrink_0())
+            .flex_shrink_0()
             .gap_1()
             .items_center()
             .child(pill(self.render_branch_pill(
@@ -4770,6 +4771,81 @@ mod tests {
         .unwrap();
     }
 
+    fn put_cached_list(prs: Vec<PullRequest>, cx: &mut App) {
+        GithubProjectCache::try_entity(cx)
+            .expect("cache global")
+            .update(cx, |cache, _| {
+                cache.put_state(
+                    1,
+                    IssuesState {
+                        availability: GithubAvailability::Ready,
+                        guidance: None,
+                    },
+                );
+                cache.put_prs_list(1, (false, String::new()), prs);
+            });
+    }
+
+    #[gpui_kit::test]
+    fn list_card_lays_out_like_the_detail_header(cx: &mut gpui_kit::TestAppContext) {
+        let (_temp, handle, surface) = setup_surface(cx);
+        let mut pr = sample_pr(1, &"A very long pull request title ".repeat(4));
+        pr.head = "dependabot/cargo/a-very-long-head-branch-name-".repeat(3);
+
+        cx.update_window(handle, |_, window, cx| {
+            put_cached_list(vec![pr], cx);
+            surface.update(cx, |s, cx| s.set_project(Some(1), cx));
+            window.render_frame(cx);
+
+            let card = window.find("pr-row-1").bounds();
+            let state = window.find("pr-row-1-state").bounds();
+            let title = window.find("pr-row-1-title").bounds();
+            assert!(state.bottom() <= title.top(), "state sits above the title");
+            assert!(
+                title.size.width > card.size.width - px(40.),
+                "title uses the full card width"
+            );
+            let head = window.find("pr-row-1-head").bounds();
+            let base = window.find("pr-row-1-base").bounds();
+            assert_eq!(head.top(), base.top(), "branches stay on one line");
+            assert!(head.size.width > card.size.width, "branch name is not cut");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn scrolling_over_list_branches_scrolls_the_list(cx: &mut gpui_kit::TestAppContext) {
+        let (_temp, handle, surface) = setup_surface(cx);
+        let prs = (1..=20)
+            .map(|number| {
+                let mut pr = sample_pr(number, "PR");
+                pr.head = "a-very-long-head-branch-name-".repeat(4);
+                pr
+            })
+            .collect();
+
+        cx.update_window(handle, |_, window, cx| {
+            put_cached_list(prs, cx);
+            surface.update(cx, |s, cx| s.set_project(Some(1), cx));
+            window.render_frame(cx);
+
+            let top = window.find("pr-row-1").bounds().top();
+            let position =
+                window.find("pr-row-1-head").bounds().origin + gpui_kit::point(px(10.), px(5.));
+            window.dispatch_event(
+                gpui_kit::PlatformInput::Scroll(gpui_kit::ScrollEvent {
+                    position,
+                    delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-40.))),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+            assert_eq!(window.find("pr-row-1").bounds().top(), top - px(40.));
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     fn clicking_list_branch_pill_does_not_copy_and_opens_detail(cx: &mut gpui_kit::TestAppContext) {
         let (_temp, handle, surface) = setup_surface(cx);
@@ -5242,7 +5318,7 @@ mod tests {
     fn open_cached_detail(
         surface: &Entity<PullRequestsSurface>,
         detail: PullRequestDetail,
-        cx: &mut gpui_kit::App,
+        cx: &mut App,
     ) {
         let number = detail.pull_request.number;
         GithubProjectCache::try_entity(cx)
