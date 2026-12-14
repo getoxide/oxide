@@ -2359,23 +2359,12 @@ impl Render for IssuesSurface {
                                         let se1 = surface_entity.clone();
                                         let se2 = surface_entity.clone();
                                         let se3 = surface_entity.clone();
-                                        v_flex()
-                                            .w(px(160.0))
-                                            .gap_1()
-                                            .track_focus(&filter_popover_focus_content)
-                                            .on_key_down(|ev, window, cx| {
-                                                match ev.keystroke.key.as_str() {
-                                                    "down" => {
-                                                        window.focus_next(cx);
-                                                        cx.stop_propagation();
-                                                    }
-                                                    "up" => {
-                                                        window.focus_prev(cx);
-                                                        cx.stop_propagation();
-                                                    }
-                                                    _ => {}
-                                                }
-                                            })
+                                        crate::shared::wire_vertical_arrow_focus_nav(
+                                            v_flex()
+                                                .w(px(160.0))
+                                                .gap_1()
+                                                .track_focus(&filter_popover_focus_content),
+                                        )
                                             .child({
                                                 let se = se1.clone();
                                                 Button::new("issues-filter-open-btn")
@@ -2905,243 +2894,226 @@ impl IssuesSurface {
                         ),
                 )
                 .child(if let Some(tset) = templates {
-                    v_flex()
-                        .id("issue-tpl-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .p_3()
-                        .gap_2()
-                        .overflow_y_scrollbar()
-                        .on_key_down(|ev: &KeyDownEvent, window, cx| {
-                            match ev.keystroke.key.as_str() {
-                                "down" => {
-                                    window.focus_next(cx);
-                                    cx.stop_propagation();
-                                }
-                                "up" => {
-                                    window.focus_prev(cx);
-                                    cx.stop_propagation();
-                                }
-                                _ => {}
-                            }
-                        })
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_semibold()
-                                .text_color(palette.text_bright)
-                                .child("Create new issue"),
-                        )
-                        .children(tset.templates.into_iter().enumerate().map(|(idx, tpl)| {
-                            let tpl_pick = tpl.clone();
-                            let tpl_pick_key = tpl.clone();
-                            let tpl_focus = if idx == 0 {
-                                first_tpl_focus.clone()
+                    crate::shared::wire_vertical_arrow_focus_nav(
+                        v_flex()
+                            .id("issue-tpl-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .p_3()
+                            .gap_2()
+                            .overflow_y_scrollbar(),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(palette.text_bright)
+                            .child("Create new issue"),
+                    )
+                    .children(tset.templates.into_iter().enumerate().map(|(idx, tpl)| {
+                        let tpl_pick = tpl.clone();
+                        let tpl_pick_key = tpl.clone();
+                        let tpl_focus = if idx == 0 {
+                            first_tpl_focus.clone()
+                        } else {
+                            window
+                                .use_keyed_state(
+                                    SharedString::from(format!("issue-tpl-focus-{idx}")),
+                                    cx,
+                                    |_, cx| cx.focus_handle().tab_stop(true),
+                                )
+                                .read(cx)
+                                .clone()
+                        };
+                        let tpl_focused = tpl_focus.is_focused(window);
+                        h_flex()
+                            .id(SharedString::from(format!("issue-tpl-{idx}")))
+                            .test_support()
+                            .track_focus(&tpl_focus)
+                            .w_full()
+                            .py_2p5()
+                            .px_2()
+                            .gap_3()
+                            .items_center()
+                            .justify_between()
+                            .rounded(radius)
+                            .border_b_1()
+                            .border_color(if tpl_focused {
+                                palette.focus_ring
                             } else {
-                                window
-                                    .use_keyed_state(
-                                        SharedString::from(format!("issue-tpl-focus-{idx}")),
-                                        cx,
-                                        |_, cx| cx.focus_handle().tab_stop(true),
+                                palette.border
+                            })
+                            .when(tpl_focused, |el| {
+                                el.bg(palette.elevated).focus_ring_style(window, cx)
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.elevated))
+                            .active(|s| s.bg(palette.element_active))
+                            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                    this.select_template(Some(tpl_pick_key.clone()), window, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_template(Some(tpl_pick.clone()), window, cx);
+                            }))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(palette.text_bright)
+                                            .child(tpl.name),
                                     )
-                                    .read(cx)
-                                    .clone()
-                            };
-                            let tpl_focused = tpl_focus.is_focused(window);
-                            h_flex()
-                                .id(SharedString::from(format!("issue-tpl-{idx}")))
-                                .test_support()
-                                .track_focus(&tpl_focus)
-                                .w_full()
-                                .py_2p5()
-                                .px_2()
-                                .gap_3()
-                                .items_center()
-                                .justify_between()
-                                .rounded(radius)
-                                .border_b_1()
-                                .border_color(if tpl_focused {
-                                    palette.focus_ring
-                                } else {
-                                    palette.border
-                                })
-                                .when(tpl_focused, |el| {
-                                    el.bg(palette.elevated).focus_ring_style(window, cx)
-                                })
-                                .cursor_pointer()
-                                .hover(|s| s.bg(palette.elevated))
-                                .active(|s| s.bg(palette.element_active))
-                                .on_key_down(cx.listener(
-                                    move |this, ev: &KeyDownEvent, window, cx| {
-                                        if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                                            this.select_template(
-                                                Some(tpl_pick_key.clone()),
-                                                window,
-                                                cx,
-                                            );
-                                            cx.stop_propagation();
-                                        }
-                                    },
-                                ))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.select_template(Some(tpl_pick.clone()), window, cx);
-                                }))
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap(px(2.0))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_semibold()
-                                                .text_color(palette.text_bright)
-                                                .child(tpl.name),
-                                        )
-                                        .when(!tpl.description.is_empty(), |col| {
-                                            col.child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(palette.text_muted)
-                                                    .child(tpl.description),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    Icon::new(LucideIcon::ArrowRight)
-                                        .xsmall()
-                                        .text_color(palette.text_muted),
-                                )
-                        }))
-                        .child({
-                            let blank_focused = blank_tpl_focus.is_focused(window);
-                            h_flex()
-                                .id("issue-tpl-blank")
-                                .test_support()
-                                .track_focus(&blank_tpl_focus)
-                                .w_full()
-                                .py_2p5()
-                                .px_2()
-                                .gap_3()
-                                .items_center()
-                                .justify_between()
-                                .rounded(radius)
-                                .border_b_1()
-                                .border_color(if blank_focused {
-                                    palette.focus_ring
-                                } else {
-                                    palette.border
-                                })
-                                .when(blank_focused, |el| {
-                                    el.bg(palette.elevated).focus_ring_style(window, cx)
-                                })
-                                .cursor_pointer()
-                                .hover(|s| s.bg(palette.elevated))
-                                .active(|s| s.bg(palette.element_active))
-                                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                                    if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-                                        this.select_template(None, window, cx);
-                                        cx.stop_propagation();
-                                    }
-                                }))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.select_template(None, window, cx);
-                                }))
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap(px(2.0))
-                                        .child(
-                                            h_flex()
-                                                .gap_2()
-                                                .items_center()
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_semibold()
-                                                        .text_color(palette.text_bright)
-                                                        .child("Blank issue"),
-                                                )
-                                                .when(!tset.blank_issues_enabled, |row| {
-                                                    row.child(
-                                                        div()
-                                                            .px_1p5()
-                                                            .rounded_full()
-                                                            .border_1()
-                                                            .border_color(palette.element_border)
-                                                            .text_size(px(10.5))
-                                                            .text_color(palette.text_muted)
-                                                            .child("Maintainers only"),
-                                                    )
-                                                }),
-                                        )
-                                        .child(
+                                    .when(!tpl.description.is_empty(), |col| {
+                                        col.child(
                                             div()
                                                 .text_xs()
                                                 .text_color(palette.text_muted)
-                                                .child("Create a new issue from scratch"),
-                                        ),
-                                )
-                                .child(
-                                    Icon::new(LucideIcon::ArrowRight)
-                                        .xsmall()
-                                        .text_color(palette.text_muted),
-                                )
-                        })
-                        .children(
-                            tset.contact_links
-                                .into_iter()
-                                .enumerate()
-                                .map(|(idx, link)| {
-                                    let wm = self.workspace_model.clone();
-                                    let url = link.url.clone();
-                                    h_flex()
-                                        .id(SharedString::from(format!("issue-contact-{idx}")))
-                                        .w_full()
-                                        .py_2p5()
-                                        .px_2()
-                                        .gap_3()
-                                        .items_center()
-                                        .justify_between()
-                                        .rounded(radius)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(palette.elevated))
-                                        .active(|s| s.bg(palette.element_active))
-                                        .on_click(move |_, window, cx| {
-                                            wm.update(cx, |m, cx| {
-                                                m.open_external_link(&url, window, cx)
-                                            });
-                                        })
-                                        .child(
-                                            v_flex()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .gap(px(2.0))
-                                                .child(
+                                                .child(tpl.description),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                Icon::new(LucideIcon::ArrowRight)
+                                    .xsmall()
+                                    .text_color(palette.text_muted),
+                            )
+                    }))
+                    .child({
+                        let blank_focused = blank_tpl_focus.is_focused(window);
+                        h_flex()
+                            .id("issue-tpl-blank")
+                            .test_support()
+                            .track_focus(&blank_tpl_focus)
+                            .w_full()
+                            .py_2p5()
+                            .px_2()
+                            .gap_3()
+                            .items_center()
+                            .justify_between()
+                            .rounded(radius)
+                            .border_b_1()
+                            .border_color(if blank_focused {
+                                palette.focus_ring
+                            } else {
+                                palette.border
+                            })
+                            .when(blank_focused, |el| {
+                                el.bg(palette.elevated).focus_ring_style(window, cx)
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.elevated))
+                            .active(|s| s.bg(palette.element_active))
+                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                                if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                                    this.select_template(None, window, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.select_template(None, window, cx);
+                            }))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(2.0))
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(palette.text_bright)
+                                                    .child("Blank issue"),
+                                            )
+                                            .when(!tset.blank_issues_enabled, |row| {
+                                                row.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .rounded_full()
+                                                        .border_1()
+                                                        .border_color(palette.element_border)
+                                                        .text_size(px(10.5))
+                                                        .text_color(palette.text_muted)
+                                                        .child("Maintainers only"),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.text_muted)
+                                            .child("Create a new issue from scratch"),
+                                    ),
+                            )
+                            .child(
+                                Icon::new(LucideIcon::ArrowRight)
+                                    .xsmall()
+                                    .text_color(palette.text_muted),
+                            )
+                    })
+                    .children(
+                        tset.contact_links
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, link)| {
+                                let wm = self.workspace_model.clone();
+                                let url = link.url.clone();
+                                h_flex()
+                                    .id(SharedString::from(format!("issue-contact-{idx}")))
+                                    .w_full()
+                                    .py_2p5()
+                                    .px_2()
+                                    .gap_3()
+                                    .items_center()
+                                    .justify_between()
+                                    .rounded(radius)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(palette.elevated))
+                                    .active(|s| s.bg(palette.element_active))
+                                    .on_click(move |_, window, cx| {
+                                        wm.update(cx, |m, cx| {
+                                            m.open_external_link(&url, window, cx)
+                                        });
+                                    })
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(palette.text_bright)
+                                                    .child(link.name),
+                                            )
+                                            .when(!link.about.is_empty(), |col| {
+                                                col.child(
                                                     div()
                                                         .text_xs()
-                                                        .font_semibold()
-                                                        .text_color(palette.text_bright)
-                                                        .child(link.name),
+                                                        .text_color(palette.text_muted)
+                                                        .child(link.about),
                                                 )
-                                                .when(!link.about.is_empty(), |col| {
-                                                    col.child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(palette.text_muted)
-                                                            .child(link.about),
-                                                    )
-                                                }),
-                                        )
-                                        .child(
-                                            Icon::new(IconName::ExternalLink)
-                                                .xsmall()
-                                                .text_color(palette.text_muted),
-                                        )
-                                }),
-                        )
-                        .into_any_element()
+                                            }),
+                                    )
+                                    .child(
+                                        Icon::new(IconName::ExternalLink)
+                                            .xsmall()
+                                            .text_color(palette.text_muted),
+                                    )
+                            }),
+                    )
+                    .into_any_element()
                 } else {
                     render_templates_skeleton("issues", cx)
                 })

@@ -13,9 +13,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, AnyElement, App, ClickEvent, InteractiveElement as _, IntoElement as _, KeyDownEvent,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Window, div, px,
+    Anchor, AnyElement, App, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, div,
+    px,
 };
 
 use crate::assets::LucideIcon;
@@ -116,7 +116,7 @@ pub fn render_split_button(
         .text_color(fg_col)
         .when(main_disabled, |el| el.opacity(0.55))
         .when(!main_disabled, |el| {
-            wire_activatable(
+            crate::shared::wire_activatable(
                 el.track_focus(&main_focus)
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_col))
@@ -181,22 +181,13 @@ pub fn render_split_button(
             })
             .trigger(toggle_btn)
             .content(move |_, window, cx| {
-                v_flex()
-                    .w(px(300.0))
-                    .gap_1()
-                    .track_focus(&popover_focus_content)
-                    .on_key_down(|ev, window, cx| match ev.keystroke.key.as_str() {
-                        "down" => {
-                            window.focus_next(cx);
-                            cx.stop_propagation();
-                        }
-                        "up" => {
-                            window.focus_prev(cx);
-                            cx.stop_propagation();
-                        }
-                        _ => {}
-                    })
-                    .child(menu_content(window, cx))
+                crate::shared::wire_vertical_arrow_focus_nav(
+                    v_flex()
+                        .w(px(300.0))
+                        .gap_1()
+                        .track_focus(&popover_focus_content),
+                )
+                .child(menu_content(window, cx))
             })
             .into_any_element()
     };
@@ -233,104 +224,72 @@ pub fn render_split_menu_item(
     let id_str: SharedString = id.into();
     let title_str: SharedString = title.into();
     let help_str: SharedString = help.into();
-    let item_focus = window
-        .use_keyed_state(
-            SharedString::from(format!("{id_str}-focus")),
-            cx,
-            |_, cx| cx.focus_handle().tab_stop(true),
-        )
-        .read(cx)
-        .clone();
-    let item_focused = !disabled && item_focus.is_focused(window);
     let radius = cx.theme().radius;
+    let hover_bg = if risky {
+        palette.tint(palette.danger, 0.12)
+    } else {
+        palette.element_hover
+    };
+    let active_bg = if risky {
+        palette.tint(palette.danger, 0.22)
+    } else {
+        palette.element_active
+    };
 
-    h_flex()
-        .id(id_str)
-        .test_support()
-        .w_full()
-        .p_2()
-        .gap_2()
-        .items_start()
-        .rounded(radius)
-        .when(checked, |el| el.bg(palette.tint(palette.accent, 0.12)))
-        .when(disabled, |el| el.opacity(0.55))
-        .when(!disabled, |el| {
-            let hover_bg = if risky {
-                palette.tint(palette.danger, 0.12)
-            } else {
-                palette.element_hover
-            };
-            let active_bg = if risky {
-                palette.tint(palette.danger, 0.22)
-            } else {
-                palette.element_active
-            };
-            wire_activatable(
-                el.track_focus(&item_focus)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .active(move |s| s.bg(active_bg))
-                    .when(item_focused, |el| {
-                        el.bg(hover_bg).focus_ring_style(window, cx)
-                    }),
-                on_select,
-            )
-        })
-        .child(
-            div()
-                .w(px(14.0))
-                .pt(px(2.0))
-                .flex_shrink_0()
-                .when(checked, |el| {
-                    el.child(
-                        Icon::new(IconName::Check)
-                            .xsmall()
-                            .text_color(palette.text_accent),
-                    )
-                }),
-        )
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(if risky && !disabled {
-                            palette.error
-                        } else {
-                            palette.text_bright
-                        })
-                        .child(title_str),
+    crate::shared::wire_focusable_option_row(
+        h_flex()
+            .id(id_str.clone())
+            .test_support()
+            .w_full()
+            .p_2()
+            .gap_2()
+            .items_start()
+            .rounded(radius)
+            .when(checked, |el| el.bg(palette.tint(palette.accent, 0.12)))
+            .when(disabled, |el| el.opacity(0.55)),
+        SharedString::from(format!("{id_str}-focus")),
+        !disabled,
+        hover_bg,
+        active_bg,
+        on_select,
+        window,
+        cx,
+    )
+    .child(
+        div()
+            .w(px(14.0))
+            .pt(px(2.0))
+            .flex_shrink_0()
+            .when(checked, |el| {
+                el.child(
+                    Icon::new(IconName::Check)
+                        .xsmall()
+                        .text_color(palette.text_accent),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.text_muted)
-                        .child(help_str),
-                ),
-        )
-        .into_any_element()
-}
-
-fn wire_activatable<E: gpui_kit::StatefulInteractiveElement>(
-    el: E,
-    action: SplitButtonAction,
-) -> E {
-    let on_key = Rc::clone(&action);
-    el.on_key_down(move |ev: &KeyDownEvent, window, cx| {
-        let m = &ev.keystroke.modifiers;
-        let plain = !m.control && !m.platform && !m.alt && !m.shift;
-        if plain && matches!(ev.keystroke.key.as_str(), "enter" | "space") {
-            on_key(window, cx);
-            cx.stop_propagation();
-        }
-    })
-    .on_click(move |ev, window, cx| {
-        if matches!(ev, ClickEvent::Mouse(_)) {
-            action(window, cx);
-        }
-    })
+            }),
+    )
+    .child(
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(if risky && !disabled {
+                        palette.error
+                    } else {
+                        palette.text_bright
+                    })
+                    .child(title_str),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(palette.text_muted)
+                    .child(help_str),
+            ),
+    )
+    .into_any_element()
 }

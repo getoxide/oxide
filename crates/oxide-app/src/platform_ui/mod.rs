@@ -11,8 +11,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px, relative,
+    Anchor, Entity, Focusable as _, InteractiveElement as _, IntoElement, KeyDownEvent,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px, relative,
 };
 
 use crate::assets::LucideIcon;
@@ -231,9 +231,16 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                                             )
                                             .tooltip(trigger_tip),
                                     )
-                                    .content(move |_, _, cx| {
+                                    .content(move |state, _, cx| {
                                         let palette = OxideTheme::read(cx).palette;
-                                        v_flex().w_full().gap(px(10.0)).children(
+                                        let content_focus = state.focus_handle(cx);
+                                        crate::shared::wire_vertical_arrow_focus_nav(
+                                            v_flex()
+                                                .w_full()
+                                                .gap(px(10.0))
+                                                .track_focus(&content_focus),
+                                        )
+                                        .children(
                                             uploads.iter().map(|upload| {
                                                 let on_cancel_row = on_cancel.clone();
                                                 let tab_id = upload.tab_id;
@@ -294,7 +301,9 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                                                                     .truncate()
                                                                     .child(title),
                                                             )
-                                                            .child(
+                                                            .child({
+                                                                let on_cancel_key =
+                                                                    on_cancel_row.clone();
                                                                 Button::new((
                                                                     "titlebar-ssh-upload-cancel",
                                                                     tab_id,
@@ -304,12 +313,37 @@ pub fn render_titlebar(props: TitlebarProps<'_>, cx: &gpui_kit::App) -> impl Int
                                                                 .h(px(20.0))
                                                                 .px(px(7.0))
                                                                 .label("Cancel")
+                                                                .on_key_down(
+                                                                    move |ev: &KeyDownEvent,
+                                                                          window,
+                                                                          cx| {
+                                                                        let m =
+                                                                            &ev.keystroke.modifiers;
+                                                                        let plain = !m.control
+                                                                            && !m.platform
+                                                                            && !m.alt
+                                                                            && !m.shift;
+                                                                        if plain
+                                                                            && matches!(
+                                                                                ev.keystroke
+                                                                                    .key
+                                                                                    .as_str(),
+                                                                                "enter" | "space"
+                                                                            )
+                                                                        {
+                                                                            on_cancel_key(
+                                                                                tab_id, window, cx,
+                                                                            );
+                                                                            cx.stop_propagation();
+                                                                        }
+                                                                    },
+                                                                )
                                                                 .on_click(move |_, window, cx| {
                                                                     on_cancel_row(
                                                                         tab_id, window, cx,
                                                                     );
-                                                                }),
-                                                            ),
+                                                                })
+                                                            }),
                                                     )
                                                     .child(
                                                         div()

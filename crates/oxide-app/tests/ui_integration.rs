@@ -19354,3 +19354,414 @@ fn command_palette_keyboard_navigation_and_execution_transfers_focus(cx: &mut Te
     })
     .expect("update window");
 }
+
+#[gpui_kit::test]
+fn titlebar_all_actions_and_ssh_upload_popover_keyboard_operable(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+
+    use gpui_kit::{FocusHandle, InteractiveElement as _};
+    use oxide_app_lib::platform_ui::{TitlebarProps, render_titlebar};
+    use oxide_app_lib::terminal::session_view::SshUploadStatusSnapshot;
+
+    struct Harness {
+        root_focus: FocusHandle,
+        ssh_open: bool,
+        cancelled_tab: Rc<Cell<Option<u32>>>,
+    }
+
+    impl Render for Harness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let entity_toggle = cx.entity().downgrade();
+            let cancelled = Rc::clone(&self.cancelled_tab);
+            div()
+                .size_full()
+                .track_focus(&self.root_focus)
+                .child(render_titlebar(
+                    TitlebarProps {
+                        sidebar_visible: false,
+                        settings_open: false,
+                        dock_visible: true,
+                        ssh_uploads: vec![SshUploadStatusSnapshot {
+                            tab_id: 1,
+                            file_name: "photo.png".to_string(),
+                            file_index: 1,
+                            file_count: 1,
+                            bytes_sent: 512,
+                            total_bytes: 1024,
+                        }],
+                        ssh_upload_popover_open: self.ssh_open,
+                        error_text: Some("Sample error"),
+                        update_available_version: Some("9.9.9"),
+                        update_installing: false,
+                        update_restart_ready: false,
+                        update_tooltip: None,
+                        menu_bar: None,
+                        on_toggle_sidebar: Box::new(|_, _| {}),
+                        on_toggle_settings: Box::new(|_, _| {}),
+                        on_toggle_dock: Box::new(|_, _| {}),
+                        on_toggle_ssh_upload_popover: Box::new(move |open, _, cx| {
+                            let _updated = entity_toggle.update(cx, |this, cx| {
+                                this.ssh_open = open;
+                                cx.notify();
+                            });
+                        }),
+                        on_cancel_ssh_upload: Box::new(move |tab_id, _, _| {
+                            cancelled.set(Some(tab_id));
+                        }),
+                        on_click_update: Box::new(|_, _| {}),
+                        on_dismiss_error: Box::new(|_, _| {}),
+                        on_close_window: Box::new(|_, _| {}),
+                    },
+                    cx,
+                ))
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let cancelled_tab = Rc::new(Cell::new(None));
+    let cancelled_for_view = Rc::clone(&cancelled_tab);
+    let (handle, view) = open_test_window(cx, 1280., 800., move |_, cx| {
+        cx.new(|cx| Harness {
+            root_focus: cx.focus_handle(),
+            ssh_open: false,
+            cancelled_tab: cancelled_for_view,
+        })
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let root_focus = view.read(cx).root_focus.clone();
+        root_focus.focus(window, cx);
+        window.render_frame(cx);
+    })
+    .expect("update window");
+
+    let expected = [
+        "titlebar-show-sidebar",
+        "titlebar-error-dismiss",
+        "titlebar-update",
+        "titlebar-ssh-upload",
+        "titlebar-open-settings",
+        "titlebar-toggle-dock",
+    ];
+    let mut reached = std::collections::HashSet::new();
+    for _ in 0..24 {
+        cx.simulate_keystrokes(handle, "tab");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            for id in expected {
+                if window.find(id).focused() == Some(true) {
+                    reached.insert(id);
+                }
+            }
+        })
+        .expect("update window");
+        if reached.len() == expected.len() {
+            break;
+        }
+    }
+    assert_eq!(
+        reached.len(),
+        expected.len(),
+        "Tab traversal must reach all 6 titlebar buttons; reached: {reached:?}"
+    );
+
+    // Move focus onto titlebar-ssh-upload via Shift+Tab / Tab without clicking.
+    for _ in 0..12 {
+        let mut on_ssh = false;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            on_ssh = window.find("titlebar-ssh-upload").focused() == Some(true);
+        })
+        .expect("update window");
+        if on_ssh {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "shift-tab");
+    }
+    cx.update_window(handle, |_, window, _cx| {
+        assert_eq!(window.find("titlebar-ssh-upload").focused(), Some(true));
+    })
+    .expect("ssh upload button focused");
+
+    // Open SSH upload popover with Space, move to Cancel with Down, activate with Enter.
+    press_key(cx, handle, "space");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(view.read(cx).ssh_open, "Space must open SSH upload popover");
+    })
+    .expect("ssh popover opened");
+
+    cx.simulate_keystrokes(handle, "down");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(("titlebar-ssh-upload-cancel", 1_u32)).focused(),
+            Some(true),
+            "Down inside SSH upload popover must focus the Cancel button"
+        );
+    })
+    .expect("cancel button focused");
+
+    cx.simulate_keystrokes(handle, "space");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            cancelled_tab.get(),
+            Some(1),
+            "Space on Cancel button inside SSH upload popover must cancel upload"
+        );
+    })
+    .expect("cancel invoked");
+
+    // Escape closes the popover and restores focus to titlebar-ssh-upload.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            !view.read(cx).ssh_open,
+            "Escape must close SSH upload popover"
+        );
+        assert_eq!(
+            window.find("titlebar-ssh-upload").focused(),
+            Some(true),
+            "Escape from SSH upload popover must restore focus to titlebar-ssh-upload"
+        );
+    })
+    .expect("ssh popover closed");
+}
+
+#[gpui_kit::test]
+fn command_palette_titlebar_error_dismiss_restores_focus(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 800., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.open_terminal_for_project(project.id, cx);
+            m.open_error = Some("Sample error".to_string());
+            cx.notify();
+        });
+        window.render_frame(cx);
+        if let Some(tv) = shell.read(cx).active_terminal_view(cx) {
+            tv.update(cx, |v, cx| v.focus_for_input(window, cx));
+        }
+        window.render_frame(cx);
+    })
+    .expect("update window");
+
+    let mod_shift_p = if cfg!(target_os = "macos") {
+        "cmd-shift-p"
+    } else {
+        "ctrl-shift-p"
+    };
+    cx.simulate_keystrokes(handle, mod_shift_p);
+    cx.simulate_keystrokes(handle, "dismiss error enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            shell.read(cx).model().read(cx).open_error.is_none(),
+            "Command Palette Dismiss Error Banner must clear open_error"
+        );
+        assert!(
+            window.focused(cx).is_some(),
+            "Dismissing titlebar error via Command Palette must restore workspace focus"
+        );
+    })
+    .expect("update window");
+}
+
+#[gpui_kit::test]
+fn people_picker_popover_keyboard_arrow_and_enter_activation(cx: &mut TestAppContext) {
+    use std::cell::RefCell;
+
+    use gpui_kit::component::input::InputState;
+    use gpui_kit::{FocusHandle, InteractiveElement as _};
+    use oxide_app_lib::shared::people::{PeopleCardProps, render_people_card};
+    use oxide_core::{PullRequestCandidates, PullRequestLabel};
+
+    struct Harness {
+        root_focus: FocusHandle,
+        assignee_filter: Entity<InputState>,
+        label_filter: Entity<InputState>,
+        candidates: Arc<PullRequestCandidates>,
+        labels: Vec<PullRequestLabel>,
+        toggled: Rc<RefCell<Vec<(String, bool)>>>,
+    }
+
+    impl Render for Harness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let entity = cx.entity().downgrade();
+            let toggled = Rc::clone(&self.toggled);
+            div()
+                .size_full()
+                .track_focus(&self.root_focus)
+                .child(render_people_card(
+                    PeopleCardProps {
+                        id_prefix: "test",
+                        project_id: None,
+                        editable: true,
+                        busy: false,
+                        viewer: "alice",
+                        author: "alice",
+                        assignees: &[],
+                        labels: &self.labels,
+                        reviewers: None,
+                        show_convert_to_draft: false,
+                        candidates: Some(&self.candidates),
+                        reviewer_filter: None,
+                        assignee_filter: &self.assignee_filter,
+                        label_filter: &self.label_filter,
+                        on_toggle_reviewer: None,
+                        on_toggle_assignee: Rc::new(|_, _, _| {}),
+                        on_toggle_label: Rc::new(move |name, on, cx| {
+                            toggled.borrow_mut().push((name.clone(), on));
+                            let _updated = entity.update(cx, |this, cx| {
+                                if on {
+                                    this.labels.push(PullRequestLabel {
+                                        name,
+                                        color: "d73a4a".to_string(),
+                                    });
+                                } else {
+                                    this.labels.retain(|l| l.name != name);
+                                }
+                                cx.notify();
+                            });
+                        }),
+                        on_convert_to_draft: None,
+                    },
+                    cx,
+                ))
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    cx.update(|cx| init_app(&core, UiStorage::in_memory(), cx));
+    let toggled = Rc::new(RefCell::new(Vec::new()));
+    let toggled_for_view = Rc::clone(&toggled);
+    let (handle, view) = open_test_window(cx, 1280., 800., move |window, cx| {
+        cx.new(|cx| Harness {
+            root_focus: cx.focus_handle(),
+            assignee_filter: cx.new(|cx| InputState::new(window, cx)),
+            label_filter: cx.new(|cx| InputState::new(window, cx)),
+            candidates: Arc::new(PullRequestCandidates {
+                users: vec!["alice".to_string()],
+                labels: vec![PullRequestLabel {
+                    name: "bug".to_string(),
+                    color: "d73a4a".to_string(),
+                }],
+            }),
+            labels: Vec::new(),
+            toggled: toggled_for_view,
+        })
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let root_focus = view.read(cx).root_focus.clone();
+        root_focus.focus(window, cx);
+        window.render_frame(cx);
+    })
+    .expect("update window");
+
+    // Tab to the labels picker trigger without clicking.
+    for _ in 0..8 {
+        cx.simulate_keystrokes(handle, "tab");
+        let mut on_labels = false;
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            on_labels = window.find("test-labels-edit").focused() == Some(true);
+        })
+        .expect("update window");
+        if on_labels {
+            break;
+        }
+    }
+    cx.update_window(handle, |_, window, _cx| {
+        assert_eq!(window.find("test-labels-edit").focused(), Some(true));
+    })
+    .expect("labels trigger focused");
+
+    // Open popover with Enter, Down into opt-0, Enter + Space to toggle, Escape to close.
+    cx.simulate_keystrokes(handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("test-labels-opt-0").is_some(),
+            "Enter on labels trigger must open labels popover"
+        );
+    })
+    .expect("labels popover opened");
+
+    cx.simulate_keystrokes(handle, "down");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("test-labels-opt-0").focused(),
+            Some(true),
+            "Down from filter input must focus first label option row"
+        );
+    })
+    .expect("opt-0 focused");
+
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(300));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            toggled.borrow().as_slice(),
+            &[("bug".to_string(), true)],
+            "Enter on label option row must toggle label on"
+        );
+    })
+    .expect("toggled on via enter");
+
+    press_key(cx, handle, "space");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            toggled.borrow().as_slice(),
+            &[("bug".to_string(), true), ("bug".to_string(), false)],
+            "Space on label option row must toggle label off"
+        );
+    })
+    .expect("toggled off via space");
+
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("test-labels-opt-0").is_none(),
+            "Escape must close labels popover"
+        );
+        assert_eq!(
+            window.find("test-labels-edit").focused(),
+            Some(true),
+            "Escape from labels popover must restore focus to test-labels-edit"
+        );
+    })
+    .expect("labels popover closed");
+}

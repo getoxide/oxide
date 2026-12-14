@@ -57,3 +57,84 @@ macro_rules! numbered_selection_handlers {
     };
 }
 pub(crate) use numbered_selection_handlers;
+
+/// Wires `Up` / `Down` arrow keys on a popover or list container to `window.focus_prev` /
+/// `window.focus_next`.
+pub fn wire_vertical_arrow_focus_nav<E: gpui_kit::InteractiveElement>(el: E) -> E {
+    el.on_key_down(
+        |ev: &gpui_kit::KeyDownEvent, window, cx| match ev.keystroke.key.as_str() {
+            "down" => {
+                window.focus_next(cx);
+                cx.stop_propagation();
+            }
+            "up" => {
+                window.focus_prev(cx);
+                cx.stop_propagation();
+            }
+            _ => {}
+        },
+    )
+}
+
+/// Callback invoked when a shared control is activated via keyboard or mouse.
+pub type UiAction = std::rc::Rc<dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)>;
+
+/// Wires plain `Enter`/`Space` key activation and mouse click activation onto a stateful element.
+pub fn wire_activatable<E: gpui_kit::StatefulInteractiveElement>(el: E, action: UiAction) -> E {
+    let on_key = std::rc::Rc::clone(&action);
+    el.on_key_down(move |ev: &gpui_kit::KeyDownEvent, window, cx| {
+        let m = &ev.keystroke.modifiers;
+        let plain = !m.control && !m.platform && !m.alt && !m.shift;
+        if plain && matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+            on_key(window, cx);
+            cx.stop_propagation();
+        }
+    })
+    .on_click(move |ev, window, cx| {
+        if matches!(ev, gpui_kit::ClickEvent::Mouse(_)) {
+            action(window, cx);
+        }
+    })
+}
+
+/// Wires a keyed tab-stop `FocusHandle`, hover/active/focus-ring styling, and keyboard/mouse
+/// activation onto a selectable option row.
+#[allow(clippy::too_many_arguments)]
+pub fn wire_focusable_option_row<E>(
+    el: E,
+    focus_key: gpui_kit::SharedString,
+    enabled: bool,
+    hover_bg: gpui_kit::Hsla,
+    active_bg: gpui_kit::Hsla,
+    on_activate: UiAction,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) -> E
+where
+    E: gpui_kit::StatefulInteractiveElement
+        + gpui_kit::Styled
+        + gpui_kit::ParentElement
+        + gpui_kit::component::ThemeStyled,
+{
+    use gpui_kit::Styled as _;
+
+    let focus = window
+        .use_keyed_state(focus_key, cx, |_, cx| cx.focus_handle().tab_stop(true))
+        .read(cx)
+        .clone();
+    if !enabled {
+        return el;
+    }
+    let focused = focus.is_focused(window);
+    let el = el
+        .track_focus(&focus)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(active_bg));
+    let el = if focused {
+        el.bg(hover_bg).focus_ring_style(window, cx)
+    } else {
+        el
+    };
+    wire_activatable(el, on_activate)
+}
