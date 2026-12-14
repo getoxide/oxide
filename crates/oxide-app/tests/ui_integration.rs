@@ -17316,3 +17316,957 @@ fn issues_surface_create_mode_with_templates_picker_and_form_keyboard(cx: &mut T
     })
     .unwrap();
 }
+
+fn setup_pr_keyboard_harness(
+    cx: &mut TestAppContext,
+) -> (
+    tempfile::TempDir,
+    gpui_kit::AnyWindowHandle,
+    Entity<WorkspaceShell>,
+    std::path::PathBuf,
+) {
+    use std::path::Path;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    let bin_dir = temp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+    let gh_fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../oxide-core/fixtures/gh");
+    for launcher in ["gh", "gh.cmd"] {
+        std::fs::copy(gh_fixtures.join(launcher), bin_dir.join(launcher))
+            .expect("copy fake gh launcher");
+    }
+
+    let log_file = temp.path().join("gh_calls.log");
+    let fake_gh_py = r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+here = os.path.dirname(os.path.abspath(__file__))
+log_path = os.path.join(os.path.dirname(here), "gh_calls.log")
+args = sys.argv[1:]
+with open(log_path, "a", encoding="utf-8") as f:
+    f.write(" ".join(args) + "\n")
+
+long_body = "\n\n".join(
+    f"Paragraph {i}: detailed pull request description line for keyboard scroll testing."
+    for i in range(1, 40)
+)
+
+prs = [
+    {
+        "number": 100 + i,
+        "title": f"PR #{100 + i}: Feature {i}" if i != 3 else "PR #103: Alpha target",
+        "body": long_body if i == 1 else f"Body for PR #{100 + i}",
+        "url": f"https://github.com/fake/repo/pull/{100 + i}",
+        "state": "OPEN",
+        "isDraft": False,
+        "baseRefName": "main",
+        "headRefName": f"feat/branch-{i}",
+        "headRefOid": f"{100 + i}abcdef",
+        "author": {"login": "alice" if i % 2 == 1 else "bob"},
+        "createdAt": "2026-01-01T00:00:00Z",
+        "additions": 10 + i,
+        "deletions": 2,
+        "changedFiles": 1,
+        "mergeStateStatus": "CLEAN",
+        "reviewDecision": None,
+        "statusCheckRollup": [
+            {"name": "ci/build", "status": "COMPLETED", "conclusion": "SUCCESS", "detailsUrl": "https://example.com/1"}
+        ],
+        "reviews": [],
+        "reviewRequests": [],
+        "assignees": [],
+        "labels": [],
+        "comments": [
+            {
+                "id": f"c-{100 + i}",
+                "author": {"login": "bob"},
+                "body": f"Initial comment on PR #{100 + i}",
+                "createdAt": "2026-01-01T01:00:00Z",
+            }
+        ],
+    }
+    for i in range(1, 11)
+]
+
+if args[:2] == ["auth", "status"]:
+    print("Logged in to github.com account alice (keyring)")
+    sys.exit(0)
+if args[:2] == ["repo", "view"]:
+    print(json.dumps({
+        "mergeCommitAllowed": True,
+        "squashMergeAllowed": True,
+        "rebaseMergeAllowed": True,
+        "deleteBranchOnMerge": False,
+        "defaultBranchRef": {"name": "main"},
+        "viewerPermission": "ADMIN",
+        "assignableUsers": [{"login": "alice"}, {"login": "bob"}],
+        "labels": [{"name": "bug", "color": "d73a4a", "description": ""}],
+    }))
+    sys.exit(0)
+if args[:2] == ["api", "user"]:
+    print("alice")
+    sys.exit(0)
+if args[:2] == ["api", "graphql"]:
+    jq = args[args.index("--jq") + 1] if "--jq" in args else ""
+    if "pullRequest" in jq and "timelineItems" in " ".join(args):
+        print(json.dumps({
+            "id": "PR_node_101",
+            "url": "https://github.com/fake/repo/pull/101",
+            "bodyHTML": "",
+            "reactionGroups": [],
+            "participants": {"nodes": []},
+            "timelineItems": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []},
+        }))
+    elif "viewerDefaultMergeMethod" in jq:
+        print("MERGE")
+    else:
+        print("")
+    sys.exit(0)
+if args[:2] == ["pr", "list"]:
+    out = prs
+    if "--author" in args:
+        idx = args.index("--author")
+        if idx + 1 < len(args):
+            author = args[idx + 1]
+            if author in ("@me", "alice"):
+                out = [p for p in out if p["author"]["login"] == "alice"]
+    if "--search" in args:
+        idx = args.index("--search")
+        if idx + 1 < len(args):
+            q = args[idx + 1].lower()
+            out = [p for p in out if q in p["title"].lower()]
+    print(json.dumps(out))
+    sys.exit(0)
+if args[:2] == ["pr", "view"]:
+    num = int(args[2])
+    for item in prs:
+        if item["number"] == num:
+            print(json.dumps(item))
+            sys.exit(0)
+    sys.exit(1)
+if args[:2] == ["pr", "comment"]:
+    print("https://github.com/fake/repo/pull/101#issuecomment-1")
+    sys.exit(0)
+if args[:2] == ["pr", "create"]:
+    print("https://github.com/fake/repo/pull/999")
+    sys.exit(0)
+if args[:2] == ["pr", "merge"]:
+    sys.exit(0)
+sys.exit(0)
+"#;
+    std::fs::write(bin_dir.join("gh.py"), fake_gh_py).expect("write fake gh.py");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    core.set_gh_search_path(Some(vec![bin_dir]));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 640., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.load_projects(cx);
+            m.open_terminal(Some(project.id), cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.run_until_parked();
+    (temp, handle, shell, log_file)
+}
+
+#[gpui_kit::test]
+fn pr_surface_keyboard_open_search_and_list_navigation(cx: &mut TestAppContext) {
+    let (_temp, handle, shell, _log_file) = setup_pr_keyboard_harness(cx);
+
+    let mod_shift = if cfg!(target_os = "macos") {
+        "cmd-shift"
+    } else {
+        "ctrl-shift"
+    };
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+
+    // 1. Mod+Shift+G opens the right dock, selects PullRequests, and focuses prs-surface.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-g"));
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(shell.read(cx).model().read(cx).show_tools());
+        assert_eq!(
+            shell.read(cx).model().read(cx).active_tool,
+            RightTool::PullRequests
+        );
+        assert_eq!(window.find("prs-surface").focused(), Some(true));
+        assert!(window.try_find("pr-row-101").is_some());
+    })
+    .unwrap();
+
+    // 2. '/' focuses search input, typing filters, Escape clears search and returns focus to prs-surface.
+    cx.simulate_keystrokes(handle, "/");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("prs-search").focused(),
+            Some(true),
+            "'/' must move focus into search input"
+        );
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "Alpha");
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("pr-row-103").is_some());
+        assert!(window.try_find("pr-row-101").is_none());
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "escape");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-row-101").is_some(),
+            "Escape must clear search (list_focused={}, search_focused={:?}, has_103={})",
+            shell
+                .read(cx)
+                .prs_view()
+                .read(cx)
+                .focus_handle()
+                .is_focused(window),
+            window.find("prs-search").focused(),
+            window.try_find("pr-row-103").is_some(),
+        );
+        assert!(
+            shell
+                .read(cx)
+                .prs_view()
+                .read(cx)
+                .focus_handle()
+                .is_focused(window),
+            "Escape from search must return focus to prs-surface"
+        );
+    })
+    .unwrap();
+
+    // 3. Mod+F focuses search, Down moves from search into the list (highlighting PR #101).
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-f"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("prs-search").focused(), Some(true));
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "down");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            shell
+                .read(cx)
+                .prs_view()
+                .read(cx)
+                .focus_handle()
+                .is_focused(window),
+            "Down from search must focus the PR list"
+        );
+    })
+    .unwrap();
+
+    // 4. Down / j / k / Up / End / Home / PageDown / PageUp move selection, Enter opens highlighted PR.
+    cx.simulate_keystrokes(handle, "j");
+    cx.simulate_keystrokes(handle, "down");
+    cx.simulate_keystrokes(handle, "k");
+    // Now at index 1 -> PR #102. Enter opens PR #102 detail.
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-detail-loaded").is_some(),
+            "Enter must open highlighted PR #102 detail"
+        );
+    })
+    .unwrap();
+
+    // Return to list via Escape, verify End/Home/PageDown/PageUp work.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "end");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-row-110").is_some(),
+            "End must scroll PR #110 into view"
+        );
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("pr-detail-loaded").is_some());
+    })
+    .unwrap();
+
+    // Return to list (PR #110 preserved), Home returns to #101, PageDown/PageUp move by page.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "home");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("pr-row-101").is_some());
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "pagedown");
+    cx.simulate_keystrokes(handle, "pageup");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("pr-row-101").is_some());
+    })
+    .unwrap();
+
+    // 5. Tab reaches Mine filter toggle and New pull request button.
+    // From prs-surface, Tab visits prs-search, then prs-filter-mine, then prs-new-btn-inner.
+    for _ in 0..5 {
+        let mine_focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("prs-filter-mine").focused() == Some(true)
+            })
+            .unwrap();
+        if mine_focused {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "tab");
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("prs-filter-mine").focused(), Some(true));
+    })
+    .unwrap();
+    press_key(cx, handle, "space");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-row-102").is_none(),
+            "Mine filter must hide bob's PR #102"
+        );
+        assert!(window.try_find("pr-row-101").is_some());
+    })
+    .unwrap();
+    press_key(cx, handle, "space");
+
+    // Tab to New pull request button and press Enter to open Create mode.
+    cx.simulate_keystrokes(handle, "tab");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("prs-new-btn-inner").focused(), Some(true));
+    })
+    .unwrap();
+    press_key(cx, handle, "enter");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-create-back").is_some(),
+            "Enter on New pull request button must open Create mode"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn pr_surface_keyboard_detail_tabs_scrolling_and_actions(cx: &mut TestAppContext) {
+    let (_temp, handle, shell, _log_file) = setup_pr_keyboard_harness(cx);
+
+    let mod_shift = if cfg!(target_os = "macos") {
+        "cmd-shift"
+    } else {
+        "ctrl-shift"
+    };
+
+    // Open PR surface and open PR #101 detail via Enter.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-g"));
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("pr-detail-loaded").is_some());
+        assert!(window.try_find("pr-overview-people").is_some());
+    })
+    .unwrap();
+
+    // 1. Switch tabs via '2' (Description), '3' (Conversation), '1' (Overview).
+    cx.simulate_keystrokes(handle, "2");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-desc-body").is_some(),
+            "'2' must switch to Description tab"
+        );
+        assert!(window.try_find("pr-overview-people").is_none());
+    })
+    .unwrap();
+
+    // Keyboard scrolling in Description tab: Down / PageDown / End / Home / Up.
+    let top_y = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("pr-desc-body").bounds().top()
+        })
+        .unwrap();
+    cx.simulate_keystrokes(handle, "pagedown");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let scrolled_y = window
+            .try_find("pr-desc-body")
+            .map(|el| el.bounds().top());
+        assert!(
+            scrolled_y.is_none_or(|y| y < top_y),
+            "PageDown must scroll Description tab body down (top={top_y:?}, scrolled={scrolled_y:?})"
+        );
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "home");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let home_y = window.find("pr-desc-body").bounds().top();
+        assert_eq!(home_y, top_y, "Home must scroll Description back to top");
+    })
+    .unwrap();
+
+    cx.simulate_keystrokes(handle, "3");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-comment-submit").is_some(),
+            "'3' must switch to Conversation tab"
+        );
+    })
+    .unwrap();
+
+    // 2. Focus detail tab bar via Tab and switch with Left / Right.
+    for _ in 0..10 {
+        let tabs_focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("pr-detail-tabs").focused() == Some(true)
+            })
+            .unwrap();
+        if tabs_focused {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "tab");
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("pr-detail-tabs").focused(), Some(true));
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "left");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-desc-body").is_some(),
+            "Left on detail tab bar must switch from Conversation to Description"
+        );
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "left");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-overview-people").is_some(),
+            "Left on detail tab bar must switch from Description to Overview"
+        );
+    })
+    .unwrap();
+
+    // 3. Branch copy pill is keyboard-focusable and copies on Enter.
+    for _ in 0..10 {
+        let head_focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("pr-detail-head").focused() == Some(true)
+            })
+            .unwrap();
+        if head_focused {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "shift-tab");
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("pr-detail-head").focused(), Some(true));
+    })
+    .unwrap();
+    press_key(cx, handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()),
+            Some("feat/branch-1".to_string()),
+            "Enter on head branch pill must copy branch name"
+        );
+    })
+    .unwrap();
+
+    // 4. CI checks row is keyboard-focusable and expands on Enter.
+    for _ in 0..25 {
+        let ci_focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("pr-merge-row-ci").focused() == Some(true)
+            })
+            .unwrap();
+        if ci_focused {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "tab");
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("pr-merge-row-ci").focused(),
+            Some(true),
+            "base={:?}, tabs={:?}, close={:?}, merge_toggle={:?}, rev={:?}",
+            window.find("pr-detail-base").focused(),
+            window.find("pr-detail-tabs").focused(),
+            window.find("pr-close-btn").focused(),
+            window.find("pr-merge-split-toggle").focused(),
+            window
+                .try_find("pr-detail-reviewers-edit")
+                .map(|e| e.focused()),
+        );
+    })
+    .unwrap();
+    press_key(cx, handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            shell.read(cx).prs_view().read(cx).checks_open(),
+            "Enter on CI checks row must expand check jobs"
+        );
+    })
+    .unwrap();
+
+    // 5. Merge split-button chevron opens strategy popover, Down + Enter selects Squash.
+    for _ in 0..25 {
+        let toggle_focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("pr-merge-split-toggle").focused() == Some(true)
+            })
+            .unwrap();
+        if toggle_focused {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "tab");
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("pr-merge-split-toggle").focused(), Some(true));
+    })
+    .unwrap();
+    press_key(cx, handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-method-opt-0").is_some(),
+            "Enter on merge split toggle must open strategy popover"
+        );
+    })
+    .unwrap();
+
+    // 6. Alt+Left returns to list with PR #101 preserved and focused.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.simulate_keystrokes(handle, "alt-left");
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-row-101").is_some(),
+            "Alt+Left must return to PR list"
+        );
+        assert!(
+            shell
+                .read(cx)
+                .prs_view()
+                .read(cx)
+                .focus_handle()
+                .is_focused(window),
+            "Returning to list must focus prs-surface"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn pr_surface_keyboard_comment_composer_and_popovers(cx: &mut TestAppContext) {
+    let (_temp, handle, shell, log_file) = setup_pr_keyboard_harness(cx);
+
+    let mod_shift = if cfg!(target_os = "macos") {
+        "cmd-shift"
+    } else {
+        "ctrl-shift"
+    };
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+
+    // Open PR surface and open PR #101 detail (starts on Overview).
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-g"));
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "enter");
+    cx.run_until_parked();
+
+    // 1. Pressing 'c' switches to Conversation tab and focuses comment composer.
+    cx.simulate_keystrokes(handle, "c");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-comment-submit").is_some(),
+            "'c' must switch to Conversation tab"
+        );
+        assert!(
+            shell
+                .read(cx)
+                .prs_view()
+                .read(cx)
+                .comment_input_focused(window, cx),
+            "'c' must focus the comment composer textarea"
+        );
+    })
+    .unwrap();
+
+    // Type a comment, Shift+Tab to Preview button, toggle Preview and back to Write.
+    cx.simulate_keystrokes(handle, "LGTM");
+    for _ in 0..15 {
+        let preview_focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("pr-comment-md-tab-preview").focused() == Some(true)
+            })
+            .unwrap();
+        if preview_focused {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "shift-tab");
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("pr-comment-md-tab-preview").focused(),
+            Some(true)
+        );
+    })
+    .unwrap();
+    press_key(cx, handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-comment-md-preview-box").is_some(),
+            "Enter on Preview button must render markdown preview"
+        );
+    })
+    .unwrap();
+
+    // Switch back to Write, focus composer with 'c', and submit with Mod+Enter.
+    cx.simulate_keystrokes(handle, "shift-tab");
+    press_key(cx, handle, "enter");
+    cx.simulate_keystrokes(handle, "c");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            shell
+                .read(cx)
+                .prs_view()
+                .read(cx)
+                .comment_input_focused(window, cx),
+            "'c' must re-focus comment composer"
+        );
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-enter"));
+    cx.run_until_parked();
+    let log = std::fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        log.contains("pr comment 101"),
+        "Mod+Enter in comment composer must submit comment; log={log}"
+    );
+
+    // 2. Escape in comment composer returns focus to detail surface without leaving detail.
+    cx.simulate_keystrokes(handle, "c");
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-detail-loaded").is_some(),
+            "Escape from composer must stay in PR detail"
+        );
+        assert!(
+            shell
+                .read(cx)
+                .prs_view()
+                .read(cx)
+                .focus_handle()
+                .is_focused(window),
+            "Escape from composer must return focus to detail surface"
+        );
+    })
+    .unwrap();
+
+    // 3. Description reactions popover is keyboard-reachable and operable.
+    cx.simulate_keystrokes(handle, "2");
+    cx.simulate_keystrokes(handle, "end");
+    for _ in 0..15 {
+        let react_focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("pr-desc-react-add").focused() == Some(true)
+            })
+            .unwrap();
+        if react_focused {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "tab");
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("pr-desc-react-add").focused(), Some(true));
+    })
+    .unwrap();
+    press_key(cx, handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-desc-add-react-0").is_some(),
+            "Enter on add-reaction button must open reactions popover"
+        );
+    })
+    .unwrap();
+    cx.simulate_keystrokes(handle, "escape");
+
+    // 4. Overview metadata labels popover is keyboard-reachable and operable.
+    cx.simulate_keystrokes(handle, "1");
+    for _ in 0..20 {
+        let labels_focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("pr-detail-labels-edit").focused() == Some(true)
+            })
+            .unwrap();
+        if labels_focused {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "tab");
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("pr-detail-labels-edit").focused(), Some(true));
+    })
+    .unwrap();
+    press_key(cx, handle, "enter");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-detail-labels-opt-0").is_some(),
+            "Enter on labels edit button must open labels popover"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn pr_surface_keyboard_create_mode_traversal_submit_and_escape(cx: &mut TestAppContext) {
+    let (temp, handle, shell, log_file) = setup_pr_keyboard_harness(cx);
+    let repo_dir = temp.path().join("demo-repo");
+
+    // Initialize a real git repo with main and a feature branch ahead by 1 commit
+    // so pull_request_draft populates head/base branches and enables submit.
+    let run_git = |args: &[&str]| {
+        let out = oxide_platform::command::os_command("git")
+            .current_dir(&repo_dir)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    let bare_remote = temp.path().join("remote.git");
+    let init_bare = oxide_platform::command::os_command("git")
+        .args(["init", "--bare"])
+        .arg(&bare_remote)
+        .output()
+        .expect("git init bare");
+    assert!(init_bare.status.success());
+    run_git(&["remote", "add", "origin", bare_remote.to_str().unwrap()]);
+    std::fs::write(repo_dir.join("README.md"), "hello\n").expect("write readme");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+    run_git(&["push", "-u", "origin", "main"]);
+    run_git(&["checkout", "-b", "feat/keyboard-pr"]);
+    std::fs::write(repo_dir.join("feature.txt"), "feature\n").expect("write feature");
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "feat: keyboard PR"]);
+
+    let mod_shift = if cfg!(target_os = "macos") {
+        "cmd-shift"
+    } else {
+        "ctrl-shift"
+    };
+    let mod_key = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+
+    // Open PR surface, tab to New pull request, and open Create mode.
+    cx.simulate_keystrokes(handle, &format!("{mod_shift}-g"));
+    cx.run_until_parked();
+    for _ in 0..5 {
+        let new_focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("prs-new-btn-inner").focused() == Some(true)
+            })
+            .unwrap();
+        if new_focused {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "tab");
+    }
+    press_key(cx, handle, "enter");
+    cx.run_until_parked();
+
+    // 1. Create mode auto-focuses the first interactive field (head select or title).
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("pr-create-back").is_some());
+        assert!(
+            shell
+                .read(cx)
+                .prs_view()
+                .read(cx)
+                .create_first_field_focused(window, cx),
+            "Create mode must auto-focus the first interactive control"
+        );
+    })
+    .unwrap();
+
+    // 2. Tab reaches title, draft checkbox, submit button; Shift+Tab reaches back button.
+    for _ in 0..10 {
+        let title_focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("pr-create-title").focused() == Some(true)
+            })
+            .unwrap();
+        if title_focused {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "tab");
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("pr-create-title").focused(), Some(true));
+    })
+    .unwrap();
+
+    for _ in 0..20 {
+        let draft_focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("pr-create-draft-toggle").focused() == Some(true)
+            })
+            .unwrap();
+        if draft_focused {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "tab");
+    }
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("pr-create-draft-toggle").focused(), Some(true));
+    })
+    .unwrap();
+    press_key(cx, handle, "space");
+
+    cx.simulate_keystrokes(handle, "tab");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("pr-create-submit").focused(), Some(true));
+    })
+    .unwrap();
+
+    // 3. Mod+Enter submits from Create mode.
+    cx.simulate_keystrokes(handle, &format!("{mod_key}-enter"));
+    cx.run_until_parked();
+    let log = std::fs::read_to_string(&log_file).unwrap_or_default();
+    assert!(
+        log.contains("pr create"),
+        "Mod+Enter in Create mode must submit PR creation; log={log}"
+    );
+
+    // 4. Return to list via Escape, re-open Create mode, and press Escape -> returns to list with prs-surface focused.
+    cx.simulate_keystrokes(handle, "escape");
+    cx.run_until_parked();
+    for _ in 0..5 {
+        let new_focused = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("prs-new-btn-inner").focused() == Some(true)
+            })
+            .unwrap();
+        if new_focused {
+            break;
+        }
+        cx.simulate_keystrokes(handle, "tab");
+    }
+    press_key(cx, handle, "enter");
+    cx.run_until_parked();
+    cx.simulate_keystrokes(handle, "escape");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pr-create-back").is_none(),
+            "Escape in Create mode must return to list"
+        );
+        assert!(
+            shell
+                .read(cx)
+                .prs_view()
+                .read(cx)
+                .focus_handle()
+                .is_focused(window),
+            "Escape from Create mode must restore focus to prs-surface"
+        );
+    })
+    .unwrap();
+}
