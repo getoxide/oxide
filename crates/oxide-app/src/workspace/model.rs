@@ -17,7 +17,8 @@ use crate::shared::github_cache::GithubProjectCache;
 use crate::storage::{UiStorage, keys};
 use crate::terminal::agent_icons::CliAgent;
 use crate::terminal::sidebar_entries::{
-    SidebarTopKey, reorder_project_terminal, reorder_top_level_entry,
+    SidebarTopKey, reorder_project_terminal, reorder_top_level_entry, sidebar_entries,
+    sidebar_order,
 };
 use crate::terminal::status::TerminalStatus;
 
@@ -645,6 +646,61 @@ impl WorkspaceModel {
         self.select_terminal(order[next], cx);
     }
 
+    /// Selects the Terminal at 0-based `index` in sidebar display order, unfolding its Project
+    /// group if folded. Returns `false` if `index` is out of range.
+    pub fn select_terminal_at_index(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        let entries = sidebar_entries(&self.tabs, &self.projects);
+        let order = sidebar_order(&entries);
+        let Some(tab) = order.get(index) else {
+            return false;
+        };
+        self.select_terminal(tab.id, cx);
+        true
+    }
+
+    /// Returns the next Terminal needing attention in sidebar order, prioritizing
+    /// `NeedsInput`, then `Failed`, then `Done`.
+    pub fn next_attention_terminal_id(&self) -> Option<u32> {
+        let entries = sidebar_entries(&self.tabs, &self.projects);
+        let order = sidebar_order(&entries);
+        let current_ix = self
+            .selected_tab_id
+            .and_then(|id| order.iter().position(|t| t.id == id));
+
+        for target in [
+            TerminalStatus::NeedsInput,
+            TerminalStatus::Failed,
+            TerminalStatus::Done,
+        ] {
+            let matching: Vec<usize> = order
+                .iter()
+                .enumerate()
+                .filter_map(|(ix, tab)| (tab.status == Some(target)).then_some(ix))
+                .collect();
+            if !matching.is_empty() {
+                let chosen = match current_ix {
+                    Some(cur) => matching
+                        .iter()
+                        .copied()
+                        .find(|&ix| ix > cur)
+                        .unwrap_or(matching[0]),
+                    None => matching[0],
+                };
+                return Some(order[chosen].id);
+            }
+        }
+        None
+    }
+
+    /// Selects the next Terminal needing attention, unfolding its Project group if folded.
+    pub fn select_next_attention_terminal(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.next_attention_terminal_id() else {
+            return false;
+        };
+        self.select_terminal(id, cx);
+        true
+    }
+
     pub fn update_terminal_place(
         &mut self,
         tab_id: u32,
@@ -1251,6 +1307,79 @@ mod tests {
         restored.read_with(cx, |m, _| {
             let ids: Vec<u32> = m.tabs.iter().map(|t| t.id).collect();
             assert_eq!(ids, vec![4, 1, 3, 2]);
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn select_terminal_at_index_and_attention_jump_respect_sidebar_order_and_unfold(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::terminal::status::TerminalStatus;
+        use gpui_kit::AppContext as _;
+        use oxide_core::ProjectSummary;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let core = Arc::new(oxide_core::Core::open(temp.path()).expect("open core"));
+        let storage = UiStorage::in_memory();
+        cx.update(|cx| {
+            crate::init_app(&core, storage, cx);
+        });
+
+        let model = cx.new(WorkspaceModel::new);
+        cx.run_until_parked();
+
+        model.update(cx, |m, cx| {
+            m.projects = vec![ProjectSummary {
+                id: 10,
+                name: "oxide".into(),
+                path: temp.path().display().to_string(),
+                hidden: false,
+                missing: false,
+                last_used: None,
+            }];
+            // Initial tab 1 (None), then 2 (proj 10), 3 (proj 10), 4 (None)
+            m.open_terminal(Some(10), cx);
+            m.open_terminal(Some(10), cx);
+            m.open_terminal(None, cx);
+            m.folded_projects.insert(10);
+
+            // Sidebar order is [1, 2, 3, 4]; index 2 is tab 3 inside folded project 10.
+            assert!(m.select_terminal_at_index(2, cx));
+            assert_eq!(m.selected_tab_id, Some(3));
+            assert!(!m.folded_projects.contains(&10));
+            assert!(!m.select_terminal_at_index(8, cx));
+
+            // Attention jump prioritizes NeedsInput -> Failed -> Done, cycling within tier.
+            m.tabs[0].status = Some(TerminalStatus::Done); // tab 1
+            m.tabs[1].status = Some(TerminalStatus::Failed); // tab 2
+            m.tabs[2].status = Some(TerminalStatus::NeedsInput); // tab 3
+            m.tabs[3].status = Some(TerminalStatus::NeedsInput); // tab 4
+            m.folded_projects.insert(10);
+            m.selected_tab_id = Some(1);
+
+            assert!(m.select_next_attention_terminal(cx));
+            assert_eq!(m.selected_tab_id, Some(3));
+            assert!(!m.folded_projects.contains(&10));
+
+            assert!(m.select_next_attention_terminal(cx));
+            assert_eq!(m.selected_tab_id, Some(4));
+
+            // Wraps around within NeedsInput tier.
+            assert!(m.select_next_attention_terminal(cx));
+            assert_eq!(m.selected_tab_id, Some(3));
+
+            // Once NeedsInput clears, jumps to Failed, then Done.
+            m.tabs[2].status = None;
+            m.tabs[3].status = None;
+            assert!(m.select_next_attention_terminal(cx));
+            assert_eq!(m.selected_tab_id, Some(2));
+
+            m.tabs[1].status = None;
+            assert!(m.select_next_attention_terminal(cx));
+            assert_eq!(m.selected_tab_id, Some(1));
+
+            m.tabs[0].status = None;
+            assert!(!m.select_next_attention_terminal(cx));
         });
     }
 }
