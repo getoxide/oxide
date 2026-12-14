@@ -556,7 +556,7 @@ pub fn render_issue_detail_skeleton(
         .into_any_element()
 }
 
-/// Animated skeleton for the Pull Request detail cards and conversation timeline.
+/// Animated skeleton for the Pull Request detail's Overview cards.
 pub fn render_pr_detail_skeleton(
     id_prefix: &str,
     show_hero_skeleton: bool,
@@ -662,8 +662,7 @@ pub fn render_pr_detail_skeleton(
             )
         })
         .child(status_card)
-        .child(checks_card)
-        .child(render_timeline_skeleton(cx));
+        .child(checks_card);
 
     v_flex()
         .id(SharedString::from(format!("{id_prefix}-detail-skeleton")))

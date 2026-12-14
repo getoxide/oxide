@@ -547,7 +547,7 @@ fn expanded_heavy_pr_and_issue_description_scroll_within_120hz_budget(cx: &mut T
     let pr_handle = ready_task(pr_task).expect("open pr window");
     cx.update_window(pr_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("pr-desc-toggle", cx);
+        window.click("pr-tab-description", cx);
         window.render_frame(cx);
 
         let scroll_pos = window

@@ -4011,6 +4011,11 @@ sys.exit(0)
         window.render_frame(cx);
         assert!(window.try_find("pr-detail-loaded").is_some());
         assert!(window.try_find("pr-detail-skeleton").is_none());
+        assert_eq!(
+            window.find("pr-detail-title").bounds().left(),
+            window.find("dock-tab-issues").bounds().left(),
+            "the dock tabs and the pull request detail share one left inset"
+        );
     })
     .unwrap();
 }
