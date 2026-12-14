@@ -95,6 +95,100 @@ pub type TerminalLinkHoverCallback = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 pub type TerminalMiddleClickCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
 type DragAnchorState = Rc<Cell<Option<(u32, u16)>>>;
+type DragPointState = Rc<Cell<Option<gpui_kit::Point<Pixels>>>>;
+pub type TerminalDragAutoscrollCallback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// Viewport geometry captured during [`TerminalGridElement::paint`] so drag autoscroll can
+/// convert pointer coordinates to logical cells across frames.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DragViewportGeometry {
+    pub origin_x: f32,
+    pub row_origin_y: f32,
+    pub cell_width: f32,
+    pub line_height: f32,
+    pub start_row: u32,
+    pub max_col: u16,
+    pub max_logical_row: u32,
+    pub viewport_top: f32,
+    pub viewport_bottom: f32,
+}
+
+impl DragViewportGeometry {
+    /// Maps a window-space pointer position to a clamped `(row, col)` cell within the visible viewport.
+    pub fn cell_at_clamped(&self, pos_x: f32, pos_y: f32) -> (u32, u16) {
+        let clamped_y = if self.viewport_bottom > self.viewport_top {
+            pos_y.clamp(
+                self.viewport_top,
+                (self.viewport_bottom - 0.5).max(self.viewport_top),
+            )
+        } else {
+            pos_y
+        };
+        let col =
+            (((pos_x - self.origin_x) / self.cell_width).floor().max(0.0) as u16).min(self.max_col);
+        let visual_row = ((clamped_y - self.row_origin_y) / self.line_height)
+            .floor()
+            .max(0.0) as u32;
+        let row = visual_row
+            .saturating_add(self.start_row)
+            .min(self.max_logical_row);
+        (row, col)
+    }
+}
+
+/// Computes vertical autoscroll speed in `px/sec` (`< 0` = scroll up, `> 0` = scroll down, `0` = none)
+/// when dragging a terminal selection near or past the top/bottom viewport edges.
+pub(crate) fn selection_autoscroll_speed_px_per_sec(
+    mouse_y: f32,
+    down_y: Option<f32>,
+    viewport_top: f32,
+    viewport_bottom: f32,
+    line_height: f32,
+) -> f32 {
+    let viewport_h = viewport_bottom - viewport_top;
+    if viewport_h <= 0.0 || line_height <= 0.0 {
+        return 0.0;
+    }
+    let edge_margin = (line_height * 1.25).min(viewport_h * 0.25).max(8.0);
+    let min_speed = line_height * 6.0;
+    let max_speed = line_height * 40.0;
+    let overshoot_range = 120.0;
+
+    if mouse_y < viewport_top {
+        let t = ((viewport_top - mouse_y) / overshoot_range).clamp(0.0, 1.0);
+        return -(min_speed + (max_speed - min_speed) * t);
+    }
+    if mouse_y > viewport_bottom {
+        let t = ((mouse_y - viewport_bottom) / overshoot_range).clamp(0.0, 1.0);
+        return min_speed + (max_speed - min_speed) * t;
+    }
+
+    let top_edge = viewport_top + edge_margin;
+    if mouse_y < top_edge {
+        let allow_inner = match down_y {
+            Some(dy) => dy >= top_edge || mouse_y < dy - 2.0,
+            None => true,
+        };
+        if allow_inner {
+            let t = ((top_edge - mouse_y) / edge_margin).clamp(0.0, 1.0);
+            return -(min_speed * (0.35 + 0.65 * t));
+        }
+    }
+
+    let bottom_edge = viewport_bottom - edge_margin;
+    if mouse_y > bottom_edge {
+        let allow_inner = match down_y {
+            Some(dy) => dy <= bottom_edge || mouse_y > dy + 2.0,
+            None => true,
+        };
+        if allow_inner {
+            let t = ((mouse_y - bottom_edge) / edge_margin).clamp(0.0, 1.0);
+            return min_speed * (0.35 + 0.65 * t);
+        }
+    }
+
+    0.0
+}
 
 /// Renders a `vt100::Screen` snapshot directly via GPUI quads and shaped text runs.
 pub struct TerminalGridElement {
@@ -110,12 +204,16 @@ pub struct TerminalGridElement {
     scroll_offset_px: f32,
     selection: Option<((u32, u16), (u32, u16))>,
     drag_anchor: Option<DragAnchorState>,
+    drag_mouse_pos: Option<DragPointState>,
+    drag_down_pos: Option<DragPointState>,
+    drag_geometry: Option<Rc<Cell<Option<DragViewportGeometry>>>>,
     link_hint_anchor: Option<DragAnchorState>,
     link_hover_state: Option<Rc<Cell<bool>>>,
     mouse_track: Option<MouseTrackState>,
     line_cache: Option<LineShapeCache>,
     on_resize: Option<TerminalResizeCallback>,
     on_selection: Option<TerminalSelectionCallback>,
+    on_drag_autoscroll: Option<TerminalDragAutoscrollCallback>,
     on_scroll: Option<TerminalScrollCallback>,
     on_mouse: Option<TerminalMouseCallback>,
     on_open_url: Option<TerminalOpenUrlCallback>,
@@ -142,12 +240,16 @@ impl TerminalGridElement {
             scroll_offset_px: 0.0,
             selection: None,
             drag_anchor: None,
+            drag_mouse_pos: None,
+            drag_down_pos: None,
+            drag_geometry: None,
             link_hint_anchor: None,
             link_hover_state: None,
             mouse_track: None,
             line_cache: None,
             on_resize: None,
             on_selection: None,
+            on_drag_autoscroll: None,
             on_scroll: None,
             on_mouse: None,
             on_open_url: None,
@@ -221,6 +323,26 @@ impl TerminalGridElement {
 
     pub fn drag_anchor(mut self, anchor: Rc<Cell<Option<(u32, u16)>>>) -> Self {
         self.drag_anchor = Some(anchor);
+        self
+    }
+
+    pub fn drag_mouse_pos(mut self, pos: Rc<Cell<Option<gpui_kit::Point<Pixels>>>>) -> Self {
+        self.drag_mouse_pos = Some(pos);
+        self
+    }
+
+    pub fn drag_down_pos(mut self, pos: Rc<Cell<Option<gpui_kit::Point<Pixels>>>>) -> Self {
+        self.drag_down_pos = Some(pos);
+        self
+    }
+
+    pub fn drag_geometry(mut self, geom: Rc<Cell<Option<DragViewportGeometry>>>) -> Self {
+        self.drag_geometry = Some(geom);
+        self
+    }
+
+    pub fn on_drag_autoscroll(mut self, cb: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.on_drag_autoscroll = Some(Rc::new(cb));
         self
     }
 
@@ -1631,15 +1753,40 @@ impl Element for TerminalGridElement {
         if let Some(on_selection) = &self.on_selection {
             let hitbox = paint_state.hitbox.clone();
             let screen_sel = Rc::clone(&self.screen);
-            let cell_w = layout.cell_width;
-            let line_h = layout.line_height;
-            let origin_x = bounds.origin.x;
+            let viewport = if visible.size.height > px(0.) {
+                visible
+            } else {
+                bounds
+            };
+            let drag_geom = DragViewportGeometry {
+                origin_x: f32::from(bounds.origin.x),
+                row_origin_y: f32::from(row_origin_y),
+                cell_width: f32::from(layout.cell_width),
+                line_height: f32::from(layout.line_height),
+                start_row,
+                max_col,
+                max_logical_row,
+                viewport_top: f32::from(viewport.top()),
+                viewport_bottom: f32::from(viewport.bottom()),
+            };
             let on_sel_down = Rc::clone(on_selection);
             let drag_anchor = self
                 .drag_anchor
                 .clone()
                 .unwrap_or_else(|| Rc::new(Cell::new(None)));
+            if let Some(geom_cell) = &self.drag_geometry
+                && drag_anchor.get().is_some()
+            {
+                geom_cell.set(Some(drag_geom));
+            }
+            let drag_mouse_pos = self.drag_mouse_pos.clone();
+            let drag_down_pos = self.drag_down_pos.clone();
+            let drag_geometry = self.drag_geometry.clone();
+
             let anchor_down = Rc::clone(&drag_anchor);
+            let mouse_pos_down = drag_mouse_pos.clone();
+            let down_pos_down = drag_down_pos.clone();
+            let geom_down = drag_geometry.clone();
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                 if event.button == MouseButton::Left
                     && !is_link_modifier(event.modifiers)
@@ -1647,14 +1794,19 @@ impl Element for TerminalGridElement {
                     && hitbox.is_hovered(window)
                     && phase.bubble()
                 {
-                    let col = (((event.position.x - origin_x) / cell_w).floor().max(0.0) as u16)
-                        .min(max_col);
-                    let visual_row = ((event.position.y - row_origin_y) / line_h)
-                        .floor()
-                        .max(0.0) as u32;
-                    let row = visual_row.saturating_add(start_row).min(max_logical_row);
+                    let (row, col) = drag_geom
+                        .cell_at_clamped(f32::from(event.position.x), f32::from(event.position.y));
                     if event.click_count >= 3 {
                         anchor_down.set(None);
+                        if let Some(p) = &mouse_pos_down {
+                            p.set(None);
+                        }
+                        if let Some(p) = &down_pos_down {
+                            p.set(None);
+                        }
+                        if let Some(g) = &geom_down {
+                            g.set(None);
+                        }
                         let sel = {
                             let mut guard = screen_sel.borrow_mut();
                             logical_line_selection_at(&mut guard, row)
@@ -1662,6 +1814,15 @@ impl Element for TerminalGridElement {
                         on_sel_down(sel, cx);
                     } else if event.click_count == 2 {
                         anchor_down.set(None);
+                        if let Some(p) = &mouse_pos_down {
+                            p.set(None);
+                        }
+                        if let Some(p) = &down_pos_down {
+                            p.set(None);
+                        }
+                        if let Some(g) = &geom_down {
+                            g.set(None);
+                        }
                         let sel = {
                             let mut guard = screen_sel.borrow_mut();
                             word_selection_at(&mut guard, row, col)
@@ -1669,6 +1830,15 @@ impl Element for TerminalGridElement {
                         on_sel_down(sel, cx);
                     } else {
                         anchor_down.set(Some((row, col)));
+                        if let Some(p) = &down_pos_down {
+                            p.set(Some(event.position));
+                        }
+                        if let Some(p) = &mouse_pos_down {
+                            p.set(Some(event.position));
+                        }
+                        if let Some(g) = &geom_down {
+                            g.set(Some(drag_geom));
+                        }
                         on_sel_down(None, cx);
                     }
                 }
@@ -1676,26 +1846,39 @@ impl Element for TerminalGridElement {
 
             let on_sel_move = Rc::clone(on_selection);
             let anchor_move = Rc::clone(&drag_anchor);
-            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+            let mouse_pos_move = drag_mouse_pos.clone();
+            let on_autoscroll_move = self.on_drag_autoscroll.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                 if phase.bubble()
                     && let Some(start) = anchor_move.get()
                 {
-                    let col = (((event.position.x - origin_x) / cell_w).floor().max(0.0) as u16)
-                        .min(max_col);
-                    let visual_row = ((event.position.y - row_origin_y) / line_h)
-                        .floor()
-                        .max(0.0) as u32;
-                    let row = visual_row.saturating_add(start_row).min(max_logical_row);
+                    if let Some(p) = &mouse_pos_move {
+                        p.set(Some(event.position));
+                    }
+                    let (row, col) = drag_geom
+                        .cell_at_clamped(f32::from(event.position.x), f32::from(event.position.y));
                     if (row, col) != start {
                         on_sel_move(Some((start, (row, col))), cx);
+                    }
+                    if let Some(on_auto) = &on_autoscroll_move {
+                        on_auto(window, cx);
                     }
                 }
             });
 
             let anchor_up = drag_anchor;
-            window.on_mouse_event(move |_: &MouseUpEvent, phase, _, _| {
-                if phase.bubble() {
-                    anchor_up.set(None);
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, _| {
+                if phase.bubble() && event.button == MouseButton::Left && anchor_up.take().is_some()
+                {
+                    if let Some(p) = &drag_mouse_pos {
+                        p.set(None);
+                    }
+                    if let Some(p) = &drag_down_pos {
+                        p.set(None);
+                    }
+                    if let Some(g) = &drag_geometry {
+                        g.set(None);
+                    }
                 }
             });
         }
@@ -3199,5 +3382,65 @@ mod tests {
         );
         assert_eq!(file_path_at_cell(&mut screen, 1, 8), None);
         assert_eq!(file_path_at_cell(&mut screen, 1, 31), None);
+    }
+
+    #[test]
+    fn selection_autoscroll_speed_respects_edges_overshoot_and_horizontal_drag() {
+        let top = 100.0;
+        let bottom = 500.0;
+        let line_h = 18.0;
+
+        // Center of viewport does not autoscroll.
+        assert_eq!(
+            selection_autoscroll_speed_px_per_sec(300.0, Some(300.0), top, bottom, line_h),
+            0.0
+        );
+
+        // Dragging from center into top inner edge scrolls up (negative).
+        let inner_up =
+            selection_autoscroll_speed_px_per_sec(105.0, Some(300.0), top, bottom, line_h);
+        assert!(inner_up < 0.0, "expected upward scroll, got {inner_up}");
+
+        // Dragging above top edge scrolls up faster than inner edge.
+        let outer_up =
+            selection_autoscroll_speed_px_per_sec(40.0, Some(300.0), top, bottom, line_h);
+        assert!(
+            outer_up < inner_up,
+            "expected faster upward scroll outside viewport: {outer_up} vs {inner_up}"
+        );
+
+        // Dragging from center into bottom inner edge scrolls down (positive).
+        let inner_down =
+            selection_autoscroll_speed_px_per_sec(495.0, Some(300.0), top, bottom, line_h);
+        assert!(
+            inner_down > 0.0,
+            "expected downward scroll, got {inner_down}"
+        );
+
+        // Dragging below bottom edge scrolls down faster than inner edge.
+        let outer_down =
+            selection_autoscroll_speed_px_per_sec(560.0, Some(300.0), top, bottom, line_h);
+        assert!(
+            outer_down > inner_down,
+            "expected faster downward scroll outside viewport: {outer_down} vs {inner_down}"
+        );
+
+        // Horizontal drag starting inside the top or bottom edge does not trigger autoscroll.
+        assert_eq!(
+            selection_autoscroll_speed_px_per_sec(108.0, Some(108.0), top, bottom, line_h),
+            0.0
+        );
+        assert_eq!(
+            selection_autoscroll_speed_px_per_sec(492.0, Some(492.0), top, bottom, line_h),
+            0.0
+        );
+
+        // Moving further toward the edge after starting inside the edge triggers autoscroll.
+        assert!(
+            selection_autoscroll_speed_px_per_sec(101.0, Some(108.0), top, bottom, line_h) < 0.0
+        );
+        assert!(
+            selection_autoscroll_speed_px_per_sec(498.0, Some(492.0), top, bottom, line_h) > 0.0
+        );
     }
 }

@@ -61,9 +61,10 @@ struct TerminalLinkHint {
 }
 use super::completion_menu::CompletionMenu;
 use super::grid_element::{
-    LineShapeCache, MouseTrackState, Osc8Tracker, TerminalGridElement, TerminalGridScroll,
-    TerminalLineCache, TerminalLinkTarget, TerminalMouseKind, TerminalMouseTrack,
-    encode_mouse_event, first_content_row, has_visible_content, selected_text,
+    DragViewportGeometry, LineShapeCache, MouseTrackState, Osc8Tracker, TerminalGridElement,
+    TerminalGridScroll, TerminalLineCache, TerminalLinkTarget, TerminalMouseKind,
+    TerminalMouseTrack, encode_mouse_event, first_content_row, fullscreen_scroll_window,
+    has_visible_content, selected_text, selection_autoscroll_speed_px_per_sec,
     terminal_cell_line_height, total_content_rows,
 };
 use super::history_modal::{TerminalHistoryModal, deduplicate_history};
@@ -781,6 +782,11 @@ pub struct TerminalSessionView {
     fullscreen_selection: Option<((u32, u16), (u32, u16))>,
     link_hint: Option<TerminalLinkHint>,
     drag_anchor: Rc<Cell<Option<(u32, u16)>>>,
+    drag_mouse_pos: Rc<Cell<Option<gpui_kit::Point<gpui_kit::Pixels>>>>,
+    drag_down_pos: Rc<Cell<Option<gpui_kit::Point<gpui_kit::Pixels>>>>,
+    drag_geometry: Rc<Cell<Option<DragViewportGeometry>>>,
+    drag_autoscroll_scheduled: bool,
+    drag_autoscroll_last_tick: Option<Instant>,
     link_hint_anchor: Rc<Cell<Option<(u32, u16)>>>,
     link_hover_state: Rc<Cell<bool>>,
     mouse_track: MouseTrackState,
@@ -1200,6 +1206,11 @@ impl TerminalSessionView {
             fullscreen_selection: None,
             link_hint: None,
             drag_anchor: Rc::new(Cell::new(None)),
+            drag_mouse_pos: Rc::new(Cell::new(None)),
+            drag_down_pos: Rc::new(Cell::new(None)),
+            drag_geometry: Rc::new(Cell::new(None)),
+            drag_autoscroll_scheduled: false,
+            drag_autoscroll_last_tick: None,
             link_hint_anchor: Rc::new(Cell::new(None)),
             link_hover_state: Rc::new(Cell::new(false)),
             mouse_track: Rc::new(RefCell::new(TerminalMouseTrack::default())),
@@ -1562,6 +1573,142 @@ impl TerminalSessionView {
                 }
             });
         });
+    }
+
+    fn maybe_schedule_drag_autoscroll(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.drag_autoscroll_scheduled {
+            return;
+        }
+        let Some(mouse_pos) = self.drag_mouse_pos.get() else {
+            return;
+        };
+        let Some(geom) = self.drag_geometry.get() else {
+            return;
+        };
+        let has_drag = self.drag_anchor.get().is_some()
+            || self.blocks.iter().any(|b| b.drag_anchor.get().is_some());
+        if !has_drag {
+            return;
+        }
+        let down_y = self.drag_down_pos.get().map(|p| f32::from(p.y));
+        let speed = selection_autoscroll_speed_px_per_sec(
+            f32::from(mouse_pos.y),
+            down_y,
+            geom.viewport_top,
+            geom.viewport_bottom,
+            geom.line_height,
+        );
+        if speed == 0.0 {
+            self.drag_autoscroll_last_tick = None;
+            return;
+        }
+        self.drag_autoscroll_scheduled = true;
+        if self.drag_autoscroll_last_tick.is_none() {
+            self.drag_autoscroll_last_tick = Some(cx.background_executor().now());
+        }
+        let entity = cx.entity();
+        window.on_next_frame(move |window, cx| {
+            entity.update(cx, |this, cx| {
+                this.step_drag_autoscroll(window, cx);
+            });
+        });
+    }
+
+    fn step_drag_autoscroll(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.drag_autoscroll_scheduled = false;
+        let Some(mouse_pos) = self.drag_mouse_pos.get() else {
+            self.drag_autoscroll_last_tick = None;
+            return;
+        };
+        let Some(mut geom) = self.drag_geometry.get() else {
+            self.drag_autoscroll_last_tick = None;
+            return;
+        };
+        let now = cx.background_executor().now();
+        let raw_dt = self
+            .drag_autoscroll_last_tick
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+            .unwrap_or(0.0);
+        let dt = if raw_dt <= 0.0 {
+            1.0 / 60.0
+        } else {
+            raw_dt.clamp(0.001, 0.05)
+        };
+        let down_y = self.drag_down_pos.get().map(|p| f32::from(p.y));
+        let speed = selection_autoscroll_speed_px_per_sec(
+            f32::from(mouse_pos.y),
+            down_y,
+            geom.viewport_top,
+            geom.viewport_bottom,
+            geom.line_height,
+        );
+        if speed == 0.0 {
+            self.drag_autoscroll_last_tick = None;
+            return;
+        }
+        let delta_px = speed * dt;
+
+        let mut scrolled = false;
+        if let Some(start) = self.drag_anchor.get() {
+            let alt_screen = self.fullscreen_parser.screen().alternate_screen();
+            if self.ssh_session.is_some() && !alt_screen && geom.line_height > 0.0 {
+                self.fullscreen_scroll_ease.cancel();
+                let max_px = self.max_fullscreen_scroll_px(geom.line_height);
+                let next = (self.fullscreen_scroll_offset_px - delta_px).clamp(0.0, max_px);
+                if (next - self.fullscreen_scroll_offset_px).abs() > 1e-4 {
+                    self.fullscreen_scroll_offset_px = next;
+                    let (screen_rows, _) = self.fullscreen_parser.screen().size();
+                    let (_, start_row, _, subpixel_shift) = fullscreen_scroll_window(
+                        self.fullscreen_parser.screen().scrollback_len(),
+                        screen_rows.get(),
+                        (geom.viewport_bottom - geom.viewport_top).max(0.0),
+                        geom.line_height,
+                        next,
+                        alt_screen,
+                    );
+                    geom.start_row = start_row;
+                    geom.row_origin_y = geom.viewport_top + subpixel_shift;
+                    self.drag_geometry.set(Some(geom));
+                    let end = geom.cell_at_clamped(f32::from(mouse_pos.x), f32::from(mouse_pos.y));
+                    if end != start {
+                        self.fullscreen_selection = Some((start, end));
+                    }
+                    scrolled = true;
+                    cx.notify();
+                }
+            }
+        } else if let Some((block_ix, start)) = self
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(ix, b)| b.drag_anchor.get().map(|a| (ix, a)))
+        {
+            self.inline_scroll_ease.cancel();
+            let cur = self.scroll_handle.offset();
+            let max_y = f32::from(self.scroll_handle.max_offset().y).max(0.0);
+            let next_y = (f32::from(cur.y) - delta_px).clamp(-max_y, 0.0);
+            let shift_y = next_y - f32::from(cur.y);
+            if shift_y.abs() > 1e-4 {
+                self.scroll_handle.set_offset(point(cur.x, px(next_y)));
+                geom.row_origin_y += shift_y;
+                self.drag_geometry.set(Some(geom));
+                let end = geom.cell_at_clamped(f32::from(mouse_pos.x), f32::from(mouse_pos.y));
+                if end != start
+                    && let Some(block) = self.blocks.get_mut(block_ix)
+                {
+                    block.selection = Some((start, end));
+                }
+                scrolled = true;
+                cx.notify();
+            }
+        }
+
+        if scrolled {
+            self.drag_autoscroll_last_tick = Some(now);
+            self.maybe_schedule_drag_autoscroll(window, cx);
+        } else {
+            self.drag_autoscroll_last_tick = None;
+        }
     }
 
     /// Sends a wheel turn to the full-screen program: as mouse wheel events when it asked for the
@@ -4491,6 +4638,17 @@ impl Render for TerminalSessionView {
                             .show_cursor(true)
                             .selection(sel)
                             .drag_anchor(anchor)
+                            .drag_mouse_pos(self.drag_mouse_pos.clone())
+                            .drag_down_pos(self.drag_down_pos.clone())
+                            .drag_geometry(self.drag_geometry.clone())
+                            .on_drag_autoscroll({
+                                let view_auto = view_entity.clone();
+                                move |window, cx| {
+                                    view_auto.update(cx, |this, cx| {
+                                        this.maybe_schedule_drag_autoscroll(window, cx);
+                                    });
+                                }
+                            })
                             .link_hint_anchor(link_hint_anchor)
                             .link_hover_state(link_hover_state)
                             .mouse_track(mouse_track)
@@ -4940,6 +5098,19 @@ impl Render for TerminalSessionView {
                                                     .failed(failed)
                                                     .selection(block.selection)
                                                     .drag_anchor(anchor)
+                                                    .drag_mouse_pos(self.drag_mouse_pos.clone())
+                                                    .drag_down_pos(self.drag_down_pos.clone())
+                                                    .drag_geometry(self.drag_geometry.clone())
+                                                    .on_drag_autoscroll({
+                                                        let view_auto = view_entity.clone();
+                                                        move |window, cx| {
+                                                            view_auto.update(cx, |this, cx| {
+                                                                this.maybe_schedule_drag_autoscroll(
+                                                                    window, cx,
+                                                                );
+                                                            });
+                                                        }
+                                                    })
                                                     .link_hint_anchor(link_hint_anchor)
                                                     .link_hover_state(link_hover_state)
                                                     .line_cache(Rc::clone(&block.line_cache))
@@ -9458,5 +9629,177 @@ mod tests {
         view.update(window, |v, cx| {
             assert_eq!(v.composer.read(cx).value(), "echo hi");
         });
+    }
+
+    #[gpui_kit::test]
+    async fn fullscreen_ssh_drag_selection_autoscrolls_at_top_and_bottom_edges(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+
+        view.update_in(window, |v, window, cx| {
+            v.focus_handle.focus(window, cx);
+            start_block(v, "ssh prod.example.com", cx);
+        });
+        let mut out = String::new();
+        for i in 0..80 {
+            out.push_str(&format!("ssh-auto-{i:02} line\r\n"));
+        }
+        feed(&view, window, &out);
+        window.run_until_parked();
+
+        let (geom, sb_len) = view.read_with(window, |v, _| {
+            assert!(v.is_fullscreen_viewport());
+            assert_eq!(v.fullscreen_scroll_offset_px, 0.0);
+            (
+                v.drag_geometry.get(),
+                v.fullscreen_parser.screen().scrollback_len(),
+            )
+        });
+        assert!(sb_len > 10);
+        let _ = geom;
+
+        // Drag from middle of the viewport to the top edge; should autoscroll up into scrollback.
+        let bounds = window.update(|window, _| window.bounds());
+        let mid_pt = point(px(40.), bounds.size.height * 0.5);
+        let top_edge_pt = point(px(40.), px(4.));
+        window.simulate_mouse_down(mid_pt, MouseButton::Left, gpui_kit::Modifiers::none());
+        window.simulate_mouse_move(
+            top_edge_pt,
+            Some(MouseButton::Left),
+            gpui_kit::Modifiers::none(),
+        );
+        for _ in 0..4 {
+            window.executor().advance_clock(Duration::from_millis(16));
+            window.update(|w, cx| {
+                w.simulate_next_frame(cx);
+            });
+            window.run_until_parked();
+        }
+        window.simulate_mouse_up(top_edge_pt, MouseButton::Left, gpui_kit::Modifiers::none());
+        window.run_until_parked();
+
+        let (offset_after_up, sel_after_up) = view.read_with(window, |v, _| {
+            (v.fullscreen_scroll_offset_px, v.fullscreen_selection)
+        });
+        assert!(
+            offset_after_up > 0.0,
+            "dragging to top edge should autoscroll up (offset={offset_after_up})"
+        );
+        let (anchor_row, end_row) = sel_after_up
+            .map(|(a, b)| (a.0, b.0))
+            .expect("autoscroll drag should set fullscreen_selection");
+        assert!(
+            end_row < anchor_row,
+            "selection end row ({end_row}) should extend above anchor ({anchor_row})"
+        );
+
+        // Now drag from middle to the bottom edge; should autoscroll back down toward 0.0.
+        let bottom_edge_pt = point(px(40.), bounds.size.height - px(4.));
+        window.simulate_mouse_down(mid_pt, MouseButton::Left, gpui_kit::Modifiers::none());
+        window.simulate_mouse_move(
+            bottom_edge_pt,
+            Some(MouseButton::Left),
+            gpui_kit::Modifiers::none(),
+        );
+        for _ in 0..3 {
+            window.executor().advance_clock(Duration::from_millis(16));
+            window.update(|w, cx| {
+                w.simulate_next_frame(cx);
+            });
+            window.run_until_parked();
+        }
+        window.simulate_mouse_up(
+            bottom_edge_pt,
+            MouseButton::Left,
+            gpui_kit::Modifiers::none(),
+        );
+        window.run_until_parked();
+
+        let (offset_after_down, sel_after_down) = view.read_with(window, |v, _| {
+            (v.fullscreen_scroll_offset_px, v.fullscreen_selection)
+        });
+        assert!(
+            offset_after_down < offset_after_up,
+            "dragging to bottom edge should autoscroll down ({offset_after_down} < {offset_after_up})"
+        );
+        let (anchor_row_2, end_row_2) = sel_after_down
+            .map(|(a, b)| (a.0, b.0))
+            .expect("autoscroll drag down should set fullscreen_selection");
+        assert!(
+            end_row_2 > anchor_row_2,
+            "selection end row ({end_row_2}) should extend below anchor ({anchor_row_2})"
+        );
+    }
+
+    #[gpui_kit::test]
+    async fn inline_block_drag_selection_autoscrolls_scroll_handle_at_edges(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let (view, window, _) = view_reporting_running(cx);
+
+        view.update_in(window, |v, window, cx| {
+            v.focus_handle.focus(window, cx);
+            start_block(v, "seq 1 80", cx);
+        });
+        let mut out = String::new();
+        for i in 0..80 {
+            out.push_str(&format!("inline-auto-{i:02}\r\n"));
+        }
+        feed(&view, window, &out);
+        window.run_until_parked();
+
+        let initial_y = view.read_with(window, |v, _| {
+            assert!(!v.is_fullscreen_viewport());
+            f32::from(v.scroll_handle.offset().y)
+        });
+        assert!(
+            initial_y < -10.0,
+            "inline block should be scrolled down initially (y={initial_y})"
+        );
+
+        let scroll_bounds = view.read_with(window, |v, _| v.scroll_handle.bounds());
+        let mid_pt = point(
+            scroll_bounds.origin.x + px(40.),
+            scroll_bounds.origin.y + scroll_bounds.size.height * 0.5,
+        );
+        let top_edge_pt = point(
+            scroll_bounds.origin.x + px(40.),
+            scroll_bounds.origin.y + px(4.),
+        );
+
+        window.simulate_mouse_down(mid_pt, MouseButton::Left, gpui_kit::Modifiers::none());
+        window.simulate_mouse_move(
+            top_edge_pt,
+            Some(MouseButton::Left),
+            gpui_kit::Modifiers::none(),
+        );
+        for _ in 0..4 {
+            window.executor().advance_clock(Duration::from_millis(16));
+            window.update(|w, cx| {
+                w.simulate_next_frame(cx);
+            });
+            window.run_until_parked();
+        }
+        window.simulate_mouse_up(top_edge_pt, MouseButton::Left, gpui_kit::Modifiers::none());
+        window.run_until_parked();
+
+        let (after_up_y, block_sel) = view.read_with(window, |v, _| {
+            (
+                f32::from(v.scroll_handle.offset().y),
+                v.blocks.last().and_then(|b| b.selection),
+            )
+        });
+        assert!(
+            after_up_y > initial_y,
+            "dragging to top edge in inline block should scroll up ({after_up_y} > {initial_y})"
+        );
+        let (anchor_row, end_row) = block_sel
+            .map(|(a, b)| (a.0, b.0))
+            .expect("inline autoscroll drag should set block.selection");
+        assert!(
+            end_row < anchor_row,
+            "inline selection end row ({end_row}) should extend above anchor ({anchor_row})"
+        );
     }
 }
