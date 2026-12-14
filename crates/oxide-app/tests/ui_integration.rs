@@ -13395,3 +13395,517 @@ fn code_workbench_popovers_and_unsaved_dialog_keyboard_flow(cx: &mut TestAppCont
         );
     });
 }
+
+fn setup_issues_keyboard_window(
+    cx: &mut TestAppContext,
+    with_templates: bool,
+) -> (
+    tempfile::TempDir,
+    gpui_kit::AnyWindowHandle,
+    gpui_kit::Entity<WorkspaceShell>,
+    std::path::PathBuf,
+) {
+    use std::path::Path;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let repo_dir = temp.path().join("demo-repo");
+    std::fs::create_dir_all(&repo_dir).expect("create repo dir");
+
+    let bin_dir = temp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+    let gh_fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../oxide-core/fixtures/gh");
+    for launcher in ["gh", "gh.cmd"] {
+        std::fs::copy(gh_fixtures.join(launcher), bin_dir.join(launcher))
+            .expect("copy fake gh launcher");
+    }
+
+    let state_file = temp.path().join("gh_state.json");
+    let log_file = temp.path().join("gh_calls.log");
+
+    let mut initial_issues = Vec::new();
+    for i in 1..=20u32 {
+        let body = if i == 1 {
+            (1..=35)
+                .map(|p| format!("Paragraph {p}: detailed issue description line for scroll testing."))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        } else {
+            format!("Body for issue #{i}.")
+        };
+        initial_issues.push(serde_json::json!({
+            "number": i,
+            "title": if i == 1 { "Alpha first issue".to_string() } else { format!("Issue item #{i}") },
+            "body": body,
+            "state": "OPEN",
+            "stateReason": "",
+            "author": {"login": if i % 2 == 0 { "me" } else { "alice" }},
+            "url": format!("https://github.com/fake/repo/issues/{i}"),
+            "createdAt": "2026-01-01T00:00:00Z",
+            "comments": if i == 1 {
+                serde_json::json!([{
+                    "id": "IC_1",
+                    "author": {"login": "bob"},
+                    "body": "Initial comment on issue 1",
+                    "createdAt": "2026-01-02T00:00:00Z",
+                    "reactionGroups": []
+                }])
+            } else {
+                serde_json::json!([])
+            },
+            "assignees": if i == 2 {
+                serde_json::json!([{"login": "me"}])
+            } else {
+                serde_json::json!([{"login": "alice"}])
+            },
+            "labels": [{"name": "bug", "color": "d73a4a"}],
+        }));
+    }
+    initial_issues.push(serde_json::json!({
+        "number": 21,
+        "title": "Closed historical issue",
+        "body": "Already fixed.",
+        "state": "CLOSED",
+        "stateReason": "COMPLETED",
+        "author": {"login": "alice"},
+        "url": "https://github.com/fake/repo/issues/21",
+        "createdAt": "2025-12-01T00:00:00Z",
+        "comments": [],
+        "assignees": [],
+        "labels": [],
+    }));
+
+    std::fs::write(
+        &state_file,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "issues": initial_issues,
+            "next_number": 22,
+            "with_templates": with_templates,
+        }))
+        .expect("serialize state"),
+    )
+    .expect("write state");
+
+    let fake_gh_py = format!(
+        r#"#!/usr/bin/env python3
+import base64
+import json
+import os
+import sys
+
+STATE_FILE = {state_path:?}
+LOG_FILE = {log_path:?}
+args = sys.argv[1:]
+
+with open(LOG_FILE, "a") as lf:
+    lf.write(" ".join(args) + "\n")
+
+with open(STATE_FILE, "r") as sf:
+    state = json.load(sf)
+
+def save_state():
+    with open(STATE_FILE, "w") as sf:
+        json.dump(state, sf)
+
+if args[:2] == ["auth", "status"]:
+    print("Logged in to github.com account me (keyring)")
+    sys.exit(0)
+if args[:2] == ["repo", "view"]:
+    print(json.dumps({{
+        "mergeCommitAllowed": True,
+        "squashMergeAllowed": True,
+        "rebaseMergeAllowed": True,
+        "deleteBranchOnMerge": False,
+        "defaultBranchRef": {{"name": "main"}},
+    }}))
+    sys.exit(0)
+if args[:2] == ["api", "user"]:
+    print("me")
+    sys.exit(0)
+if args[:2] == ["api", "graphql"]:
+    # Return empty or candidate/reaction ok
+    print(json.dumps({{"data": {{"repository": {{
+        "assignableUsers": {{"nodes": [{{"login": "me"}}, {{"login": "alice"}}, {{"login": "bob"}}]}},
+        "labels": {{"nodes": [{{"name": "bug", "color": "d73a4a"}}, {{"name": "ux", "color": "0e8a16"}}]}},
+        "issue": None
+    }}}}}}))
+    sys.exit(0)
+if len(args) >= 2 and args[0] == "api" and ".github/ISSUE_TEMPLATE" in args[1]:
+    if not state.get("with_templates"):
+        sys.stderr.write("gh: Not Found (HTTP 404)\n")
+        sys.exit(1)
+    if args[1].endswith(".github/ISSUE_TEMPLATE"):
+        print("bug_report.yml")
+        sys.exit(0)
+    if args[1].endswith("bug_report.yml"):
+        tpl = "name: Bug report\ndescription: File a bug\ntitle: \"[Bug]: \"\nbody:\n  - type: input\n    id: repro\n    attributes:\n      label: Reproduction\n    validations:\n      required: false\n"
+        print(json.dumps({{"content": base64.b64encode(tpl.encode()).decode(), "encoding": "base64"}}))
+        sys.exit(0)
+if args[:2] == ["label", "list"]:
+    print(json.dumps([{{"name": "bug", "color": "d73a4a"}}, {{"name": "ux", "color": "0e8a16"}}]))
+    sys.exit(0)
+if args[:2] == ["issue", "list"]:
+    wanted_state = "open"
+    assignee = None
+    search = ""
+    i = 2
+    while i < len(args):
+        if args[i] == "--state" and i + 1 < len(args):
+            wanted_state = args[i + 1].lower()
+            i += 2
+        elif args[i] == "--assignee" and i + 1 < len(args):
+            assignee = args[i + 1]
+            i += 2
+        elif args[i] == "--search" and i + 1 < len(args):
+            search = args[i + 1].lower()
+            i += 2
+        else:
+            i += 1
+    out = []
+    for item in state["issues"]:
+        if wanted_state != "all" and item["state"].lower() != wanted_state:
+            continue
+        if assignee == "@me" and not any(a["login"] == "me" for a in item.get("assignees", [])):
+            continue
+        if search and search not in item["title"].lower() and search not in item["body"].lower():
+            continue
+        out.append(item)
+    print(json.dumps(out))
+    sys.exit(0)
+if args[:2] == ["issue", "view"]:
+    num = int(args[2])
+    for item in state["issues"]:
+        if item["number"] == num:
+            print(json.dumps(item))
+            sys.exit(0)
+    sys.exit(1)
+if args[:2] == ["issue", "create"]:
+    title = ""
+    body = ""
+    i = 2
+    while i < len(args):
+        if args[i] == "--title" and i + 1 < len(args):
+            title = args[i + 1]
+            i += 2
+        elif args[i] == "--body" and i + 1 < len(args):
+            body = args[i + 1]
+            i += 2
+        else:
+            i += 1
+    num = state["next_number"]
+    state["next_number"] += 1
+    url = f"https://github.com/fake/repo/issues/{{num}}"
+    state["issues"].insert(0, {{
+        "number": num,
+        "title": title,
+        "body": body,
+        "state": "OPEN",
+        "stateReason": "",
+        "author": {{"login": "me"}},
+        "url": url,
+        "createdAt": "2026-01-03T00:00:00Z",
+        "comments": [],
+        "assignees": [],
+        "labels": [],
+    }})
+    save_state()
+    print(url)
+    sys.exit(0)
+if args[:2] == ["issue", "comment"]:
+    num = int(args[2])
+    body = ""
+    i = 3
+    while i < len(args):
+        if args[i] == "--body" and i + 1 < len(args):
+            body = args[i + 1]
+            i += 2
+        else:
+            i += 1
+    for item in state["issues"]:
+        if item["number"] == num:
+            item["comments"].append({{
+                "id": f"IC_{{len(item['comments']) + 1}}",
+                "author": {{"login": "me"}},
+                "body": body,
+                "createdAt": "2026-01-03T00:00:00Z",
+                "reactionGroups": [],
+            }})
+    save_state()
+    sys.exit(0)
+if args[:2] == ["issue", "close"]:
+    num = int(args[2])
+    for item in state["issues"]:
+        if item["number"] == num:
+            item["state"] = "CLOSED"
+            item["stateReason"] = "COMPLETED"
+    save_state()
+    sys.exit(0)
+if args[:2] == ["issue", "reopen"]:
+    num = int(args[2])
+    for item in state["issues"]:
+        if item["number"] == num:
+            item["state"] = "OPEN"
+            item["stateReason"] = ""
+    save_state()
+    sys.exit(0)
+sys.exit(0)
+"#,
+        state_path = state_file.to_string_lossy(),
+        log_path = log_file.to_string_lossy(),
+    );
+    std::fs::write(bin_dir.join("gh.py"), fake_gh_py).expect("write fake gh.py");
+
+    let core = Arc::new(Core::open(temp.path()).expect("open core"));
+    core.set_gh_search_path(Some(vec![bin_dir]));
+    let project = core
+        .add_project(repo_dir.to_str().expect("utf8 path"))
+        .expect("add project");
+    let storage = UiStorage::in_memory();
+
+    cx.update(|cx| init_app(&core, storage, cx));
+    let (handle, shell) = open_test_window(cx, 1280., 640., |window, cx| {
+        cx.new(|cx| WorkspaceShell::new_without_pty(window, cx))
+    });
+
+    cx.update_window(handle, |_, window, cx| {
+        let model = shell.read(cx).model().clone();
+        model.update(cx, |m, cx| {
+            m.load_projects(cx);
+            m.open_terminal(Some(project.id), cx);
+        });
+        window.render_frame(cx);
+    })
+    .expect("setup project terminal");
+
+    // Wait for initial prefetch / list load
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+
+    (temp, handle, shell, log_file)
+}
+
+#[gpui_kit::test]
+fn issues_surface_focus_on_open_and_list_keyboard_navigation(cx: &mut TestAppContext) {
+    let (_temp, handle, shell, _log_file) = setup_issues_keyboard_window(cx, false);
+    let mut window = cx.window(handle);
+
+    // 1. Mod+Shift+I (OpenIssues) opens right dock and focuses IssuesSurface.
+    window.simulate_keystrokes("shift-secondary-i");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    window.run_until_parked();
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert!(shell.read(cx).model().read(cx).tools_visible);
+        assert_eq!(
+            shell.read(cx).model().read(cx).active_tool,
+            RightTool::Issues
+        );
+        assert_eq!(win.find("issues-surface").focused(), Some(true));
+        assert!(win.try_find("issue-row-1").is_some());
+    });
+
+    // 2. `/` focuses search input; typing filters; first Escape clears query; second Escape returns focus to list.
+    window.simulate_keystrokes("/");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let issues_view = shell.read(cx).issues_view().clone();
+        assert!(
+            issues_view.read(cx).is_search_focused(win, cx),
+            "`/` must focus issues search input"
+        );
+    });
+
+    window.simulate_keystrokes("a l p h a");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(450));
+    window.run_until_parked();
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let issues_view = shell.read(cx).issues_view().clone();
+        assert_eq!(issues_view.read(cx).search_query(cx), "alpha");
+        assert!(win.try_find("issue-row-1").is_some());
+        assert!(win.try_find("issue-row-2").is_none());
+    });
+
+    // First Escape clears search query while keeping search input focused.
+    window.simulate_keystrokes("escape");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    window.run_until_parked();
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let issues_view = shell.read(cx).issues_view().clone();
+        assert_eq!(issues_view.read(cx).search_query(cx), "");
+        assert!(
+            issues_view.read(cx).is_search_focused(win, cx),
+            "first Escape should clear query and stay in search input"
+        );
+    });
+
+    // Second Escape returns focus to the list.
+    window.simulate_keystrokes("escape");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let issues_view = shell.read(cx).issues_view().clone();
+        assert!(
+            !issues_view.read(cx).is_search_focused(win, cx),
+            "second Escape must return focus from search to list"
+        );
+        assert_eq!(win.find("issues-surface").focused(), Some(true));
+    });
+
+    // 3. Mod+F focuses search input, and Down from search moves focus into the first row.
+    window.simulate_keystrokes("secondary-f");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let issues_view = shell.read(cx).issues_view().clone();
+        assert!(
+            issues_view.read(cx).is_search_focused(win, cx),
+            "Mod+F must focus issues search input"
+        );
+    });
+
+    window.simulate_keystrokes("down");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let issues_view = shell.read(cx).issues_view().clone();
+        assert!(!issues_view.read(cx).is_search_focused(win, cx));
+        assert_eq!(
+            issues_view.read(cx).highlighted_issue_number(),
+            Some(1),
+            "Down from search must highlight first issue"
+        );
+    });
+
+    // 4. Down / j / k / Up / End / Home / PageDown / PageUp move selection & scroll into view.
+    window.simulate_keystrokes("down");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .highlighted_issue_number(),
+            Some(2)
+        );
+    });
+
+    window.simulate_keystrokes("j");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .highlighted_issue_number(),
+            Some(3)
+        );
+    });
+
+    window.simulate_keystrokes("k");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .highlighted_issue_number(),
+            Some(2)
+        );
+    });
+
+    window.simulate_keystrokes("up");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .highlighted_issue_number(),
+            Some(1)
+        );
+    });
+
+    window.simulate_keystrokes("end");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .highlighted_issue_number(),
+            Some(20)
+        );
+        assert!(
+            win.try_find("issue-row-20").is_some(),
+            "End must scroll issue #20 into view"
+        );
+    });
+
+    window.simulate_keystrokes("pageup");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let num = shell
+            .read(cx)
+            .issues_view()
+            .read(cx)
+            .highlighted_issue_number()
+            .expect("highlighted issue");
+        assert!(num < 20, "PageUp must move selection up from 20, got {num}");
+    });
+
+    window.simulate_keystrokes("home");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell
+                .read(cx)
+                .issues_view()
+                .read(cx)
+                .highlighted_issue_number(),
+            Some(1)
+        );
+        assert!(win.try_find("issue-row-1").is_some());
+    });
+
+    window.simulate_keystrokes("pagedown");
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        let num = shell
+            .read(cx)
+            .issues_view()
+            .read(cx)
+            .highlighted_issue_number()
+            .expect("highlighted issue");
+        assert!(num > 1, "PageDown must move selection down from 1, got {num}");
+    });
+
+    // 5. Enter opens the highlighted issue detail.
+    let expected_num = window.update(|_, cx| {
+        shell
+            .read(cx)
+            .issues_view()
+            .read(cx)
+            .highlighted_issue_number()
+            .expect("highlighted issue")
+    });
+    window.simulate_keystrokes("enter");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(150));
+    window.run_until_parked();
+    window.update(|win, cx| {
+        win.render_frame(cx);
+        assert_eq!(
+            shell.read(cx).issues_view().read(cx).active_detail_number(),
+            Some(expected_num),
+            "Enter must open the highlighted issue detail"
+        );
+        assert!(win.try_find("issue-detail-loaded").is_some());
+    });
+}
