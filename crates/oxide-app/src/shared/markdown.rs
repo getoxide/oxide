@@ -8,15 +8,16 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use gpui_kit::base::text::{TextView as BaseTextView, TextViewStyle as BaseTextViewStyle};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::text::{MarkdownExtensions, TextView, TextViewState, TextViewStyle};
+use gpui_kit::component::text::{MarkdownExtensions, TextViewState};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ElementId, Entity, Hsla, ImageSource,
-    InteractiveElement as _, IntoElement as _, ObjectFit, Overflow, ParentElement as _,
+    AnyElement, App, AppContext as _, ElementId, Entity, HighlightStyle, Hsla, ImageSource,
+    InteractiveElement as _, IntoElement as _, ObjectFit, Overflow, ParentElement as _, Pixels,
     SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, StyledImage as _,
     TestSupportExt as _, Window, div, img, px, rems, rgb,
 };
@@ -1680,24 +1681,78 @@ pub fn cached_markdown_blocks(body: &str) -> Arc<[MarkdownBlock]> {
     blocks
 }
 
-pub(crate) fn markdown_text_view_style() -> TextViewStyle {
+/// The theme colors the component `TextView` would apply, on the base style.
+///
+/// The component `TextViewStyle` cannot refine headings beyond their size, so Markdown that needs
+/// GitHub's rule under headings renders through the base `TextView` with this style.
+fn themed_text_view_style(cx: &App) -> BaseTextViewStyle {
+    let theme = cx.theme();
+    let corners = StyleRefinement::default().rounded(theme.semantic_tokens().radius.md);
+    let table_head = StyleRefinement::default()
+        .bg(theme.table_head)
+        .text_color(theme.table_head_foreground);
+
+    BaseTextViewStyle::default()
+        .with_foreground(theme.foreground)
+        .with_muted_foreground(theme.muted_foreground)
+        .with_link(theme.link)
+        .with_link_hover(theme.link_hover)
+        .with_selection(theme.selection)
+        .with_code_background(theme.muted)
+        .with_border(theme.border)
+        .with_code_block(corners.clone())
+        .with_table(corners)
+        .with_table_head(table_head)
+        .with_table_row_hover(theme.table_hover)
+        .with_inline_code(HighlightStyle {
+            background_color: Some(theme.accent),
+            ..Default::default()
+        })
+        .with_dark(theme.is_dark())
+}
+
+/// Sizes a heading and, like GitHub, draws a rule under levels 1 and 2.
+fn heading_style(level: u8, size: Pixels, rule: Hsla) -> StyleRefinement {
+    let heading = StyleRefinement::default().text_size(size);
+    if level > 2 {
+        return heading;
+    }
+    heading
+        .border_b_1()
+        .border_color(rule)
+        .pb(px(4.0))
+        .mb(px(8.0))
+}
+
+/// Style for GitHub Markdown in issues and pull requests.
+fn github_markdown_text_view_style(cx: &App) -> BaseTextViewStyle {
     let base_font = px(14.0);
-    let mut md_style = TextViewStyle::default()
-        .paragraph_gap(rems(0.45))
-        .heading_font_size(|level, base| match level {
-            1 => base * 1.2,
-            2 => base * 1.12,
-            _ => base * 1.04,
-        });
-    md_style.heading_base_font_size = base_font;
-    md_style
+    let rule = cx.theme().border;
+
+    themed_text_view_style(cx)
+        .with_paragraph_gap(rems(0.45))
+        .with_heading(move |level| {
+            let scale = match level {
+                1 => 1.2,
+                2 => 1.12,
+                _ => 1.04,
+            };
+            let heading = heading_style(level, base_font * scale, rule);
+            // Each top-level block renders on its own here, so headings need their own top room.
+            if level > 2 {
+                heading
+            } else {
+                heading.mt(px(8.0))
+            }
+        })
 }
 
 /// Obsidian-inspired reading typography and surface styles for Code workspace Markdown previews.
-pub(crate) fn obsidian_markdown_text_view_style(cx: &App) -> TextViewStyle {
+pub(crate) fn obsidian_markdown_text_view_style(cx: &App) -> BaseTextViewStyle {
     let theme = cx.theme();
     let palette = OxideTheme::read(cx).palette;
     let base_font = px(15.0);
+    let rule = palette.border;
 
     let mut code_block = StyleRefinement::default()
         .bg(palette.surface)
@@ -1721,23 +1776,24 @@ pub(crate) fn obsidian_markdown_text_view_style(cx: &App) -> TextViewStyle {
 
     let table_cell = StyleRefinement::default().px_3().py_2();
 
-    let mut md_style = TextViewStyle::default()
-        .paragraph_gap(rems(0.85))
-        .heading_font_size(|level, base| match level {
-            1 => base * 1.85,
-            2 => base * 1.45,
-            3 => base * 1.22,
-            4 => base * 1.08,
-            5 => base,
-            _ => base * 0.92,
+    themed_text_view_style(cx)
+        .with_paragraph_gap(rems(0.85))
+        .with_heading(move |level| {
+            let scale = match level {
+                1 => 1.85,
+                2 => 1.45,
+                3 => 1.22,
+                4 => 1.08,
+                5 => 1.0,
+                _ => 0.92,
+            };
+            heading_style(level, base_font * scale, rule)
         })
-        .code_block(code_block)
-        .table(table)
-        .table_head(table_head)
-        .table_cell(table_cell);
-    md_style.heading_base_font_size = base_font;
-    md_style.is_dark = palette.is_dark;
-    md_style
+        .with_code_block(code_block)
+        .with_table(table)
+        .with_table_head(table_head)
+        .with_table_cell(table_cell)
+        .with_dark(theme.is_dark() || palette.is_dark)
 }
 
 pub(crate) fn obsidian_inline_code_style(cx: &App) -> StyleRefinement {
@@ -2162,16 +2218,16 @@ fn render_markdown_text_chunk(
     seg_id: SharedString,
     chunk: &SharedString,
     md: &MarkdownContext<'_>,
-    md_style: TextViewStyle,
+    md_style: BaseTextViewStyle,
     cx: &mut App,
 ) -> AnyElement {
     let fg = cx.theme().foreground;
     let wm = md.workspace_model.clone();
     let tv = if let Some(cache) = &md.text_views {
         let state = cache.borrow_mut().get_or_create(seg_id, chunk, cx);
-        TextView::new(&state)
+        BaseTextView::new(&state)
     } else {
-        TextView::markdown(seg_id, chunk.clone())
+        BaseTextView::markdown(seg_id, chunk.clone())
     }
     .style(md_style)
     .selectable(true)
@@ -2393,7 +2449,13 @@ pub fn render_markdown_block(
     match block {
         MarkdownBlock::Text { markdown, .. } => {
             let seg_id = SharedString::from(format!("{base_id}-txt"));
-            render_markdown_text_chunk(seg_id, markdown, md, markdown_text_view_style(), cx)
+            render_markdown_text_chunk(
+                seg_id,
+                markdown,
+                md,
+                github_markdown_text_view_style(cx),
+                cx,
+            )
         }
         MarkdownBlock::Image { alt, url } => {
             render_markdown_image(&base_id, 0, alt, url, &MarkdownImageContext::github(md), cx)
@@ -2430,7 +2492,7 @@ pub fn render_markdown(
             .into_any_element();
     }
 
-    let md_style = markdown_text_view_style();
+    let md_style = github_markdown_text_view_style(cx);
     let mut children: Vec<AnyElement> = Vec::with_capacity(segments.len());
     for (seg_idx, segment) in segments.iter().enumerate() {
         match segment {
@@ -2980,5 +3042,60 @@ First paragraph with [ref][r1].
                 "CONTRIBUTING.md",
             ]
         );
+    }
+
+    struct StyledMarkdown(fn(&App) -> BaseTextViewStyle);
+
+    impl gpui_kit::Render for StyledMarkdown {
+        fn render(
+            &mut self,
+            _: &mut Window,
+            cx: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            div().size_full().child(
+                BaseTextView::markdown("headings", "# One\n\n## Two\n\n### Three\n\n#### Four")
+                    .style((self.0)(cx)),
+            )
+        }
+    }
+
+    #[gpui_kit::test]
+    fn level_one_and_two_headings_have_a_rule_in_both_themes(cx: &mut gpui_kit::TestAppContext) {
+        use crate::theme::{Appearance, THEME_OXIDE_DARK, THEME_OXIDE_LIGHT};
+
+        cx.update(gpui_kit::init);
+        let styles: [fn(&App) -> BaseTextViewStyle; 2] = [
+            github_markdown_text_view_style,
+            obsidian_markdown_text_view_style,
+        ];
+        for theme_name in [THEME_OXIDE_DARK, THEME_OXIDE_LIGHT] {
+            cx.update(|cx| {
+                crate::theme::apply_theme(
+                    Appearance {
+                        theme_name: theme_name.to_string(),
+                        ..Appearance::default()
+                    },
+                    cx,
+                );
+            });
+            for style in styles {
+                let (_, window) = cx.add_window_view(move |_, _| StyledMarkdown(style));
+                window.run_until_parked();
+                window.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    // A one-sided border paints as a 1px strip filled with its color.
+                    let rule: gpui_kit::Background = cx.theme().border.into();
+                    let strip = 1.0 * window.scale_factor();
+                    let rules = window
+                        .painted_quads()
+                        .into_iter()
+                        .filter(|q| {
+                            q.background == rule && q.content_mask.bounds.size.height.0 == strip
+                        })
+                        .count();
+                    assert_eq!(rules, 2, "{theme_name}");
+                });
+            }
+        }
     }
 }
