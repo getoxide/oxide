@@ -220,6 +220,57 @@ pub fn sidebar_order(entries: &[SidebarEntry]) -> Vec<TerminalTab> {
     out
 }
 
+/// Identifies a focusable row in the sidebar Terminals view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SidebarFocusItem {
+    Terminal(u32),
+    ProjectGroup(u32),
+}
+
+/// Returns all currently visible Project group headers and Terminal rows in sidebar display order.
+pub fn visible_sidebar_items(
+    entries: &[SidebarEntry],
+    folded_projects: &BTreeSet<u32>,
+) -> Vec<SidebarFocusItem> {
+    let mut items = Vec::new();
+    for entry in entries {
+        match entry {
+            SidebarEntry::Terminal { tab, .. } => {
+                items.push(SidebarFocusItem::Terminal(tab.id));
+            }
+            SidebarEntry::Group { project, tabs } => {
+                items.push(SidebarFocusItem::ProjectGroup(project.id));
+                if !folded_projects.contains(&project.id) {
+                    for tab in tabs {
+                        items.push(SidebarFocusItem::Terminal(tab.id));
+                    }
+                }
+            }
+        }
+    }
+    items
+}
+
+/// Returns the parent Project group ID if `tab_id` is a child inside a multi-Terminal group.
+pub fn sidebar_parent_group(entries: &[SidebarEntry], tab_id: u32) -> Option<u32> {
+    entries.iter().find_map(|entry| match entry {
+        SidebarEntry::Group { project, tabs } if tabs.iter().any(|t| t.id == tab_id) => {
+            Some(project.id)
+        }
+        _ => None,
+    })
+}
+
+/// Returns the first child Terminal ID of a Project group, if `project_id` is a multi-Terminal group.
+pub fn sidebar_group_first_child(entries: &[SidebarEntry], project_id: u32) -> Option<u32> {
+    entries.iter().find_map(|entry| match entry {
+        SidebarEntry::Group { project, tabs } if project.id == project_id => {
+            tabs.first().map(|t| t.id)
+        }
+        _ => None,
+    })
+}
+
 /// Readable display title for a Terminal row: until custom-renamed, a running agent CLI's session
 /// name (else the agent's name), or the program any other command runs.
 pub fn terminal_display_title(tab: &TerminalTab) -> String {
@@ -523,5 +574,45 @@ mod tests {
         assert_eq!(drop_indicator_center_y(&spans, 0, 8.0), Some(4.0));
         assert_eq!(drop_indicator_center_y(&spans, 1, 8.0), Some(35.0));
         assert_eq!(drop_indicator_center_y(&spans, 3, 8.0), Some(98.0));
+    }
+
+    #[test]
+    fn visible_sidebar_items_tracks_folded_groups_parents_and_first_children() {
+        let projects = vec![project(10, "alpha"), project(20, "beta")];
+        let tabs = vec![
+            tab(1, None),
+            tab(2, Some(10)),
+            tab(3, Some(10)),
+            tab(4, Some(20)),
+        ];
+        let entries = sidebar_entries(&tabs, &projects);
+
+        let mut folded = BTreeSet::new();
+        assert_eq!(
+            visible_sidebar_items(&entries, &folded),
+            vec![
+                SidebarFocusItem::Terminal(1),
+                SidebarFocusItem::ProjectGroup(10),
+                SidebarFocusItem::Terminal(2),
+                SidebarFocusItem::Terminal(3),
+                SidebarFocusItem::Terminal(4),
+            ]
+        );
+        assert_eq!(sidebar_parent_group(&entries, 1), None);
+        assert_eq!(sidebar_parent_group(&entries, 2), Some(10));
+        assert_eq!(sidebar_parent_group(&entries, 3), Some(10));
+        assert_eq!(sidebar_parent_group(&entries, 4), None);
+        assert_eq!(sidebar_group_first_child(&entries, 10), Some(2));
+        assert_eq!(sidebar_group_first_child(&entries, 20), None);
+
+        folded.insert(10);
+        assert_eq!(
+            visible_sidebar_items(&entries, &folded),
+            vec![
+                SidebarFocusItem::Terminal(1),
+                SidebarFocusItem::ProjectGroup(10),
+                SidebarFocusItem::Terminal(4),
+            ]
+        );
     }
 }

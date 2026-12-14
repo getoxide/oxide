@@ -29,6 +29,16 @@ actions!(
         CloseTerminal,
         PreviousTerminal,
         NextTerminal,
+        NextAttentionTerminal,
+        SelectTerminal1,
+        SelectTerminal2,
+        SelectTerminal3,
+        SelectTerminal4,
+        SelectTerminal5,
+        SelectTerminal6,
+        SelectTerminal7,
+        SelectTerminal8,
+        SelectTerminal9,
         OpenFiles,
         OpenIssues,
         OpenPullRequests,
@@ -102,6 +112,16 @@ pub enum ShortcutActionId {
     CloseTerminal,
     PreviousTerminal,
     NextTerminal,
+    NextAttentionTerminal,
+    SelectTerminal1,
+    SelectTerminal2,
+    SelectTerminal3,
+    SelectTerminal4,
+    SelectTerminal5,
+    SelectTerminal6,
+    SelectTerminal7,
+    SelectTerminal8,
+    SelectTerminal9,
     OpenFiles,
     OpenIssues,
     OpenPullRequests,
@@ -291,6 +311,76 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         category: ShortcutCategory::ProjectsAndTerminals,
         label: "Next terminal",
         default_binding: "Mod+PageDown",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::NextAttentionTerminal,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Next terminal needing attention",
+        default_binding: "Mod+Shift+A",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectTerminal1,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Select terminal 1",
+        default_binding: "Mod+1",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectTerminal2,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Select terminal 2",
+        default_binding: "Mod+2",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectTerminal3,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Select terminal 3",
+        default_binding: "Mod+3",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectTerminal4,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Select terminal 4",
+        default_binding: "Mod+4",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectTerminal5,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Select terminal 5",
+        default_binding: "Mod+5",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectTerminal6,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Select terminal 6",
+        default_binding: "Mod+6",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectTerminal7,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Select terminal 7",
+        default_binding: "Mod+7",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectTerminal8,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Select terminal 8",
+        default_binding: "Mod+8",
+        scope: ShortcutScope::Global,
+    },
+    ShortcutSpec {
+        id: ShortcutActionId::SelectTerminal9,
+        category: ShortcutCategory::ProjectsAndTerminals,
+        label: "Select terminal 9",
+        default_binding: "Mod+9",
         scope: ShortcutScope::Global,
     },
     ShortcutSpec {
@@ -971,6 +1061,16 @@ fn action_for_shortcut(id: ShortcutActionId) -> Box<dyn Action> {
         ShortcutActionId::CloseTerminal => Box::new(CloseTerminal),
         ShortcutActionId::PreviousTerminal => Box::new(PreviousTerminal),
         ShortcutActionId::NextTerminal => Box::new(NextTerminal),
+        ShortcutActionId::NextAttentionTerminal => Box::new(NextAttentionTerminal),
+        ShortcutActionId::SelectTerminal1 => Box::new(SelectTerminal1),
+        ShortcutActionId::SelectTerminal2 => Box::new(SelectTerminal2),
+        ShortcutActionId::SelectTerminal3 => Box::new(SelectTerminal3),
+        ShortcutActionId::SelectTerminal4 => Box::new(SelectTerminal4),
+        ShortcutActionId::SelectTerminal5 => Box::new(SelectTerminal5),
+        ShortcutActionId::SelectTerminal6 => Box::new(SelectTerminal6),
+        ShortcutActionId::SelectTerminal7 => Box::new(SelectTerminal7),
+        ShortcutActionId::SelectTerminal8 => Box::new(SelectTerminal8),
+        ShortcutActionId::SelectTerminal9 => Box::new(SelectTerminal9),
         ShortcutActionId::OpenFiles => Box::new(OpenFiles),
         ShortcutActionId::OpenIssues => Box::new(OpenIssues),
         ShortcutActionId::OpenPullRequests => Box::new(OpenPullRequests),
@@ -1333,6 +1433,7 @@ fn build_menus() -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("Previous Terminal", PreviousTerminal),
                 MenuItem::action("Next Terminal", NextTerminal),
+                MenuItem::action("Next Terminal Needing Attention", NextAttentionTerminal),
                 MenuItem::action("Switch Branch…", SwitchTerminalBranch),
                 MenuItem::separator(),
                 MenuItem::action("Zoom In", TerminalZoomIn),
@@ -1890,6 +1991,106 @@ mod tests {
                     .bindings()
                     .find(|b| b.action().name() == action_name)
                     .expect("navigation keybinding registered");
+                let predicate = binding.predicate().expect("workspace predicate");
+                assert_eq!(predicate.to_string(), WORKSPACE_CONTEXT);
+            }
+        });
+    }
+
+    #[gpui_kit::test]
+    async fn terminal_jump_and_attention_shortcuts_are_registered_and_terminal_safe(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let expected = [
+            (
+                ShortcutActionId::NextAttentionTerminal,
+                "Mod+Shift+A",
+                NextAttentionTerminal.name(),
+            ),
+            (
+                ShortcutActionId::SelectTerminal1,
+                "Mod+1",
+                SelectTerminal1.name(),
+            ),
+            (
+                ShortcutActionId::SelectTerminal2,
+                "Mod+2",
+                SelectTerminal2.name(),
+            ),
+            (
+                ShortcutActionId::SelectTerminal3,
+                "Mod+3",
+                SelectTerminal3.name(),
+            ),
+            (
+                ShortcutActionId::SelectTerminal4,
+                "Mod+4",
+                SelectTerminal4.name(),
+            ),
+            (
+                ShortcutActionId::SelectTerminal5,
+                "Mod+5",
+                SelectTerminal5.name(),
+            ),
+            (
+                ShortcutActionId::SelectTerminal6,
+                "Mod+6",
+                SelectTerminal6.name(),
+            ),
+            (
+                ShortcutActionId::SelectTerminal7,
+                "Mod+7",
+                SelectTerminal7.name(),
+            ),
+            (
+                ShortcutActionId::SelectTerminal8,
+                "Mod+8",
+                SelectTerminal8.name(),
+            ),
+            (
+                ShortcutActionId::SelectTerminal9,
+                "Mod+9",
+                SelectTerminal9.name(),
+            ),
+        ];
+
+        let menus = build_menus();
+        assert!(
+            menus
+                .iter()
+                .any(|m| menu_contains_action(&m.items, NextAttentionTerminal.name())),
+            "NextAttentionTerminal must be present in native menus"
+        );
+
+        for (id, binding, _) in expected {
+            let spec = SHORTCUT_SPECS
+                .iter()
+                .find(|s| s.id == id)
+                .expect("shortcut spec registered");
+            assert_eq!(spec.category, ShortcutCategory::ProjectsAndTerminals);
+            assert_eq!(spec.scope, ShortcutScope::Global);
+            assert_eq!(spec.default_binding, binding);
+
+            let parsed = ParsedShortcut::parse(spec.default_binding).expect("valid shortcut");
+            assert!(!parsed.is_terminal_conflict(true), "{id:?} macOS conflict");
+            assert!(
+                !parsed.is_terminal_conflict(false),
+                "{id:?} Linux/Windows conflict"
+            );
+        }
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(ShortcutsGlobal::from_overrides(BTreeMap::new()));
+            apply_keybindings_and_menus(cx);
+
+            let key_bindings_ref = cx.key_bindings();
+            let key_bindings = key_bindings_ref.borrow();
+            for (_, _, action_name) in expected {
+                let binding = key_bindings
+                    .bindings()
+                    .find(|b| b.action().name() == action_name)
+                    .expect("terminal jump keybinding registered");
                 let predicate = binding.predicate().expect("workspace predicate");
                 assert_eq!(predicate.to_string(), WORKSPACE_CONTEXT);
             }
